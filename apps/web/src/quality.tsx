@@ -25,7 +25,7 @@ type Config = {
   criteriaOrder: string[];
   customRules?: CustomRule[];
 };
-type Target = { id: string; name: string; config: Config; isDefault: boolean; titles: number };
+type Target = { id: string; name: string; config: Config; isDefault: boolean; isMusicDefault?: boolean; titles: number };
 type Preset = Config & { id: string };
 type TestResult = { total: number; accepted: number; chosen?: string; commonRejections: { reason: string; count: number }[]; results: { title: string; accepted: boolean; verdict: string }[] };
 
@@ -72,52 +72,148 @@ const QUICK_CUSTOM_RULES: CustomRule[] = [
 
 const RULES: [Rule | '', string][] = [['must', 'Must'], ['prefer', 'Prefer'], ['', 'Either'], ['avoid', 'Avoid'], ['never', 'Never']];
 
+function uniqueTargetName(base: string, existingNames: ReadonlySet<string>): string {
+  if (!existingNames.has(base.toLowerCase())) return base;
+  for (let i = 2; i < 100; i++) {
+    const candidate = `${base} ${i}`;
+    if (!existingNames.has(candidate.toLowerCase())) return candidate;
+  }
+  return `${base} (${Date.now()})`;
+}
+
 export function QualityTargets() {
   const { data, reload } = useApi<Target[]>('/quality/targets', ['activity']);
   const { data: presets } = useApi<Preset[]>('/quality/presets');
   const [editing, setEditing] = useState<{ id?: string; config: Config; isDefault: boolean }>();
-  if (editing) return <Editor {...editing} onDone={() => { setEditing(undefined); reload(); }} />;
+  const existingTargets = data ?? [];
+  const existingNames = new Set(existingTargets.map((t) => t.name.trim().toLowerCase()));
+  const musicTargets = existingTargets.filter((t) => t.config.kind === 'music');
+  const videoTargets = existingTargets.filter((t) => t.config.kind !== 'music');
+  const portablePreset = presets?.find((p) => p.id === 'portableMusic');
+
+  if (editing) {
+    return (
+      <Editor
+        {...editing}
+        existingTargets={existingTargets}
+        onDone={() => { setEditing(undefined); reload(); }}
+      />
+    );
+  }
+
+  const makeDefault = async (t: Target) => {
+    try {
+      await api(`/quality/targets/${t.id}/make-default`, { method: 'POST' });
+      toast(t.config.kind === 'music' ? `Set ${t.name} as the default Music target.` : `Set ${t.name} as the default Movies & TV target.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
   return (
-    <Panel id="quality-targets" title="Quality" lede="A Quality Target says what a good release looks like in plain language — no custom format scoring spreadsheets needed. Muse 360 picks the best release that fits and upgrades until it reaches your goal.">
+    <Panel id="quality-targets" title="Quality" lede="A Quality Target says what a good release looks like in plain language — no custom format scoring spreadsheets needed. Muse 360 picks the best release that fits and upgrades until it reaches your goal. Movies & TV and Music each keep their own default target.">
       {data && data.length > 0 ? (
         <ul className="rows">
-          {data.map((t) => (
-            <li key={t.id} className="row">
-              <div className="row-main">
-                <span className="row-title">
-                  {t.name}
-                  {t.isDefault && <StatusPill tone="ok">Default</StatusPill>}
-                  {t.config.kind === 'music' && <KindTag kind="music" />}
-                </span>
-                <small className="muted">
-                  {t.titles} {t.titles === 1 ? 'title uses' : 'titles use'} it
-                  {t.config.customRules?.length ? ` · ${t.config.customRules.length} custom ${t.config.customRules.length === 1 ? 'rule' : 'rules'}` : ''}
-                </small>
-              </div>
-              <div className="row-actions">
-                <button className="pill pill-glass" onClick={() => setEditing({ id: t.id, config: t.config, isDefault: t.isDefault })}>Edit</button>
-                <button className="pill pill-glass" onClick={() => setEditing({ config: { ...structuredClone(t.config), name: `${t.name} (copy)` }, isDefault: false })}>Duplicate</button>
-                {!t.isDefault && <button className="pill pill-glass" onClick={async () => { await api(`/quality/targets/${t.id}`, { method: 'PUT', json: { name: t.name, config: t.config, isDefault: true } }); reload(); }}>Make default</button>}
-                {!t.isDefault && <button className="pill pill-glass pill-danger" onClick={async () => { if (confirm(`Delete ${t.name}?`)) { await api(`/quality/targets/${t.id}`, { method: 'DELETE' }).catch((e: Error) => toast(e.message)); reload(); } }}>Delete</button>}
-              </div>
-            </li>
-          ))}
+          {data.map((t) => {
+            const isMusic = t.config.kind === 'music';
+            const isActiveDefault = isMusic ? Boolean(t.isMusicDefault) : t.isDefault;
+            const canDelete = isMusic ? (!t.isMusicDefault || musicTargets.length <= 1) : !t.isDefault;
+            return (
+              <li key={t.id} className="row">
+                <div className="row-main">
+                  <span className="row-title">
+                    {t.name}
+                    {isMusic && <KindTag kind="music" />}
+                    {isActiveDefault && <StatusPill tone="ok">{isMusic ? 'Music default' : 'Default'}</StatusPill>}
+                  </span>
+                  <small className="muted">
+                    {t.titles} {t.titles === 1 ? 'title uses' : 'titles use'} it
+                    {t.config.customRules?.length ? ` · ${t.config.customRules.length} custom ${t.config.customRules.length === 1 ? 'rule' : 'rules'}` : ''}
+                  </small>
+                </div>
+                <div className="row-actions">
+                  <button className="pill pill-glass" onClick={() => setEditing({ id: t.id, config: structuredClone(t.config), isDefault: isActiveDefault })}>Edit</button>
+                  <button className="pill pill-glass" onClick={() => setEditing({ config: { ...structuredClone(t.config), name: uniqueTargetName(`${t.name} (copy)`, existingNames) }, isDefault: false })}>Duplicate</button>
+                  {!isActiveDefault && <button className="pill pill-glass" onClick={() => void makeDefault(t)}>Make default</button>}
+                  {canDelete && <button className="pill pill-glass pill-danger" onClick={async () => { if (confirm(`Delete ${t.name}?`)) { await api(`/quality/targets/${t.id}`, { method: 'DELETE' }).catch((e: Error) => toast(e.message)); reload(); } }}>Delete</button>}
+                </div>
+              </li>
+            );
+          })}
         </ul>
       ) : data ? (
         <div className="settings-empty">
-          <p>No targets yet. Muse 360 uses “1080p Balanced” until you pick one below.</p>
+          <p>No targets yet. Muse 360 uses “1080p Balanced” for Movies &amp; TV and “Lossless Music (FLAC)” for Music until you pick presets below.</p>
         </div>
       ) : null}
 
+      {data && data.length > 0 && musicTargets.length === 0 && (
+        <div className="settings-subcard">
+          <div className="row">
+            <div className="row-main">
+              <span className="row-title">
+                Music downloads currently use the built-in Lossless Music (FLAC) target
+                <KindTag kind="music" />
+              </span>
+              <small className="muted">
+                Want MP3 or AAC instead of FLAC? Save the Portable Music preset (or customize a Music target) — it won’t affect your Movies &amp; TV default.
+              </small>
+            </div>
+            {portablePreset && (
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="pill pill-glass"
+                  onClick={() => {
+                    const { id: _presetId, ...cfg } = portablePreset;
+                    setEditing({ config: structuredClone(cfg), isDefault: true });
+                  }}
+                >
+                  Use MP3 (Portable Music)
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {presets && presets.length > 0 && (
         <div className="panel-sub">
-          <h3 className="sub-label">Create a target from a preset</h3>
+          <h3 className="sub-label">Create or edit a target from a preset</h3>
           <div className="chips">
-            {presets.map(({ id, ...p }) => (
-              <button key={id} onClick={() => setEditing({ config: p, isDefault: !data?.length })}>
-                + {p.name}
-              </button>
-            ))}
+            {presets.map(({ id, ...p }) => {
+              const existing = existingTargets.find((t) => t.name.trim().toLowerCase() === p.name.trim().toLowerCase());
+              const chipLabel = existing
+                ? `${p.name} ✓`
+                : id === 'portableMusic'
+                  ? `+ ${p.name} (MP3 / AAC)`
+                  : id === 'losslessMusic'
+                    ? `+ ${p.name} (FLAC)`
+                    : `+ ${p.name}`;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  title={existing ? `${p.name} is already saved — click to edit it` : `Create a new target from the ${p.name} preset`}
+                  onClick={() => {
+                    if (existing) {
+                      const isMusic = existing.config.kind === 'music';
+                      setEditing({
+                        id: existing.id,
+                        config: structuredClone(existing.config),
+                        isDefault: isMusic ? Boolean(existing.isMusicDefault) : existing.isDefault,
+                      });
+                    } else {
+                      const defaultForKind = p.kind === 'music' ? musicTargets.length === 0 : videoTargets.length === 0;
+                      setEditing({ config: structuredClone(p), isDefault: defaultForKind });
+                    }
+                  }}
+                >
+                  {chipLabel}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
@@ -125,8 +221,21 @@ export function QualityTargets() {
   );
 }
 
-function Editor({ id, config: initial, isDefault, onDone }: { id?: string; config: Config; isDefault: boolean; onDone: () => void }) {
+function Editor({
+  id,
+  config: initial,
+  isDefault: initialIsDefault,
+  existingTargets,
+  onDone,
+}: {
+  id?: string;
+  config: Config;
+  isDefault: boolean;
+  existingTargets: Target[];
+  onDone: () => void;
+}) {
   const [c, setC] = useState<Config>(initial);
+  const [makeDefault, setMakeDefault] = useState<boolean>(initialIsDefault);
   const [test, setTest] = useState<TestResult>();
   const [sampleInput, setSampleInput] = useState('');
   const [ruleLabel, setRuleLabel] = useState('');
@@ -164,10 +273,24 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
     setC({ ...c, customRules: (c.customRules ?? []).filter((_, i) => i !== idx) });
   };
 
+  const trimmedName = c.name.trim();
+  const duplicateName = existingTargets.some((t) => t.id !== id && t.name.trim().toLowerCase() === trimmedName.toLowerCase());
+
   const save = async () => {
+    if (!trimmedName) {
+      toast('Enter a name for this Quality Target.');
+      return;
+    }
+    if (duplicateName) {
+      toast(`A Quality Target named “${trimmedName}” already exists. Pick a different name or edit the existing one.`);
+      return;
+    }
     try {
-      await api(id ? `/quality/targets/${id}` : '/quality/targets', { method: id ? 'PUT' : 'POST', json: { name: c.name, config: c, isDefault } });
-      toast(`Saved ${c.name}.`);
+      await api(id ? `/quality/targets/${id}` : '/quality/targets', {
+        method: id ? 'PUT' : 'POST',
+        json: { name: trimmedName, config: { ...c, name: trimmedName }, isDefault: makeDefault },
+      });
+      toast(`Saved ${trimmedName}.`);
       onDone();
     } catch (e) {
       toast((e as Error).message);
@@ -207,6 +330,7 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
         <div className="field-grid">
           <label className="stacked-field">Name
             <input value={c.name} onChange={(e) => setC({ ...c, name: e.target.value })} />
+            {duplicateName && <small className="form-error">Another target is already named “{trimmedName}”. Pick a different name.</small>}
           </label>
           {!id && (
             <label className="stacked-field">Media
@@ -226,6 +350,21 @@ function Editor({ id, config: initial, isDefault, onDone }: { id?: string; confi
             </label>
           )}
         </div>
+        {!initialIsDefault && (
+          <div className="settings-list">
+            <label className="setting-row is-switch switch">
+              <span className="setting-row-main">
+                <span className="setting-row-title">Use as default for {isMusic ? 'Music' : 'Movies & TV'}</span>
+                <small className="muted">
+                  {isMusic
+                    ? 'Applies to all albums and tracks without a custom target. Your Movies & TV default is unchanged.'
+                    : 'Applies to all movies and TV shows without a custom target. Your Music default is unchanged.'}
+                </small>
+              </span>
+              <input type="checkbox" checked={makeDefault} onChange={(e) => setMakeDefault(e.target.checked)} />
+            </label>
+          </div>
+        )}
 
         {groups.map((g) => {
           // Rows in preference order: ruled keys first (their order matters), then the rest.

@@ -2026,6 +2026,7 @@ function searchIndex(): Found[] {
     ...fields('files', NAMING), ...fields('files', CONFIG_FIELDS.media.fields), ...fields('clients', CONFIG_FIELDS.downloads.fields), ...fields('indexers', CONFIG_FIELDS.indexing.fields),
     { section: 'files', label: 'Only hardlink, never copy', show: '[data-setting="hardlinkOnly"]' },
     ...extra('files', 'Automatic subtitles', 'OpenSubtitles SRT'),
+    ...extra('quality', 'Music quality (FLAC, MP3, Portable Music)', 'Audio format (MP3 320, FLAC, Lossless)', 'Video quality (4K, 1080p, Small & Fast)'),
     ...extra('keys', 'TMDB key', 'TheTVDB key', 'OMDb key (IMDb, Rotten Tomatoes scores)', 'OpenSubtitles key'),
     ...extra('servers', 'Emby', 'Webhook for instant updates', 'Import watch history', 'Unmatched titles', 'Server health'),
     ...extra('indexers', 'Prowlarr', 'Jackett', 'Torznab and Newznab', 'Minimum seeders'),

@@ -345,6 +345,38 @@ async function readSubsonicCatalog(row: Pick<ServerRow, 'settings'>, fetchImpl?:
   return { songs, complete, errors };
 }
 
+const serverSyncLocks = new Map<string, Promise<void>>();
+
+/** Serializes overlapping media-sync / media-sync-quick jobs targeting the same server so bulk media_item writes never deadlock. */
+async function withServerSyncLock<T>(serverId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = serverSyncLocks.get(serverId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = prev.then(() => gate, () => gate);
+  serverSyncLocks.set(serverId, tail);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (serverSyncLocks.get(serverId) === tail) serverSyncLocks.delete(serverId);
+  }
+}
+
+/** Retries PostgreSQL deadlock errors (40P01) on bulk media_item mutations when another worker or interactive match overlaps. */
+export async function retryOnDeadlock<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code !== '40P01' || attempt >= maxAttempts) throw err;
+      const delayMs = 40 * attempt + Math.floor(Math.random() * 60);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+}
+
 /**
  * Copies every movie, show, episode, artist, album and track on the media servers into media_item and matches them to
  * the library by IDs (or name for music); optionally adds missing titles. Items without a match are kept so they can
@@ -362,6 +394,7 @@ export async function syncMediaServers(
   for (const row of rows) {
     // Without a targeted serverId, quick sync only checks Plex sections whose updatedAt changed.
     if (opts.quick && !opts.serverId && row.kind !== 'plex') continue;
+    await withServerSyncLock(row.id, async () => {
     const started = (await db.query<{ now: Date }>(`select now()`)).rows[0]!.now;
     const items: SyncItem[] = [];
     const synced: string[] = [];
@@ -549,12 +582,13 @@ export async function syncMediaServers(
       fullServerCleanup = true;
       synced.push('all');
     }
-    if (opts.quick && !synced.length) continue;
+    if (opts.quick && !synced.length) return;
 
-    // Copy what the server has; a match someone made by hand (or an ignore) survives. One row per key.
-    const unique = [...new Map(items.map((i) => [i.key, i])).values()];
+    // Copy what the server has; a match someone made by hand (or an ignore) survives. One row per key, sorted deterministically to prevent lock-order deadlocks.
+    const unique = [...new Map(items.map((i) => [i.key, i])).values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     for (let i = 0; i < unique.length; i += 500) {
-      await db.query(
+      const batch = JSON.stringify(unique.slice(i, i + 500));
+      await retryOnDeadlock(() => db.query(
         `insert into media_item (server_id, key, section_key, type, parent_key, parent_title, title, year, season, episode, duration_ms, guids, files, added_at, seen_at)
          select $1, x.key, x.section, x.type, x."parentKey", x."parentTitle", x.title, x.year, x.season, x.episode, x."durationMs", coalesce(x.aliases, '[]'),
                 array(select jsonb_array_elements_text(coalesce(x.files, '[]'))), to_timestamp(x."addedAt"), now()
@@ -562,13 +596,13 @@ export async function syncMediaServers(
          on conflict (server_id, key) do update set section_key = excluded.section_key, type = excluded.type, parent_key = excluded.parent_key, parent_title = excluded.parent_title, title = excluded.title,
            year = excluded.year, season = excluded.season, episode = excluded.episode, duration_ms = excluded.duration_ms, guids = excluded.guids, files = excluded.files,
            added_at = excluded.added_at, seen_at = now()`,
-        [row.id, JSON.stringify(unique.slice(i, i + 500))],
-      );
+        [row.id, batch],
+      ));
     }
     const kept = new Set((await db.query<{ key: string }>(`select key from media_item where server_id = $1 and match in ('manual', 'ignored')`, [row.id])).rows.map((r) => r.key));
 
     let matched = 0, added = 0;
-    for (const i of items) {
+    for (const i of unique) {
       if (i.type === 'episode' || i.type === 'track' || kept.has(i.key)) continue;
       const isMusic = i.type === 'artist' || i.type === 'album';
       const kind = i.type === 'movie' ? 'movie' : i.type === 'show' ? 'series' : i.type;
@@ -593,7 +627,7 @@ export async function syncMediaServers(
         workId = w.id;
         added++;
       }
-      await db.query(`update media_item set work_id = $3, match = $4 where server_id = $1 and key = $2`, [row.id, i.key, workId ?? null, workId ? 'matched' : 'unmatched']);
+      await retryOnDeadlock(() => db.query(`update media_item set work_id = $3, match = $4 where server_id = $1 and key = $2`, [row.id, i.key, workId ?? null, workId ? 'matched' : 'unmatched']));
       if (!workId) continue;
       matched++;
       await linkServerItem(db, row, i.key, workId);
@@ -617,13 +651,13 @@ export async function syncMediaServers(
     if (added > 0) {
       await enqueue(db, 'backfill-metadata', {}, { dedupeKey: 'schedule:backfill-metadata' });
     }
-    await matchEpisodes(db, row.id);
-    await matchTracks(db, row.id);
+    await retryOnDeadlock(() => matchEpisodes(db, row.id));
+    await retryOnDeadlock(() => matchTracks(db, row.id));
     // Gone from the server (full server for Jellyfin/Emby since every library is read; only full-synced sections for Plex/Subsonic — incremental delta syncs preserve untouched items).
     if (fullServerCleanup) {
-      await db.query(`delete from media_item where server_id = $1 and seen_at < $2`, [row.id, started]);
+      await retryOnDeadlock(() => db.query(`delete from media_item where server_id = $1 and seen_at < $2`, [row.id, started]));
     } else if (fullSyncedSections.length) {
-      await db.query(`delete from media_item where server_id = $1 and section_key = any ($2) and seen_at < $3`, [row.id, fullSyncedSections, started]);
+      await retryOnDeadlock(() => db.query(`delete from media_item where server_id = $1 and section_key = any ($2) and seen_at < $3`, [row.id, fullSyncedSections, started]));
     }
     if (row.kind === 'plex') await setSetting(db, `media.sections:${row.id}`, sectionState);
 
@@ -638,6 +672,7 @@ export async function syncMediaServers(
     if (!opts.quick || added || items.length) {
       await logActivity(db, { kind: 'media-sync', message: `Synced ${row.name}: ${matched} matched${added ? `, ${added} added to the library` : ''}${unmatched ? `, ${unmatched} not matched` : ''}${subsonicErrors.length ? ` (${subsonicErrors.length} failed)` : ''}`, data: { serverId: row.id, matched, added, unmatched, items: items.length, ...(subsonicErrors.length ? { errors: subsonicErrors.length } : {}) } });
     }
+    });
   }
   if (syncFailure) throw syncFailure;
 }

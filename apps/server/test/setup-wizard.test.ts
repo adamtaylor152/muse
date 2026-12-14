@@ -296,7 +296,35 @@ test('First-run setup wizard lifecycle, zero-reauth Plex server listing, and adm
     assert.equal(targets.find((t) => t.name === 'Portable Music')?.isMusicDefault, true);
     assert.equal(targets.find((t) => t.name === 'Lossless Music')?.isMusicDefault, false);
 
-    // Marking another music target default via PUT (Settings -> Quality) updates quality.defaultMusicTargetId in sync
+    // GET /api/quality/targets returns independent video (isDefault) and music (isMusicDefault) defaults
+    const qtList1 = await app.inject({ method: 'GET', url: '/api/quality/targets', headers: { cookie: adminCookie } });
+    assert.equal(qtList1.statusCode, 200);
+    const qtRows1 = qtList1.json() as { id: string; name: string; isDefault: boolean; isMusicDefault: boolean }[];
+    assert.equal(qtRows1.find((t) => t.name === '1080p Balanced')?.isDefault, true);
+    assert.equal(qtRows1.find((t) => t.name === '1080p Balanced')?.isMusicDefault, false);
+    assert.equal(qtRows1.find((t) => t.name === 'Portable Music')?.isDefault, false);
+    assert.equal(qtRows1.find((t) => t.name === 'Portable Music')?.isMusicDefault, true);
+    assert.equal(qtRows1.find((t) => t.name === 'Lossless Music')?.isMusicDefault, false);
+
+    // Duplicate target names return 409 Conflict instead of crashing with a 500 PG unique violation
+    const dupPost = await app.inject({
+      method: 'POST',
+      url: '/api/quality/targets',
+      headers: { cookie: adminCookie },
+      payload: { name: '  1080p Balanced  ', config: { name: '1080p Balanced', kind: 'video', criteriaOrder: ['resolution'] }, isDefault: false },
+    });
+    assert.equal(dupPost.statusCode, 409);
+    assert.match(dupPost.json().error as string, /already exists/i);
+    const dupPut = await app.inject({
+      method: 'PUT',
+      url: `/api/quality/targets/${m1Id}`,
+      headers: { cookie: adminCookie },
+      payload: { name: 'Portable Music', config: { name: 'Portable Music', kind: 'music', audio: { flac: 'must' }, criteriaOrder: ['audio'] } },
+    });
+    assert.equal(dupPut.statusCode, 409);
+    assert.match(dupPut.json().error as string, /already exists/i);
+
+    // Marking another music target default via PUT updates quality.defaultMusicTargetId without clobbering video default
     const putMusicDef = await app.inject({
       method: 'PUT',
       url: `/api/quality/targets/${m1Id}`,
@@ -305,7 +333,17 @@ test('First-run setup wizard lifecycle, zero-reauth Plex server listing, and adm
     });
     assert.equal(putMusicDef.statusCode, 200);
     assert.equal((await targetFor(db, albumWork!.id)).name, 'Lossless Music');
+    assert.equal((await targetFor(db, movieWork!.id)).name, '1080p Balanced');
     assert.equal((await defaultQualityTargets(db)).music.name, 'Lossless Music');
+    assert.equal((await defaultQualityTargets(db)).video.name, '1080p Balanced');
+    const qtRows2 = (await app.inject({ method: 'GET', url: '/api/quality/targets', headers: { cookie: adminCookie } })).json() as { id: string; name: string; isDefault: boolean; isMusicDefault: boolean }[];
+    assert.equal(qtRows2.find((t) => t.name === '1080p Balanced')?.isDefault, true, 'video default preserved');
+    assert.equal(qtRows2.find((t) => t.name === 'Lossless Music')?.isMusicDefault, true);
+    assert.equal(qtRows2.find((t) => t.name === 'Lossless Music')?.isDefault, false);
+
+    // Deleting the active music default is blocked while another music target exists
+    const delActiveMusic = await app.inject({ method: 'DELETE', url: `/api/quality/targets/${m1Id}`, headers: { cookie: adminCookie } });
+    assert.equal(delActiveMusic.statusCode, 400);
     // Deleting the non-default music target preserves the active default pointer
     const delM2 = await app.inject({ method: 'DELETE', url: `/api/quality/targets/${m2Id}`, headers: { cookie: adminCookie } });
     assert.equal(delM2.statusCode, 204);
