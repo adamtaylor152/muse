@@ -11,7 +11,8 @@ import type { Tmdb } from '@muse/metadata';
 import { defaultTemplates, EVENT_TYPES, generateVapidKeys, notify, preview, sampleEvent, testChannel, type ChannelConfig, type EventType, type NotifyEvent, type Template } from '@muse/notify';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { notifyHook, recycle, type NotifyPayload } from './acquire.ts';
+import { addToBlocklist, notifyHook, qualityLabel, recycle, type NotifyPayload } from './acquire.ts';
+import { parse } from '@muse/parser';
 import { can, USER_COLS, type User } from './auth.ts';
 import { resolveBin } from './bins.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
@@ -1022,7 +1023,15 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f, musicFe
     const { rows: [i] } = await db.query<{ work_id: string; file_id: string | null; path: string | null; release_title: string | null; root: string | null }>(
       `select i.work_id, i.file_id, f.path, f.release_title, r.path as root from issue i left join file f on f.id = i.file_id left join work w on w.id = i.work_id left join root_folder r on r.id = w.root_folder_id where i.id = $1`, [req.params.id]);
     if (!i?.path) return reply.code(400).send({ error: 'There’s no file linked to this issue' });
-    if (i.release_title) await db.query(`insert into blocklist (work_id, title, reason) values ($1, $2, 'Replaced after an issue report')`, [i.work_id, i.release_title]);
+    if (i.release_title) {
+      await addToBlocklist(db, {
+        workId: i.work_id,
+        title: i.release_title,
+        qualityLabel: qualityLabel(parse(i.release_title)),
+        reasonCode: 'issue-report',
+        reason: 'Replaced after an issue report',
+      });
+    }
     const bin = await recycle(db, i.path, i.root);
     await db.query(`delete from file where id = $1`, [i.file_id]);
     await logActivity(db, { kind: 'replaced', workId: i.work_id, message: `Moved ${basename(i.path)} to the recycle folder and searching for a replacement`, undo: { action: 'restore-file', from: bin, to: i.path } });

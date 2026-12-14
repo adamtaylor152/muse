@@ -8,7 +8,7 @@ import type { IndexerRelease } from '@muse/acquire';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { allClientCategories, AUDIO, canSafelyDeleteDownloadData, clientFor, downloadRemotePath, finalizeImportedWorkRequests, importFile, localPath, pathMappings, qualityLabel, refreshHook, targetFor, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
+import { addToBlocklist, allClientCategories, AUDIO, canSafelyDeleteDownloadData, clientFor, downloadRemotePath, finalizeImportedWorkRequests, importFile, localPath, pathMappings, qualityLabel, refreshHook, targetFor, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
 import { can } from './auth.ts';
 import { getConfig } from './config.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
@@ -492,67 +492,84 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
         }
       }
 
-      // Atomically claim the grab so concurrent automated/manual imports cannot race.
-      const claimed = await db.query(
-        `update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported' returning id`,
-        [g.id],
-      );
-      if (!claimed.rowCount) return reply.code(409).send({ error: 'This grab has already been imported' });
-      if (staged && req.body.stagingId) {
-        rescueStaging.delete(req.body.stagingId);
-        claimedStaging = staged;
-      }
-
-      const imported: string[] = [];
-      const touchedWorks = new Map<string, WorkInfo>();
-
+      // Acquire the same per-grab advisory lock as importDownload so automated and manual imports never collide on disk.
+      const lockClient = await db.connect();
+      let locked = false;
+      let unlockErr: Error | undefined;
       try {
-        for (const p of prepared) {
-          const own = parse(basename(p.absFile, extname(p.absFile)));
-          const facts = {
-            ...releaseFacts,
-            ...own,
-            ...(p.season !== undefined ? { season: p.season } : {}),
-            ...(p.episodes?.length ? { episodes: p.episodes } : {}),
-            ...(p.work.kind === 'album' || p.work.kind === 'track' ? { file: basename(p.absFile, extname(p.absFile)) } : {}),
-            ...(g.release?.version ? { version: g.release.version } : {}),
-            ...(p.manual ? { manual: true } : {}),
-          };
-          const dest = await importFile(db, p.work, p.absFile, g.release?.title ?? basename(p.absFile), facts, mode);
-          if (p.unitIds.length) {
-            await db.query(`update file set unit_ids = $2 where path = $1 and work_id = $3`, [dest, p.unitIds, p.work.id]);
-          }
-          imported.push(dest);
-          touchedWorks.set(p.work.id, p.work);
+        const lockRes = await lockClient.query<{ locked: boolean }>(`select pg_try_advisory_lock(hashtext($1)) as locked`, [`import-grab:${g.id}`]);
+        locked = Boolean(lockRes.rows[0]?.locked);
+        if (!locked) return reply.code(409).send({ error: 'This download is currently being imported — try again in a moment' });
+
+        // Atomically claim the grab so concurrent automated/manual imports cannot race.
+        const claimed = await db.query(
+          `update grab set status = 'importing', updated_at = now() where id = $1 and status not in ('imported', 'importing') returning id`,
+          [g.id],
+        );
+        if (!claimed.rowCount) return reply.code(409).send({ error: 'This grab has already been imported or is currently importing' });
+        if (staged && req.body.stagingId) {
+          rescueStaging.delete(req.body.stagingId);
+          claimedStaging = staged;
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [g.id, msg]);
-        return reply.code(500).send({ error: msg, imported });
-      }
 
-      for (const [wid] of touchedWorks) {
-        await mapFileUnits(db, wid).catch(() => undefined);
-        await mapMusicFiles(db, wid).catch(() => undefined);
-      }
+        const imported: string[] = [];
+        const touchedWorks = new Map<string, WorkInfo>();
 
-      await db.query(`update grab set status = 'imported', error = null, updated_at = now() where id = $1`, [g.id]);
-      await db.query(
-        `update tracked_download
-         set state = 'imported', status = 'ok', stage = null, status_messages = '[]'::jsonb, importing_started_at = null, updated_at = now()
-         where grab_id = $1`,
-        [g.id],
-      );
-      for (const [, w] of touchedWorks) {
-        await finalizeImportedWorkRequests(db, w, releaseFacts);
+        try {
+          for (const p of prepared) {
+            const own = parse(basename(p.absFile, extname(p.absFile)));
+            const facts = {
+              ...releaseFacts,
+              ...own,
+              ...(p.season !== undefined ? { season: p.season } : {}),
+              ...(p.episodes?.length ? { episodes: p.episodes } : {}),
+              ...(p.work.kind === 'album' || p.work.kind === 'track' ? { file: basename(p.absFile, extname(p.absFile)) } : {}),
+              ...(g.release?.version ? { version: g.release.version } : {}),
+              ...(p.manual ? { manual: true } : {}),
+            };
+            const dest = await importFile(db, p.work, p.absFile, g.release?.title ?? basename(p.absFile), facts, mode);
+            if (p.unitIds.length) {
+              await db.query(`update file set unit_ids = $2 where path = $1 and work_id = $3`, [dest, p.unitIds, p.work.id]);
+            }
+            imported.push(dest);
+            touchedWorks.set(p.work.id, p.work);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [g.id, msg]);
+          return reply.code(500).send({ error: msg, imported });
+        }
+
+        for (const [wid] of touchedWorks) {
+          await mapFileUnits(db, wid).catch(() => undefined);
+          await mapMusicFiles(db, wid).catch(() => undefined);
+        }
+
+        await db.query(`update grab set status = 'imported', error = null, updated_at = now() where id = $1`, [g.id]);
+        await db.query(
+          `update tracked_download
+           set state = 'imported', status = 'ok', stage = null, status_messages = '[]'::jsonb, importing_started_at = null, updated_at = now()
+           where grab_id = $1`,
+          [g.id],
+        );
+        for (const [, w] of touchedWorks) {
+          await finalizeImportedWorkRequests(db, w, releaseFacts);
+        }
+        await resolveAttention(db, `import:${g.id}`).catch(() => undefined);
+        await logActivity(db, { kind: 'imported', workId: g.work_id, message: `Manually rescued and imported ${imported.length} file(s) from ${g.release?.title ?? 'download'}`, data: { files: imported } });
+        await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
+        void dispatchAutomationHooks(db, { event: 'import', workId: g.work_id, quality: qualityLabel(releaseFacts), path: imported[0] }, { fetch: f }).catch(() => undefined);
+        publish('queue', { rescued: g.id });
+        publish('downloads', { rescued: g.id });
+        return { ok: true, grabId: g.id, imported };
+      } finally {
+        if (locked) {
+          await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [`import-grab:${g.id}`]).catch((err: unknown) => {
+            unlockErr = err instanceof Error ? err : new Error(String(err));
+          });
+        }
+        lockClient.release(unlockErr);
       }
-      await resolveAttention(db, `import:${g.id}`).catch(() => undefined);
-      await logActivity(db, { kind: 'imported', workId: g.work_id, message: `Manually rescued and imported ${imported.length} file(s) from ${g.release?.title ?? 'download'}`, data: { files: imported } });
-      await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
-      void dispatchAutomationHooks(db, { event: 'import', workId: g.work_id, quality: qualityLabel(releaseFacts), path: imported[0] }, { fetch: f }).catch(() => undefined);
-      publish('queue', { rescued: g.id });
-      publish('downloads', { rescued: g.id });
-      return { ok: true, grabId: g.id, imported };
     } finally {
       if (claimedStaging) {
         await claimedStaging.cleanup().catch(() => undefined);
@@ -593,10 +610,20 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     const reason = req.body?.reason?.trim() || 'Rejected via Queue Rescue';
     await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [g.id, reason]);
     if (g.release?.title) {
-      await db.query(
-        `insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, $4)`,
-        [g.work_id, g.release.title, g.release.guid ?? null, reason],
-      );
+      const torrentHash = g.release.infoHash ?? (g.release.protocol === 'torrent' ? g.client_item_id : null);
+      await addToBlocklist(db, {
+        workId: g.work_id,
+        title: g.release.title,
+        guid: g.release.guid ?? null,
+        infoHash: torrentHash,
+        indexerId: g.release.indexerId ?? null,
+        indexerName: g.release.indexer ?? null,
+        protocol: g.release.protocol ?? null,
+        sizeBytes: g.release.sizeBytes ?? null,
+        qualityLabel: qualityLabel(parse(g.release.title)),
+        reasonCode: 'queue-rescue',
+        reason,
+      });
     }
     if (req.body?.removeFromClient !== false && g.client_id && g.client_item_id) {
       const { rows: [dc] } = await db.query<IntegrationRow>(
@@ -606,14 +633,14 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       if (dc) {
         // Same rule as the queue's own retry: only delete the data when it can't be a library file imported in place.
         const cli = clientFor(dc, f);
-        const [items, mappings, files, roots] = await Promise.all([
+        const [items, mappings, workFiles, roots] = await Promise.all([
           cli.list().catch(() => []),
           pathMappings(db),
-          db.query<{ path: string }>(`select path from file`),
+          db.query<{ path: string }>(`select path from file where work_id = $1`, [g.work_id]),
           db.query<{ path: string }>(`select path from root_folder`),
         ]);
         const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
-        const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.client_id, hit, [...files.rows, ...roots.rows].map((r) => r.path)) : false;
+        const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.client_id, hit, workFiles.rows.map((r) => r.path), roots.rows.map((r) => r.path)) : false;
         await cli.remove(g.client_item_id, safeDelete).catch(() => undefined);
       }
     }
