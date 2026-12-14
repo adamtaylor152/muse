@@ -1625,7 +1625,7 @@ export function MusicStudio({
         {standaloneMode && (
           <div className="studio-rail-brand">
             {/* Same lockup as the Muse Music mobile apps: the brand wordmark with "music" in the spectrum gradient. */}
-            <Logo height={desktop ? 22 : 18} music label="Muse Music" />
+            <Logo height={desktop ? 26 : 18} music label="Muse Music" />
             {!desktop && (
               <button type="button" className="studio-switch-btn" onClick={() => setStandaloneMode(false)} title="Show Muse 360 top navigation">
                 ⇄ 360
