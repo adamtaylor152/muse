@@ -22,8 +22,10 @@ const PRIORITY: Record<string, number> = {
   'probe-work': -15, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
 };
 
-/** Video metadata job kinds that share an upstream rate-limit cooldown so concurrent workers don't stampede through 30k+ jobs into failed status. */
+/** Video metadata job kinds that run serially so concurrent workers don't race each other. */
 const METADATA_JOB_KINDS = ['backfill-metadata', 'refresh-metadata', 'sync-episodes'] as const;
+/** Live-TMDB video metadata jobs that pause during an upstream TMDB cooldown. `backfill-metadata` stays eligible so zero-quota cacheOnly sweeps still hydrate cached artwork & metadata. */
+const LIVE_METADATA_JOB_KINDS = ['refresh-metadata', 'sync-episodes'] as const;
 const METADATA_JOB_SET = new Set<string>(METADATA_JOB_KINDS);
 /** Music metadata job kinds that share a dedicated MusicBrainz/music cooldown and run serially (1 at a time) so large music libraries never flood upstream. */
 const MUSIC_METADATA_JOB_KINDS = ['identify-artist', 'sync-album-tracks', 'sync-artists'] as const;
@@ -118,7 +120,7 @@ const MAX_ATTEMPTS = 5;
 /** Runs one due job if any. Returns false when the queue is empty. */
 export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Promise<boolean> {
   const pausedKinds: string[] = [];
-  if (metadataCooldownRemainingMs(db) > 0) pausedKinds.push(...METADATA_JOB_KINDS);
+  if (metadataCooldownRemainingMs(db) > 0) pausedKinds.push(...LIVE_METADATA_JOB_KINDS);
   if (musicMetadataCooldownRemainingMs(db) > 0) pausedKinds.push(...MUSIC_METADATA_JOB_KINDS);
   let job: { id: string; kind: string; payload: Record<string, unknown>; attempts: number } | undefined;
   const claimClient = await db.connect();

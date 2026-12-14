@@ -11,17 +11,60 @@ export type SqlClient = {
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+const HISTORICAL_DAYS = 180;
 const LIST = /^\/(trending|discover|search|lists|charts|fresh|radar)\/|\/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air|changes|discover|fresh-releases|radar)$/;
-/** How long a copy is used before TMDB is asked again: lists 6 hours, a show still airing a week, anything else a month. */
-export const ttlFor = (path: string, body?: unknown) => {
-  if (LIST.test(path)) return 6 * HOUR;
-  const b = body as { in_production?: boolean; status?: string; muse?: { partial?: boolean } } | undefined;
-  if (b?.muse?.partial) return HOUR; // assembled while a provider was down: try again soon
-  if (/^\/tv\/\d+$/.test(path) && (b?.in_production || b?.status === 'Returning Series')) return 7 * DAY;
-  return 30 * DAY;
+
+const isHistoricalDate = (iso?: string | null, minDays = HISTORICAL_DAYS): boolean => {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return false;
+  const ts = Date.parse(iso.slice(0, 10));
+  return Number.isFinite(ts) && Date.now() - ts >= minDays * DAY;
 };
 
-/** Drops list copies long past their 6 hours (run daily). Title and person pages stay: a month-old copy is re-checked on view. */
+/**
+ * How long a cached copy is used before re-checking upstream:
+ * - Ephemeral lists/searches: 6 hours
+ * - Partial records (secondary provider was down): 24 hours
+ * - Airing / in-production TV shows: 14 days (change feed pushes real-time updates in between)
+ * - Recent / upcoming movies (< 180 days since release): 30 days
+ * - Recent / ongoing TV seasons (< 180 days old or with recent/future episodes): 7 days
+ * - Historical records (older movies, ended/canceled TV shows, past seasons, people, collections, /find): kept forever.
+ */
+export const ttlFor = (path: string, body?: unknown) => {
+  if (LIST.test(path)) return 6 * HOUR;
+  const b = body as {
+    in_production?: boolean;
+    status?: string;
+    release_date?: string | null;
+    air_date?: string | null;
+    episodes?: { air_date?: string | null }[];
+    muse?: { partial?: boolean };
+  } | undefined;
+  if (b?.muse?.partial) return 24 * HOUR; // assembled while a secondary provider was down: retry once a day
+  if (/^\/tv\/\d+$/.test(path)) {
+    if (b?.in_production || b?.status === 'Returning Series' || b?.status === 'In Production' || b?.status === 'Planned' || b?.status === 'Pilot') {
+      return 14 * DAY;
+    }
+    // Ended / Canceled / historical TV series: keep forever (feed-sync pushes edits if anything changes).
+    return Number.POSITIVE_INFINITY;
+  }
+  if (/^\/tv\/\d+\/season\/\d+$/.test(path)) {
+    const eps = Array.isArray(b?.episodes) ? b.episodes : [];
+    const hasRecentOrFutureEp = eps.some((e) => !e.air_date || !isHistoricalDate(e.air_date, 60));
+    if (hasRecentOrFutureEp || (!eps.length && !isHistoricalDate(b?.air_date, HISTORICAL_DAYS))) {
+      return 7 * DAY;
+    }
+    return Number.POSITIVE_INFINITY;
+  }
+  if (/^\/movie\/\d+$/.test(path)) {
+    if (b?.status && b.status !== 'Released') return 14 * DAY;
+    if (isHistoricalDate(b?.release_date, HISTORICAL_DAYS)) return Number.POSITIVE_INFINITY;
+    return 30 * DAY;
+  }
+  // Historical/reference endpoints (/person, /collection, /find, /alternative_titles, etc.): keep forever.
+  return Number.POSITIVE_INFINITY;
+};
+
+/** Drops list copies long past their 6 hours (run daily). Title, season, person, collection, and find records are kept forever. */
 export const pruneApiCache = (db: SqlClient) =>
   db.query(`delete from api_cache where fetched_at < now() - interval '1 day'
             and (key ~ '^tmdb:/(trending|discover|search)/' or key ~ '/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)\\?')`);
@@ -40,16 +83,23 @@ const once = <T>(key: string, run: () => Promise<T>): Promise<T> => {
   return p;
 };
 
-export function cachedJson<T>(db: SqlClient, path: string, query: Record<string, string>, fetchIt: () => Promise<T>, provider = 'tmdb'): Promise<T> {
+export function cachedJson<T>(
+  db: SqlClient,
+  path: string,
+  query: Record<string, string>,
+  fetchIt: () => Promise<T>,
+  provider = 'tmdb',
+  opts?: { preferStale?: boolean },
+): Promise<T> {
   const key = `${provider}:${path}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
   return once(`${dbId(db)}|${key}`, async () => {
     const { rows: [hit] } = await db.query<{ body: T; age: number }>(`select body, extract(epoch from now() - fetched_at)::float8 * 1000 as age from api_cache where key = $1`, [key]);
-    if (hit && hit.age < ttlFor(path, hit.body)) return hit.body;
+    if (hit && (opts?.preferStale || hit.age < ttlFor(path, hit.body))) return hit.body;
     let body: T;
     try {
       body = await fetchIt();
     } catch (err) {
-      if (hit) return hit.body; // TMDB down or rate-limiting: the old copy beats an error page; asked again next view
+      if (hit) return hit.body; // Upstream down or rate-limiting: always serve the saved copy
       throw err;
     }
     await db.query(`insert into api_cache (key, body) values ($1, $2) on conflict (key) do update set body = excluded.body, fetched_at = now()`, [key, JSON.stringify(body)]);

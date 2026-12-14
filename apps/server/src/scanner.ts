@@ -100,7 +100,22 @@ async function identify(
   if (aliases.length) {
     const work = await upsertWork(db, { kind, title, year, aliases, path: dir, rootFolderId: root.id });
     if (root.kind === 'movie' || root.kind === 'series') {
-      await enqueue(db, 'refresh-metadata', { workId: work.id }, { dedupeKey: `refresh-metadata:${work.id}` });
+      const hasTmdb = aliases.some((a) => a.provider === 'tmdb' && /^\d+$/.test(a.value));
+      let alreadyHasRecord = false;
+      if (!work.created && hasTmdb) {
+        const { rows: [sr] } = await db.query<{ ok: boolean }>(
+          `select exists (
+             select 1 from external_id e
+             join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+             where e.work_id = $1 and e.provider = 'tmdb' and e.status = 'current'
+           ) as ok`,
+          [work.id],
+        );
+        alreadyHasRecord = Boolean(sr?.ok);
+      }
+      if (!alreadyHasRecord) {
+        await enqueue(db, 'refresh-metadata', { workId: work.id }, { dedupeKey: `refresh-metadata:${work.id}` });
+      }
     } else if (root.kind === 'music') {
       await enqueue(db, 'identify-artist', { workId: work.id }, { dedupeKey: `identify-artist:${work.id}` });
     }

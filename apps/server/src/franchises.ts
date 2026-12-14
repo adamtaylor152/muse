@@ -4,7 +4,7 @@ import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { logActivity } from './jobs.ts';
+import { logActivity, metadataCooldownRemainingMs } from './jobs.ts';
 import { addToLibrary } from './library.ts';
 
 type TmdbCollectionPart = {
@@ -49,26 +49,31 @@ export type FranchiseSummary = {
 };
 
 async function fetchCollection(db: pg.Pool, tmdb: Tmdb | undefined, collectionId: number, opts: { fresh?: boolean } = {}): Promise<TmdbCollectionPayload | null> {
-  // Check local source_record / api_cache first via cachedJson when tmdb is available.
-  if (!tmdb) {
-    const { rows: [cached] } = await db.query<{ payload: TmdbCollectionPayload }>(
-      `select payload from api_cache where key = $1 limit 1`,
-      [`/collection/${collectionId}`],
-    ).catch(() => ({ rows: [] as { payload: TmdbCollectionPayload }[] }));
-    return cached?.payload ?? null;
+  const path = `/collection/${collectionId}`;
+  const cacheKey = `list:${path}?`;
+  const readCached = async () =>
+    (await db.query<{ body: TmdbCollectionPayload }>(
+      `select body from api_cache where key = $1 limit 1`,
+      [cacheKey],
+    ).catch(() => ({ rows: [] as { body: TmdbCollectionPayload }[] }))).rows[0]?.body ?? null;
+
+  // Always serve saved collection data when TMDB is unavailable or cooling down.
+  if (!tmdb || (!opts.fresh && metadataCooldownRemainingMs(db) > 0)) {
+    return readCached();
   }
   if (opts.fresh) {
-    const live = await tmdb.get<TmdbCollectionPayload>(`/collection/${collectionId}`).catch(() => null);
+    const live = await tmdb.get<TmdbCollectionPayload>(path).catch(() => null);
     if (live) {
       await db.query(
-        `insert into api_cache (key, payload, expires_at) values ($1, $2, now() + interval '24 hours')
-         on conflict (key) do update set payload = excluded.payload, expires_at = excluded.expires_at`,
-        [`/collection/${collectionId}`, live],
+        `insert into api_cache (key, body) values ($1, $2)
+         on conflict (key) do update set body = excluded.body, fetched_at = now()`,
+        [cacheKey, JSON.stringify(live)],
       ).catch(() => undefined);
       return live;
     }
+    return readCached();
   }
-  return cachedJson<TmdbCollectionPayload>(db, `/collection/${collectionId}`, {}, () => tmdb.get(`/collection/${collectionId}`), 'list').catch(() => null);
+  return cachedJson<TmdbCollectionPayload>(db, path, {}, () => tmdb.get(path), 'list').catch(() => null);
 }
 
 /** Lists all TMDB movie franchises present in the user's library (or explicitly monitored), enriched with missing parts. */
@@ -114,8 +119,17 @@ export async function listFranchises(db: pg.Pool, tmdb?: Tmdb): Promise<Franchis
   }
 
   const ids = [...groups.keys()];
-  const fetched = await Promise.all(ids.map(async (id) => [id, await fetchCollection(db, tmdb, id)] as const));
-  const payloadById = new Map(fetched);
+  const payloadById = new Map<number, TmdbCollectionPayload | null>();
+  // Bounded concurrency (4 at a time) so large libraries never fire 1,000+ collection lookups simultaneously.
+  let colIdx = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(4, ids.length) }, async () => {
+      while (colIdx < ids.length) {
+        const id = ids[colIdx++]!;
+        payloadById.set(id, await fetchCollection(db, tmdb, id));
+      }
+    }),
+  );
 
   const out: FranchiseSummary[] = [];
   for (const [id, g] of groups) {

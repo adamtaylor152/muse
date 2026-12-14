@@ -79,7 +79,10 @@ export const attentionActions: Record<string, (db: pg.Pool, payload: Record<stri
   },
 };
 
-export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Pool; tmdb?: Tmdb; agg?: Aggregator }) {
+export function coreRoutes(
+  app: FastifyInstance,
+  { db, tmdb, agg, hasDirectTmdbKey, fetch: fetchImpl }: { db: pg.Pool; tmdb?: Tmdb; agg?: Aggregator; hasDirectTmdbKey?: boolean; fetch?: typeof fetch },
+) {
   // ---------- Root folders ----------
   app.get('/api/root-folders', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view root folders' });
@@ -287,10 +290,10 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
     const initial = await entryById(db, req.params.id, allowed);
     if (!initial) throw notFound('Title');
     let [entry = initial] = (initial.kind === 'movie' || initial.kind === 'series')
-      ? await hydratePageArtwork(db, tmdb, [initial], { agg, inlineBudgetMs: 1500, inlineMax: 1 })
+      ? await hydratePageArtwork(db, tmdb, [initial], { agg, hasDirectTmdbKey, inlineBudgetMs: 1500, inlineMax: 1 })
       : [initial];
-    if (entry.kind === 'series' && entry.tmdbId && (!entry.episodes || entry.episodes.total === 0)) {
-      const hydrated = await hydrateSeriesEpisodes(db, tmdb, entry.id);
+    if (entry.kind === 'series' && (!entry.episodes || entry.episodes.total === 0)) {
+      const hydrated = await hydrateSeriesEpisodes(db, tmdb, entry.id, { agg, fetch: fetchImpl, hasDirectTmdbKey });
       if (hydrated) entry = (await entryById(db, req.params.id, allowed)) ?? entry;
     }
     const id = req.params.id;

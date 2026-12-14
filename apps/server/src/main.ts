@@ -75,7 +75,7 @@ const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
 // MUSE_WORKER=off serves the UI and API only: no scheduled jobs, searches, downloads or folder watching (demos, read-only copies).
 const workerOn = process.env.MUSE_WORKER !== 'off';
-const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, agg), [
+const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, agg, { hasDirectTmdbKey }), [
   { kind: 'scan-all', everyMs: 12 * HOUR },
   { kind: 'check-queue', everyMs: 30_000 },
   { kind: 'check-pending', everyMs: 60_000 },

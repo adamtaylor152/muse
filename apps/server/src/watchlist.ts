@@ -1,5 +1,6 @@
 // Watchlists: what each person means to watch. Added in MUSE or on Plex, kept in step both ways while Plex is linked,
 // and (for people who turn it on) turned into requests.
+import { cachedJson } from '@muse/cache';
 import { explainFailure } from './explain.ts';
 import { createHash } from 'node:crypto';
 import type { Tmdb } from '@muse/metadata';
@@ -8,7 +9,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { USER_COLS, type User } from './auth.ts';
 import { plexClientId, userPlexToken } from './identity.ts';
-import { enqueue, getSetting, raise, resolve, setSetting } from './jobs.ts';
+import { enqueue, getSetting, metadataCooldownRemainingMs, raise, resolve, setSetting } from './jobs.ts';
 import { saveTmdbRecord, type TmdbType } from './library.ts';
 import { createRequest } from './routes-people.ts';
 import { syncTraktWatchlist, traktWatchlistSet, type TraktClient } from './trakt.ts';
@@ -21,8 +22,9 @@ const key = (type: string, tmdbId: number) => `${type}:${tmdbId}`;
 async function details(db: pg.Pool, tmdb: Tmdb | undefined, type: TmdbType, tmdbId: number): Promise<Details | undefined> {
   const known = (await db.query<{ payload: Details }>(`select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2`, [type, String(tmdbId)])).rows[0]?.payload;
   if (known || !tmdb) return known;
+  if (metadataCooldownRemainingMs(db) > 0) return undefined;
   try {
-    const d = await tmdb.get<Details>(`/${type}/${tmdbId}`);
+    const d = await cachedJson<Details>(db, `/${type}/${tmdbId}`, {}, () => tmdb.get<Details>(`/${type}/${tmdbId}`), 'tmdb');
     await saveTmdbRecord(db, type, d as Parameters<typeof saveTmdbRecord>[2]);
     return d;
   } catch {

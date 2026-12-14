@@ -65,7 +65,7 @@ import { issueRemediationRoutes } from './issue-remediation.ts';
 import { indexerOpsRoutes } from './indexer-ops.ts';
 import { integrationHealthRoutes } from './integration-health.ts';
 import { recordLog } from './diagnostics.ts';
-import { enqueue } from './jobs.ts';
+import { enqueue, getSetting, metadataCooldownRemainingMs, setSetting } from './jobs.ts';
 import {
   aggregator,
   type Aggregator,
@@ -79,7 +79,6 @@ import {
   isAggregatorImageUrl,
   type MovieReleaseDates,
 } from '@muse/cache';
-import { getSetting, setSetting } from './jobs.ts';
 import { openFields, unsealRecord } from './secrets.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 
@@ -153,6 +152,7 @@ export function buildApp({
   };
 
   const agg = typeof aggUrl === 'string' ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : aggUrl;
+  const canDirectTmdb = hasDirectTmdbKey ?? Boolean(tmdb);
 
   app.get('/api/health', async (_req, reply) => {
     try {
@@ -173,7 +173,7 @@ export function buildApp({
     schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } } },
   }, async (req) => {
     const items = await librarySearch(db, req.query.q, req.query.limit ?? 8, allowedRatings(req.user?.ratingCap));
-    return hydratePageArtwork(db, tmdb, items, { agg, inlineBudgetMs: 1200, inlineMax: 12 });
+    return hydratePageArtwork(db, tmdb, items, { agg, hasDirectTmdbKey: canDirectTmdb, inlineBudgetMs: 1200, inlineMax: 12 });
   });
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
     schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
@@ -184,7 +184,7 @@ export function buildApp({
     } } },
   }, async (req) => {
     const page = await libraryPage(db, req.query, allowedRatings(req.user?.ratingCap));
-    return { ...page, items: await hydratePageArtwork(db, tmdb, page.items, { agg }) };
+    return { ...page, items: await hydratePageArtwork(db, tmdb, page.items, { agg, hasDirectTmdbKey: canDirectTmdb }) };
   });
 
   app.post<{ Body: { type: TmdbType; tmdbId: number; monitored?: boolean; search?: boolean } }>(
@@ -207,6 +207,7 @@ export function buildApp({
     async (req, reply) => reply.code(201).send(await addToLibrary(db, needTmdb(), req.body.type, req.body.tmdbId, {
       ...(req.body.monitored !== undefined ? { monitored: req.body.monitored } : {}),
       ...(req.body.search !== undefined ? { search: req.body.search } : {}),
+      agg,
     })),
   );
 
@@ -219,7 +220,7 @@ export function buildApp({
   releaseDatesHook.lookup = agg ? (tmdbId) => agg.releaseDates(tmdbId, 'US') : undefined;
   const musicFetch = agg ? agg.musicFetch(fetchImpl ?? fetch) : fetchImpl;
   authRoutes(app, { db, fetch: fetchImpl, aggregatorUrl: agg?.url ?? null });
-  coreRoutes(app, { db, tmdb, agg });
+  coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });
   statsRoutes(app, { db });
@@ -282,14 +283,35 @@ export function buildApp({
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
 
   // A title page's whole record: assembled by the aggregator from every provider, or here from the keys this install has.
+  // Always serves locally stored data (api_cache or source_record) or zero-quota aggregator cache when TMDB is unavailable/cooling down.
+  const localSourceRecord = async (kind: 'movie' | 'tv', id: number) =>
+    (await db.query<{ payload: Record<string, unknown> }>(
+      `select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2`,
+      [kind, String(id)],
+    ).catch(() => ({ rows: [] as { payload: Record<string, unknown> }[] }))).rows[0]?.payload;
+
   const titleRecord = async (kind: 'movie' | 'tv', id: number, query: Record<string, string> = {}) => {
     const qs = new URLSearchParams(query).toString();
+    const tmdbCoolingDown = metadataCooldownRemainingMs(db) > 0 && !canDirectTmdb;
     try {
-      const record = await cachedJson<Record<string, unknown>>(db, `/${kind}/${id}`, query, () => viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
-        const omdbKey = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys')).omdb ?? process.env.OMDB_API_KEY;
-        const tvdb = process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: fetchImpl }) : undefined;
-        return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
-      }), 'title');
+      const record = await cachedJson<Record<string, unknown>>(db, `/${kind}/${id}`, query, async () => {
+        if (tmdbCoolingDown) {
+          const saved = await localSourceRecord(kind, id);
+          if (saved) return saved;
+          if (agg) {
+            const cached = await agg.titlesBatch<Record<string, unknown>>([{ kind, id }], { cacheOnly: true }).catch(() => undefined);
+            const hit = cached?.items?.[`${kind}:${id}`];
+            if (hit && typeof hit.id === 'number') return hit;
+          }
+        }
+        return viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
+          const ownKeys = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys'));
+          const omdbKey = ownKeys.omdb ?? process.env.OMDB_API_KEY;
+          const tvdbKey = ownKeys.tvdb ?? process.env.TVDB_API_KEY;
+          const tvdb = tvdbKey ? new Tvdb({ apiKey: tvdbKey, fetch: fetchImpl }) : undefined;
+          return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
+        });
+      }, 'title', { preferStale: tmdbCoolingDown });
       if (record && typeof record.id === 'number') {
         void db.query(
           `insert into source_record (provider, namespace, value, payload)
@@ -304,11 +326,13 @@ export function buildApp({
     } catch (err) {
       const status = (err as { statusCode?: number; status?: number }).statusCode ?? (err as { status?: number }).status;
       if (status !== 404) {
-        const { rows: [saved] } = await db.query<{ payload: Record<string, unknown> }>(
-          `select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2`,
-          [kind, String(id)],
-        ).catch(() => ({ rows: [] as { payload: Record<string, unknown> }[] }));
-        if (saved?.payload) return saved.payload;
+        const saved = await localSourceRecord(kind, id);
+        if (saved) return saved;
+        if (agg) {
+          const cached = await agg.titlesBatch<Record<string, unknown>>([{ kind, id }], { cacheOnly: true }).catch(() => undefined);
+          const hit = cached?.items?.[`${kind}:${id}`];
+          if (hit && typeof hit.id === 'number') return hit;
+        }
       }
       throw err;
     }
@@ -332,7 +356,6 @@ export function buildApp({
   };
 
   // Discovery data: the local cache first, then the shared aggregator, then TMDB itself (if this install has a key).
-  const canDirectTmdb = hasDirectTmdbKey ?? Boolean(tmdb);
   const viaAggregator = async <T>(path: string, direct: () => Promise<T>, aggOpts?: { headers?: Record<string, string> }): Promise<T> => {
     if (agg) {
       try {
@@ -362,16 +385,38 @@ export function buildApp({
     const qs = new URLSearchParams(req.query).toString();
     type Row = { id: number; media_type?: string };
     const isInteractiveSearch = path.startsWith('search/');
-    const data = await cachedJson<{ results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } }>(
-      db,
-      `/${path}`,
-      req.query,
-      () => viaAggregator(
-        `/v1/tmdb/${path}${qs ? `?${qs}` : ''}`,
-        () => needTmdb().get(`/${path}`, req.query, isInteractiveSearch ? { headers: { 'x-muse-purpose': 'interactive' }, attempts: 1 } : undefined),
-        isInteractiveSearch ? { headers: { 'x-muse-purpose': 'interactive' } } : undefined,
-      ),
-    );
+    const tmdbCoolingDown = metadataCooldownRemainingMs(db) > 0 && !canDirectTmdb;
+    const directTitleMatch = /^(movie|tv)\/(\d+)$/.exec(path);
+    let data: { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } };
+    try {
+      data = await cachedJson<{ results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } }>(
+        db,
+        `/${path}`,
+        req.query,
+        async () => {
+          if (tmdbCoolingDown && directTitleMatch) {
+            const saved = await localSourceRecord(directTitleMatch[1] as 'movie' | 'tv', Number(directTitleMatch[2]));
+            if (saved) return saved as { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } };
+          }
+          return viaAggregator(
+            `/v1/tmdb/${path}${qs ? `?${qs}` : ''}`,
+            () => needTmdb().get(`/${path}`, req.query, isInteractiveSearch ? { headers: { 'x-muse-purpose': 'interactive' }, attempts: 1 } : undefined),
+            isInteractiveSearch ? { headers: { 'x-muse-purpose': 'interactive' } } : undefined,
+          );
+        },
+        'tmdb',
+        { preferStale: tmdbCoolingDown },
+      );
+    } catch (err) {
+      const status = (err as { statusCode?: number; status?: number }).statusCode ?? (err as { status?: number }).status;
+      if (status !== 404 && directTitleMatch) {
+        const saved = await localSourceRecord(directTitleMatch[1] as 'movie' | 'tv', Number(directTitleMatch[2]));
+        if (saved) data = saved as { results?: Row[]; combined_credits?: { cast?: Row[]; crew?: Row[] } };
+        else throw err;
+      } else {
+        throw err;
+      }
+    }
     if (!cap) return data;
     // A single title (and its videos, images, seasons) gets the same check as /api/title: lists are filtered below.
     const single = /^(movie|tv)\/(\d+)(\/|$)/.exec(path);
