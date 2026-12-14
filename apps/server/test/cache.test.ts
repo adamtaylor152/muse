@@ -24,19 +24,32 @@ after(async () => {
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
 
-test('lists are re-checked after 6 hours, an airing show weekly, everything else monthly', () => {
+test('lists re-check after 6h, airing TV after 14d, recent movies after 30d, and historical records are kept forever', () => {
   const H = 3_600_000, D = 24 * H;
+  const recentRelease = new Date(Date.now() - 30 * D).toISOString().slice(0, 10);
+  const recentEpDate = new Date(Date.now() - 10 * D).toISOString().slice(0, 10);
   assert.equal(ttlFor('/trending/all/week'), 6 * H);
   assert.equal(ttlFor('/movie/popular'), 6 * H);
   assert.equal(ttlFor('/search/multi'), 6 * H);
-  assert.equal(ttlFor('/movie/550', { status: 'Released' }), 30 * D);
-  assert.equal(ttlFor('/person/287', {}), 30 * D);
-  assert.equal(ttlFor('/tv/1399', { status: 'Ended', in_production: false }), 30 * D);
-  assert.equal(ttlFor('/tv/94997', { status: 'Returning Series', in_production: true }), 7 * D);
-  assert.equal(ttlFor('/tv/94998', { status: 'In Production', in_production: true }), 7 * D);
+  assert.equal(ttlFor('/movie/550', { status: 'Released', release_date: '1999-10-15' }), Number.POSITIVE_INFINITY);
+  assert.equal(ttlFor('/movie/999', { status: 'Released', release_date: recentRelease }), 30 * D);
+  assert.equal(ttlFor('/movie/998', { status: 'In Production' }), 14 * D);
+  assert.equal(ttlFor('/person/287', {}), Number.POSITIVE_INFINITY);
+  assert.equal(ttlFor('/collection/10', {}), 30 * D);
+  assert.equal(ttlFor('/artwork/movie/550', null), 6 * H);
+  assert.equal(ttlFor('/find/tt0137523', { movie_results: [], tv_results: [] }), 24 * H);
+  assert.equal(ttlFor('/find/tt0137523', { movie_results: [{ id: 550 }], tv_results: [] }), Number.POSITIVE_INFINITY);
+  assert.equal(ttlFor('/tv/1399', { status: 'Ended', in_production: false }), Number.POSITIVE_INFINITY);
+  assert.equal(ttlFor('/tv/1399/season/1', { air_date: '2011-04-17', episodes: [{ air_date: '2011-06-19' }] }), Number.POSITIVE_INFINITY);
+  assert.equal(ttlFor('/tv/94997/season/2', { air_date: recentEpDate, episodes: [{ air_date: recentEpDate }] }), 7 * D);
+  assert.equal(ttlFor('/tv/94997', { status: 'Returning Series', in_production: true }), 14 * D);
+  assert.equal(ttlFor('/tv/94998', { status: 'In Production', in_production: true }), 14 * D);
+  assert.equal(ttlFor('/movie/550', { status: 'Released', release_date: '1999-10-15', muse: { partial: true } }), 24 * H);
 });
 
-test('a TMDB page is fetched once whatever the query order, re-checked when due, and an old copy covers a TMDB outage', { skip }, async () => {
+test('a TMDB page is fetched once, historical records stay forever, airing shows re-check after 14d, and saved data covers outages & cooldowns', { skip }, async () => {
+  const { clearMetadataCooldown, setMetadataCooldown } = await import('../src/jobs.ts');
+  clearMetadataCooldown(db);
   const asked: string[] = [];
   let down = false;
   const fake = (async (u: string) => {
@@ -44,9 +57,9 @@ test('a TMDB page is fetched once whatever the query order, re-checked when due,
     asked.push(path);
     if (down) return new Response('busy', { status: 503 });
     const airing = path === '/3/tv/2';
-    return new Response(JSON.stringify({ id: 1, n: asked.length, status: airing ? 'Returning Series' : 'Ended', in_production: airing }), { headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ id: airing ? 2 : 1, n: asked.length, status: airing ? 'Returning Series' : 'Ended', in_production: airing }), { headers: { 'content-type': 'application/json' } });
   }) as typeof fetch;
-  const app = buildApp({ db, tmdb: new Tmdb({ apiKey: 'test', fetch: fake }), images });
+  const app = buildApp({ db, tmdb: new Tmdb({ apiKey: 'test', fetch: fake }), hasDirectTmdbKey: false, images });
   const get = async (path: string, q = '') => (await app.inject({ url: `/api/tmdb${path}?${q}` })).json().n;
   const age = (days: number) => db.query(`update api_cache set fetched_at = now() - make_interval(days => $1)`, [days]);
 
@@ -57,11 +70,29 @@ test('a TMDB page is fetched once whatever the query order, re-checked when due,
   assert.deepEqual(asked, ['/3/tv/1'], 'one upstream request for three views');
 
   await get('/tv/2');
-  await age(8);
-  assert.equal(await get('/tv/1', 'language=en-US&append_to_response=credits'), 1, 'an ended show is kept past a week');
-  assert.equal(await get('/tv/2'), 3, 'an airing show is re-checked after a week');
-  await age(31);
-  assert.equal(await get('/tv/1', 'language=en-US&append_to_response=credits'), 4, 'everything is re-checked after a month');
+  await age(15);
+  assert.equal(await get('/tv/1', 'language=en-US&append_to_response=credits'), 1, 'an ended show is kept forever');
+  assert.equal(await get('/tv/2'), 3, 'an airing show is re-checked after 14 days');
+  await age(400);
+  assert.equal(await get('/tv/1', 'language=en-US&append_to_response=credits'), 1, 'historical ended show is still never re-fetched after 400 days');
+
+  // During an active TMDB cooldown, even a stale airing show serves cached data with zero upstream calls.
+  const callsBeforeCooldown = asked.length;
+  setMetadataCooldown(db, 60_000);
+  assert.equal(await get('/tv/2'), 3, 'cooldown serves stale api_cache immediately without touching TMDB');
+  assert.equal(asked.length, callsBeforeCooldown, 'zero upstream calls during cooldown');
+
+  // Even without an api_cache row, saved source_record data is served for /api/title/:kind/:id and /api/tmdb/:kind/:id during cooldown.
+  await db.query(
+    `insert into source_record (provider, namespace, value, payload) values ('tmdb', 'movie', '550', $1) on conflict do nothing`,
+    [JSON.stringify({ id: 550, title: 'Fight Club', poster_path: '/fc.jpg', release_date: '1999-10-15' })],
+  );
+  const titleFromSource = (await app.inject({ url: '/api/title/movie/550' })).json();
+  assert.equal(titleFromSource.title, 'Fight Club');
+  const tmdbFromSource = (await app.inject({ url: '/api/tmdb/movie/550' })).json();
+  assert.equal(tmdbFromSource.title, 'Fight Club');
+  assert.equal(asked.length, callsBeforeCooldown, 'source_record served with zero upstream calls during cooldown');
+  clearMetadataCooldown(db);
 
   await age(31);
   down = true;
@@ -72,7 +103,11 @@ test('a TMDB page is fetched once whatever the query order, re-checked when due,
   await get('/trending/all/week');
   await age(400);
   await pruneApiCache(db);
-  assert.deepEqual((await db.query(`select key from api_cache order by key`)).rows.map((r) => r.key), ['tmdb:/tv/1?append_to_response=credits&language=en-US', 'tmdb:/tv/2?'], 'cleanup drops old lists only');
+  assert.deepEqual(
+    (await db.query(`select key from api_cache order by key`)).rows.map((r) => r.key),
+    ['tmdb:/tv/1?append_to_response=credits&language=en-US', 'tmdb:/tv/2?'],
+    'cleanup drops old lists only, keeps title records forever, and cooldown source_record fallbacks do not pollute api_cache',
+  );
   await app.close();
 });
 

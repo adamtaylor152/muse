@@ -38,8 +38,8 @@ Calls are paced per host (`PROVIDER_RATES` in `packages/cache/src/index.ts`, req
 
 | Provider | Used for | Key | Pace | Licence / notes |
 |---|---|---|---|---|
-| TMDB | Titles, people, art, discovery | `TMDB_API_KEY` or settings, optional with the aggregator | 10/s API, 20/s images | Keep for good, don't hammer. Show the TMDB notice. Merged IDs come back as a different `id`. |
-| TheTVDB v4 | Episode orderings (aired, DVD, absolute), updates | `TVDB_API_KEY` or settings | 5/s API, 10/s art | Key stays server-side. A delete with `mergeToId` is a merge. |
+| TMDB | Titles, people, art, discovery | `TMDB_API_KEY` or settings, optional with the aggregator | 10/s API, 20/s images | Historical records (movies > 180d, ended TV, past seasons, people, collections, `/find`) are kept forever and served offline or during cooldowns; airing TV re-checks every 14d (change feed pushes real-time updates). Show the TMDB notice. Merged IDs come back as a different `id`. |
+| TheTVDB v4 | Primary TV episode syncing (aired, DVD, absolute — up to 500 eps/call), TV series metadata/ID fallback, updates | `TVDB_API_KEY` or settings (takes effect immediately), or zero-config via aggregator for episodes/search | 5/s API, 10/s art | Key stays server-side. Used first for TV episode syncing whenever a show has a TVDB ID, avoiding per-season TMDB fan-out. A delete with `mergeToId` is a merge. |
 | OMDb | IMDb, Rotten Tomatoes and Metacritic scores | `OMDB_API_KEY` or settings | 2/s | |
 | TVmaze | Schedules | none | 2/s (~20 per 10 s) | CC BY-SA: credit TVmaze where shown. |
 | Wikidata | ID links between IMDb, TMDB, TVDB, MusicBrainz, AniDB | none | 1/s | CC0. Needs a descriptive User-Agent. |

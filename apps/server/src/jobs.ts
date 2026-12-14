@@ -5,7 +5,8 @@ import { sanitizeErrorMessage } from './secrets.ts';
 
 type Db = pg.Pool | pg.ClientBase;
 export type HandlerMeta = { attempts: number; maxAttempts: number };
-export type Handler = (payload: Record<string, unknown>, meta?: HandlerMeta) => Promise<void>;
+export type HandlerResult = void | { rescheduleAfterMs?: number };
+export type Handler = (payload: Record<string, unknown>, meta?: HandlerMeta) => Promise<HandlerResult>;
 
 // ---------- Live events (SSE fan-out) ----------
 export const events = new EventEmitter();
@@ -22,8 +23,10 @@ const PRIORITY: Record<string, number> = {
   'probe-work': -15, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
 };
 
-/** Video metadata job kinds that share an upstream rate-limit cooldown so concurrent workers don't stampede through 30k+ jobs into failed status. */
+/** Video metadata job kinds that run serially so concurrent workers don't race each other. */
 const METADATA_JOB_KINDS = ['backfill-metadata', 'refresh-metadata', 'sync-episodes'] as const;
+/** Live-TMDB video metadata jobs that pause globally during an upstream TMDB cooldown. `backfill-metadata` stays eligible for zero-quota cacheOnly sweeps, and `sync-episodes` stays eligible for TVDB-backed shows (deferring TMDB-only shows individually). */
+const LIVE_METADATA_JOB_KINDS = ['refresh-metadata'] as const;
 const METADATA_JOB_SET = new Set<string>(METADATA_JOB_KINDS);
 /** Music metadata job kinds that share a dedicated MusicBrainz/music cooldown and run serially (1 at a time) so large music libraries never flood upstream. */
 const MUSIC_METADATA_JOB_KINDS = ['identify-artist', 'sync-album-tracks', 'sync-artists'] as const;
@@ -118,7 +121,7 @@ const MAX_ATTEMPTS = 5;
 /** Runs one due job if any. Returns false when the queue is empty. */
 export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Promise<boolean> {
   const pausedKinds: string[] = [];
-  if (metadataCooldownRemainingMs(db) > 0) pausedKinds.push(...METADATA_JOB_KINDS);
+  if (metadataCooldownRemainingMs(db) > 0) pausedKinds.push(...LIVE_METADATA_JOB_KINDS);
   if (musicMetadataCooldownRemainingMs(db) > 0) pausedKinds.push(...MUSIC_METADATA_JOB_KINDS);
   let job: { id: string; kind: string; payload: Record<string, unknown>; attempts: number } | undefined;
   const claimClient = await db.connect();
@@ -152,8 +155,16 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
   try {
     const handler = handlers[job.kind];
     if (!handler) throw new Error(`No handler for job ${job.kind}`);
-    await handler(job.payload, { attempts: job.attempts, maxAttempts: MAX_ATTEMPTS });
-    await db.query(`update job set status = 'done', finished_at = now(), error = null where id = $1`, [job.id]);
+    const outcome = await handler(job.payload, { attempts: job.attempts, maxAttempts: MAX_ATTEMPTS });
+    if (outcome && typeof outcome === 'object' && typeof outcome.rescheduleAfterMs === 'number' && outcome.rescheduleAfterMs > 0) {
+      const delaySec = Math.max(1, Math.ceil(outcome.rescheduleAfterMs / 1000));
+      await db.query(
+        `update job set status = 'queued', attempts = 0, error = null, run_after = now() + make_interval(secs => $2) where id = $1`,
+        [job.id, delaySec],
+      );
+    } else {
+      await db.query(`update job set status = 'done', finished_at = now(), error = null where id = $1`, [job.id]);
+    }
     if (METADATA_JOB_SET.has(job.kind)) metadataStreakByDb.delete(db);
     else if (MUSIC_METADATA_JOB_SET.has(job.kind)) musicStreakByDb.delete(db);
   } catch (err) {

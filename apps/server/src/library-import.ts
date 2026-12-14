@@ -21,7 +21,7 @@ import type pg from 'pg';
 import { DEFAULT_NAMING, formatName, multiEpisode, qualityLabel, removeEmptyFolders, type NamingFormat } from './acquire.ts';
 import { resolveBin } from './bins.ts';
 import { getConfig, type Config } from './config.ts';
-import { enqueue, getSetting, logActivity, publish, resolve as resolveAttention, setSetting } from './jobs.ts';
+import { enqueue, getSetting, logActivity, metadataCooldownRemainingMs, publish, resolve as resolveAttention, setSetting } from './jobs.ts';
 import { applyMonitorPreset, upsertWork, type Alias, type MonitorPreset } from './library.ts';
 import { ffprobeAvailable, probeFile, type MediaInfo } from './mediainfo.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums } from './music.ts';
@@ -1425,13 +1425,22 @@ async function cachedTmdbDetail(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 'tv
   let p = cache.detail.get(key);
   if (!p) {
     const reqOpts = tmdbReqOpts(cache);
-    p = runTmdbCached<TmdbSearchRow | null>(
-      cache,
-      `/${type}/${id}`,
-      {},
-      () => tmdb.get<TmdbSearchRow>(`/${type}/${id}`, {}, reqOpts),
-      null,
-    ).catch((err) => {
+    p = (async () => {
+      if (cache.db) {
+        const saved = (await cache.db.query<{ payload: TmdbSearchRow }>(
+          `select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2 limit 1`,
+          [type, id],
+        ).catch(() => ({ rows: [] as { payload: TmdbSearchRow }[] }))).rows[0]?.payload;
+        if (saved && typeof saved.id === 'number') return saved;
+      }
+      return runTmdbCached<TmdbSearchRow | null>(
+        cache,
+        `/${type}/${id}`,
+        {},
+        () => tmdb.get<TmdbSearchRow>(`/${type}/${id}`, {}, reqOpts),
+        null,
+      );
+    })().catch((err) => {
       cache.detail.delete(key);
       if (cache.throwOnError) throw err;
       return null;
@@ -1514,21 +1523,43 @@ export async function matchVideoItem(
     const msLabel = msHint ? `Matched via ${msHint.serverName || msHint.serverKind}` : '';
     const srcLabel = msHint ? msLabel : _fromContainerRescue ? 'Container ID' : item.nfoSource ? 'NFO ID' : 'Embedded ID';
 
-    if (tmdb && tmdbAlias) {
-      const detail = await cachedTmdbDetail(tmdb, cache, type, tmdbAlias.value);
+    const tmdbCoolingDown = Boolean(cache.db && metadataCooldownRemainingMs(cache.db) > 0);
+    if (tmdb && tmdbAlias && !tmdbCoolingDown) {
+      // When a connected media server (Plex/Jellyfin/Emby) already supplies title + TMDB ID, reuse local source_record
+      // without firing a separate bare /{type}/{id} call — batched backfill-metadata hydrates full artwork on import.
+      let detail: TmdbSearchRow | null = null;
+      if (msHint?.title && cache.db) {
+        detail = (await cache.db.query<{ payload: TmdbSearchRow }>(
+          `select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2 limit 1`,
+          [type, tmdbAlias.value],
+        ).catch(() => ({ rows: [] as { payload: TmdbSearchRow }[] }))).rows[0]?.payload ?? null;
+      } else {
+        detail = await cachedTmdbDetail(tmdb, cache, type, tmdbAlias.value);
+      }
       if (detail) {
         const cand = toTmdbCandidate(detail, item.kind, 100);
         cand.aliases = mergeAliases(cand.aliases, stage1Aliases);
         return { confidence: 'exact', match: cand, alternatives: [], signals: [srcLabel, `TMDB #${tmdbAlias.value}`], reason: '' };
       }
     }
-    if (tmdb && (imdbAlias || tvdbAlias)) {
+    if (imdbAlias || tvdbAlias) {
       const lookups: [Alias, 'imdb_id' | 'tvdb_id'][] = [];
       if (imdbAlias) lookups.push([imdbAlias, 'imdb_id']);
       if (tvdbAlias) lookups.push([tvdbAlias, 'tvdb_id']);
       for (const [al, src] of lookups) {
-        const found = await cachedTmdbFind(tmdb, cache, al.value, src);
-        const hit = (type === 'movie' ? found.movie_results : found.tv_results)[0];
+        let found: { movie_results: TmdbSearchRow[]; tv_results: TmdbSearchRow[] } | undefined;
+        // Always check saved /find mappings in api_cache even during TMDB cooldown.
+        if (cache.db && (tmdbCoolingDown || !tmdb)) {
+          const findKey = `tmdb:/find/${encodeURIComponent(al.value)}?external_source=${src}`;
+          found = (await cache.db.query<{ body: { movie_results?: TmdbSearchRow[]; tv_results?: TmdbSearchRow[] } }>(
+            `select body from api_cache where key = $1 limit 1`,
+            [findKey],
+          ).catch(() => ({ rows: [] as { body: { movie_results?: TmdbSearchRow[]; tv_results?: TmdbSearchRow[] } }[] }))).rows[0]?.body as
+            { movie_results: TmdbSearchRow[]; tv_results: TmdbSearchRow[] } | undefined;
+        } else if (tmdb && !tmdbCoolingDown) {
+          found = await cachedTmdbFind(tmdb, cache, al.value, src);
+        }
+        const hit = found ? (type === 'movie' ? (found.movie_results ?? []) : (found.tv_results ?? []))[0] : undefined;
         if (hit) {
           const cand = toTmdbCandidate(hit, item.kind, 99);
           cand.aliases = mergeAliases(cand.aliases, stage1Aliases);
@@ -1541,7 +1572,8 @@ export async function matchVideoItem(
       confidence: 'exact',
       match: {
         provider: 'tmdb',
-        id: tmdbAlias?.value ?? primary.value,
+        // Keep non-TMDB fallback IDs clearly prefixed so naming/dedupe never mistake a TVDB or IMDb ID for a TMDB ID.
+        id: tmdbAlias?.value ?? `${primary.provider}:${primary.value}`,
         title: msHint?.title || item.nfoTitle || item.parsedTitle,
         year: msHint?.year ?? item.parsedYear ?? item.nfoYear ?? null,
         score: 99,
@@ -3979,7 +4011,12 @@ async function computeNamingTargetPath(
 ): Promise<{ dir: string; filePath: string }> {
   const ext = extname(filePath);
   const facts = parse(basename(filePath, ext));
-  const idOf = (p: string) => match.aliases?.find((a) => a.provider === p)?.value ?? (match.provider === p ? match.id : undefined);
+  const idOf = (p: string) => {
+    const fromAlias = match.aliases?.find((a) => a.provider === p)?.value;
+    if (fromAlias) return fromAlias;
+    if (match.provider === p && (p !== 'tmdb' || /^\d+$/.test(match.id))) return match.id;
+    return undefined;
+  };
   const vars: Record<string, string | number | undefined> = {
     title: match.title,
     year: match.year ?? undefined,
@@ -4385,7 +4422,10 @@ export async function applyLibraryImport(
             if (hasUnits && hasUnits.n > 0) await applyMonitorPreset(db, workId, preset);
           }
         }
-        await enqueue(db, 'refresh-metadata', { workId }, { dedupeKey: `refresh-metadata:${workId}` });
+        const hasTmdbId = aliases.some((a) => a.provider === 'tmdb' && /^\d+$/.test(a.value));
+        if (!hasTmdbId || input.items.length <= 50) {
+          await enqueue(db, 'refresh-metadata', { workId }, { dedupeKey: `refresh-metadata:${workId}` });
+        }
       } else if (input.kind === 'music' && mb) {
         await syncAlbums(db, mb, workId).catch(() => 0);
         await mapMusicFiles(db, workId).catch(() => undefined);

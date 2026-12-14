@@ -1776,7 +1776,8 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       else if (v) own[k] = v.trim();
     }
     await setSetting(db, 'metadataKeys', sealRecord(own));
-    return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb), omdb: Boolean(own.omdb), opensubtitles: Boolean(own.opensubtitles), restart: true };
+    // TVDB & OMDb keys are resolved dynamically from metadataKeys (falling back to deployment env vars without mutating process.env).
+    return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb), omdb: Boolean(own.omdb), opensubtitles: Boolean(own.opensubtitles), restart: Boolean('tmdb' in req.body) };
   });
 
   app.post('/api/search/missing', async (_req, reply) => {

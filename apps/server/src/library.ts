@@ -1,7 +1,9 @@
-import type { Aggregator } from '@muse/cache';
-import { detectRedirect, episodeOrderings, isTmdbNotFoundError, type Tmdb, type Tvdb, type TvdbEpisodeLike } from '@muse/metadata';
+import { cachedJson, type Aggregator } from '@muse/cache';
+import { detectRedirect, episodeOrderings, isTmdbNotFoundError, Tvdb, type Tmdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
-import { enqueue, logActivity, metadataCooldownRemainingMs, publish, setMetadataCooldown, transientRateLimitDelaySec } from './jobs.ts';
+import { enqueue, getSetting, logActivity, metadataCooldownRemainingMs, publish, setMetadataCooldown, transientRateLimitDelaySec } from './jobs.ts';
+import type { MetadataKeys } from './routes-acquire.ts';
+import { unsealRecord } from './secrets.ts';
 
 export type TmdbType = 'movie' | 'tv';
 type Db = pg.Pool | pg.ClientBase;
@@ -529,6 +531,7 @@ export async function addToLibrary(
     monitored?: boolean;
     search?: boolean;
     searchAfterSync?: boolean;
+    agg?: Aggregator;
   } = {},
 ): Promise<LibraryEntry> {
   const monitored = opts.monitored ?? true;
@@ -574,7 +577,19 @@ export async function addToLibrary(
     return (await entryById(db, known))!;
   }
 
-  const details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
+  // Check permanently saved local source_record and zero-quota aggregator cache before calling TMDB live.
+  let details: TmdbDetails | undefined = (await db.query<{ payload: TmdbDetails }>(
+    `select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2`,
+    [type, String(tmdbId)],
+  ).catch(() => ({ rows: [] as { payload: TmdbDetails }[] }))).rows[0]?.payload;
+  if ((!details || typeof details.id !== 'number') && opts.agg) {
+    const cached = await opts.agg.titlesBatch<TmdbDetails>([{ kind: type, id: tmdbId }], { cacheOnly: true }).catch(() => undefined);
+    const hit = cached?.items?.[`${type}:${tmdbId}`];
+    if (hit && typeof hit.id === 'number') details = hit;
+  }
+  if (!details || typeof details.id !== 'number') {
+    details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
+  }
   const redirectedTo = detectRedirect(tmdbId, details);
   const client = await db.connect();
   let workId: string;
@@ -748,8 +763,102 @@ export async function verifyTmdbDeletionSafe(
   return { safe: true };
 }
 
-/** Fills in TMDB + assembled aggregator metadata for works created from imports or folders (resolving TMDB via IMDb/TVDB when needed). */
-export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb | undefined, workId: string, agg?: Aggregator) {
+export type TvdbMetadataClient = Pick<Tvdb, 'episodes'> & Partial<Pick<Tvdb, 'series'>>;
+
+const normalizeTvdbImage = (raw: unknown): string | null => {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('/')) return `https://artworks.thetvdb.com${trimmed}`;
+  return null;
+};
+
+/** Resolves a TVDB client from Settings → Media (`metadataKeys.tvdb`), `TVDB_API_KEY`, or zero-config aggregator TVDB episodes. */
+export async function resolveTvdbClient(
+  db: pg.Pool,
+  agg?: Aggregator,
+  f?: typeof fetch,
+): Promise<TvdbMetadataClient | undefined> {
+  const own = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys').catch(() => undefined));
+  const apiKey = own.tvdb || process.env.TVDB_API_KEY;
+  if (apiKey) return new Tvdb({ apiKey, fetch: f });
+  if (!agg) return undefined;
+  return {
+    episodes: async (id, order = 'default', page = 0) => {
+      const res = await agg.tvdbEpisodes(id, order, page);
+      if (!res) throw new Error(`TVDB episode ordering unavailable from aggregator (series ${id}, page ${page})`);
+      return res;
+    },
+  };
+}
+
+type TvdbSeriesPayload = {
+  id?: number;
+  name?: string | null;
+  overview?: string | null;
+  firstAired?: string | null;
+  image?: string | null;
+  status?: { name?: string | null } | null;
+  remoteIds?: { id?: string; sourceName?: string }[];
+};
+
+/** Hydrates a TV series from TheTVDB (cover art, overview, year, and TMDB/IMDb remote IDs) when a TVDB key is configured. */
+async function hydrateSeriesFromTvdb(
+  db: pg.Pool,
+  workId: string,
+  tvdbId: number,
+  tvdb: TvdbMetadataClient,
+): Promise<{ hydrated: boolean; tmdbId?: number }> {
+  if (!tvdb.series) return { hydrated: false };
+  const rec = await cachedJson<TvdbSeriesPayload>(
+    db,
+    `/series/${tvdbId}`,
+    {},
+    async () => (await tvdb.series!(tvdbId)) as TvdbSeriesPayload,
+    'tvdb',
+  ).catch(() => undefined);
+  if (!rec || typeof rec !== 'object') return { hydrated: false };
+
+  const aliases: Alias[] = [{ provider: 'tvdb', namespace: 'series', value: String(tvdbId) }];
+  let foundTmdbId: number | undefined;
+  for (const r of rec.remoteIds ?? []) {
+    if (!r?.id || !r.sourceName) continue;
+    const src = r.sourceName.toLowerCase();
+    if (src.includes('themoviedb') && /^\d+$/.test(r.id)) {
+      foundTmdbId = Number(r.id);
+      aliases.push({ provider: 'tmdb', namespace: 'tv', value: r.id });
+    } else if (src === 'imdb' && /^tt\d+$/i.test(r.id)) {
+      aliases.push({ provider: 'imdb', namespace: 'series', value: r.id.toLowerCase() });
+    }
+  }
+  await attachAliases(db, workId, aliases);
+  await db.query(
+    `insert into source_record (provider, namespace, value, payload) values ('tvdb', 'series', $1, $2)
+     on conflict (provider, namespace, value) do update set payload = source_record.payload || excluded.payload, fetched_at = now()`,
+    [String(tvdbId), rec],
+  );
+  const poster = normalizeTvdbImage(rec.image);
+  const year = rec.firstAired && /^\d{4}/.test(rec.firstAired) ? Number(rec.firstAired.slice(0, 4)) : null;
+  const metaPatch: Record<string, unknown> = {};
+  if (poster) metaPatch.poster_path = poster;
+  if (rec.overview) metaPatch.overview = rec.overview;
+  if (rec.status?.name) metaPatch.status = rec.status.name;
+  await db.query(
+    `update work set title = coalesce($2, title), year = coalesce($3, year), metadata = metadata || $4::jsonb, updated_at = now() where id = $1`,
+    [workId, rec.name || null, year, metaPatch],
+  );
+  return { hydrated: Boolean(poster || rec.overview || rec.name), tmdbId: foundTmdbId };
+}
+
+/** Fills in TMDB + TVDB + assembled aggregator metadata for works created from imports or folders (preferring zero-quota cache & TVDB for TV). */
+export async function refreshMetadata(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  workId: string,
+  agg?: Aggregator,
+  opts: { hasDirectTmdbKey?: boolean; fetch?: typeof fetch; tvdb?: TvdbMetadataClient; force?: boolean } = {},
+) {
   const { rows } = await db.query<{ kind: string; provider: string; namespace: string; value: string }>(
     `select w.kind, e.provider, e.namespace, e.value from work w join external_id e on e.work_id = w.id and e.status = 'current' where w.id = $1`,
     [workId],
@@ -759,37 +868,68 @@ export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb | undefined, workI
   const type: TmdbType = kind === 'movie' ? 'movie' : 'tv';
   const tmdbRow = rows.find((r) => r.provider === 'tmdb' && r.namespace === type)
     ?? (type === 'tv' ? rows.find((r) => r.provider === 'tmdb' && r.namespace === 'series') : undefined);
+  const tvdbRow = type === 'tv' ? rows.find((r) => r.provider === 'tvdb' && /^\d+$/.test(r.value)) : undefined;
+  const tvdbId = tvdbRow ? Number(tvdbRow.value) || undefined : undefined;
   let tmdbId = tmdbRow && /^\d+$/.test(tmdbRow.value) ? Number(tmdbRow.value) || undefined : undefined;
-  if (!tmdbId && tmdb) {
+
+  // For TV series with a TVDB ID and no TMDB ID yet (e.g. Sonarr imports), try TVDB first to get artwork, overview,
+  // and TMDB/IMDb remote IDs without burning a TMDB /find call.
+  const tvdbClient = type === 'tv' && tvdbId ? (opts.tvdb ?? (await resolveTvdbClient(db, agg, opts.fetch))) : undefined;
+  if (!tmdbId && type === 'tv' && tvdbId && tvdbClient?.series) {
+    const res = await hydrateSeriesFromTvdb(db, workId, tvdbId, tvdbClient);
+    if (res.tmdbId) tmdbId = res.tmdbId;
+  }
+
+  if (!tmdbId && tmdb && (opts.hasDirectTmdbKey || metadataCooldownRemainingMs(db) === 0)) {
     for (const [provider, source] of [['imdb', 'imdb_id'], ['tvdb', 'tvdb_id']] as const) {
       const v = rows.find((r) => r.provider === provider)?.value;
       if (!v) continue;
-      const found = await tmdb.find(v, source);
+      const found = await cachedJson(
+        db,
+        `/find/${encodeURIComponent(v)}`,
+        { external_source: source },
+        () => tmdb.find(v, source),
+        'tmdb',
+      );
       tmdbId = (type === 'movie' ? found.movie_results : found.tv_results)[0]?.id;
       if (tmdbId) break;
     }
   }
   if (!tmdbId) return;
+
   let details: TmdbDetails | undefined;
-  if (tmdb) {
+  // For ordinary hydration, check zero-quota aggregator cache first so we never burn a live TMDB call for an
+  // already-cached title. For explicit / feed-triggered refreshes (`force: true`), revalidate live first.
+  if (agg && !opts.force) {
+    const cached = await agg.titlesBatch<TmdbDetails>([{ kind: type, id: tmdbId }], { cacheOnly: true }).catch(() => undefined);
+    const hit = cached?.items?.[`${type}:${tmdbId}`];
+    if (hit && typeof hit.id === 'number') details = hit;
+  }
+
+  if (!details && tmdb) {
     try {
       details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
     } catch (err) {
-      // If TMDB upstream is rate-limited / cooling down, fall back to the aggregator's zero-quota cacheOnly batch
-      // before propagating the cooldown error so cached titles still hydrate immediately.
-      if (agg && transientRateLimitDelaySec(err, 'refresh-metadata') !== null) {
-        const cached = await agg.titlesBatch<TmdbDetails>([{ kind: type, id: tmdbId }], { cacheOnly: true }).catch(() => undefined);
-        const hit = cached?.items?.[`${type}:${tmdbId}`];
-        if (hit && typeof hit.id === 'number') {
-          details = hit;
-        } else {
-          throw err;
+      // If TMDB upstream is rate-limited / cooling down, fall back to cacheOnly aggregator or TVDB (for TV series)
+      // before propagating the error.
+      if (transientRateLimitDelaySec(err, 'refresh-metadata') !== null) {
+        if (agg && opts.force) {
+          const cached = await agg.titlesBatch<TmdbDetails>([{ kind: type, id: tmdbId }], { cacheOnly: true }).catch(() => undefined);
+          const hit = cached?.items?.[`${type}:${tmdbId}`];
+          if (hit && typeof hit.id === 'number') {
+            details = hit;
+          }
         }
+        if (!details && type === 'tv' && tvdbId && tvdbClient?.series) {
+          const tvdbFallback = await hydrateSeriesFromTvdb(db, workId, tvdbId, tvdbClient);
+          if (tvdbFallback.hydrated) return;
+        }
+        if (!details) throw err;
       } else {
         throw err;
       }
     }
-  } else if (agg) {
+  } else if (!details && agg) {
     const batch = await agg.titlesBatch<TmdbDetails>([{ kind: type, id: tmdbId }], { throwOnRateLimit: true });
     const hit = batch?.items?.[`${type}:${tmdbId}`];
     if (hit && typeof hit.id === 'number') details = hit;
@@ -874,10 +1014,17 @@ async function hydrateBatchViaAggregator(
   return { supported: true, hydrated, misses };
 }
 
-async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb | undefined, workId: string, agg?: Aggregator): Promise<'ok' | 'miss' | 'rate-limited'> {
+async function hydrateOneWork(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  workId: string,
+  agg?: Aggregator,
+  opts: { hasDirectTmdbKey?: boolean; fetch?: typeof fetch } = {},
+): Promise<'ok' | 'miss' | 'rate-limited'> {
   if (!tmdb && !agg) return 'miss';
+  const refreshOpts = { hasDirectTmdbKey: opts.hasDirectTmdbKey, fetch: opts.fetch };
   try {
-    await refreshMetadata(db, tmdb, workId, agg);
+    await refreshMetadata(db, tmdb, workId, agg, refreshOpts);
     if (await hasMetadataRecord(db, workId)) {
       await markRefreshJobsDone(db, [workId]);
       return 'ok';
@@ -890,7 +1037,7 @@ async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb | undefined, workId: strin
       return { status: 'unmatched' as const };
     });
     if (rec.status === 'matched') {
-      await refreshMetadata(db, tmdb, workId, agg);
+      await refreshMetadata(db, tmdb, workId, agg, refreshOpts);
       await markRefreshJobsDone(db, [workId]);
       return (await hasMetadataRecord(db, workId)) ? 'ok' : 'miss';
     }
@@ -940,7 +1087,7 @@ async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb | undefined, workId: strin
       }
       if (rec.status === 'matched') {
         try {
-          await refreshMetadata(db, tmdb, workId, agg);
+          await refreshMetadata(db, tmdb, workId, agg, refreshOpts);
           await markRefreshJobsDone(db, [workId]);
           return (await hasMetadataRecord(db, workId)) ? 'ok' : 'miss';
         } catch (inner) {
@@ -969,13 +1116,16 @@ export async function hydratePageArtwork(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
   entries: LibraryEntry[],
-  opts: { agg?: Aggregator; inlineBudgetMs?: number; inlineMax?: number; concurrency?: number } = {},
+  opts: { agg?: Aggregator; hasDirectTmdbKey?: boolean; inlineBudgetMs?: number; inlineMax?: number; concurrency?: number } = {},
 ): Promise<LibraryEntry[]> {
   const agg = opts.agg;
   if ((!tmdb && !agg) || !entries.length) return entries;
   const tracker = trackerFor(db);
   const now = Date.now();
-  if (now < tracker.rateLimitedUntil) return entries;
+  // Live TMDB calls pause during cooldown (unless this install has its own direct TMDB key),
+  // but Phase 1 zero-quota cacheOnly lookups against the aggregator ALWAYS run so cached artwork still loads.
+  const liveCoolingDown = now < tracker.rateLimitedUntil || (!opts.hasDirectTmdbKey && metadataCooldownRemainingMs(db) > 0);
+  if (liveCoolingDown && !agg) return entries;
 
   const eligible = entries.filter((e) => {
     if (e.kind !== 'movie' && e.kind !== 'series') return false;
@@ -1016,7 +1166,7 @@ export async function hydratePageArtwork(
     }
   }
 
-  let rateLimited = false;
+  let rateLimited = liveCoolingDown;
   const liveMisses: BatchCandidate[] = [];
 
   // Phase 1 (inline): 1-call cacheOnly batch lookup for up to 50 titles on the page (~50-150ms, zero upstream cost).
@@ -1109,7 +1259,7 @@ export async function hydratePageArtwork(
           }
           let res: 'ok' | 'miss' | 'rate-limited' = 'miss';
           try {
-            res = await hydrateOneWork(db, tmdb, id, agg);
+            res = await hydrateOneWork(db, tmdb, id, agg, { hasDirectTmdbKey: opts.hasDirectTmdbKey });
             if (res === 'rate-limited') rateLimited = true;
           } finally {
             tracker.inFlight.delete(id);
@@ -1128,7 +1278,12 @@ export async function hydratePageArtwork(
   const bgFallback = fallbackIds.slice(inlineMax);
 
   const inlineWorkPromise = (async () => {
-    const unresolvedFromBatch = (!rateLimited && agg && inlineLiveBatch.length) ? await runLiveBatches(inlineLiveBatch) : [];
+    if (rateLimited) {
+      for (const c of inlineLiveBatch) tracker.inFlight.delete(c.workId);
+      for (const id of inlineFallback) tracker.inFlight.delete(id);
+      return;
+    }
+    const unresolvedFromBatch = (agg && inlineLiveBatch.length) ? await runLiveBatches(inlineLiveBatch) : [];
     const poolIds = [...inlineFallback, ...unresolvedFromBatch];
     if (poolIds.length && !rateLimited) {
       await runPool(poolIds, (id, ok) => {
@@ -1391,6 +1546,7 @@ export type BackfillResult = {
   directHydrated: number;
   remaining: number;
   rateLimited: boolean;
+  needsContinue: boolean;
 };
 
 /**
@@ -1408,6 +1564,9 @@ export async function backfillMetadata(
   tmdb: Tmdb | undefined,
   agg?: Aggregator,
   opts: {
+    hasDirectTmdbKey?: boolean;
+    fetch?: typeof fetch;
+    fromWorker?: boolean;
     maxReverifyBatches?: number;
     maxCacheBatches?: number;
     maxLiveBatches?: number;
@@ -1417,10 +1576,11 @@ export async function backfillMetadata(
     reschedule?: boolean;
   } = {},
 ): Promise<BackfillResult> {
-  if (!tmdb && !agg) return { reverified: 0, cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: false };
-  const initialCooldownMs = metadataCooldownRemainingMs(db);
+  if (!tmdb && !agg) return { reverified: 0, cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: false, needsContinue: false };
+  const hasDirectTmdbKey = Boolean(opts.hasDirectTmdbKey);
+  const initialCooldownMs = hasDirectTmdbKey ? 0 : metadataCooldownRemainingMs(db);
   if (initialCooldownMs > 0 && !agg) {
-    return { reverified: 0, cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: true };
+    return { reverified: 0, cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: true, needsContinue: false };
   }
 
   const tracker = trackerFor(db);
@@ -1442,6 +1602,7 @@ export async function backfillMetadata(
   let liveHydrated = 0;
   let directHydrated = 0;
   let rateLimited = initialCooldownMs > 0;
+  let aggTmdbExhausted = false;
   let batchSupported = Boolean(agg);
 
   // Pass 0a: Zero-quota cacheOnly re-verification for falsely deleted works (never burns upstream TMDB quota).
@@ -1506,14 +1667,18 @@ export async function backfillMetadata(
 
   // Before touching live upstream TMDB quota (Pass 0b / Pass 2 / Pass 3), check aggregator quota telemetry so we
   // honor an active daily TMDB cooldown immediately instead of firing doomed live requests.
+  // When the install has its own direct TMDB API key, skip live aggregator Pass 2 but allow Pass 3 direct fallback.
   if (agg && !rateLimited && (maxLiveBatches > 0 || maxDirect > 0)) {
     const q = await agg.quotas<{ buckets?: { bucket?: string; exhausted?: boolean; cooldownUntil?: string | null }[] }>().catch(() => undefined);
     const tmdbBucket = q?.buckets?.find((b) => b.bucket === 'tmdb');
     if (tmdbBucket?.exhausted || tmdbBucket?.cooldownUntil) {
-      const until = tmdbBucket.cooldownUntil ? Date.parse(tmdbBucket.cooldownUntil) : NaN;
-      const waitMs = Number.isFinite(until) && until > Date.now() ? until - Date.now() : 15 * 60_000;
-      setMetadataCooldown(db, waitMs);
-      rateLimited = true;
+      aggTmdbExhausted = true;
+      if (!hasDirectTmdbKey) {
+        const until = tmdbBucket.cooldownUntil ? Date.parse(tmdbBucket.cooldownUntil) : NaN;
+        const waitMs = Number.isFinite(until) && until > Date.now() ? until - Date.now() : 15 * 60_000;
+        setMetadataCooldown(db, waitMs);
+        rateLimited = true;
+      }
     }
   }
 
@@ -1528,7 +1693,7 @@ export async function backfillMetadata(
   }
 
   // Pass 2: Paced live batch hydration for works still missing source_record (cold misses not yet on aggregator).
-  if (agg && batchSupported && !rateLimited) {
+  if (agg && batchSupported && !rateLimited && !aggTmdbExhausted) {
     const failedLiveIds = [...tracker.failedAt.entries()]
       .filter(([, at]) => Date.now() - at < HYDRATE_COOLDOWN_MS)
       .map(([id]) => id);
@@ -1560,8 +1725,12 @@ export async function backfillMetadata(
         liveHydrated += res.hydrated.length;
         for (const id of res.hydrated) tracker.cacheMissAt.delete(id);
         for (const m of res.misses) {
+          if (rateLimited || (!hasDirectTmdbKey && metadataCooldownRemainingMs(db) > 0)) {
+            rateLimited = true;
+            break;
+          }
           // Stale 404 TMDB ID or unresolvable: attempt one recovery via hydrateOneWork.
-          const r = await hydrateOneWork(db, tmdb, m.workId, agg);
+          const r = await hydrateOneWork(db, tmdb, m.workId, agg, { hasDirectTmdbKey, fetch: opts.fetch });
           if (r === 'ok') {
             directHydrated++;
             tracker.cacheMissAt.delete(m.workId);
@@ -1588,7 +1757,7 @@ export async function backfillMetadata(
     }
   }
 
-  // Pass 3: Works without a current TMDB ID yet (e.g. TVDB-only Sonarr imports or IMDb-only), or direct TMDB mode (!agg).
+  // Pass 3: Works without a current TMDB ID yet (e.g. TVDB-only Sonarr imports or IMDb-only), or direct TMDB mode (!agg / own key while aggregator is cooling down).
   if (tmdb && !rateLimited && maxDirect > 0) {
     const skipFailed = [...tracker.failedAt.entries()]
       .filter(([, at]) => Date.now() - at < HYDRATE_COOLDOWN_MS)
@@ -1599,14 +1768,14 @@ export async function backfillMetadata(
        left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
        where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
          and s.value is null
-         ${batchSupported ? 'and e.value is null' : ''}
+         ${batchSupported && !aggTmdbExhausted ? 'and e.value is null' : ''}
          and not (w.id = any ($1::uuid[]))
        order by w.added_at desc, w.id
        limit $2`,
       [skipFailed, maxDirect],
     );
     for (const r of rows) {
-      const outcome = await hydrateOneWork(db, tmdb, r.id, agg);
+      const outcome = await hydrateOneWork(db, tmdb, r.id, agg, { hasDirectTmdbKey, fetch: opts.fetch });
       if (outcome === 'ok') {
         directHydrated++;
       } else if (outcome === 'rate-limited') {
@@ -1623,18 +1792,19 @@ export async function backfillMetadata(
     publish('activity', { kind: 'artwork-hydrated', count: totalHydrated });
   }
 
-  // Also queue sync-episodes for monitored (or on-disk) TV series that already have a TMDB ID but zero units yet.
+  // Also queue sync-episodes for monitored (or on-disk) TV series that already have a TVDB or TMDB ID but zero units yet.
   // Unmonitored catalog shows hydrate seasons/episodes on demand when opened instead of burning thousands of season calls.
   await db.query(
     `insert into job (kind, payload, dedupe_key, priority)
-     select 'sync-episodes', jsonb_build_object('workId', w.id), 'sync-episodes:' || w.id, -11
+     select distinct on (w.id) 'sync-episodes', jsonb_build_object('workId', w.id), 'sync-episodes:' || w.id, -11
      from work w
-     join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.namespace = 'tv' and e.status = 'current'
+     join external_id e on e.work_id = w.id and e.status = 'current'
+       and ((e.provider = 'tvdb' and e.namespace = 'series') or (e.provider = 'tmdb' and e.namespace in ('tv', 'series')))
      where w.added_at is not null and w.status = 'active' and w.kind = 'series'
        and (w.monitored or exists (select 1 from file f where f.work_id = w.id))
        and not exists (select 1 from unit u where u.work_id = w.id and u.status = 'active')
        and not exists (select 1 from job j where j.dedupe_key = 'sync-episodes:' || w.id and j.status in ('queued', 'running'))
-     order by w.added_at desc
+     order by w.id, w.added_at desc
      limit 50
      on conflict do nothing`,
   ).catch(() => undefined);
@@ -1647,14 +1817,18 @@ export async function backfillMetadata(
   );
   const remaining = rem?.n ?? 0;
 
-  if (opts.reschedule !== false && remaining > 0 && !rateLimited && totalHydrated > 0) {
+  // Keep sweeping zero-quota cacheOnly hits even while live TMDB is cooling down so a 30k library
+  // pulls every already-cached title immediately without stopping after the first 2,000-title pass.
+  const madeCacheProgress = reverified + cacheHydrated > 0;
+  const needsContinue = opts.reschedule !== false && remaining > 0 && (madeCacheProgress || (!rateLimited && totalHydrated > 0));
+  if (needsContinue && !opts.fromWorker) {
     await enqueue(db, 'backfill-metadata', {}, {
       dedupeKey: 'schedule:backfill-metadata',
       runAfter: new Date(Date.now() + 3000),
     });
   }
 
-  return { reverified, cacheHydrated, liveHydrated, directHydrated, remaining, rateLimited };
+  return { reverified, cacheHydrated, liveHydrated, directHydrated, remaining, rateLimited, needsContinue };
 }
 
 type TmdbSeason = { season_number: number; name: string; air_date: string | null; poster_path?: string | null; overview?: string; episodes?: { id: number; episode_number: number; season_number: number; name: string; air_date: string | null; overview: string; runtime?: number | null; still_path?: string | null }[] };
@@ -1682,21 +1856,232 @@ export async function applyMonitorPreset(db: Db, workId: string, preset: Monitor
   await db.query(`update work set monitored = $2, updated_at = now() where id = $1`, [workId, preset !== 'none']);
 }
 
-/** Creates/updates season and episode units from TMDB. Episodes gone upstream are marked orphaned, never deleted. */
-export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
-  const { rows: [t] } = await db.query<{ value: string }>(
-    `select value from external_id where work_id = $1 and provider = 'tmdb' and namespace = 'tv' and status = 'current'`,
-    [workId],
-  );
-  if (!t) return;
-  const show = await tmdb.get<{ seasons: TmdbSeason[] }>(`/tv/${t.value}`);
-  // Season monitoring carried over from an import applies when the units are first created.
-  const { rows: [w] } = await db.query<{ m: Record<string, boolean> | null; preset: MonitorPreset | null }>(
-    `select metadata->'importedMonitoring' as m, metadata->>'importedMonitorPreset' as preset from work where id = $1`, [workId],
-  );
+type TvdbEpisodeFull = TvdbEpisodeLike & {
+  name?: string | null;
+  aired?: string | null;
+  overview?: string | null;
+  runtime?: number | null;
+  image?: string | null;
+};
+
+const syncEpisodesQueues = new Map<string, Promise<'tvdb' | 'tmdb' | 'none'>>();
+
+/**
+ * Creates/updates season and episode units for a TV series. Episodes gone upstream are marked orphaned, never deleted.
+ * - Serialized per `workId` across worker and inline page hydration so concurrent syncs never race into duplicates.
+ * - Runs unit writes atomically in a Postgres transaction so partial failures never leave incomplete seasons behind.
+ * - Prefers TVDB (official aired order, falling back to default) when the series has a TVDB ID and a TVDB client
+ *   (local TVDB key or aggregator) is available: up to 500 episodes + aired/DVD/absolute orderings in 1–2 calls (0 TMDB calls!).
+ * - Falls back to TMDB reusing `source_record.payload.seasons` for ended/historical shows (re-checking active series
+ *   or feed-triggered `force: true` syncs) and caching season payloads permanently for historical seasons.
+ */
+export function syncEpisodes(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  workId: string,
+  opts: { tvdb?: TvdbMetadataClient; agg?: Aggregator; fetch?: typeof fetch; force?: boolean } = {},
+): Promise<'tvdb' | 'tmdb' | 'none'> {
+  const prev = syncEpisodesQueues.get(workId);
+  const run = async () => syncEpisodesUnlocked(db, tmdb, workId, opts);
+  const next = prev ? prev.catch(() => 'none' as const).then(run) : run();
+  syncEpisodesQueues.set(workId, next);
+  return next.finally(() => {
+    if (syncEpisodesQueues.get(workId) === next) syncEpisodesQueues.delete(workId);
+  });
+}
+
+async function syncEpisodesUnlocked(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  workId: string,
+  opts: { tvdb?: TvdbMetadataClient; agg?: Aggregator; fetch?: typeof fetch; force?: boolean } = {},
+): Promise<'tvdb' | 'tmdb' | 'none'> {
+  const [{ rows: extRows }, { rows: [w] }] = await Promise.all([
+    db.query<{ provider: string; namespace: string; value: string }>(
+      `select provider, namespace, value from external_id where work_id = $1 and status = 'current' and provider in ('tmdb', 'tvdb')`,
+      [workId],
+    ),
+    db.query<{ m: Record<string, boolean> | null; preset: MonitorPreset | null }>(
+      `select metadata->'importedMonitoring' as m, metadata->>'importedMonitorPreset' as preset from work where id = $1`,
+      [workId],
+    ),
+  ]);
+
+  const tmdbRow = extRows.find((r) => r.provider === 'tmdb' && (r.namespace === 'tv' || r.namespace === 'series'));
+  let tvdbId = extRows.find((r) => r.provider === 'tvdb' && /^\d+$/.test(r.value))?.value;
+  let savedTmdbPayload: {
+    status?: string;
+    in_production?: boolean;
+    seasons?: TmdbSeason[];
+    external_ids?: { tvdb_id?: number | null };
+    muse?: { ids?: { tvdb?: number | null } };
+  } | undefined;
+  if (tmdbRow && /^\d+$/.test(tmdbRow.value)) {
+    savedTmdbPayload = (await db.query<{ payload: typeof savedTmdbPayload }>(
+      `select payload from source_record where provider = 'tmdb' and namespace in ('tv', 'series') and value = $1 limit 1`,
+      [tmdbRow.value],
+    ).catch(() => ({ rows: [] as { payload: typeof savedTmdbPayload }[] }))).rows[0]?.payload;
+    if (!tvdbId) {
+      const fromPayload = savedTmdbPayload?.external_ids?.tvdb_id ?? savedTmdbPayload?.muse?.ids?.tvdb;
+      if (typeof fromPayload === 'number' && Number.isInteger(fromPayload) && fromPayload > 0) {
+        tvdbId = String(fromPayload);
+        await attachAliases(db, workId, [{ provider: 'tvdb', namespace: 'series', value: tvdbId }]).catch(() => undefined);
+      }
+    }
+  }
+
   const monitoredSeason = (n: number) => w?.m?.[n] ?? n > 0;
+  const runAtomicUnitSync = async (writeUnits: (tx: pg.ClientBase, seen: Set<string>) => Promise<void>) => {
+    const tx = await db.connect();
+    try {
+      await tx.query('begin');
+      const seen = new Set<string>();
+      await writeUnits(tx, seen);
+      await tx.query(`update unit set status = 'orphaned' where work_id = $1 and status = 'active' and not (id = any ($2::uuid[]))`, [workId, [...seen]]);
+      await computeAbsolute(tx, workId);
+      await tx.query('commit');
+    } catch (err) {
+      await tx.query('rollback').catch(() => undefined);
+      throw err;
+    } finally {
+      tx.release();
+    }
+    if (w?.preset) {
+      if (w.preset === 'missing') {
+        const { mapFileUnits } = await import('./scanner.ts');
+        await mapFileUnits(db, workId);
+      }
+      await applyMonitorPreset(db, workId, w.preset);
+      await db.query(`update work set metadata = metadata - 'importedMonitorPreset' where id = $1`, [workId]);
+    }
+  };
+
+  // Path 1: TVDB-first (1 call per 500 episodes, zero TMDB quota, includes aired + DVD + absolute numbering).
+  const tvdbClient = tvdbId ? (opts.tvdb ?? (await resolveTvdbClient(db, opts.agg, opts.fetch))) : undefined;
+  if (tvdbId && tvdbClient) {
+    try {
+      const fetchTvdbPages = async (order: string): Promise<TvdbEpisodeFull[]> => {
+        const out: TvdbEpisodeFull[] = [];
+        for (let page = 0; ; page++) {
+          const r = await tvdbClient.episodes(Number(tvdbId), order, page);
+          out.push(...(r.episodes as TvdbEpisodeFull[]));
+          if (!r.hasMore) return out;
+          if (page >= 50) throw new Error(`TVDB ${order} episodes for series ${tvdbId} exceed 51 pages`);
+        }
+      };
+      // Prefer TVDB's `official` (aired) order for numbering.aired, falling back to `default` if unavailable/empty.
+      const filterValid = (eps: TvdbEpisodeFull[]) =>
+        eps.filter((e) => typeof e.seasonNumber === 'number' && Number.isFinite(e.seasonNumber) && typeof e.number === 'number' && Number.isFinite(e.number));
+      let airedRaw: TvdbEpisodeFull[] = [];
+      try {
+        airedRaw = filterValid(await fetchTvdbPages('official'));
+      } catch {
+        // Fall through to 'default' below so mocks/aggregators or series without an explicit official order still work.
+      }
+      if (!airedRaw.length) {
+        airedRaw = filterValid(await fetchTvdbPages('default'));
+      }
+      if (airedRaw.length > 0) {
+        const dvdRaw = await fetchTvdbPages('dvd').catch(() => []);
+        const orderings = episodeOrderings(airedRaw, dvdRaw);
+        const bySeason = new Map<number, { ep: TvdbEpisodeFull; numbering: ReturnType<typeof episodeOrderings>[number]['numbering'] }[]>();
+        for (let i = 0; i < airedRaw.length; i++) {
+          const ep = airedRaw[i]!;
+          const num = orderings[i]!.numbering;
+          const list = bySeason.get(ep.seasonNumber) ?? [];
+          list.push({ ep, numbering: num });
+          bySeason.set(ep.seasonNumber, list);
+        }
+        const sortedSeasons = [...bySeason.keys()].sort((a, b) => a - b);
+        await runAtomicUnitSync(async (tx, seen) => {
+          for (const sNum of sortedSeasons) {
+            const eps = bySeason.get(sNum)!.sort((a, b) => a.ep.number - b.ep.number);
+            const firstAir = eps.map((x) => x.ep.aired).filter((d): d is string => Boolean(d)).sort()[0] ?? null;
+            const seasonName = sNum === 0 ? 'Specials' : `Season ${sNum}`;
+            const seasonUnit = await upsertUnit(
+              tx,
+              workId,
+              null,
+              'season',
+              `tvdb-season:${tvdbId}:${sNum}`,
+              {
+                title: seasonName,
+                airDate: firstAir,
+                numbering: { aired: { season: sNum } },
+                monitored: monitoredSeason(sNum),
+                metadata: { poster: null, overview: null },
+              },
+              'tvdb',
+            );
+            seen.add(seasonUnit);
+            for (const { ep, numbering } of eps) {
+              const fullNumbering = {
+                ...numbering,
+                ...(numbering.absolute ? { absoluteFromTvdb: true } : {}),
+              };
+              const epKey = ep.id !== undefined ? String(ep.id) : `tvdb-ep:${tvdbId}:${ep.seasonNumber}:${ep.number}`;
+              seen.add(await upsertUnit(
+                tx,
+                workId,
+                seasonUnit,
+                'episode',
+                epKey,
+                {
+                  title: ep.name?.trim() || `Episode ${ep.number}`,
+                  airDate: ep.aired || null,
+                  numbering: fullNumbering,
+                  monitored: monitoredSeason(ep.seasonNumber),
+                  metadata: {
+                    overview: ep.overview ?? '',
+                    runtime: typeof ep.runtime === 'number' && Number.isFinite(ep.runtime) ? ep.runtime : null,
+                    still: normalizeTvdbImage(ep.image),
+                  },
+                },
+                'tvdb',
+              ));
+            }
+          }
+        });
+        return 'tvdb';
+      }
+    } catch (err) {
+      // If TVDB is unreachable or doesn't have this show, fall back to TMDB when available;
+      // otherwise rethrow the original error so transient 429/503 status codes trigger backoff.
+      if (!tmdb || !tmdbRow) throw err;
+    }
+  }
+
+  // Path 2: TMDB fallback — reuse saved source_record.seasons for ended/historical shows (re-checking active series
+  // or feed-triggered force syncs, falling back to saved seasons on error) & cache historical seasons forever in api_cache.
+  if (!tmdb || !tmdbRow || !/^\d+$/.test(tmdbRow.value)) return 'none';
+  const savedSeasons = Array.isArray(savedTmdbPayload?.seasons) && savedTmdbPayload.seasons.length > 0 ? savedTmdbPayload.seasons : null;
+  const isHistoricalShow = Boolean(
+    savedTmdbPayload && (
+      savedTmdbPayload.status === 'Ended'
+      || savedTmdbPayload.status === 'Canceled'
+      || savedTmdbPayload.in_production === false
+    ),
+  );
+  let show: { seasons: TmdbSeason[] };
+  if (!opts.force && savedSeasons && isHistoricalShow) {
+    show = { seasons: savedSeasons };
+  } else {
+    try {
+      show = await cachedJson<{ seasons: TmdbSeason[] }>(
+        db,
+        `/tv/${tmdbRow.value}`,
+        {},
+        () => tmdb.get<{ seasons: TmdbSeason[] }>(`/tv/${tmdbRow.value}`),
+        'tmdb',
+        { forceRefresh: Boolean(opts.force) },
+      );
+    } catch (err) {
+      if (savedSeasons) show = { seasons: savedSeasons };
+      else throw err;
+    }
+  }
   const seasons = show.seasons ?? [];
-  // Fetch up to 4 seasons in parallel so opening a multi-season show hydrates quickly.
+  // Fetch up to 4 seasons in parallel so opening a multi-season show hydrates quickly; each season is cached in api_cache.
   const fetched: ({ s: TmdbSeason; season: TmdbSeason } | null)[] = new Array(seasons.length).fill(null);
   let nextIdx = 0;
   await Promise.all(
@@ -1704,34 +2089,33 @@ export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
       while (nextIdx < seasons.length) {
         const i = nextIdx++;
         const s = seasons[i]!;
-        const season = await tmdb.get<TmdbSeason>(`/tv/${t.value}/season/${s.season_number}`);
+        const season = await cachedJson<TmdbSeason>(
+          db,
+          `/tv/${tmdbRow.value}/season/${s.season_number}`,
+          {},
+          () => tmdb.get<TmdbSeason>(`/tv/${tmdbRow.value}/season/${s.season_number}`),
+          'tmdb',
+          { forceRefresh: Boolean(opts.force) },
+        );
         fetched[i] = { s, season };
       }
     }),
   );
-  const seen = new Set<string>();
-  for (const item of fetched) {
-    if (!item) continue;
-    const { s, season } = item;
-    const seasonUnit = await upsertUnit(db, workId, null, 'season', `tmdb-season:${t.value}:${s.season_number}`, { title: s.name, airDate: s.air_date, numbering: { aired: { season: s.season_number } }, monitored: monitoredSeason(s.season_number), metadata: { poster: season.poster_path ?? s.poster_path ?? null, overview: season.overview || null } });
-    seen.add(seasonUnit);
-    for (const e of season.episodes ?? []) {
-      seen.add(await upsertUnit(db, workId, seasonUnit, 'episode', String(e.id), {
-        title: e.name, airDate: e.air_date, numbering: { aired: { season: e.season_number, episode: e.episode_number } },
-        monitored: monitoredSeason(e.season_number), metadata: { overview: e.overview, runtime: e.runtime ?? null, still: e.still_path ?? null },
-      }));
+  await runAtomicUnitSync(async (tx, seen) => {
+    for (const item of fetched) {
+      if (!item) continue;
+      const { s, season } = item;
+      const seasonUnit = await upsertUnit(tx, workId, null, 'season', `tmdb-season:${tmdbRow.value}:${s.season_number}`, { title: s.name, airDate: s.air_date, numbering: { aired: { season: s.season_number } }, monitored: monitoredSeason(s.season_number), metadata: { poster: season.poster_path ?? s.poster_path ?? null, overview: season.overview || null } }, 'tmdb');
+      seen.add(seasonUnit);
+      for (const e of season.episodes ?? []) {
+        seen.add(await upsertUnit(tx, workId, seasonUnit, 'episode', String(e.id), {
+          title: e.name, airDate: e.air_date, numbering: { aired: { season: e.season_number, episode: e.episode_number } },
+          monitored: monitoredSeason(e.season_number), metadata: { overview: e.overview, runtime: e.runtime ?? null, still: e.still_path ?? null },
+        }, 'tmdb'));
+      }
     }
-  }
-  await db.query(`update unit set status = 'orphaned' where work_id = $1 and status = 'active' and not (id = any ($2::uuid[]))`, [workId, [...seen]]);
-  await computeAbsolute(db, workId);
-  if (w?.preset) {
-    if (w.preset === 'missing') {
-      const { mapFileUnits } = await import('./scanner.ts');
-      await mapFileUnits(db, workId);
-    }
-    await applyMonitorPreset(db, workId, w.preset);
-    await db.query(`update work set metadata = metadata - 'importedMonitorPreset' where id = $1`, [workId]);
-  }
+  });
+  return 'tmdb';
 }
 
 const episodeHydrateInFlight = new WeakMap<pg.Pool, Map<string, Promise<boolean>>>();
@@ -1739,18 +2123,21 @@ const episodeHydrateFailedAt = new WeakMap<pg.Pool, Map<string, number>>();
 
 /**
  * On-demand season/episode hydration for a TV show page (`GET /api/works/:id`): when a series has 0 units
- * because `sync-episodes` is queued behind tens of thousands of jobs, syncs seasons/episodes and maps files
- * immediately within a bounded inline budget (continuing in the background + notifying via SSE if longer).
+ * because `sync-episodes` is queued behind tens of thousands of jobs, syncs seasons/episodes (TVDB-first!)
+ * and maps files immediately within a bounded inline budget (continuing in the background + notifying via SSE if longer).
  */
 export async function hydrateSeriesEpisodes(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
   workId: string,
-  opts: { inlineBudgetMs?: number } = {},
+  opts: { inlineBudgetMs?: number; agg?: Aggregator; fetch?: typeof fetch; tvdb?: TvdbMetadataClient; hasDirectTmdbKey?: boolean } = {},
 ): Promise<boolean> {
-  if (!tmdb) return false;
+  const tvdbClient = opts.tvdb ?? (await resolveTvdbClient(db, opts.agg, opts.fetch));
+  if (!tmdb && !tvdbClient) return false;
   const tracker = trackerFor(db);
-  if (Date.now() < tracker.rateLimitedUntil) return false;
+  // If TMDB is cooling down and we have no TVDB client, bail out cleanly; with TVDB available we can still hydrate TV!
+  const tmdbCoolingDown = Date.now() < tracker.rateLimitedUntil || (!opts.hasDirectTmdbKey && metadataCooldownRemainingMs(db) > 0);
+  if (tmdbCoolingDown && !tvdbClient) return false;
 
   const { rows: [hasUnits] } = await db.query<{ ok: boolean }>(
     `select exists (select 1 from unit where work_id = $1 and status = 'active') as ok`,
@@ -1771,7 +2158,8 @@ export async function hydrateSeriesEpisodes(
   if (!req) {
     req = (async () => {
       try {
-        await syncEpisodes(db, tmdb, workId);
+        const source = await syncEpisodes(db, tmdbCoolingDown ? undefined : tmdb, workId, { tvdb: tvdbClient, agg: opts.agg, fetch: opts.fetch });
+        if (source === 'none') return false;
         const { mapFileUnits } = await import('./scanner.ts');
         await mapFileUnits(db, workId);
         await db.query(
@@ -1809,7 +2197,7 @@ export async function hydrateSeriesEpisodes(
 }
 
 /** Absolute numbers (anime) from aired order: specials excluded, counting across seasons. TVDB's own numbers replace these when available. */
-async function computeAbsolute(db: pg.Pool, workId: string) {
+async function computeAbsolute(db: Db, workId: string) {
   await db.query(
     `update unit u set numbering = u.numbering || jsonb_build_object('absolute', x.n)
      from (select id, row_number() over (order by (numbering->'aired'->>'season')::int, (numbering->'aired'->>'episode')::int) as n
@@ -1845,18 +2233,85 @@ export async function syncTvdbOrderings(db: pg.Pool, tvdb: Pick<Tvdb, 'episodes'
   return n;
 }
 
-async function upsertUnit(db: pg.Pool, workId: string, parentId: string | null, kind: 'season' | 'episode', tmdbKey: string, u: { title: string; airDate: string | null; numbering: unknown; monitored: boolean; metadata?: unknown }): Promise<string> {
+const normEpisodeTitle = (s: string | null | undefined) =>
+  (s ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+const airDatesClose = (a: string | null | undefined, b: string | null | undefined): boolean => {
+  if (!a || !b) return false;
+  const ta = Date.parse(a.slice(0, 10));
+  const tb = Date.parse(b.slice(0, 10));
+  return Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) <= 86_400_000;
+};
+
+async function upsertUnit(
+  db: Db,
+  workId: string,
+  parentId: string | null,
+  kind: 'season' | 'episode',
+  providerKey: string,
+  u: { title: string; airDate: string | null; numbering: Record<string, unknown>; monitored: boolean; metadata?: Record<string, unknown> },
+  provider: 'tmdb' | 'tvdb' = 'tmdb',
+): Promise<string> {
   const ns = kind === 'season' ? 'season' : 'episode';
-  const existing = await db.query<{ unit_id: string }>(`select unit_id from external_id where provider = 'tmdb' and namespace = $1 and value = $2`, [ns, tmdbKey]);
-  const id = existing.rows[0]?.unit_id;
+  const existing = await db.query<{ unit_id: string }>(
+    `select unit_id from external_id where provider = $1 and namespace = $2 and value = $3`,
+    [provider, ns, providerKey],
+  );
+  let id = existing.rows[0]?.unit_id;
+  if (!id) {
+    const aired = u.numbering?.aired as { season?: number; episode?: number } | undefined;
+    if (kind === 'season' && typeof aired?.season === 'number') {
+      const byNum = await db.query<{ id: string }>(
+        `select id from unit where work_id = $1 and kind = 'season' and (numbering->'aired'->>'season')::int = $2 limit 1`,
+        [workId, aired.season],
+      );
+      id = byNum.rows[0]?.id;
+    } else if (kind === 'episode' && typeof aired?.season === 'number' && typeof aired?.episode === 'number') {
+      // For cross-provider matching, require corroboration (matching normalized title or air date within 1 day)
+      // when an existing episode unit belongs to a different provider so mismatched orderings don't hijack file links.
+      const byNum = await db.query<{ id: string; title: string | null; air_date: string | null; has_other_provider: boolean }>(
+        `select u.id, u.title, u.air_date,
+                exists (select 1 from external_id e where e.unit_id = u.id and e.provider <> $4) as has_other_provider
+         from unit u
+         where u.work_id = $1 and u.kind = 'episode'
+           and (u.numbering->'aired'->>'season')::int = $2
+           and (u.numbering->'aired'->>'episode')::int = $3
+         limit 1`,
+        [workId, aired.season, aired.episode, provider],
+      );
+      const cand = byNum.rows[0];
+      if (cand) {
+        const corroborated = !cand.has_other_provider
+          || (Boolean(normEpisodeTitle(cand.title)) && normEpisodeTitle(cand.title) === normEpisodeTitle(u.title))
+          || airDatesClose(cand.air_date, u.airDate);
+        if (corroborated) id = cand.id;
+      }
+    }
+  }
   if (id) {
-    await db.query(`update unit set title = $2, air_date = $3, numbering = numbering || $4::jsonb, metadata = $5, status = 'active', updated_at = now() where id = $1`, [id, u.title, u.airDate, u.numbering, u.metadata ?? {}]);
+    // Merge non-null metadata fields so a TVDB refresh never clobbers a previously saved TMDB poster/still (and vice versa),
+    // and update parent_id when an episode moves to a different season.
+    const cleanMeta = Object.fromEntries(Object.entries(u.metadata ?? {}).filter(([, v]) => v !== null && v !== undefined && v !== ''));
+    await db.query(
+      `update unit set parent_id = coalesce($6, parent_id), title = $2, air_date = coalesce($3, air_date),
+              numbering = numbering || $4::jsonb, metadata = coalesce(metadata, '{}'::jsonb) || $5::jsonb,
+              status = 'active', updated_at = now()
+       where id = $1`,
+      [id, u.title, u.airDate, u.numbering, cleanMeta, parentId],
+    );
+    await db.query(
+      `insert into external_id (provider, namespace, value, unit_id) values ($1, $2, $3, $4) on conflict do nothing`,
+      [provider, ns, providerKey, id],
+    );
     return id;
   }
   const ins = await db.query<{ id: string }>(
     `insert into unit (work_id, parent_id, kind, title, air_date, numbering, monitored, metadata) values ($1, $2, $3, $4, $5, $6, $7, $8) returning id`,
     [workId, parentId, kind, u.title, u.airDate, u.numbering, u.monitored, u.metadata ?? {}],
   );
-  await db.query(`insert into external_id (provider, namespace, value, unit_id) values ('tmdb', $1, $2, $3) on conflict do nothing`, [ns, tmdbKey, ins.rows[0]!.id]);
+  await db.query(
+    `insert into external_id (provider, namespace, value, unit_id) values ($1, $2, $3, $4) on conflict do nothing`,
+    [provider, ns, providerKey, ins.rows[0]!.id],
+  );
   return ins.rows[0]!.id;
 }

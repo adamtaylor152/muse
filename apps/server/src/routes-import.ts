@@ -456,7 +456,12 @@ export async function applyWorkBatch(
     }
 
     if (w.kind === 'movie' || w.kind === 'series') {
-      await enqueue(db, 'refresh-metadata', { workId: upserted.id }, { dedupeKey: `refresh-metadata:${upserted.id}` });
+      const hasTmdbId = w.aliases.some((a) => a.provider === 'tmdb' && /^\d+$/.test(a.value));
+      // For bulk imports (> 50 works), let batched backfill-metadata (50/call cacheOnly first) hydrate works that
+      // already carry a TMDB ID instead of enqueueing tens of thousands of individual refresh-metadata jobs.
+      if (!hasTmdbId || works.length <= 50) {
+        await enqueue(db, 'refresh-metadata', { workId: upserted.id }, { dedupeKey: `refresh-metadata:${upserted.id}` });
+      }
     }
   }
 

@@ -37,9 +37,9 @@ await sealStoredTokens(db); // tokens saved before encryption
 await plexClientId(db); // plex.tv wants it on every call: this makes it the default
 await loadAttributePack(db);
 
-// Keys set in Settings → Media (an owner's own) win over the ones MUSE ships with. Read at startup.
+// Keys set in Settings → Media (an owner's own) win over the ones MUSE ships with.
+// TVDB and OMDb overrides are read dynamically from settings (falling back to env vars), so env vars stay intact.
 const own = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys'));
-if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
 const key = own.tmdb || process.env.TMDB_API_KEY || undefined; // an empty TMDB_API_KEY= (as in .env.example) means none
 // MUSE's shared cloud cache, asked before TMDB, OMDb, music providers and image hosts. MUSE_AGGREGATOR_URL=off talks to the providers directly.
 const aggUrl = process.env.MUSE_AGGREGATOR_URL ?? 'https://api.ajtaylor.net';
@@ -75,7 +75,7 @@ const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
 // MUSE_WORKER=off serves the UI and API only: no scheduled jobs, searches, downloads or folder watching (demos, read-only copies).
 const workerOn = process.env.MUSE_WORKER !== 'off';
-const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, agg), [
+const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, agg, { hasDirectTmdbKey }), [
   { kind: 'scan-all', everyMs: 12 * HOUR },
   { kind: 'check-queue', everyMs: 30_000 },
   { kind: 'check-pending', everyMs: 60_000 },

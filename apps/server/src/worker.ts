@@ -1,5 +1,5 @@
 import { IndexerError } from '@muse/acquire';
-import { isTmdbNotFoundError, Tvdb, type Tmdb } from '@muse/metadata';
+import { isTmdbNotFoundError, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
 import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, normTitle, processPendingReleases, resolveIndexerCategories, searchWork } from './acquire.ts';
@@ -7,10 +7,10 @@ import { importTrackedDownload } from './tracked-downloads.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
 import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
-import { enqueue, getSetting, pruneJobs, setMetadataCooldown, setSetting, transientRateLimitDelaySec, type Handler } from './jobs.ts';
+import { enqueue, getSetting, metadataCooldownRemainingMs, pruneJobs, setMetadataCooldown, setSetting, transientRateLimitDelaySec, type Handler } from './jobs.ts';
 import { pruneApiCache } from '@muse/cache';
 import { parse } from '@muse/parser';
-import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, syncEpisodes, syncTvdbOrderings, verifyTmdbDeletionSafe } from './library.ts';
+import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, resolveTvdbClient, syncEpisodes, syncTvdbOrderings, verifyTmdbDeletionSafe } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
 import { importServerHistory, refreshPlays } from './plays.ts';
@@ -51,7 +51,14 @@ const root = async (db: pg.Pool, id: unknown) =>
   (await db.query<RootFolder>(`select id, path, kind from root_folder where id = $1`, [id])).rows[0];
 
 /** Job handlers, keyed by job kind. Integrations add theirs in main.ts. */
-export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fetch, agg?: Aggregator): Record<string, Handler> {
+export function coreHandlers(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  f?: typeof fetch,
+  agg?: Aggregator,
+  opts: { hasDirectTmdbKey?: boolean } = {},
+): Record<string, Handler> {
+  const hasDirectTmdbKey = Boolean(opts.hasDirectTmdbKey);
   const t = traktClient(db, agg, f);
   const lists = { db, tmdb, agg, fetch: f, t };
   const musicF = agg ? agg.musicFetch(f ?? fetch) : f;
@@ -282,7 +289,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     },
     'release-radar': async () => { await checkReleaseRadar(db); },
     'empty-recycle-bin': async () => { await emptyRecycleBin(db); },
-    'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t),
+    'sync-watchlists': async () => syncWatchlists(db, tmdb, f, t, { hasDirectTmdbKey }),
     // What people marked watched (or unwatched) on Plex, Jellyfin, and Emby.
     'sync-plex-watched': async (payload) => syncPlexWatched(db, f, undefined, { jellyfinOnly: Boolean(payload?.jellyfinOnly) }),
     // Lists people subscribed to: every few hours, and one at once when it's subscribed to or changed.
@@ -340,12 +347,16 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'plex-tokens': async () => { await refreshPlexTokens(db, f); },
     'import-plex-history': async ({ serverId }) => { await importServerHistory(db, String(serverId), f); },
     'backfill-metadata': async () => {
-      await backfillMetadata(db, tmdb, agg);
+      const res = await backfillMetadata(db, tmdb, agg, { hasDirectTmdbKey, fetch: f, fromWorker: true });
+      // Return rescheduleAfterMs so runOne atomically requeues the running schedule:backfill-metadata row instead of
+      // letting ON CONFLICT hit the running row and immediately mark it done.
+      if (res.needsContinue) return { rescheduleAfterMs: 3000 };
     },
-    'refresh-metadata': async ({ workId }) => {
-      if (!tmdb && !agg) return;
+    'refresh-metadata': async ({ workId, force }) => {
+      const tvdbClient = await resolveTvdbClient(db, agg, f);
+      if (!tmdb && !agg && !tvdbClient?.series) return;
       try {
-        await refreshMetadata(db, tmdb, String(workId), agg);
+        await refreshMetadata(db, tmdb, String(workId), agg, { hasDirectTmdbKey, fetch: f, force: Boolean(force), tvdb: tvdbClient });
       } catch (err) {
         // Only treat a confirmed TMDB resource-not-found 404 on /movie/:id or /tv/:id as a deleted ID.
         // Proxy/HTML 404s, Fastify missing-route 404s, or /find/... 404s must never mark a work deleted.
@@ -428,22 +439,38 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       if (process.env.FEED_URL) await feedSync(db, process.env.FEED_URL, f);
       else if (tmdb) await tmdbDirectChanges(db, tmdb);
     },
-    'sync-episodes': async ({ workId, searchAfter }) => {
-      if (!tmdb) return;
-      await syncEpisodes(db, tmdb, String(workId));
-      // TVDB's absolute and DVD orders via local key or zero-config through the aggregator; failures leave computed orders in place.
-      const tvdbClient: Pick<Tvdb, 'episodes'> | undefined = process.env.TVDB_API_KEY
-        ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: f })
-        : agg
-          ? {
-            episodes: async (id, order = 'default', page = 0) => {
-              const res = await agg.tvdbEpisodes(id, order, page);
-              if (!res) throw new Error(`TVDB episode ordering unavailable from aggregator (series ${id}, page ${page})`);
-              return res;
-            },
-          }
-          : undefined;
-      if (tvdbClient) await syncTvdbOrderings(db, tvdbClient, String(workId)).catch(() => 0);
+    'sync-episodes': async ({ workId, searchAfter, force }) => {
+      const tvdbClient = await resolveTvdbClient(db, agg, f);
+      const tmdbCoolingDown = !hasDirectTmdbKey && metadataCooldownRemainingMs(db) > 0;
+      if (!tmdb && !tvdbClient) return;
+      const source = await syncEpisodes(db, tmdbCoolingDown ? undefined : tmdb, String(workId), {
+        tvdb: tvdbClient,
+        agg,
+        fetch: f,
+        force: Boolean(force),
+      });
+      if (source === 'none') {
+        const { rows: ext } = await db.query<{ provider: string }>(
+          `select provider from external_id where work_id = $1 and status = 'current' and provider in ('tmdb', 'tvdb')`,
+          [String(workId)],
+        );
+        const hasTmdb = ext.some((r) => r.provider === 'tmdb');
+        const hasTvdb = ext.some((r) => r.provider === 'tvdb');
+        if (tmdbCoolingDown && tmdb && hasTmdb) {
+          // TVDB did not supply episodes and TMDB is cooling down: defer this job until cooldown ends without burning attempts.
+          const waitMs = Math.max(60_000, metadataCooldownRemainingMs(db));
+          throw Object.assign(
+            new Error('TMDB metadata is cooling down; deferring TMDB episode sync'),
+            { status: 429, cooldownUntilMs: Date.now() + waitMs },
+          );
+        }
+        if ((hasTvdb && tvdbClient) || (hasTmdb && tmdb)) {
+          throw new Error(`No episodes returned by configured metadata providers for series ${workId}`);
+        }
+        return;
+      }
+      // When episodes came from TMDB, enrich with TVDB's absolute and DVD orders; TVDB-first sync already populated them.
+      if (source !== 'tvdb' && tvdbClient) await syncTvdbOrderings(db, tvdbClient, String(workId)).catch(() => 0);
       await mapFileUnits(db, String(workId));
       if (searchAfter) await enqueue(db, 'search-work', { workId: String(workId) }, { dedupeKey: `search-work:${workId}`, priority: 10 });
     },

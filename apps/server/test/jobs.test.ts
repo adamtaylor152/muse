@@ -191,3 +191,190 @@ test('metadata cooldown honors long cooldownUntil timestamps, serializes video m
   clearMetadataCooldown(db);
   clearMusicMetadataCooldown(db);
 });
+
+test('backfill-metadata and hydratePageArtwork keep sweeping zero-quota cacheOnly hits during TMDB cooldown, while TVDB-first syncEpisodes & fallback avoid TMDB completely', { skip }, async () => {
+  const { Tmdb } = await import('@muse/metadata');
+  const { aggregator } = await import('@muse/cache');
+  const { clearMetadataCooldown, setMetadataCooldown } = await import('../src/jobs.ts');
+  const { backfillMetadata, hydratePageArtwork, listLibrary, refreshMetadata, syncEpisodes } = await import('../src/library.ts');
+
+  clearMetadataCooldown(db);
+  await db.query(`delete from job; delete from unit; delete from external_id; delete from source_record; delete from api_cache; delete from work`);
+
+  // 1. Even while metadataCooldownRemainingMs > 0 (e.g. TMDB cooling down until UTC midnight),
+  //    runOne STILL runs backfill-metadata (zero-quota cacheOnly) while keeping refresh-metadata paused!
+  setMetadataCooldown(db, 6 * 3600 * 1000);
+  await enqueue(db, 'refresh-metadata', { workId: 'paused-1' }, { dedupeKey: 'rm:paused-1' });
+  await enqueue(db, 'backfill-metadata', {}, { dedupeKey: 'schedule:backfill-metadata' });
+  const ran: string[] = [];
+  await runOne(db, {
+    'refresh-metadata': async () => { ran.push('refresh-metadata'); },
+    'backfill-metadata': async () => { ran.push('backfill-metadata'); },
+  });
+  assert.deepEqual(ran, ['backfill-metadata'], 'backfill-metadata runs during TMDB cooldown');
+  const secondRan = await runOne(db, {
+    'refresh-metadata': async () => { ran.push('refresh-metadata'); },
+  });
+  assert.equal(secondRan, false, 'live refresh-metadata stays paused during TMDB cooldown');
+
+  // 2. backfillMetadata self-reschedules while Pass 1 cacheOnly makes progress even during cooldown,
+  //    and hydratePageArtwork still pulls cached posters during cooldown with 0 live TMDB calls!
+  const { rows: [m1] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('movie', 'Inception', 2010, now()) returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '27205', $1)`, [m1!.id]);
+  const { rows: [m2] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('movie', 'Cold Film', 2022, now() - interval '1 minute') returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '999999', $1)`, [m2!.id]);
+
+  let liveBatchCalls = 0;
+  let cacheBatchCalls = 0;
+  const agg = aggregator('https://agg.test', {
+    token: 'tok',
+    fetch: (async (input: string | URL, init?: RequestInit) => {
+      const u = String(input);
+      if (u.includes('/v1/titles/batch')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { cacheOnly?: boolean; items: { kind: string; id: number }[] };
+        if (body.cacheOnly) cacheBatchCalls++;
+        else liveBatchCalls++;
+        const items: Record<string, unknown> = {};
+        for (const it of body.items) {
+          if (it.id === 27205) items['movie:27205'] = { id: 27205, title: 'Inception', poster_path: '/inc.jpg', vote_average: 8.4 };
+          if (it.id === 603) items['movie:603'] = { id: 603, title: 'The Matrix', poster_path: '/mat.jpg', vote_average: 8.2 };
+        }
+        return new Response(JSON.stringify({ requested: body.items.length, hydrated: Object.keys(items).length, cacheHits: Object.keys(items).length, items }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-muse-aggregator': '1' },
+        });
+      }
+      return new Response('unexpected', { status: 500, headers: { 'x-muse-aggregator': '1' } });
+    }) as typeof fetch,
+  });
+
+  await db.query(`delete from job`);
+  await enqueue(db, 'backfill-metadata', {}, { dedupeKey: 'schedule:backfill-metadata' });
+  const bfWorkerRan = await runOne(db, {
+    'backfill-metadata': async () => {
+      const r = await backfillMetadata(db, undefined, agg, { maxCacheBatches: 1, cachePauseMs: 0, livePauseMs: 0, fromWorker: true });
+      assert.equal(r.cacheHydrated, 1, 'Pass 1 hydrated Inception during cooldown');
+      assert.equal(r.liveHydrated, 0);
+      assert.equal(r.needsContinue, true);
+      if (r.needsContinue) return { rescheduleAfterMs: 3000 };
+    },
+  });
+  assert.equal(bfWorkerRan, true);
+  assert.equal(liveBatchCalls, 0, 'zero live batch calls during cooldown');
+  const { rows: rescheduled } = await db.query<{ status: string; later: boolean }>(
+    `select status, run_after > now() as later from job where dedupe_key = 'schedule:backfill-metadata'`,
+  );
+  assert.deepEqual(rescheduled, [{ status: 'queued', later: true }], 'backfill-metadata continuation survives completion atomically');
+
+  // Interactive page load during cooldown still hydrates cached posters via Phase 1 cacheOnly without firing Phase 2 live calls.
+  const { rows: [m3] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('movie', 'The Matrix', 1999, now()) returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '603', $1)`, [m3!.id]);
+  const entries = await listLibrary(db);
+  const hydratedEntries = await hydratePageArtwork(db, undefined, entries, { agg, inlineBudgetMs: 1500 });
+  const mat = hydratedEntries.find((e) => e.id === m3!.id);
+  assert.equal(mat?.posterPath, '/mat.jpg', 'hydratePageArtwork populated cached poster during TMDB cooldown');
+  assert.equal(liveBatchCalls, 0, 'hydratePageArtwork made ZERO live calls during TMDB cooldown');
+  assert.ok(cacheBatchCalls >= 2);
+  clearMetadataCooldown(db);
+
+  // 3. TVDB-first syncEpisodes: fetches all seasons + aired/DVD/absolute orderings via TVDB with ZERO TMDB calls!
+  const { rows: [show] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at, monitored) values ('series', 'Breaking Bad', 2008, now(), true) returning id`,
+  );
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'tv', '1396', $1), ('tvdb', 'series', '81189', $1)`, [show!.id]);
+  let tmdbCalls = 0;
+  const neverCalledTmdb = new Tmdb({
+    apiKey: 'k',
+    fetch: (async () => {
+      tmdbCalls++;
+      throw new Error('TMDB must not be called when TVDB succeeds');
+    }) as typeof fetch,
+  });
+  const tvdbMock = {
+    episodes: async (_id: number, order = 'default') => {
+      if (order === 'dvd') {
+        return {
+          episodes: [{ id: 349232, seasonNumber: 1, number: 1 }, { id: 349233, seasonNumber: 1, number: 2 }],
+          hasMore: false,
+        };
+      }
+      return {
+        episodes: [
+          { id: 349232, seasonNumber: 1, number: 1, name: 'Pilot', aired: '2008-01-20', overview: 'Walter White...', runtime: 58, image: '/banners/ep1.jpg', absoluteNumber: 1 },
+          { id: 349233, seasonNumber: 1, number: 2, name: 'Cat in the Bag', aired: '2008-01-27', overview: 'Walt and Jesse...', runtime: 48, image: 'https://artworks.thetvdb.com/ep2.jpg', absoluteNumber: 2 },
+        ],
+        hasMore: false,
+      };
+    },
+    series: async () => ({
+      id: 273181,
+      name: 'Better Call Saul',
+      overview: 'The trials and tribulations of criminal lawyer Jimmy McGill.',
+      firstAired: '2015-02-08',
+      image: '/banners/posters/273181.jpg',
+      status: { name: 'Ended' },
+      remoteIds: [{ id: '60059', sourceName: 'TheMovieDB.com' }, { id: 'tt3032476', sourceName: 'IMDB' }],
+    }),
+  };
+
+  const syncSource = await syncEpisodes(db, neverCalledTmdb, show!.id, { tvdb: tvdbMock });
+  assert.equal(syncSource, 'tvdb');
+  assert.equal(tmdbCalls, 0, 'ZERO TMDB calls made when TVDB synced the series');
+  const { rows: epUnits } = await db.query<{ title: string; numbering: { aired: { season: number; episode: number }; dvd?: { season: number; episode: number }; absolute?: number }; still: string }>(
+    `select title, numbering, metadata->>'still' as still from unit where work_id = $1 and kind = 'episode' order by (numbering->'aired'->>'episode')::int`,
+    [show!.id],
+  );
+  assert.equal(epUnits.length, 2);
+  assert.equal(epUnits[0]!.title, 'Pilot');
+  assert.equal(epUnits[0]!.still, 'https://artworks.thetvdb.com/banners/ep1.jpg');
+  assert.deepEqual(epUnits[0]!.numbering.dvd, { season: 1, episode: 1 });
+  assert.equal(epUnits[0]!.numbering.absolute, 1);
+
+  // 4. TVDB series fallback in refreshMetadata: hydrates poster, overview, and resolves TMDB/IMDb IDs when TMDB is unavailable!
+  const { rows: [tvdbOnlyShow] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, added_at) values ('series', 'Better Call Saul', now()) returning id`,
+  );
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tvdb', 'series', '273181', $1)`, [tvdbOnlyShow!.id]);
+  await refreshMetadata(db, undefined, tvdbOnlyShow!.id, undefined, { tvdb: tvdbMock });
+  const { rows: [hydratedShow] } = await db.query<{ poster: string | null; overview: string | null; year: number | null }>(
+    `select metadata->>'poster_path' as poster, metadata->>'overview' as overview, year from work where id = $1`,
+    [tvdbOnlyShow!.id],
+  );
+  assert.equal(hydratedShow?.poster, 'https://artworks.thetvdb.com/banners/posters/273181.jpg');
+  assert.equal(hydratedShow?.overview, 'The trials and tribulations of criminal lawyer Jimmy McGill.');
+  assert.equal(hydratedShow?.year, 2015);
+  const { rows: resolvedTmdb } = await db.query(`select value from external_id where work_id = $1 and provider = 'tmdb'`, [tvdbOnlyShow!.id]);
+  assert.equal(resolvedTmdb[0]?.value, '60059', 'TVDB remoteIds attached TMDB ID without calling tmdb.find');
+
+  // 5. TMDB fallback syncEpisodes reuses saved source_record.seasons (0 /tv/:id calls) & caches historical seasons forever!
+  const { rows: [tmdbOnlyShow] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at) values ('series', 'Historical Show', 2005, now()) returning id`,
+  );
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'tv', '4242', $1)`, [tmdbOnlyShow!.id]);
+  await db.query(
+    `insert into source_record (provider, namespace, value, payload) values ('tmdb', 'tv', '4242', $1)`,
+    [JSON.stringify({ id: 4242, name: 'Historical Show', status: 'Ended', seasons: [{ season_number: 1, name: 'Season 1', air_date: '2005-01-01' }] })],
+  );
+  const tmdbPaths: string[] = [];
+  const histTmdb = new Tmdb({
+    apiKey: 'k',
+    fetch: (async (input: string | URL | Request) => {
+      const p = new URL(String(input)).pathname;
+      tmdbPaths.push(p);
+      if (p === '/3/tv/4242/season/1') {
+        return Response.json({
+          season_number: 1,
+          name: 'Season 1',
+          air_date: '2005-01-01',
+          episodes: [{ id: 4201, season_number: 1, episode_number: 1, name: 'First', air_date: '2005-01-01', overview: 'Old ep' }],
+        });
+      }
+      throw new Error(`unexpected TMDB call: ${p}`);
+    }) as typeof fetch,
+  });
+  assert.equal(await syncEpisodes(db, histTmdb, tmdbOnlyShow!.id), 'tmdb');
+  assert.deepEqual(tmdbPaths, ['/3/tv/4242/season/1'], 'skipped /tv/4242 by reusing source_record.seasons');
+  // Second sync makes ZERO TMDB calls because historical season 1 is cached permanently in api_cache!
+  assert.equal(await syncEpisodes(db, histTmdb, tmdbOnlyShow!.id), 'tmdb');
+  assert.deepEqual(tmdbPaths, ['/3/tv/4242/season/1'], 'historical season cached forever in api_cache');
+});
