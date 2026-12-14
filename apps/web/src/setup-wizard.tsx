@@ -2255,7 +2255,7 @@ function MediaServerStep({
       const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServerInfo[] }>(
         '/plex/pin',
         (id) => `/plex/pin/${id}`,
-        { signal: ctrl.signal, onOpen: (url) => setPlexAuthUrl(url) },
+        { signal: ctrl.signal, onOpen: (url) => setPlexAuthUrl(url), checkMethod: 'POST' },
       );
       setPlexData({ connected: true, user: r.user ?? null, servers: r.servers ?? [] });
     } catch (err) {

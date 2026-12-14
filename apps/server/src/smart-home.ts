@@ -573,9 +573,13 @@ export function smartHomeRoutes(
   }>('/api/smart-home/config', async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can configure smart home settings' });
     const cur = await loadMqttConfig(db);
+    const incomingUrl = req.body?.brokerUrl !== undefined ? req.body.brokerUrl.trim() : undefined;
+    const brokerUrl = incomingUrl === undefined
+      ? cur.brokerUrl
+      : (incomingUrl === redactUrlCredentials(cur.brokerUrl) ? cur.brokerUrl : incomingUrl);
     const next: SmartHomeMqttConfig = {
       enabled: req.body?.enabled ?? cur.enabled,
-      brokerUrl: req.body?.brokerUrl !== undefined ? req.body.brokerUrl.trim() : cur.brokerUrl,
+      brokerUrl,
       username: req.body?.username !== undefined ? req.body.username.trim() : cur.username,
       password: req.body?.password !== undefined && req.body.password.trim() ? req.body.password.trim() : cur.password,
       topicPrefix: req.body?.topicPrefix?.trim() || cur.topicPrefix || 'muse',

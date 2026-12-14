@@ -1,6 +1,6 @@
 // Sign-in gate: first run creates the admin; afterwards local, Plex, Jellyfin or single sign-on.
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
-import { api, resetLive } from './api.ts';
+import { api, disconnectLive, resetLive } from './api.ts';
 import { configureImageCdn } from './data.ts';
 import { Logo } from './logo.tsx';
 import { clearSessionOfflineCaches, setOfflineAccount } from './music-offline.ts';
@@ -21,9 +21,12 @@ const refresh = async () => {
   configureImageCdn(status.imageCdn);
   const offline = Boolean((status as { offline?: boolean }).offline);
   const nextIdentity = status.user ? `${status.user.id}:${status.user.roles.join(',')}` : (offline ? 'offline' : 'anon');
+  const canStream = Boolean(status.user || status.setup);
   if (lastAuthIdentity !== null && lastAuthIdentity !== nextIdentity) {
-    // Recreate EventSource whenever signed-in user or role set changes so stale credentials never linger.
-    resetLive();
+    // Recreate EventSource whenever signed-in user or role set changes; keep closed while signed out.
+    resetLive(canStream);
+  } else if (!canStream) {
+    disconnectLive();
   }
   lastAuthIdentity = nextIdentity;
   if (status.user) setOfflineAccount(status.user.id);
@@ -39,7 +42,7 @@ export const signOut = async () => {
   try { sessionStorage.removeItem('muse.import.sawActive'); } catch { /* ignore storage restrictions */ }
   await clearSessionOfflineCaches();
   await api('/auth/logout', { method: 'POST' });
-  resetLive();
+  disconnectLive();
   await refresh();
 };
 
@@ -79,7 +82,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const [invite, setInvite] = useState(inviteToken);
   useEffect(() => {
     void refresh();
-    const out = () => { void clearSessionOfflineCaches(); resetLive(); void refresh(); };
+    const out = () => { void clearSessionOfflineCaches(); disconnectLive(); void refresh(); };
     const hash = () => setInvite(inviteToken());
     window.addEventListener('muse:signed-out', out);
     window.addEventListener('hashchange', hash);

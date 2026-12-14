@@ -649,12 +649,12 @@ img.avatar { object-fit: cover; flex: none; background: var(--surface-2); }
   }
 
   .mobile-sheet-backdrop {
-    display: block; position: fixed; inset: 0; z-index: 48;
+    display: block; position: fixed; inset: 0; z-index: 54;
     background: rgb(5 5 9 / 0.62); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
     animation: mobile-fade-in 0.18s var(--ease);
   }
   .mobile-sheet {
-    position: fixed; left: 8px; right: 8px; bottom: calc(var(--mobile-bar-h) + 8px + env(safe-area-inset-bottom)); z-index: 49;
+    position: fixed; left: 8px; right: 8px; bottom: calc(var(--mobile-bar-h) + 8px + env(safe-area-inset-bottom)); z-index: 55;
     display: grid; gap: 12px; padding: 10px 14px 14px; border-radius: 14px;
     background: rgb(16 16 26 / 0.96); border: 1px solid var(--hairline-strong);
     box-shadow: var(--rim-strong), 0 22px 54px rgb(0 0 0 / 0.72);
@@ -1725,7 +1725,7 @@ span.row-poster { display: block; }
 .picker input, .episode-pick input { height: 36px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--hairline); background: rgb(255 255 255 / 0.06); color: var(--text); font: inherit; font-size: 14px; width: 100%; }
 .picker ul, .picker .dl-picker-list { position: absolute; z-index: 5; inset: 40px 0 auto; list-style: none; margin: 0; padding: 4px; border-radius: 10px; background: #2c2c2e; box-shadow: 0 12px 40px rgb(0 0 0 / 0.6); display: flex; flex-direction: column; }
 .picker li { padding: 8px 10px; border-radius: 6px; cursor: pointer; }
-.picker li:hover { background: var(--glass-strong); }
+.picker li:hover, .picker li[aria-selected='true'] { background: var(--glass-strong); }
 .episode-pick { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
 .episode-pick label { display: inline-flex; align-items: center; gap: 4px; }
 .episode-pick input[type='number'] { width: 60px; }
@@ -6507,5 +6507,5 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
   width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
   text-align: left; padding: 6px 8px; border-radius: 6px; color: inherit;
 }
-.dl-picker-opt:hover { background: rgb(255 255 255 / 0.08); }
+.dl-picker-opt:hover, .dl-picker-opt[aria-selected='true'] { background: rgb(255 255 255 / 0.10); }
 .dl-picker-opt:focus-visible { background: rgb(255 255 255 / 0.10); outline: 2px solid var(--brand-indigo); outline-offset: -2px; }

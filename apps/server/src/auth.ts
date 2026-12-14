@@ -1,5 +1,6 @@
 import { createHash, createPublicKey, randomBytes, scrypt as scryptCb, timingSafeEqual, verify as verifySig, type JsonWebKey } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import { checkPin, createPin, HttpError, JellyfinServer, plexFriends, plexHomeSwitch, plexHomeUsers, plexUser, type PlexHomeUser } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -113,10 +114,10 @@ function authClientIp(req: FastifyRequest): string {
   if (isLocalPeer) {
     if ((req.headers['cf-ray'] || process.env.MUSE_TRUST_CLOUDFLARE === '1') && typeof req.headers['cf-connecting-ip'] === 'string') {
       const cf = req.headers['cf-connecting-ip'].trim();
-      if (cf) return cf;
+      if (cf && isIP(cf)) return cf;
     }
     if (typeof req.headers['x-forwarded-for'] === 'string') {
-      const parts = req.headers['x-forwarded-for'].split(',').map((s) => s.trim()).filter(Boolean);
+      const parts = req.headers['x-forwarded-for'].split(',').map((s) => s.trim()).filter((ip) => Boolean(ip) && isIP(ip) !== 0);
       for (let i = parts.length - 1; i >= 0; i--) {
         const ip = parts[i]!;
         if (!/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$)/.test(ip)) return ip;
@@ -784,8 +785,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
     const rate = pinLimiter.check(`plex-home:${req.user.id}:${authClientIp(req)}`);
-    if (!rate.allowed) {
-      reply.header('retry-after', String(rate.retryAfterSec));
+    const userRate = pinLimiter.check(`plex-home-user:${req.user.id}`);
+    if (!rate.allowed || !userRate.allowed) {
+      reply.header('retry-after', String(Math.max(rate.retryAfterSec, userRate.retryAfterSec)));
       return reply.code(429).send({ error: 'Too many PIN attempts. Please wait a few minutes.' });
     }
     const profile = (await homeOf(req.user.id)).find((h) => String(h.id) === req.params.id);

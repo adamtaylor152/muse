@@ -1223,31 +1223,34 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f, musicFe
   });
 
   // Restore replaces everything in the database. A safety backup is written first so it can be reversed.
+  // Encapsulate the 4 GiB octet-stream parser so only /api/backup/restore accepts large binary uploads.
   let restoreInFlight = false;
-  app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 4 * 2 ** 30 }, (_req, body, done) => done(null, body));
-  app.post('/api/backup/restore', async (req, reply) => {
-    if (restoreInFlight) return reply.code(409).send({ error: 'A backup restore is already in progress' });
-    const body = req.body as Buffer;
-    if (!Buffer.isBuffer(body) || body.subarray(0, 5).toString() !== 'PGDMP') return reply.code(400).send({ error: 'That isn’t a MUSE backup file' });
-    const dir = (await getSetting<{ dir: string }>(db, 'backup'))?.dir || tmpdir();
-    const safety = join(dir, `muse-before-restore-${new Date().toISOString().replace(/[:.]/g, '-')}.dump`);
-    const file = join(tmpdir(), `muse-restore-${randomUUID()}.dump`);
-    restoreInFlight = true;
-    try {
-      await mkdir(dir, { recursive: true });
-      await dumpToFile(safety);
-      await writeFile(file, body);
-      const pgEnv = pgToolEnv();
-      await runPg('pg_restore', ['--clean', '--if-exists', '--no-owner', '--single-transaction', '--dbname', pgEnv.PGDATABASE || 'postgres', file]);
-    } catch (err) {
-      return reply.code(500).send({ error: `Restore failed, nothing was changed: ${sanitizeErrorMessage(err, 300)}` });
-    } finally {
-      restoreInFlight = false;
-      await rm(file, { force: true });
-    }
-    await plexClientId(db); // the backup's client ID (or a new one) from now on, not the one read at start-up
-    await logActivity(db, { kind: 'restore', message: `Restored a backup. The previous state was saved to ${safety}` });
-    return { ok: true, safetyBackup: safety };
+  app.register(async (restoreScope) => {
+    restoreScope.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 4 * 2 ** 30 }, (_req, body, done) => done(null, body));
+    restoreScope.post('/api/backup/restore', async (req, reply) => {
+      if (restoreInFlight) return reply.code(409).send({ error: 'A backup restore is already in progress' });
+      const body = req.body as Buffer;
+      if (!Buffer.isBuffer(body) || body.subarray(0, 5).toString() !== 'PGDMP') return reply.code(400).send({ error: 'That isn’t a MUSE backup file' });
+      const dir = (await getSetting<{ dir: string }>(db, 'backup'))?.dir || tmpdir();
+      const safety = join(dir, `muse-before-restore-${new Date().toISOString().replace(/[:.]/g, '-')}.dump`);
+      const file = join(tmpdir(), `muse-restore-${randomUUID()}.dump`);
+      restoreInFlight = true;
+      try {
+        await mkdir(dir, { recursive: true });
+        await dumpToFile(safety);
+        await writeFile(file, body);
+        const pgEnv = pgToolEnv();
+        await runPg('pg_restore', ['--clean', '--if-exists', '--no-owner', '--single-transaction', '--dbname', pgEnv.PGDATABASE || 'postgres', file]);
+      } catch (err) {
+        return reply.code(500).send({ error: `Restore failed, nothing was changed: ${sanitizeErrorMessage(err, 300)}` });
+      } finally {
+        restoreInFlight = false;
+        await rm(file, { force: true });
+      }
+      await plexClientId(db); // the backup's client ID (or a new one) from now on, not the one read at start-up
+      await logActivity(db, { kind: 'restore', message: `Restored a backup. The previous state was saved to ${safety}` });
+      return { ok: true, safetyBackup: safety };
+    });
   });
 }
 

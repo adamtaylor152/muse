@@ -5,7 +5,7 @@ import {
   checkPin, createPin, findPlexConnection, HttpError, JellyfinServer, parseEmbyWebhook, parseJellyfinWebhook, parsePlexWebhook, plexResources, plexUser, PlexServer, SubsonicServer,
   type Alias as MsAlias, type Fetch, type JellyfinItem, type MediaServerEvent, type PlexItem, type SubsonicSong,
 } from '@muse/mediaserver';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, raise, resolve, setSetting } from './jobs.ts';
 import { notifyHook } from './acquire.ts';
@@ -728,16 +728,66 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
   const clientId = () => plexClientId(db);
   const webhookSecret = () => getWebhookSecret(db);
 
-  // Plex sign-in: the browser opens authUrl, then polls the pin until Plex hands over a token (kept server-side).
-  app.post('/api/plex/pin', async () => {
+  // Plex sign-in: the browser opens authUrl, then polls the pin via POST until Plex hands over a token (kept server-side).
+  const SERVER_PLEX_PIN_COOKIE = 'muse_server_plex_pin';
+  const serverPlexPins = new Map<number, { ownerId: string | null; nonceHash: string; expiresAt: number }>();
+  const hashPinNonce = (v: string) => createHash('sha256').update(v).digest('hex');
+  const readPinCookie = (req: FastifyRequest, name: string) => {
+    const raw = req.headers.cookie;
+    if (!raw) return undefined;
+    for (const part of raw.split(';')) {
+      const i = part.indexOf('=');
+      if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+    }
+    return undefined;
+  };
+  const pinHashEqual = (a: string, b: string) => {
+    const ba = Buffer.from(a);
+    const bb = Buffer.from(b);
+    return ba.length === bb.length && timingSafeEqual(ba, bb);
+  };
+  const securePinCookie = (req: FastifyRequest) =>
+    process.env.COOKIE_SECURE === 'true'
+    || req.protocol === 'https'
+    || String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim().toLowerCase() === 'https';
+  const appendPinCookie = (reply: FastifyReply, value: string) => {
+    const prev = reply.getHeader('set-cookie');
+    const next = Array.isArray(prev) ? [...prev.map(String), value] : prev ? [String(prev), value] : value;
+    reply.header('set-cookie', next);
+  };
+  const pruneServerPins = () => {
+    const now = Date.now();
+    for (const [k, v] of serverPlexPins) {
+      if (v.expiresAt <= now) serverPlexPins.delete(k);
+    }
+  };
+
+  app.post('/api/plex/pin', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can connect the server Plex account' });
+    pruneServerPins();
     const pin = await createPin({ clientId: await clientId(), product: 'MUSE', fetch: fetchImpl });
+    const nonce = randomBytes(24).toString('base64url');
+    serverPlexPins.set(pin.id, { ownerId: req.user?.id ?? null, nonceHash: hashPinNonce(nonce), expiresAt: Date.now() + 10 * 60_000 });
+    appendPinCookie(
+      reply,
+      `${SERVER_PLEX_PIN_COOKIE}=${nonce}; Path=/api/plex/pin; HttpOnly; SameSite=Lax; Max-Age=600${securePinCookie(req) ? '; Secure' : ''}`,
+    );
     return { id: pin.id, authUrl: pin.authUrl };
   });
 
-  app.get<{ Params: { id: string } }>('/api/plex/pin/:id', async (req, reply) => {
+  app.post<{ Params: { id: string } }>('/api/plex/pin/:id', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can connect the server Plex account' });
-    const token = await checkPin(Number(req.params.id), { clientId: await clientId(), fetch: fetchImpl });
+    pruneServerPins();
+    const pinId = Number(req.params.id);
+    const entry = Number.isInteger(pinId) ? serverPlexPins.get(pinId) : undefined;
+    const pinCookie = readPinCookie(req, SERVER_PLEX_PIN_COOKIE);
+    if (!entry || entry.ownerId !== (req.user?.id ?? null) || !pinCookie || !pinHashEqual(hashPinNonce(pinCookie), entry.nonceHash)) {
+      return reply.code(403).send({ error: 'Plex sign-in session expired or did not start in this browser. Try connecting again.' });
+    }
+    const token = await checkPin(pinId, { clientId: await clientId(), fetch: fetchImpl });
     if (!token) return { done: false };
+    serverPlexPins.delete(pinId);
+    appendPinCookie(reply, `${SERVER_PLEX_PIN_COOKIE}=; Path=/api/plex/pin; HttpOnly; SameSite=Lax; Max-Age=0${securePinCookie(req) ? '; Secure' : ''}`);
     await setAccountToken(db, token);
     const [user, servers] = await Promise.all([plexUser(token, { fetch: fetchImpl }), plexResources(token, { fetch: fetchImpl })]);
     return { done: true, user: { username: user.username, email: user.email, thumb: user.thumb }, servers: servers.map((s) => ({ name: s.name, machineId: s.clientIdentifier, owned: s.owned, connections: s.connections.map((c) => ({ uri: c.uri, local: c.local, relay: c.relay })) })) };

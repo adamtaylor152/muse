@@ -43,11 +43,70 @@ export async function api<T>(path: string, init?: RequestInit & { json?: unknown
 type Listener = (type: string, data: unknown) => void;
 const listeners = new Set<Listener>();
 let source: EventSource | undefined;
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+let reconnectAttempt = 0;
+let liveSuspended = false;
+let lifecycleWired = false;
+
+function clearReconnect() {
+  if (reconnectTimer !== undefined) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+  }
+}
+
+function wireLifecycle() {
+  if (lifecycleWired || typeof window === 'undefined') return;
+  lifecycleWired = true;
+  const recover = () => {
+    if (liveSuspended || listeners.size === 0) return;
+    if (!source || source.readyState === EventSource.CLOSED) {
+      reconnectAttempt = 0;
+      clearReconnect();
+      connect();
+    }
+  };
+  window.addEventListener('online', recover);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') recover();
+    });
+  }
+}
+
+function scheduleReconnect() {
+  if (liveSuspended || listeners.size === 0 || reconnectTimer !== undefined) return;
+  const delayMs = Math.min(30_000, 1500 * Math.pow(2, reconnectAttempt));
+  reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    if (!liveSuspended && listeners.size > 0) connect();
+  }, delayMs);
+}
+
 function connect() {
-  if (source) return;
-  source = new EventSource('api/events');
+  if (liveSuspended) return;
+  wireLifecycle();
+  if (source && source.readyState !== EventSource.CLOSED) return;
+  if (source) {
+    source.close();
+    source = undefined;
+  }
+  const es = new EventSource('api/events');
+  source = es;
+  es.onopen = () => {
+    reconnectAttempt = 0;
+    clearReconnect();
+  };
+  es.onerror = () => {
+    if (source !== es) return;
+    if (es.readyState === EventSource.CLOSED) {
+      source = undefined;
+      scheduleReconnect();
+    }
+  };
   for (const type of ['activity', 'attention', 'attention-bulk', 'downloads', 'queue', 'library-import', 'import-queue', 'log', 'music-connect', 'music-jam']) {
-    source.addEventListener(type, (e) => {
+    es.addEventListener(type, (e) => {
       let parsed: unknown;
       try {
         parsed = JSON.parse((e as MessageEvent).data);
@@ -60,13 +119,27 @@ function connect() {
     });
   }
 }
-/** Tears down and (if listeners remain) recreates the SSE EventSource when auth session changes. */
-export function resetLive() {
+
+/** Suspends SSE live updates and closes the active EventSource (e.g., on sign-out). */
+export function disconnectLive() {
+  liveSuspended = true;
+  clearReconnect();
   if (source) {
     source.close();
     source = undefined;
   }
-  if (listeners.size > 0) connect();
+}
+
+/** Tears down and (when `reconnect` is true and listeners exist) recreates the SSE EventSource when auth session changes. */
+export function resetLive(reconnect = true) {
+  liveSuspended = !reconnect;
+  reconnectAttempt = 0;
+  clearReconnect();
+  if (source) {
+    source.close();
+    source = undefined;
+  }
+  if (reconnect && listeners.size > 0) connect();
 }
 /** Tell this page something changed, as if the server had sent the event (e.g. 'watched' after marking something). */
 export const announce = (type: string) => listeners.forEach((l) => l(type, null));

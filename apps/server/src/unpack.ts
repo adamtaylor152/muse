@@ -47,25 +47,32 @@ async function resolveStagingBase(parentDir: string): Promise<string> {
 }
 
 /** Runs an external CLI with stdin closed (`ignore`) so interactive password prompts fail immediately instead of hanging. */
-function runBin(bin: string, args: string[], timeoutMs = 10 * 60_000, maxBuffer = 4 * 1024 * 1024): Promise<{ stdout: string; stderr: string }> {
+function runBin(bin: string, args: string[], timeoutMs = 10 * 60_000, maxBuffer = 4 * 1024 * 1024): Promise<{ stdout: string; stderr: string; truncated: boolean }> {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
+    let truncated = false;
     let settled = false;
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (err) rejectPromise(err);
-      else resolvePromise({ stdout, stderr });
+      else resolvePromise({ stdout, stderr, truncated });
     };
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       finish(Object.assign(new Error(`${bin} timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' }));
     }, timeoutMs);
     child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdout.length < maxBuffer) stdout += chunk.toString('utf8').slice(0, maxBuffer - stdout.length);
+      const text = chunk.toString('utf8');
+      if (stdout.length + text.length > maxBuffer) {
+        truncated = true;
+        if (stdout.length < maxBuffer) stdout += text.slice(0, maxBuffer - stdout.length);
+      } else {
+        stdout += text;
+      }
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       if (stderr.length < maxBuffer) stderr += chunk.toString('utf8').slice(0, maxBuffer - stderr.length);
@@ -221,7 +228,7 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
       throw Object.assign(new Error(`ZIP entry ${name} exceeds built-in 256 MB limit`), { code: 'ZIP_ENTRY_TOO_LARGE' });
     }
     if (totalExtractedBytes + uncompSize > MAX_ZIP_TOTAL_BYTES) {
-      throw new Error('ZIP archive exceeds maximum cumulative extracted size');
+      throw Object.assign(new Error('ZIP archive exceeds maximum cumulative extracted size'), { code: 'ARCHIVE_UNSAFE' });
     }
 
     const target = resolve(resolvedDest, name);
@@ -246,7 +253,7 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
     }
     totalExtractedBytes += out.length;
     if (totalExtractedBytes > MAX_ZIP_TOTAL_BYTES) {
-      throw new Error('ZIP archive exceeds maximum cumulative extracted size');
+      throw Object.assign(new Error('ZIP archive exceeds maximum cumulative extracted size'), { code: 'ARCHIVE_UNSAFE' });
     }
     if ((crc32(out) >>> 0) !== expectedCrc) {
       throw Object.assign(new Error(`Corrupt ZIP entry ${name}: CRC-32 mismatch`), { code: 'ARCHIVE_CORRUPT' });
@@ -283,7 +290,8 @@ async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: 
   for (const bin of sevenZ) {
     attempted++;
     try {
-      const { stdout } = await runBin(bin, ['l', '-slt', '-p-', archivePath], 30_000, 8 * 1024 * 1024);
+      const { stdout, truncated } = await runBin(bin, ['l', '-slt', '-p-', archivePath], 30_000, 8 * 1024 * 1024);
+      if (truncated) return { unsafe: true, reason: 'Archive listing exceeded safe inspection limit' };
       let totalSize = 0;
       for (const block of stdout.split(/\r?\n\r?\n+/)) {
         const pathMatch = /^Path\s*=\s*(.+)$/m.exec(block);
@@ -296,8 +304,11 @@ async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: 
         const modeMatch = /^Mode\s*=\s*(.+)$/m.exec(block);
         const attrMatch = /^Attributes\s*=\s*(.+)$/m.exec(block);
         const symMatch = /^Symbolic Link\s*=\s*(.+)$/m.exec(block);
-        if (symMatch || modeMatch?.[1]?.trim().startsWith('l') || /\bL\b/.test(attrMatch?.[1] ?? '')) {
-          return { unsafe: true, reason: `Blocked symlink entry: ${entryPath}` };
+        const hardMatch = /^Hard Link\s*=\s*(.+)$/m.exec(block);
+        const attrs = attrMatch?.[1] ?? '';
+        const hasLinkAttr = /(?:^|\s)l[rwxstST-]{9}/.test(attrs) || /(?:^|[\s.])L(?:$|[\s._])/.test(attrs);
+        if (symMatch || hardMatch || modeMatch?.[1]?.trim().startsWith('l') || hasLinkAttr) {
+          return { unsafe: true, reason: `Blocked link entry: ${entryPath}` };
         }
         const sizeMatch = /^Size\s*=\s*(\d+)$/m.exec(block);
         if (sizeMatch) {
@@ -323,7 +334,8 @@ async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: 
     const unrar = resolveBin('unrar');
     attempted++;
     try {
-      const { stdout } = await runBin(unrar, ['lt', '-p-', archivePath], 30_000, 8 * 1024 * 1024);
+      const { stdout, truncated } = await runBin(unrar, ['lt', '-p-', archivePath], 30_000, 8 * 1024 * 1024);
+      if (truncated) return { unsafe: true, reason: 'Archive listing exceeded safe inspection limit' };
       let totalSize = 0;
       for (const block of stdout.split(/\r?\n\r?\n+/)) {
         const nameMatch = /^\s*Name:\s*(.+)$/m.exec(block);
@@ -362,11 +374,17 @@ async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: 
     const unzip = resolveBin('unzip');
     attempted++;
     try {
-      const { stdout } = await runBin(unzip, ['-Z', '-l', archivePath], 30_000, 8 * 1024 * 1024);
+      const { stdout, truncated } = await runBin(unzip, ['-Z', '-l', archivePath], 30_000, 8 * 1024 * 1024);
+      if (truncated) return { unsafe: true, reason: 'Archive listing exceeded safe inspection limit' };
       let totalSize = 0;
-      for (const line of stdout.split(/\r?\n/)) {
-        const m = /^([dl\-][rwxstST\-]{9})\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\d+\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line.trim());
-        if (!m) continue;
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (/^(?:Archive:|Zip file size:|\d+\s+files?,)/i.test(line)) continue;
+        const m = /^([dl\-][rwxstST\-]{9}|[-a-zA-Z]{7})\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\d+\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line);
+        if (!m) {
+          return { unsafe: true, reason: 'Unrecognized unzip preflight listing line' };
+        }
         const [, perms, sizeStr, entryPath] = m;
         if (isUnsafeArchivePath(entryPath!)) {
           return { unsafe: true, reason: `Blocked path traversal entry: ${entryPath}` };
@@ -396,16 +414,19 @@ async function preflightExternalArchive(archivePath: string): Promise<{ unsafe: 
   const bsdtar = resolveBin('bsdtar');
   attempted++;
   try {
-    const { stdout } = await runBin(bsdtar, ['-tvf', archivePath], 30_000, 8 * 1024 * 1024);
+    const { stdout, truncated } = await runBin(bsdtar, ['-tvf', archivePath], 30_000, 8 * 1024 * 1024);
+    if (truncated) return { unsafe: true, reason: 'Archive listing exceeded safe inspection limit' };
     let totalSize = 0;
     for (const line of stdout.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      if (trimmed.startsWith('l')) {
-        return { unsafe: true, reason: `Blocked symlink entry in archive` };
+      if (trimmed.startsWith('l') || trimmed.startsWith('h')) {
+        return { unsafe: true, reason: `Blocked link entry in archive` };
       }
       const m = /^\S+\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(trimmed);
-      if (!m) continue;
+      if (!m) {
+        return { unsafe: true, reason: 'Unrecognized bsdtar preflight listing line' };
+      }
       const [, sizeStr, entryPath] = m;
       if (isUnsafeArchivePath(entryPath!)) {
         return { unsafe: true, reason: `Blocked path traversal entry: ${entryPath}` };
@@ -562,7 +583,10 @@ export async function unpackDownloadArchives(
               sawCorrupt = msg || `Archive is corrupt (${basename(archive)})`;
               continue;
             }
-            if (/exceeds maximum/i.test(msg) && code !== 'ZIP_ENTRY_TOO_LARGE') continue;
+            if (code === 'ARCHIVE_UNSAFE' || (/exceeds maximum/i.test(msg) && code !== 'ZIP_ENTRY_TOO_LARGE')) {
+              sawRejected = msg || `Archive rejected by safety limit (${basename(archive)})`;
+              continue;
+            }
             // ZIP_ENTRY_TOO_LARGE or unsupported method -> fall through to external unzip/7z.
           }
         }
@@ -574,7 +598,7 @@ export async function unpackDownloadArchives(
         if (extRes.encrypted) sawEncrypted = `Archive is password-protected (${basename(archive)})`;
         else if (extRes.corrupt) sawCorrupt = `Archive failed CRC/integrity check (${basename(archive)})`;
         else if (extRes.rejected) sawRejected = extRes.error || `Archive rejected by safety preflight (${basename(archive)})`;
-        else if (ext !== '.zip' && extRes.missingAllTools) sawMissingNonZipTool = true;
+        else if (extRes.missingAllTools) sawMissingNonZipTool = true;
         await removeTree(archiveDest);
       }
     } catch {

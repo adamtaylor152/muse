@@ -274,8 +274,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | Method | Path | What it does |
 |---|---|---|
 | GET, POST | `/api/indexers` | List; add `{ name, implementation, settings, enabled?, priority? }`. |
-| GET | `/api/indexers/overview` | Unified indexer overview: per-indexer live health status, circuit-breaker cooldowns, daily API/grab quota usage, RSS cursor timestamps, and Prowlarr/Jackett sync manager metadata. |
-| PATCH, PUT, DELETE | `/api/indexers/:id` | Change (pass `allowOffline: true` to save settings even when the indexer cannot be reached; updating indexer `settings` resets stale RSS cursors and cooldown state) or remove. |
+| PATCH, DELETE | `/api/indexers/:id` | Change (pass `allowOffline: true` to save settings even when the indexer cannot be reached; updating indexer `settings` resets stale RSS cursors and cooldown state) or remove. |
 | POST | `/api/indexers/:id/test` | Check it works. |
 | POST | `/api/indexers/prowlarr` | `{ url, apiKey }`: add every enabled Prowlarr indexer. |
 | GET, POST | `/api/download-clients` | List; add `{ name, implementation, settings, options?: { priority?, addPaused?, removeCompleted?, categories?: { movie?, series?, music? } }, enabled?, category? }`. When a new client has unreadable or pending directories, a post-create audit attempts file-verified path self-healing (saving a client-specific mapping, resolving alerts, retrying stuck imports, and returning `autoHealedMapping` when healed). |
@@ -382,7 +381,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Media servers (`routes-mediaserver.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| POST, GET | `/api/plex/pin`, `/api/plex/pin/:id` | Admin. Connect your Plex account (PIN flow): keeps the token server-side and lists your servers (`name, machineId, owned, connections`). Separate from Plex sign-in. |
+| POST | `/api/plex/pin`, `/api/plex/pin/:id` | Admin. Connect your Plex account (PIN flow, bound to the requesting admin session & `HttpOnly` PIN cookie): keeps the token server-side and lists your servers (`name, machineId, owned, connections`). Separate from Plex sign-in. |
 | GET, POST | `/api/media-servers` | Admin. List, each with `unmatched: { movie, show }` (its titles not in the library yet); add `{ kind: plex/jellyfin/emby/subsonic, name, settings }`. For Plex, `settings: { machineId }` keeps every address the account lists for that server and uses the best one that answers now; it switches automatically when that address stops answering. `settings: { url }` uses only that address. 400 if nothing answers. |
 | GET | `/api/media-servers/:id/folders` | Admin. `{ libraries, mappings, suggestions, roots }`: the server's library folders (Plex/Jellyfin/Emby/Subsonic), the folder mappings, suggested mappings, and where the server sees each MUSE library folder. |
 | GET | `/api/media-servers/:id/unmatched` | Admin. `?ignored=1` for ignored ones. Movies, shows, artists and albums on the server that aren't matched to the library (up to 500). |

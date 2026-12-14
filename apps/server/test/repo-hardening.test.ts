@@ -124,7 +124,6 @@ test('Repo hardening: auth lockdowns, calendar token isolation, VAPID/push SSRF,
       '/api/backup',
       '/api/settings/backup',
       '/api/webhooks/url',
-      '/api/plex/pin/123',
       '/api/users',
       '/api/settings/auth',
       '/api/settings/playback',
@@ -136,6 +135,10 @@ test('Repo hardening: auth lockdowns, calendar token isolation, VAPID/push SSRF,
       const r = await app.inject({ method: 'GET', url: path, headers: { cookie: aliceCookie } });
       assert.equal(r.statusCode, 403, `Expected 403 for member on GET ${path}, got ${r.statusCode}`);
     }
+    // 2b. /api/plex/pin/:id is POST-only (blocks GET CSRF) and requires admin + matching PIN cookie
+    assert.equal((await app.inject({ method: 'GET', url: '/api/plex/pin/123', headers: { cookie: adminCookie } })).statusCode, 404);
+    assert.equal((await app.inject({ method: 'POST', url: '/api/plex/pin/123', headers: { cookie: aliceCookie } })).statusCode, 403);
+    assert.equal((await app.inject({ method: 'POST', url: '/api/plex/pin/123', headers: { cookie: adminCookie } })).statusCode, 403);
 
     // 3. Push subscribe SSRF rejection & VAPID isolation + recursive redaction
     const ssrf1 = await app.inject({

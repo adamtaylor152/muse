@@ -518,7 +518,9 @@ export function ImportFiles() {
     }
   };
   const set = (i: number, patch: Partial<Choice>) => setChoices((c) => c.map((x, n) => (n === i ? { ...x, ...patch } : x)));
-  const ready = choices.map((c, i) => ({ c, f: result!.files[i]! })).filter(({ c }) => c.on && c.workId);
+  const ready = result
+    ? choices.map((c, i) => ({ c, f: result.files[i] })).filter((x): x is { c: Choice; f: Proposal } => Boolean(x.c.on && x.c.workId && x.f))
+    : [];
   const go = async () => {
     const items = ready.map(({ c, f }) => {
       const eps = (c.episodes ?? '').split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n >= 0);
@@ -529,6 +531,7 @@ export function ImportFiles() {
       await api('/import-files', { json: { mode, items } });
       toast(`${mode === 'move' ? 'Moving' : 'Importing'} ${plural(items.length, 'file')}. Progress shows in Activity.`);
       setResult(undefined);
+      setChoices([]);
     } catch (err) {
       toast((err as Error).message);
     } finally {

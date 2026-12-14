@@ -1,8 +1,7 @@
 // One title, assembled from every provider we have: TMDB is the base record; TVDB, TVmaze, Wikidata, IMDb and OMDb fill its
 // gaps and add scores. A provider's record is only used once it is shown to be the same title: it points back at our
 // TMDB or IMDb ID, or failing that its title and year agree. Anything else is left out and noted in `muse.match`.
-import type pg from 'pg';
-import { cachedJson, parseOmdb, type Omdb } from './index.ts';
+import { cachedJson, parseOmdb, type Omdb, type SqlClient } from './index.ts';
 
 type Kind = 'movie' | 'tv';
 type Tmdb = { get<T>(path: string, params?: Record<string, string>): Promise<T> };
@@ -61,7 +60,7 @@ const DETAILS = { movie: 'credits,release_dates', tv: 'aggregate_credits,content
  * facts. Gaps in TMDB are filled, never overwritten. Every provider's full answer is kept on its own (api_cache), matched
  * or not, so we hold a complete copy and assembling again asks nobody.
  */
-export async function assembleTitle(db: pg.Pool, kind: Kind, requested: number, query: Record<string, string>, src: Sources) {
+export async function assembleTitle(db: SqlClient, kind: Kind, requested: number, query: Record<string, string>, src: Sources) {
   // A merged ID is followed to the surviving title; a deleted one still gets our last copy, flagged, never nothing.
   const known = await src.resolve?.('tmdb', kind, String(requested)).catch(() => undefined);
   const asked = known?.status === 'current' && /^\d+$/.test(known.value) ? Number(known.value) : requested;
