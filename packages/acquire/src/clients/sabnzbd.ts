@@ -28,6 +28,7 @@ interface SabQueueResponse {
   queue: {
     slots: SabQueueSlot[];
     paused?: boolean;
+    kbpersec?: string;
     diskspace1?: string;
     diskspace2?: string;
     diskspacetotal2?: string;
@@ -374,6 +375,8 @@ export class SabnzbdClient implements DownloadClient {
       this.api<SabQueueResponse>({ mode: 'queue', limit: '500', ...filter }),
       this.api<{ history: { slots: SabHistorySlot[] } }>({ mode: 'history', limit: '2000', ...filter }),
     ]);
+    const queueBps = Math.max(0, Math.round((Number(queue.kbpersec) || 0) * 1024));
+    let assignedSpeed = false;
     const queued = queue.slots.map((s): QueueItem => {
       const size = Math.round(Number(s.mb) * MB);
       const left = Math.round(Number(s.mbleft) * MB);
@@ -385,20 +388,29 @@ export class SabnzbdClient implements DownloadClient {
         progress: clamp01(Number(s.percentage) / 100),
         state: queueState(s.status),
       };
+      if (item.state === 'downloading' && !assignedSpeed && queueBps > 0) {
+        item.downloadSpeedBps = queueBps;
+        assignedSpeed = true;
+      }
       const eta = parseTimeLeft(s.timeleft);
       if (eta !== undefined && item.state === 'downloading') item.etaSeconds = eta;
       if (s.cat && s.cat !== '*') item.category = s.cat;
       return item;
     });
     const done = history.slots.map((s): QueueItem => {
+      const st = historyState(s.status);
+      const rawStage = s.status?.trim().toLowerCase();
       const item: QueueItem = {
         id: s.nzo_id,
         name: s.name,
         sizeBytes: s.bytes,
         downloadedBytes: s.bytes,
-        progress: 1,
-        state: historyState(s.status),
+        progress: st === 'completed' ? 1 : 0.99,
+        state: st,
       };
+      if (st === 'downloading' && rawStage && ['verifying', 'repairing', 'extracting', 'moving', 'running', 'fetching'].includes(rawStage)) {
+        item.stage = rawStage;
+      }
       if (s.storage) {
         item.savePath = s.storage;
         // SABnzbd's `storage` already includes the completed job folder or single file — never append `name`.

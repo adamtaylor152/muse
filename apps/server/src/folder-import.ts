@@ -194,8 +194,8 @@ export async function importFiles(db: pg.Pool, items: ImportItem[], mode: Import
     const name = basename(it.path);
     if (!w) { failed.push(`${name}: that title is no longer in your library`); continue; }
     const { facts } = factsFor(it.path);
-    // Your pick of episodes wins over the name, and isn't re-guessed later.
-    const f = it.episodes?.length ? { ...facts, season: it.season ?? facts.season ?? 1, episodes: it.episodes, manual: false } : facts;
+    // Your pick of episodes wins over the name; canonicalMapped prevents XEM from double-translating it during mapFileUnits.
+    const f = it.episodes?.length ? { ...facts, season: it.season ?? facts.season ?? 1, episodes: it.episodes, manual: false, canonicalMapped: true } : facts;
     try {
       done.push(await importFile(db, w, it.path, basename(it.path, extname(it.path)), f, mode));
       if (w.kind === 'album' || w.kind === 'artist') musicWorks.add(w.id);

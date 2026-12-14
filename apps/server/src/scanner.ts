@@ -258,15 +258,16 @@ async function mapFileUnitsUnlocked(db: pg.Pool | pg.ClientBase, workId: string)
       const absEps = f.facts?.absoluteEpisodes ?? [];
       const eps = f.facts?.episodes ?? [];
       const season = f.facts?.season;
+      const alreadyCanonical = Boolean((f.facts as { canonicalMapped?: boolean } | null)?.canonicalMapped);
       if (absEps.length && (!eps.length || ordering === 'absolute')) {
         for (const a of absEps) {
-          const translated = sceneToCanonical(mappings, { absolute: a });
+          const translated = alreadyCanonical ? null : sceneToCanonical(mappings, { absolute: a });
           const uid = translated ? byAiredSE.get(`${translated.season}:${translated.episode}`) : byAbs.get(a);
           if (uid) matched.add(uid);
         }
       } else if (season !== undefined && eps.length) {
         for (const ep of eps) {
-          const translated = sceneToCanonical(mappings, { season, episode: ep });
+          const translated = alreadyCanonical ? null : sceneToCanonical(mappings, { season, episode: ep });
           const uid = translated ? byAiredSE.get(`${translated.season}:${translated.episode}`) : fallbackSE.get(`${season}:${ep}`);
           if (uid) matched.add(uid);
         }

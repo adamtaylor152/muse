@@ -42,6 +42,8 @@ export const CONFIG = {
     throttleLimitKbps: 0,
     /** Automatically unpack .zip / .rar / .7z scene archives during download import. */
     autoUnpack: true,
+    /** Automatically adopt and import completed items found in watched download client categories when they match your library. */
+    adoptExternalDownloads: true,
   },
   indexing: {
     /** How often new releases are checked from indexer feeds (minutes); 0 turns RSS off. */

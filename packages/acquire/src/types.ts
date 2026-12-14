@@ -51,6 +51,16 @@ export interface QueueItem {
   seedingSeconds?: number;
   trackerError?: string;
   errorMessage?: string;
+  /** Live download throughput in bytes/sec when reported by the client. */
+  downloadSpeedBps?: number;
+  /** Live upload throughput in bytes/sec when reported by the client. */
+  uploadSpeedBps?: number;
+  /** Connected/known seeders for torrent items. */
+  seeders?: number;
+  /** Connected/known leechers for torrent items. */
+  leechers?: number;
+  /** Client post-processing stage (e.g. verifying, repairing, extracting, moving). */
+  stage?: string;
 }
 
 export type DiagnosticSeverity = 'error' | 'warning' | 'info';

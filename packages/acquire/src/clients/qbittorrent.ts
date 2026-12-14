@@ -28,6 +28,9 @@ interface QbTorrent {
   ratio?: number;
   seeding_time?: number;
   num_seeds?: number;
+  num_leechs?: number;
+  dlspeed?: number;
+  upspeed?: number;
 }
 
 interface QbPreferences {
@@ -64,7 +67,7 @@ const STATES: Record<string, QueueState> = {
   forcedUP: 'seeding',
   pausedUP: 'completed',
   stoppedUP: 'completed',
-  queuedUP: 'completed',
+  queuedUP: 'seeding',
   downloading: 'downloading',
   forcedDL: 'downloading',
   metaDL: 'downloading',
@@ -367,6 +370,11 @@ export class QBittorrentClient implements DownloadClient {
       if (t.category) item.category = t.category;
       if (t.ratio !== undefined) item.ratio = t.ratio;
       if (t.seeding_time !== undefined && t.seeding_time >= 0) item.seedingSeconds = t.seeding_time;
+      if (t.dlspeed !== undefined && t.dlspeed > 0) item.downloadSpeedBps = Math.round(t.dlspeed);
+      if (t.upspeed !== undefined && t.upspeed > 0) item.uploadSpeedBps = Math.round(t.upspeed);
+      if (t.num_seeds !== undefined && t.num_seeds >= 0) item.seeders = t.num_seeds;
+      if (t.num_leechs !== undefined && t.num_leechs >= 0) item.leechers = t.num_leechs;
+      if (t.state === 'moving') item.stage = 'moving';
       if (item.state === 'failed') item.errorMessage = t.state === 'missingFiles' ? 'Files are missing' : 'qBittorrent reported an error';
       return item;
     });

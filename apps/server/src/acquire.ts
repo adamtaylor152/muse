@@ -14,8 +14,9 @@ import type pg from 'pg';
 import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, normalizeClientCategories, type ClientCategories, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { evaluateHitAndRun, recordIndexerGrab, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
+import { classifySampleOrCorrupt, evaluatePreImportQuality, isExcludedVideoSubdir } from './import-decision.ts';
 import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
-import { mergeMediaInfo, probeFile } from './mediainfo.ts';
+import { mergeMediaInfo, probeFile, type MediaInfo } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 import {
   applySelfHealedPathMapping,
@@ -476,16 +477,55 @@ export async function activeIndexers(db: pg.Pool, mode: SearchMode) {
   return rows.filter((r) => indexerOptions(r)[MODE_OPTION[mode]]);
 }
 
-export const clientFor = (r: IntegrationRow, f?: Fetch) => createDownloadClient(r.implementation, { ...(r.settings as { url: string }), fetch: f });
+const clientSessionCache = new Map<string, { sig: string; client: DownloadClient }>();
+
+/** Drops cached download client adapter sessions (call after editing or deleting a client). */
+export function invalidateDownloadClientCache(clientId?: string) {
+  if (clientId) clientSessionCache.delete(clientId);
+  else clientSessionCache.clear();
+}
+
+/**
+ * Returns whether completed items on this client should be removed after a verified import.
+ * Usenet clients (SABnzbd, NZBGet) default to `true` unless explicitly set `false`, preventing history bloat;
+ * torrent clients default to `false` until seeding/H&R goals are met.
+ */
+export function effectiveRemoveCompleted(row: Pick<IntegrationRow, 'implementation' | 'options'>): boolean {
+  const explicit = row.options?.removeCompleted;
+  if (typeof explicit === 'boolean') return explicit;
+  const impl = row.implementation.toLowerCase();
+  return impl === 'sabnzbd' || impl === 'nzbget';
+}
+
+export const clientFor = (r: IntegrationRow, f?: Fetch) => {
+  // Never reuse cached sessions across custom per-test mock fetch functions; cache only default/shared transport.
+  if (f && f !== fetch) {
+    return createDownloadClient(r.implementation, { ...(r.settings as { url: string }), fetch: f });
+  }
+  const sig = createHash('sha256')
+    .update(r.implementation)
+    .update('\0')
+    .update(JSON.stringify(r.settings ?? {}))
+    .digest('hex');
+  const cached = clientSessionCache.get(r.id);
+  if (cached && cached.sig === sig) return cached.client;
+  const client = createDownloadClient(r.implementation, { ...(r.settings as { url: string }), fetch: f });
+  if (r.id) {
+    if (clientSessionCache.size > 100) clientSessionCache.clear();
+    clientSessionCache.set(r.id, { sig, client });
+  }
+  return client;
+};
 
 const ROMAN_NORM_MAP: Record<string, string> = {
   ii: '2', iii: '3', iv: '4', v: '5', vi: '6', vii: '7', viii: '8', ix: '9', x: '10', xi: '11', xii: '12',
 };
-const norm = (s: string) =>
+export const normTitle = (s: string) =>
   s
     .toLowerCase()
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’`]/g, '')
     .replace(/&/g, 'and')
     .replace(/[^a-z0-9]+/g, ' ')
     .replace(/^the /, '')
@@ -493,6 +533,7 @@ const norm = (s: string) =>
     .split(/\s+/)
     .map((tok, idx) => (idx > 0 && ROMAN_NORM_MAP[tok] ? ROMAN_NORM_MAP[tok]! : tok))
     .join(' ');
+const norm = normTitle;
 
 // ---------- Quality target for a work ----------
 /** Version: an extra quality target this work also keeps a copy at (e.g. 4K next to 1080p). Null is the main copy. */
@@ -1738,6 +1779,9 @@ export const notifyHook: { send?: (db: pg.Pool, e: NotifyPayload) => Promise<voi
 // ---------- Queue ----------
 let lastQueue: (QueueItem & { grabId: string; workId: string; title: string; client: string })[] = [];
 export const queueSnapshot = () => lastQueue;
+export function setQueueSnapshot(next: typeof lastQueue) {
+  lastQueue = next;
+}
 
 /** Resolves the exact remote path of a download item without doubling folder names for SABnzbd, NZBGet, rTorrent, qBittorrent, or slskd. */
 export function downloadRemotePath(item: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>): string | null {
@@ -1755,18 +1799,29 @@ export function canSafelyDeleteDownloadData(
   clientId: string,
   item: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
   libraryFilePaths: string[],
+  rootFolderPaths: string[] = [],
 ): boolean {
   const remote = downloadRemotePath(item);
   if (!remote) return false;
   const mappedRoot = resolvePath(mapPath(mappings, clientId, remote));
   const mappedSaveDir = item.savePath ? resolvePath(mapPath(mappings, clientId, item.savePath)) : dirname(mappedRoot);
+  const rootSet = new Set(rootFolderPaths.map((p) => resolvePath(p)));
+  for (const rootPath of rootSet) {
+    if (
+      rootPath === mappedRoot
+      || rootPath.startsWith(mappedRoot + sep)
+      || mappedRoot.startsWith(rootPath + sep)
+    ) {
+      return false;
+    }
+  }
   for (const libPath of libraryFilePaths) {
     const resolvedLib = resolvePath(libPath);
     if (
       resolvedLib === mappedRoot
       || resolvedLib.startsWith(mappedRoot + sep)
       || mappedRoot.startsWith(resolvedLib + sep)
-      || resolvePath(dirname(resolvedLib)) === mappedSaveDir
+      || (!rootSet.has(resolvedLib) && extname(resolvedLib) !== '' && resolvePath(dirname(resolvedLib)) === mappedSaveDir)
     ) {
       return false;
     }
@@ -1774,156 +1829,45 @@ export function canSafelyDeleteDownloadData(
   return true;
 }
 
-const MISSING_GRACE_MS = 2 * 60_000;
-
-/** Polls download clients: updates progress, imports finished downloads, catches auto-removed/mismatched items, retries failed or stalled ones. */
+/** Polls all enabled download clients via single-writer TrackedDownloadService (Muse grabs + external category items). */
 export async function checkQueue(db: pg.Pool, f?: Fetch) {
-  const { rows: grabs } = await db.query<{ id: string; work_id: string; work_kind: string; title: string; client_id: string; client_item_id: string; status: string; release: IndexerRelease; grabbed_at: Date; updated_at: Date }>(
-    `select g.id, g.work_id, w.kind as work_kind, w.title, g.client_id, g.client_item_id, g.status, g.release, g.grabbed_at, g.updated_at from grab g join work w on w.id = g.work_id join download_client c on c.id = g.client_id
-     where g.status in ('grabbed', 'downloading')
-        or (g.status = 'imported' and (c.options->>'removeCompleted')::boolean and g.updated_at > now() - interval '30 days')`,
-  );
-  const handling = await getConfig(db, 'downloads');
-  const [{ rows: idxRows }, mappings] = await Promise.all([
-    db.query<{ id: string; name: string; options: Record<string, unknown> }>(`select id, name, options from indexer`),
-    pathMappings(db),
-  ]);
-  const idxOptsById = new Map(idxRows.map((i) => [i.id, { ...INDEXER_OPTIONS, ...(i.options ?? {}) }]));
-  const idxOptsByName = new Map(idxRows.map((i) => [i.name, { ...INDEXER_OPTIONS, ...(i.options ?? {}) }]));
-  const byClient = Map.groupBy(grabs, (g) => g.client_id);
-  const snapshot: typeof lastQueue = [];
-  for (const [clientId, gs] of byClient) {
-    const { rows: [row] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client where id = $1`, [clientId]);
-    if (!row) continue;
-    const cli = clientFor(row, f);
-    const configuredCats = allClientCategories(row);
-    const singleFilterCat = configuredCats.length === 1 ? configuredCats[0] : undefined;
-    let items: QueueItem[];
-    try {
-      items = await cli.list(singleFilterCat);
-      await resolve(db, `client:${row.id}`);
-    } catch (err) {
-      await raise(db, { kind: 'client-down', title: `Can’t reach ${row.name}`, cause: err, detail: explainFailure(err, row.implementation, row.name), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `client:${row.id}` });
-      continue;
-    }
-    let unfilteredItems: QueueItem[] | null | undefined = undefined;
-    const loadUnfiltered = async (): Promise<QueueItem[] | null> => {
-      if (unfilteredItems !== undefined) return unfilteredItems;
-      if (!singleFilterCat) {
-        unfilteredItems = items;
-        return unfilteredItems;
-      }
-      unfilteredItems = await cli.list().catch(() => null);
-      return unfilteredItems;
-    };
-
-    const { rows: claimedRows } = await db.query<{ client_item_id: string }>(
-      `select client_item_id from grab where client_id = $1 and client_item_id is not null and updated_at > now() - interval '30 days'`,
-      [clientId],
-    );
-    const claimedItemIds = new Set(claimedRows.map((r) => r.client_item_id.toLowerCase()));
-
-    for (const g of gs) {
-      const expectedCat = clientCategoryFor(row, g.work_kind);
-      let item = items.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
-      if (!item) {
-        if (g.status === 'imported') continue;
-        // Check unfiltered list to detect category mismatches (e.g. missing SABnzbd/NZBGet category or manually moved torrent).
-        const allItems = await loadUnfiltered();
-        if (allItems === null) continue; // transient client error — do not falsely fail the grab on this poll
-        let moved = allItems.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
-        // If SABnzbd replaced a provisional addurl nzo_id with a new permanent ID, re-link by exact normalized release name.
-        if (!moved) {
-          const wantKey = releaseMatchKey(g.release.title ?? '');
-          if (wantKey.length >= 6) {
-            const nameMatches = allItems
-              .filter((i) => !claimedItemIds.has(i.id.toLowerCase()) && releaseMatchKey(i.name) === wantKey)
-              .sort((a, b) => Number(b.state === 'completed') - Number(a.state === 'completed'));
-            if (nameMatches.length > 0) {
-              moved = nameMatches[0]!;
-              claimedItemIds.add(moved.id.toLowerCase());
-              await db.query(`update grab set client_item_id = $2, updated_at = now() where id = $1`, [g.id, moved.id]);
-              g.client_item_id = moved.id;
-            }
-          }
-        }
-        if (moved) {
-          item = moved;
-          if (expectedCat && moved.category?.toLowerCase() !== expectedCat.toLowerCase()) {
-            await raise(db, {
-              kind: 'category-mismatch',
-              tone: 'info',
-              title: `${row.name} put a download in the wrong category`,
-              detail: `Expected category “${expectedCat}” for ${g.release.title}, but ${row.name} reported “${moved.category || 'Default'}”. Make sure category “${expectedCat}” exists in ${row.name}.`,
-              actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings?s=clients' } }, { label: 'Dismiss', action: 'dismiss' }],
-              dedupeKey: `category-mismatch:${row.id}`,
-            });
-          }
-        } else {
-          // Download vanished completely before Muse could import it (e.g., auto-remove or history purge enabled in client).
-          // Never auto-re-download here: re-searching without blocklisting creates a runaway download loop that fills disks.
-          const ageMs = Date.now() - Math.max(g.grabbed_at.getTime(), g.updated_at.getTime());
-          if (ageMs >= MISSING_GRACE_MS) {
-            const reason = `Disappeared from ${row.name} before import — check if ${row.name} is set to auto-remove completed downloads or clear history`;
-            await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [g.id, reason]);
-            await raise(db, {
-              kind: 'client-auto-removed',
-              title: `A download disappeared from ${row.name} before Muse could import it`,
-              detail: `${g.release.title} is no longer in ${row.name}. This usually happens when the download client is configured to auto-remove completed downloads or purge history immediately (e.g. qBittorrent share limit remove, Deluge remove at ratio, SABnzbd history retention, or NZBGet KeepHistory=0).`,
-              actions: [{ label: 'Check client settings', action: 'open', payload: { to: '/settings?s=clients' } }, { label: 'Dismiss', action: 'dismiss' }],
-              dedupeKey: `client-auto-removed:${row.id}`,
-            });
-            await logActivity(db, { kind: 'failed', workId: g.work_id, message: `${g.release.title} disappeared from ${row.name} before import.` });
-          }
-          continue;
-        }
-      }
-      if (g.status === 'imported') {
-        // Already in the library; the client's "remove when done" option clears it once seeding & H&R obligations are met.
-        if (item.state === 'completed') {
-          const ixOpts = (g.release?.indexerId ? idxOptsById.get(g.release.indexerId) : undefined)
-            ?? idxOptsByName.get(g.release?.indexer ?? '')
-            ?? INDEXER_OPTIONS;
-          const mergedOpts = {
-            ...ixOpts,
-            minSeedRatio: Math.max(Number(ixOpts.minSeedRatio ?? 0), Number(g.release?.minimumRatio ?? 0)),
-            minSeedTimeMinutes: Math.max(Number(ixOpts.minSeedTimeMinutes ?? 0), Number(g.release?.minimumSeedTimeMinutes ?? 0)),
-          };
-          const hnr = evaluateHitAndRun(item.ratio, Math.floor((item.seedingSeconds ?? 0) / 60), mergedOpts);
-          if (!hnr.protected) {
-            const { rows: workFiles } = await db.query<{ path: string }>(`select path from file where work_id = $1`, [g.work_id]);
-            const deleteData = canSafelyDeleteDownloadData(mappings, row.id, item, workFiles.map((wf) => wf.path));
-            await cli.remove(item.id, deleteData).catch(() => undefined);
-          }
-        }
-        continue;
-      }
-      snapshot.push({ ...item, grabId: g.id, workId: g.work_id, title: g.title, client: row.name });
-      if ((item.state === 'completed' || item.state === 'seeding') && handling.completedHandling) {
-        await db.query(`update grab set status = 'importing', updated_at = now() where id = $1`, [g.id]);
-        const remote = downloadRemotePath(item);
-        await enqueue(db, 'import-download', { grabId: g.id, path: remote && await localPath(db, row.id, remote), remote }, { dedupeKey: `import-download:${g.id}` });
-      } else if (item.state === 'completed' || item.state === 'seeding') {
-        // Automatic import is off: leave it for an import by hand (Activity → Downloads).
-        if (g.status !== 'downloading') await db.query(`update grab set status = 'downloading', updated_at = now() where id = $1`, [g.id]);
-      } else if (item.state === 'failed' || (item.state === 'stalled' && handling.stallMinutes > 0 && Date.now() - g.updated_at.getTime() > handling.stallMinutes * 60000)) {
-        await failGrab(db, g, item.errorMessage ?? (item.state === 'stalled' ? 'Stalled with no peers' : 'Download failed'), row, handling, f);
-      } else if (item.state !== 'stalled') {
-        await db.query(`update grab set status = 'downloading', updated_at = now() where id = $1`, [g.id]);
-      }
-    }
-  }
-  lastQueue = snapshot;
-  publish('queue', snapshot);
+  const { syncTrackedDownloads } = await import('./tracked-downloads.ts');
+  await syncTrackedDownloads(db, f);
 }
 
-async function failGrab(db: pg.Pool, g: { id: string; work_id: string; client_item_id: string; release: IndexerRelease }, reason: string, row: IntegrationRow, handling: Config['downloads'], f?: Fetch) {
-  await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [g.id, reason]);
-  await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, $4)`, [g.work_id, g.release.title, g.release.guid, reason]);
-  if (handling.removeFailed) await clientFor(row, f).remove(g.client_item_id, true).catch(() => undefined);
+export async function failGrab(
+  db: pg.Pool,
+  g: { id: string; work_id: string; client_item_id: string; release: IndexerRelease },
+  reason: string,
+  row: IntegrationRow,
+  handling: Config['downloads'],
+  f?: Fetch,
+  item?: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
+) {
+  const updated = await db.query(
+    `update grab set status = 'failed', error = $2, updated_at = now()
+     where id = $1 and status not in ('imported', 'failed')`,
+    [g.id, reason],
+  );
+  if (!updated.rowCount) return;
+  await db.query(
+    `insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, $4)`,
+    [g.work_id, g.release.title, g.release.guid, reason],
+  );
+  if (handling.removeFailed && g.client_item_id) {
+    const [mappings, filesRes, rootsRes] = await Promise.all([
+      pathMappings(db),
+      db.query<{ path: string }>(`select path from file where work_id = $1`, [g.work_id]),
+      db.query<{ path: string }>(`select path from root_folder`),
+    ]);
+    const deleteData = item
+      ? canSafelyDeleteDownloadData(mappings, row.id, item, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))
+      : false;
+    await clientFor(row, f).remove(g.client_item_id, deleteData).catch(() => undefined);
+  }
   await logActivity(db, { kind: 'failed', workId: g.work_id, message: `${g.release.title} failed (${reason}).${handling.redownloadFailed ? ' Trying another release.' : ''}` });
   await notifyHook.send?.(db, { type: 'failed', workId: g.work_id, message: reason });
-  if (handling.redownloadFailed) await enqueue(db, 'search-work', { workId: g.work_id }, { dedupeKey: `search-work:${g.work_id}` });
+  if (handling.redownloadFailed) await enqueue(db, 'search-work', { workId: g.work_id }, { dedupeKey: `search-work:${g.work_id}:${g.id.slice(0, 8)}` });
 }
 
 // ---------- Remote path mappings ----------
@@ -2421,24 +2365,28 @@ export async function emptyRecycleBin(db: pg.Pool) {
   return removed;
 }
 
-const SAMPLE_FILE_RE = /(^|[ ._-])sample([ ._-]|$)/i;
-
-async function mediaFiles(p: string, media = VIDEO, rootReal?: string): Promise<string[]> {
+export async function mediaFiles(p: string, media = VIDEO, rootReal?: string): Promise<string[]> {
   const s = await lstat(p).catch(() => undefined);
   if (!s || s.isSymbolicLink()) return [];
   const baseReal = rootReal ?? await realpath(p).catch(() => resolvePath(p));
   if (s.isFile()) {
     const realFile = await realpath(p).catch(() => null);
     if (!realFile || (realFile !== baseReal && !realFile.startsWith(baseReal + sep))) return [];
-    return media.test(p) ? [p] : [];
+    if (!media.test(p)) return [];
+    if (media === VIDEO && classifySampleOrCorrupt({ filePath: p, sizeBytes: s.size })) return [];
+    return [p];
   }
   const out: string[] = [];
   for (const e of await readdir(p, { withFileTypes: true })) {
     if (e.name.startsWith('.muse-unpack-')) continue;
     if (e.isSymbolicLink()) continue;
     const full = join(p, e.name);
-    if (e.isDirectory()) out.push(...(await mediaFiles(full, media, baseReal)));
-    else if (e.isFile() && media.test(e.name) && (media !== VIDEO || !SAMPLE_FILE_RE.test(basename(e.name, extname(e.name))))) {
+    if (e.isDirectory()) {
+      if (media === VIDEO && isExcludedVideoSubdir(e.name)) continue;
+      out.push(...(await mediaFiles(full, media, baseReal)));
+    } else if (e.isFile() && media.test(e.name)) {
+      const st = await stat(full).catch(() => null);
+      if (media === VIDEO && st && classifySampleOrCorrupt({ filePath: full, sizeBytes: st.size })) continue;
       const realFile = await realpath(full).catch(() => null);
       if (realFile && (realFile === baseReal || realFile.startsWith(baseReal + sep))) out.push(full);
     }
@@ -2452,7 +2400,14 @@ export type ImportMode = 'keep' | 'move';
  * Puts one file into the library under the naming format and records it: hardlinked or copied (keep), or moved. Side
  * files (subtitles) travel with it. Worse files for the same episodes go to the recycle bin. Throws with a plain reason.
  */
-export async function importFile(db: pg.Pool, w: WorkInfo, file: string, releaseTitle: string, facts: ReturnType<typeof parse> & { file?: string; version?: string; manual?: boolean }, mode: ImportMode = 'keep') {
+export async function importFile(
+  db: pg.Pool,
+  w: WorkInfo,
+  file: string,
+  releaseTitle: string,
+  facts: ReturnType<typeof parse> & { file?: string; version?: string; manual?: boolean; canonicalMapped?: boolean; mediaInfo?: MediaInfo },
+  mode: ImportMode = 'keep',
+) {
   const media = await getConfig(db, 'media');
   const hardlinkOnly = mode === 'keep' && Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
   const extras = sideFiles(media);
@@ -2461,19 +2416,29 @@ export async function importFile(db: pg.Pool, w: WorkInfo, file: string, release
   const to = planned && !media.renameOnImport ? join(dirname(planned), basename(file)) : planned;
   if (!to) throw Object.assign(new Error(`MUSE doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live. Add a folder in Settings.`), { code: 'no-root' });
   const subs = extras ? (await readdir(dirname(file)).catch(() => [])).filter((n) => extras.test(n) && n.startsWith(basename(file, extname(file)))) : [];
-  // An upgrade that lands on the same name would overwrite the old file in place: send that one to the recycle bin first.
+  // Zero-data-loss placement: when overwriting an existing path, place to a sibling temp path FIRST,
+  // verify it succeeded, then recycle the existing destination and atomically rename the new file into place.
   const [src, prior] = await Promise.all([stat(file), stat(to).catch(() => undefined)]);
   if (prior && !(prior.ino === src.ino && prior.dev === src.dev)) {
-    const { rows: [root] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [w.root_folder_id]);
-    await recycle(db, to, root?.path ?? null);
+    const tmpTo = `${to}.muse-tmp-${process.pid}-${Date.now()}`;
+    try {
+      await place(file, tmpTo, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
+      const { rows: [root] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [w.root_folder_id]);
+      await recycle(db, to, root?.path ?? null);
+      await rename(tmpTo, to);
+    } catch (err) {
+      await unlink(tmpTo).catch(() => undefined);
+      throw err;
+    }
+  } else {
+    await place(file, to, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
   }
-  await place(file, to, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
   for (const sub of subs) {
     await place(join(dirname(file), sub), to.replace(/\.[^.]+$/, '') + sub.slice(basename(file, extname(file)).length), hardlinkOnly, 0, mode === 'move').catch(() => undefined);
   }
   const s = await stat(to);
-  const probed = await probeFile(to).catch(() => null);
-  const enrichedFacts = mergeMediaInfo(facts, probed);
+  const probed = facts.mediaInfo ? null : await probeFile(to).catch(() => null);
+  const enrichedFacts = probed ? mergeMediaInfo(facts, probed) : facts;
   const { rows: [nf] } = await db.query<{ id: string }>(
     `insert into file (work_id, path, size, mtime, release_title, facts) values ($1, $2, $3, $4, $5, $6)
      on conflict (path) do update set size = excluded.size, mtime = excluded.mtime, release_title = excluded.release_title, facts = excluded.facts returning id`,
@@ -2514,7 +2479,7 @@ const PROTECTED_JOB_DIR_NAMES = new Set([
  * after its media files have been moved into the library. Strictly refuses to remove mount roots,
  * library folders, mapped download roots, generic category folders, or any folder still containing media files.
  */
-async function cleanupUsenetJobFolder(db: pg.Pool, jobPath: string): Promise<boolean> {
+export async function cleanupUsenetJobFolder(db: pg.Pool, jobPath: string): Promise<boolean> {
   const lst = await lstat(jobPath).catch(() => null);
   if (!lst || !lst.isDirectory() || lst.isSymbolicLink()) return false;
   const resJob = resolvePath(jobPath);
@@ -2522,11 +2487,15 @@ async function cleanupUsenetJobFolder(db: pg.Pool, jobPath: string): Promise<boo
   const name = basename(resJob);
   if (!name || DOWNLOAD_FOLDER_HINT_RE.test(name) || PROTECTED_JOB_DIR_NAMES.has(name.toLowerCase())) return false;
 
-  const [{ rows: rootRows }, mappings, mounts] = await Promise.all([
+  const [{ rows: rootRows }, { rows: clientRows }, mappings, mounts] = await Promise.all([
     db.query<{ path: string }>(`select path from root_folder`),
+    db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled, category from download_client`),
     pathMappings(db),
     readContainerUserMounts(),
   ]);
+  // Protect any configured custom download client category folder name (e.g. 4k-movies, anime, tv-hd).
+  const configuredCatNames = new Set(clientRows.flatMap((c) => allClientCategories(c)).map((c) => c.toLowerCase()));
+  if (configuredCatNames.has(name.toLowerCase())) return false;
   const roots = rootRows.map((r) => resolvePath(r.path));
   if (roots.some((r) => isPathInside(r, resJob) || isPathInside(resJob, r))) return false;
   if (mounts.some((m) => resolvePath(m) === resJob)) return false;
@@ -2542,253 +2511,408 @@ async function cleanupUsenetJobFolder(db: pg.Pool, jobPath: string): Promise<boo
   return true;
 }
 
-/** Imports a finished download: moves Usenet downloads (and cleans empty job folders) or hardlinks/copies torrents into the library. */
-export async function importDownload(db: pg.Pool, grabId: string, path: string | null, remote: string | null = path) {
-  const { rows: [g] } = await db.query<{
-    work_id: string;
-    status: string;
-    release: IndexerRelease & { version?: string };
-    unit_ids: string[];
-    client_id: string | null;
-    client: string | null;
-    client_impl: string | null;
-  }>(
-    `select g.work_id, g.status, g.release, g.unit_ids, g.client_id, c.name as client, c.implementation as client_impl
-     from grab g left join download_client c on c.id = g.client_id where g.id = $1`,
-    [grabId],
-  );
-  if (!g || g.status === 'imported') return;
-  const w = await workInfo(db, g.work_id);
-  if (!w) return;
-  if (!path) {
-    await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1 and status <> 'imported'`, [
+/** Syncs a linked tracked_download row (if any) when grab-based import progresses, blocks, or finishes. */
+async function syncTrackedForGrab(
+  db: pg.Pool,
+  grabId: string,
+  patch: {
+    state: string;
+    status?: 'ok' | 'warning' | 'error';
+    stage?: string | null;
+    statusMessages?: { code: string; message: string }[];
+    localPath?: string | null;
+  },
+) {
+  await db.query(
+    `update tracked_download
+     set state = $2,
+         status = coalesce($3, status),
+         stage = $4,
+         status_messages = coalesce($5::jsonb, status_messages),
+         local_path = coalesce($6, local_path),
+         importing_started_at = case when $2 = 'importing' then now() else null end,
+         updated_at = now()
+     where grab_id = $1`,
+    [
       grabId,
-      'Download client did not report a file path for this completed download',
-    ]);
-    return;
-  }
-  const claimed = await db.query(`update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported'`, [grabId]);
-  if (!claimed.rowCount) return;
-  const wantExt = isMusicKind(w.kind) ? AUDIO : VIDEO;
-  const isUsenet = g.release?.protocol === 'usenet'
-    || g.client_impl?.toLowerCase() === 'sabnzbd'
-    || g.client_impl?.toLowerCase() === 'nzbget';
-  let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
-  let unpackMissingTool: string | null = null;
+      patch.state,
+      patch.status ?? null,
+      patch.stage ?? null,
+      patch.statusMessages ? JSON.stringify(patch.statusMessages) : null,
+      patch.localPath ?? null,
+    ],
+  ).catch(() => undefined);
+}
+
+/** Imports a finished download: moves Usenet downloads (and cleans empty job folders) or hardlinks/copies torrents into the library. */
+export async function importDownload(db: pg.Pool, grabId: string, path: string | null, remote: string | null = path, opts?: { force?: boolean; fetch?: Fetch }) {
+  // Per-grab advisory lock prevents concurrent automated import and manual rescue from colliding on disk.
+  const lockClient = await db.connect();
+  let locked = false;
   try {
-    if (!(await exists(path))) {
-      const rawRemote = remote ?? path;
-      let healedPath: string | null = null;
-      if (g.client_id) {
-        const discovered = await discoverClientPathMapping(db, g.client_id, [{ remotePath: rawRemote, name: g.release.title }]);
-        if (discovered && !discovered.ambiguous) {
-          const candidatePath = mapPath(
-            [{ id: 'healed', clientId: g.client_id, remote: discovered.remote, local: discovered.local }],
-            g.client_id,
-            rawRemote,
-          );
-          if (await exists(candidatePath)) {
-            await applySelfHealedPathMapping(db, {
-              clientId: g.client_id,
-              clientName: g.client ?? 'Download client',
-              discovered,
-              workId: w.id,
-              excludeGrabId: grabId,
-            });
-            healedPath = candidatePath;
+    const lockRes = await lockClient.query<{ locked: boolean }>(`select pg_try_advisory_lock(hashtext($1)) as locked`, [`import-grab:${grabId}`]);
+    locked = Boolean(lockRes.rows[0]?.locked);
+    if (!locked) return;
+
+    const { rows: [g] } = await db.query<{
+      work_id: string;
+      status: string;
+      release: IndexerRelease & { version?: string };
+      unit_ids: string[];
+      client_id: string | null;
+      client_item_id: string | null;
+      client: string | null;
+      client_impl: string | null;
+      client_settings: Record<string, unknown> | null;
+      client_options: Record<string, unknown> | null;
+      client_enabled: boolean | null;
+    }>(
+      `select g.work_id, g.status, g.release, g.unit_ids, g.client_id, g.client_item_id,
+              c.name as client, c.implementation as client_impl, c.settings as client_settings, c.options as client_options, c.enabled as client_enabled
+       from grab g left join download_client c on c.id = g.client_id where g.id = $1`,
+      [grabId],
+    );
+    if (!g || g.status === 'imported') return;
+    const w = await workInfo(db, g.work_id);
+    if (!w) {
+      await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1 and status <> 'imported'`, [grabId, 'Title is no longer in your library']);
+      await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'warning', statusMessages: [{ code: 'work-missing', message: 'Title is no longer in your library.' }] });
+      return;
+    }
+    if (!path) {
+      const reason = 'Download client did not report a file path for this completed download';
+      await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1 and status <> 'imported'`, [grabId, reason]);
+      await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'warning', statusMessages: [{ code: 'missing-path', message: reason }] });
+      return;
+    }
+    const claimed = await db.query(
+      `update grab set status = 'importing', updated_at = now() where id = $1 and status in ('grabbed', 'downloading', 'importing', 'failed')`,
+      [grabId],
+    );
+    if (!claimed.rowCount) return;
+    await syncTrackedForGrab(db, grabId, { state: 'importing', status: 'ok', stage: 'probing', localPath: path });
+
+    const wantExt = isMusicKind(w.kind) ? AUDIO : VIDEO;
+    const isUsenet = g.release?.protocol === 'usenet'
+      || g.client_impl?.toLowerCase() === 'sabnzbd'
+      || g.client_impl?.toLowerCase() === 'nzbget';
+    let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
+    let unpackMissingTool: string | null = null;
+    try {
+      if (!(await exists(path))) {
+        const rawRemote = remote ?? path;
+        let healedPath: string | null = null;
+        if (g.client_id) {
+          const discovered = await discoverClientPathMapping(db, g.client_id, [{ remotePath: rawRemote, name: g.release.title }]);
+          if (discovered && !discovered.ambiguous) {
+            const candidatePath = mapPath(
+              [{ id: 'healed', clientId: g.client_id, remote: discovered.remote, local: discovered.local }],
+              g.client_id,
+              rawRemote,
+            );
+            if (await exists(candidatePath)) {
+              await applySelfHealedPathMapping(db, {
+                clientId: g.client_id,
+                clientName: g.client ?? 'Download client',
+                discovered,
+                workId: w.id,
+                excludeGrabId: grabId,
+              });
+              healedPath = candidatePath;
+            }
           }
         }
-      }
-      if (!healedPath) return cantSeeDownload(db, grabId, g, w, path, rawRemote);
-      path = healedPath;
-    }
-    const { rows: rootRows } = await db.query<{ path: string }>(`select path from root_folder`);
-    const resSource = resolvePath(path);
-    const sourceOutsideLibrary = !rootRows.some((r) => {
-      const resRoot = resolvePath(r.path);
-      return isPathInside(resRoot, resSource) || isPathInside(resSource, resRoot);
-    });
-    let files = await mediaFiles(path, wantExt);
-    if (!files.length) {
-      const dlCfg = await getConfig(db, 'downloads');
-      if (dlCfg.autoUnpack) {
-        try {
-          unpacked = await unpackDownloadArchives(path);
-        } catch (err) {
-          if ((err as { code?: string }).code === 'MISSING_UNPACK_TOOL') unpackMissingTool = (err as Error).message;
+        if (!healedPath) {
+          await syncTrackedForGrab(db, grabId, {
+            state: 'import_blocked',
+            status: 'error',
+            stage: null,
+            statusMessages: [{ code: 'path-mismatch', message: `Container path ${rawRemote} is not readable by Muse.` }],
+          });
+          return cantSeeDownload(db, grabId, g, w, path, rawRemote);
         }
-        if (unpacked) files = await mediaFiles(unpacked.stagingDir, wantExt);
+        path = healedPath;
       }
-    }
-    if (!files.length) {
-      const kindWord = isMusicKind(w.kind) ? 'audio' : 'video';
-      const detail = unpackMissingTool ?? `No ${kindWord} files found in ${path}.`;
-      await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, unpackMissingTool ?? `No ${kindWord} files in the download`]);
-      await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
-      return;
-    }
-  if (w.kind === 'track') {
-    const matched = files.filter((file) => matchesTrackFile(file, w));
-    if (matched.length !== 1) {
-      const reason = matched.length === 0
-        ? `Couldn’t verify which audio file in ${path} matches “${w.title}” (${files.length} audio ${files.length === 1 ? 'file' : 'files'} found). Choose the file to import manually.`
-        : `Multiple audio files in ${path} match “${w.title}” (${matched.map((f) => basename(f)).join(', ')}). Choose which file to import manually.`;
-      await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, reason]);
-      await raise(db, {
-        kind: 'import-ambiguous',
-        workId: w.id,
-        title: `Pick the file to import for ${w.title}`,
-        detail: reason,
-        actions: [
-          { label: 'Choose file manually', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(path)}&kind=music&autostart=1` } },
-          { label: 'Dismiss', action: 'dismiss' },
-        ],
-        dedupeKey: `import:${grabId}`,
+      const { rows: rootRows } = await db.query<{ path: string }>(`select path from root_folder`);
+      const resSource = resolvePath(path);
+      const sourceOutsideLibrary = !rootRows.some((r) => {
+        const resRoot = resolvePath(r.path);
+        return isPathInside(resRoot, resSource) || isPathInside(resSource, resRoot);
       });
-      return;
-    }
-    files.splice(0, files.length, matched[0]!);
-  }
-  if (w.kind === 'movie' && files.length > 1) {
-    // Every video would land on the one movie file name (last one wins): the film is the largest, the rest are extras.
-    const sized = await Promise.all(files.map(async (file) => ({ file, size: (await stat(file)).size })));
-    files = [sized.reduce((a, b) => (b.size > a.size ? b : a)).file];
-  }
-  const priorAlbumFiles = isMusicKind(w.kind)
-    ? (await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id])).rows
-    : [];
-  const releaseFacts = parse(g.release.title);
-  const sceneRules = w.kind === 'series' ? await getSceneMappings(db, w.id).catch(() => []) : [];
-  const { renameOnImport } = await getConfig(db, 'media');
-  const importMode: ImportMode = isUsenet && !unpacked && sourceOutsideLibrary ? 'move' : 'keep';
-  const imported: string[] = [];
-  for (const file of files) {
-    // Facts come from the release name (richest), with the file name filling episode numbers for season packs.
-    const own = parse(basename(file, extname(file)));
-    let mappedSeason = own.season ?? releaseFacts.season;
-    let mappedEpisodes = own.episodes ?? releaseFacts.episodes;
-    if (sceneRules.length) {
-      if (mappedSeason !== undefined && mappedEpisodes?.length) {
-        const pairs = mappedEpisodes.map((ep) => sceneToCanonical(sceneRules, { season: mappedSeason!, episode: ep }) ?? { season: mappedSeason!, episode: ep });
-        const distinctSeasons = [...new Set(pairs.map((p) => p.season))];
-        if (distinctSeasons.length === 1) {
-          mappedSeason = distinctSeasons[0]!;
-          mappedEpisodes = pairs.map((p) => p.episode);
-        }
-      } else if (own.absoluteEpisodes?.length || releaseFacts.absoluteEpisodes?.length) {
-        const absList = own.absoluteEpisodes?.length ? own.absoluteEpisodes : releaseFacts.absoluteEpisodes!;
-        const pairs = absList
-          .map((abs) => sceneToCanonical(sceneRules, { absolute: abs }))
-          .filter((p): p is NonNullable<typeof p> => Boolean(p));
-        const distinctSeasons = [...new Set(pairs.map((p) => p.season))];
-        if (pairs.length && distinctSeasons.length === 1) {
-          mappedSeason = distinctSeasons[0]!;
-          mappedEpisodes = pairs.map((p) => p.episode);
+      let files = await mediaFiles(path, wantExt);
+      if (!files.length) {
+        const dlCfg = await getConfig(db, 'downloads');
+        if (dlCfg.autoUnpack) {
+          await syncTrackedForGrab(db, grabId, { state: 'importing', status: 'ok', stage: 'unpacking', localPath: path });
+          try {
+            unpacked = await unpackDownloadArchives(path);
+          } catch (err) {
+            if ((err as { code?: string }).code === 'MISSING_UNPACK_TOOL') unpackMissingTool = (err as Error).message;
+          }
+          if (unpacked) files = await mediaFiles(unpacked.stagingDir, wantExt);
         }
       }
-    }
-    // In a multi-file download a file with no episode number can't be placed: they would all take the same "S01E" name.
-    if (w.kind === 'series' && files.length > 1 && !mappedEpisodes?.length && renameOnImport) continue;
-    const facts = {
-      ...releaseFacts,
-      ...(mappedEpisodes ? { season: mappedSeason, episodes: mappedEpisodes } : {}),
-      ...(isMusicKind(w.kind) ? { file: basename(file, extname(file)) } : {}),
-      ...(g.release.version ? { version: g.release.version } : {}),
-    };
-    try {
-      imported.push(await importFile(db, w, file, g.release.title, facts, importMode));
-    } catch (err) {
-      if ((err as { code?: string }).code === 'no-root') {
-        await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, (err as Error).message]);
-        await raise(db, { kind: 'no-root', title: `Add a ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'TV'} folder`, detail: `MUSE downloaded ${g.release.title} but doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-root:${w.kind}` });
+      if (!files.length) {
+        const kindWord = isMusicKind(w.kind) ? 'audio' : 'video';
+        const detail = unpackMissingTool ?? `No ${kindWord} files found in ${path}.`;
+        await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, unpackMissingTool ?? `No ${kindWord} files in the download`]);
+        await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'error', stage: null, statusMessages: [{ code: 'no-media-files', message: detail }] });
+        await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
         return;
       }
-      await db.query(`update grab set status = 'failed', error = $2 where id = $1`, [grabId, (err as Error).message]);
-      await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, cause: err, detail: explainFailure(err), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
-      return;
-    }
-  }
-  if (!imported.length) {
-    const reason = `Couldn’t tell which episodes the ${files.length} files in ${path} are. Import them manually.`;
-    await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, reason]);
-    await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail: reason, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
-    return;
-  }
-  if (isMusicKind(w.kind)) {
-    // Map album tracks first so we know exactly which track units the new download covers before recycling old files.
-    if (w.kind === 'album') await mapMusicFiles(db, w.id);
-    const importedSet = new Set(imported);
-    const { rows: [root] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [w.root_folder_id]);
-    const trackKeyFor = (p: string): { numKey?: string; stemKey?: string } => {
-      const stem = basename(p, extname(p));
-      const m = stem.match(/^(?:(\d)[-. ])?(\d{1,3})[\s._-]/);
-      const numKey = m ? `${m[1] ? Number(m[1]) : 1}:${Number(m[2])}` : undefined;
-      const cleanStem = norm(stripTrackNumber(stripMusicDecorations(stem)));
-      return { numKey, stemKey: cleanStem || undefined };
-    };
-
-    let filesToRecycle: { id: string; path: string }[] = [];
-    if (w.kind === 'track') {
-      filesToRecycle = priorAlbumFiles.filter((old) => !importedSet.has(old.path));
-    } else if (priorAlbumFiles.length) {
-      const { rows: allAlbumFiles } = await db.query<{ id: string; path: string; unit_ids: string[] }>(
-        `select id, path, unit_ids from file where work_id = $1`,
-        [w.id],
-      );
-      const byId = new Map(allAlbumFiles.map((f) => [f.id, f]));
-      const newlyImportedRows = allAlbumFiles.filter((f) => importedSet.has(f.path));
-      const coveredUnitIds = new Set(newlyImportedRows.flatMap((f) => f.unit_ids ?? []));
-      const coveredNumKeys = new Set<string>();
-      const coveredStemKeys = new Set<string>();
-      for (const p of imported) {
-        const k = trackKeyFor(p);
-        if (k.numKey) coveredNumKeys.add(k.numKey);
-        if (k.stemKey) coveredStemKeys.add(k.stemKey);
-      }
-      for (const old of priorAlbumFiles) {
-        if (importedSet.has(old.path)) continue;
-        const cur = byId.get(old.id);
-        const oldUnits = cur?.unit_ids ?? [];
-        const coveredByUnits = oldUnits.length > 0 && oldUnits.every((u) => coveredUnitIds.has(u));
-        let coveredByName = false;
-        if (!oldUnits.length) {
-          const k = trackKeyFor(old.path);
-          coveredByName = Boolean((k.numKey && coveredNumKeys.has(k.numKey)) || (k.stemKey && coveredStemKeys.has(k.stemKey)));
+      if (w.kind === 'track') {
+        const matched = files.filter((file) => matchesTrackFile(file, w));
+        if (matched.length !== 1) {
+          const reason = matched.length === 0
+            ? `Couldn’t verify which audio file in ${path} matches “${w.title}” (${files.length} audio ${files.length === 1 ? 'file' : 'files'} found). Choose the file to import manually.`
+            : `Multiple audio files in ${path} match “${w.title}” (${matched.map((f) => basename(f)).join(', ')}). Choose which file to import manually.`;
+          await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, reason]);
+          await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'warning', stage: null, statusMessages: [{ code: 'import-ambiguous', message: reason }] });
+          await raise(db, {
+            kind: 'import-ambiguous',
+            workId: w.id,
+            title: `Pick the file to import for ${w.title}`,
+            detail: reason,
+            actions: [
+              { label: 'Choose file manually', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(path)}&kind=music&autostart=1` } },
+              { label: 'Dismiss', action: 'dismiss' },
+            ],
+            dedupeKey: `import:${grabId}`,
+          });
+          return;
         }
-        if (coveredByUnits || coveredByName) filesToRecycle.push(old);
+        files.splice(0, files.length, matched[0]!);
       }
-    }
+      if (w.kind === 'movie' && files.length > 1) {
+        // Every video would land on the one movie file name (last one wins): the film is the largest, the rest are extras.
+        const sized = await Promise.all(files.map(async (file) => ({ file, size: (await stat(file)).size })));
+        files = [sized.reduce((a, b) => (b.size > a.size ? b : a)).file];
+      }
+      const priorAlbumFiles = isMusicKind(w.kind)
+        ? (await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id])).rows
+        : [];
+      const releaseFacts = parse(g.release.title);
+      const sceneRules = w.kind === 'series' ? await getSceneMappings(db, w.id).catch(() => []) : [];
+      const mediaCfg = await getConfig(db, 'media');
+      const { renameOnImport } = mediaCfg;
+      const target = await targetFor(db, w.id, g.release.version ?? null);
+      const importMode: ImportMode = isUsenet && !unpacked && sourceOutsideLibrary ? 'move' : 'keep';
 
-    for (const old of filesToRecycle) {
-      const bin = await recycle(db, old.path, root?.path ?? null);
-      await db.query(`delete from file where id = $1`, [old.id]);
-      await logActivity(db, { kind: 'upgraded', workId: w.id, message: `Replaced ${basename(old.path)} with a better file`, undo: { action: 'restore-file', from: bin, to: old.path } });
+      // Resolve explicit unit coordinates when a manual/single-file grab pinned specific unit_ids.
+      let explicitCoords: { season: number; episodes: number[] } | null = null;
+      if (w.kind === 'series' && files.length === 1 && g.unit_ids?.length) {
+        const { rows: unitRows } = await db.query<{ s: number | null; e: number | null }>(
+          `select (numbering->'aired'->>'season')::int as s, (numbering->'aired'->>'episode')::int as e
+           from unit where id = any($1::uuid[]) and kind = 'episode' order by s, e`,
+          [g.unit_ids],
+        );
+        const valid = unitRows.filter((u) => u.s !== null && u.e !== null);
+        const seasons = [...new Set(valid.map((u) => u.s!))];
+        if (valid.length && seasons.length === 1) {
+          explicitCoords = { season: seasons[0]!, episodes: valid.map((u) => u.e!) };
+        }
+      }
+
+      // Preload aired (season, episode) -> unit_id map for pre-import quality comparison on series.
+      const unitBySE = new Map<string, string>();
+      if (w.kind === 'series') {
+        const { rows: epRows } = await db.query<{ id: string; s: number | null; e: number | null }>(
+          `select id, (numbering->'aired'->>'season')::int as s, (numbering->'aired'->>'episode')::int as e
+           from unit where work_id = $1 and kind = 'episode'`,
+          [w.id],
+        );
+        for (const u of epRows) {
+          if (u.s !== null && u.e !== null) unitBySE.set(`${u.s}:${u.e}`, u.id);
+        }
+      }
+
+      const imported: string[] = [];
+      const blockedReasons: { code: string; message: string }[] = [];
+
+      await syncTrackedForGrab(db, grabId, { state: 'importing', status: 'ok', stage: importMode === 'move' ? 'moving' : 'hardlinking', localPath: path });
+
+      for (const file of files) {
+        const own = parse(basename(file, extname(file)));
+        // Crucial P0 fix: in multi-file TV downloads, an extra/bonus file with no episode number MUST NOT inherit
+        // `releaseFacts.episodes` (otherwise it overwrites the real episode with Making.Of.mkv!).
+        const isSingleFile = files.length === 1;
+        let mappedSeason = own.season ?? (isSingleFile ? (explicitCoords?.season ?? releaseFacts.season) : undefined);
+        let mappedEpisodes = own.episodes?.length
+          ? own.episodes
+          : (isSingleFile ? (explicitCoords?.episodes ?? releaseFacts.episodes) : undefined);
+        let canonicalMapped = Boolean(isSingleFile && explicitCoords && !own.episodes?.length);
+
+        if (w.kind === 'series' && sceneRules.length && !canonicalMapped) {
+          if (mappedSeason !== undefined && mappedEpisodes?.length) {
+            const pairs = mappedEpisodes.map((ep) => sceneToCanonical(sceneRules, { season: mappedSeason!, episode: ep }) ?? { season: mappedSeason!, episode: ep });
+            const distinctSeasons = [...new Set(pairs.map((p) => p.season))];
+            if (distinctSeasons.length === 1) {
+              mappedSeason = distinctSeasons[0]!;
+              mappedEpisodes = pairs.map((p) => p.episode);
+              canonicalMapped = true;
+            }
+          } else if (own.absoluteEpisodes?.length || (isSingleFile && releaseFacts.absoluteEpisodes?.length)) {
+            const absList = own.absoluteEpisodes?.length ? own.absoluteEpisodes : releaseFacts.absoluteEpisodes!;
+            const pairs = absList
+              .map((abs) => sceneToCanonical(sceneRules, { absolute: abs }))
+              .filter((p): p is NonNullable<typeof p> => Boolean(p));
+            const distinctSeasons = [...new Set(pairs.map((p) => p.season))];
+            if (pairs.length && distinctSeasons.length === 1) {
+              mappedSeason = distinctSeasons[0]!;
+              mappedEpisodes = pairs.map((p) => p.episode);
+              canonicalMapped = true;
+            }
+          }
+        }
+        // In a multi-file TV download, skip extras/files without identifiable episode numbers.
+        if (w.kind === 'series' && files.length > 1 && !mappedEpisodes?.length) continue;
+
+        const baseFacts = {
+          ...releaseFacts,
+          ...(mappedEpisodes ? { season: mappedSeason, episodes: mappedEpisodes } : {}),
+          ...(canonicalMapped ? { canonicalMapped: true } : {}),
+          ...(isMusicKind(w.kind) ? { file: basename(file, extname(file)) } : {}),
+          ...(g.release.version ? { version: g.release.version } : {}),
+        };
+
+        const resolvedUnitIds = w.kind === 'series' && mappedSeason !== undefined && mappedEpisodes?.length
+          ? mappedEpisodes.map((ep) => unitBySE.get(`${mappedSeason}:${ep}`)).filter((id): id is string => Boolean(id))
+          : g.unit_ids ?? [];
+
+        const decision = await evaluatePreImportQuality(db, {
+          workId: w.id,
+          workKind: w.kind,
+          runtimeMin: w.runtime,
+          filePath: file,
+          releaseTitle: g.release.title,
+          facts: baseFacts,
+          unitIds: resolvedUnitIds,
+          version: g.release.version ?? null,
+          target,
+          propersMode: mediaCfg.propers,
+          force: opts?.force,
+        });
+
+        if (!decision.allowed) {
+          blockedReasons.push({ code: decision.code, message: decision.reason });
+          continue;
+        }
+
+        try {
+          imported.push(await importFile(db, w, file, g.release.title, decision.enrichedFacts, importMode));
+        } catch (err) {
+          if ((err as { code?: string }).code === 'no-root') {
+            await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, (err as Error).message]);
+            await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'warning', stage: null, statusMessages: [{ code: 'no-root', message: (err as Error).message }] });
+            await raise(db, { kind: 'no-root', title: `Add a ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'TV'} folder`, detail: `MUSE downloaded ${g.release.title} but doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings?s=folders' } }], dedupeKey: `no-root:${w.kind}` });
+            return;
+          }
+          await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, (err as Error).message]);
+          await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'error', stage: null, statusMessages: [{ code: 'import-error', message: (err as Error).message }] });
+          await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, cause: err, detail: explainFailure(err), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
+          return;
+        }
+      }
+      if (!imported.length) {
+        const primary = blockedReasons[0];
+        const reason = primary?.message ?? `Couldn’t tell which episodes the ${files.length} files in ${path} are. Import them manually.`;
+        await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, reason]);
+        await syncTrackedForGrab(db, grabId, {
+          state: 'import_blocked',
+          status: primary?.code === 'downgrade' ? 'warning' : 'error',
+          stage: null,
+          statusMessages: blockedReasons.length ? blockedReasons : [{ code: 'unmatched-episodes', message: reason }],
+        });
+        await raise(db, { kind: 'import-failed', workId: w.id, title: primary?.code === 'downgrade' ? `Blocked downgrade for ${w.title}` : `Couldn’t import ${g.release.title}`, detail: reason, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
+        return;
+      }
+      if (isMusicKind(w.kind)) {
+        // Map album tracks first so we know exactly which track units the new download covers before recycling old files.
+        if (w.kind === 'album') await mapMusicFiles(db, w.id);
+        const importedSet = new Set(imported);
+        const { rows: [root] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [w.root_folder_id]);
+        const trackKeyFor = (p: string): { numKey?: string; stemKey?: string } => {
+          const stem = basename(p, extname(p));
+          const m = stem.match(/^(?:(\d)[-. ])?(\d{1,3})[\s._-]/);
+          const numKey = m ? `${m[1] ? Number(m[1]) : 1}:${Number(m[2])}` : undefined;
+          const cleanStem = norm(stripTrackNumber(stripMusicDecorations(stem)));
+          return { numKey, stemKey: cleanStem || undefined };
+        };
+
+        let filesToRecycle: { id: string; path: string }[] = [];
+        if (w.kind === 'track') {
+          filesToRecycle = priorAlbumFiles.filter((old) => !importedSet.has(old.path));
+        } else if (priorAlbumFiles.length) {
+          const { rows: allAlbumFiles } = await db.query<{ id: string; path: string; unit_ids: string[] }>(
+            `select id, path, unit_ids from file where work_id = $1`,
+            [w.id],
+          );
+          const byId = new Map(allAlbumFiles.map((f) => [f.id, f]));
+          const newlyImportedRows = allAlbumFiles.filter((f) => importedSet.has(f.path));
+          const coveredUnitIds = new Set(newlyImportedRows.flatMap((f) => f.unit_ids ?? []));
+          const coveredNumKeys = new Set<string>();
+          const coveredStemKeys = new Set<string>();
+          for (const p of imported) {
+            const k = trackKeyFor(p);
+            if (k.numKey) coveredNumKeys.add(k.numKey);
+            if (k.stemKey) coveredStemKeys.add(k.stemKey);
+          }
+          for (const old of priorAlbumFiles) {
+            if (importedSet.has(old.path)) continue;
+            const cur = byId.get(old.id);
+            const oldUnits = cur?.unit_ids ?? [];
+            const coveredByUnits = oldUnits.length > 0 && oldUnits.every((u) => coveredUnitIds.has(u));
+            let coveredByName = false;
+            if (!oldUnits.length) {
+              const k = trackKeyFor(old.path);
+              coveredByName = Boolean((k.numKey && coveredNumKeys.has(k.numKey)) || (k.stemKey && coveredStemKeys.has(k.stemKey)));
+            }
+            if (coveredByUnits || coveredByName) filesToRecycle.push(old);
+          }
+        }
+
+        for (const old of filesToRecycle) {
+          const bin = await recycle(db, old.path, root?.path ?? null);
+          await db.query(`delete from file where id = $1`, [old.id]);
+          await logActivity(db, { kind: 'upgraded', workId: w.id, message: `Replaced ${basename(old.path)} with a better file`, undo: { action: 'restore-file', from: bin, to: old.path } });
+        }
+        const { postProcessMusicImport } = await import('./music-power.ts');
+        await postProcessMusicImport(db, w.id, imported).catch(() => undefined);
+      }
+      await db.query(`update grab set status = 'imported', error = null, updated_at = now() where id = $1`, [grabId]);
+      await syncTrackedForGrab(db, grabId, { state: 'imported', status: 'ok', stage: null, statusMessages: [] });
+      if (isUsenet && sourceOutsideLibrary) {
+        await cleanupUsenetJobFolder(db, path).catch(() => undefined);
+      }
+      // Immediate Usenet history cleanup after verified import so SABnzbd/NZBGet history never balloons.
+      if (isUsenet && g.client_id && g.client_item_id && g.client_impl && g.client_settings && effectiveRemoveCompleted({ implementation: g.client_impl, options: g.client_options ?? undefined })) {
+        const cli = clientFor({ id: g.client_id, name: g.client ?? g.client_impl, implementation: g.client_impl, settings: g.client_settings, options: g.client_options ?? undefined, enabled: Boolean(g.client_enabled) }, opts?.fetch);
+        await cli.remove(g.client_item_id, false).catch(() => undefined);
+      }
+      await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}${unpacked ? ` (unpacked ${unpacked.archives} archive${unpacked.archives === 1 ? '' : 's'})` : ''}`, data: { files: imported } });
+      await notifyHook.send?.(db, { type: 'imported', workId: w.id, quality: qualityLabel(releaseFacts) });
+      void dispatchAutomationHooks(db, { event: 'import', workId: w.id, title: w.title, year: w.year, kind: w.kind, quality: qualityLabel(releaseFacts), path: imported[0] }).catch(() => undefined);
+      await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
+      if (w.kind === 'movie' || w.kind === 'series') {
+        const subPolicy = await getSetting<{ enabled?: boolean }>(db, 'subtitles.policy');
+        if (subPolicy?.enabled) {
+          await enqueue(db, 'fetch-subtitles', { workId: w.id }, { dedupeKey: `fetch-subtitles:${w.id}`, priority: -3 });
+        }
+      }
+      // If a media server that confirms this kind of title is connected, hold requests in 'imported' until it indexes the file; otherwise mark available now.
+      await finalizeImportedWorkRequests(db, w, releaseFacts);
+    } catch (err) {
+      // Transition cleanly out of 'importing' and raise attention; do not rethrow so job retry cannot resurrect cancelled/failed grabs.
+      const msg = (err as Error).message || 'Unexpected import failure';
+      await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1 and status = 'importing'`, [grabId, msg]).catch(() => undefined);
+      await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'error', stage: null, statusMessages: [{ code: 'unexpected-error', message: msg }] });
+      await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, cause: err, detail: explainFailure(err), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` }).catch(() => undefined);
+    } finally {
+      await unpacked?.cleanup();
     }
-    const { postProcessMusicImport } = await import('./music-power.ts');
-    await postProcessMusicImport(db, w.id, imported).catch(() => undefined);
-  }
-  await db.query(`update grab set status = 'imported', updated_at = now() where id = $1`, [grabId]);
-  if (isUsenet && sourceOutsideLibrary) {
-    await cleanupUsenetJobFolder(db, path).catch(() => undefined);
-  }
-  await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}${unpacked ? ` (unpacked ${unpacked.archives} archive${unpacked.archives === 1 ? '' : 's'})` : ''}`, data: { files: imported } });
-  await notifyHook.send?.(db, { type: 'imported', workId: w.id, quality: qualityLabel(releaseFacts) });
-  void dispatchAutomationHooks(db, { event: 'import', workId: w.id, title: w.title, year: w.year, kind: w.kind, quality: qualityLabel(releaseFacts), path: imported[0] }).catch(() => undefined);
-  await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
-  if (w.kind === 'movie' || w.kind === 'series') {
-    const subPolicy = await getSetting<{ enabled?: boolean }>(db, 'subtitles.policy');
-    if (subPolicy?.enabled) {
-      await enqueue(db, 'fetch-subtitles', { workId: w.id }, { dedupeKey: `fetch-subtitles:${w.id}`, priority: -3 });
-    }
-  }
-  // If a media server that confirms this kind of title is connected, hold requests in 'imported' until it indexes the file; otherwise mark available now.
-  await finalizeImportedWorkRequests(db, w, releaseFacts);
-  } catch (err) {
-    // Don't leave the grab stuck in "importing" (which blocks every later search for it) when something unexpected throws.
-    await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1 and status = 'importing'`, [grabId, (err as Error).message]).catch(() => undefined);
-    throw err;
   } finally {
-    await unpacked?.cleanup();
+    if (locked) await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [`import-grab:${grabId}`]).catch(() => undefined);
+    lockClient.release();
   }
 }
 
@@ -2818,9 +2942,13 @@ export const refreshHook: { refresh?: (db: pg.Pool, paths: string[]) => Promise<
 
 /** An upgrade replaces the old file: it moves to the root folder's .recycle folder (undoable), never straight to deletion. */
 async function replaceOlder(db: pg.Pool, w: WorkInfo, newFileId: string, newPath: string) {
+  // For TV series, only replace an older file when EVERY episode unit in the older file is covered
+  // by the newly imported file (superset check `<@`), so importing S01E01.mkv never deletes S01E01-E02.mkv.
   const { rows } = await db.query<{ id: string; path: string }>(
     `select o.id, o.path from file o join file n on n.id = $1
-     where o.work_id = $2 and o.id <> n.id and (($3 = 'movie') or o.unit_ids && n.unit_ids) and coalesce(o.facts->>'version', '') = coalesce(n.facts->>'version', '')`,
+     where o.work_id = $2 and o.id <> n.id
+       and (($3 = 'movie') or (cardinality(o.unit_ids) > 0 and o.unit_ids <@ n.unit_ids))
+       and coalesce(o.facts->>'version', '') = coalesce(n.facts->>'version', '')`,
     [newFileId, w.id, w.kind],
   );
   for (const old of rows) {

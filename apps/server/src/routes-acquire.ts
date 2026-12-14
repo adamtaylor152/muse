@@ -5,7 +5,8 @@ import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustom
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findPreviewReleases, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, queueSnapshot, renamePlan, type Decision, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
+import { applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findPreviewReleases, findReleases, grab, grabPendingNow, indexerFor, invalidateDownloadClientCache, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, queueSnapshot, renamePlan, type Decision, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
+import { getDownloadsOverview, importTrackedDownload, syncTrackedDownloads } from './tracked-downloads.ts';
 import { can } from './auth.ts';
 import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
 import { getJackettSyncConfig, getProwlarrSyncConfig, validateHttpEndpoint } from './indexer-ops.ts';
@@ -232,11 +233,13 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
         [cur.name, next.name, cur.id],
       );
     }
+    if (table === 'download_client') invalidateDownloadClientCache(cur.id);
     return { ok: true, ...(testResult?.ok ? testResult : {}) };
   });
 
   app.delete<{ Params: { id: string } }>(`${base}/:id`, { schema: { params: uuidParam } }, async (req, reply) => {
     const r = await db.query(`delete from ${table} where id = $1`, [req.params.id]);
+    if (table === 'download_client') invalidateDownloadClientCache(req.params.id);
     return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Not found' });
   });
 
@@ -758,6 +761,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   });
 
   app.delete<{ Params: { id: string }; Querystring: { deleteData?: string; blocklist?: string } }>('/api/queue/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can remove downloads' });
     const { rows: [g] } = await db.query(`select g.status, g.client_item_id, g.work_id, g.release, c.id as cid, c.name, c.implementation, c.settings, c.enabled from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [req.params.id]);
     if (!g) return reply.code(404).send({ error: 'Not in the queue' });
     const wantDeleteData = req.query.deleteData === 'true';
@@ -775,8 +779,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
           db.query<{ path: string }>(`select path from root_folder`),
         ]);
         const hit = items.find((i) => i.id.toLowerCase() === String(g.client_item_id).toLowerCase());
-        const libPaths = [...filesRes.rows.map((r) => r.path), ...rootsRes.rows.map((r) => r.path)];
-        if (!hit || !canSafelyDeleteDownloadData(mappings, g.cid, hit, libPaths)) {
+        if (!hit || !canSafelyDeleteDownloadData(mappings, g.cid, hit, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))) {
           return reply.code(409).send({ error: 'Refused to delete download data because its folder overlaps a library folder' });
         }
         deleteData = true;
@@ -789,6 +792,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     }
     if (req.query.blocklist === 'true') await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Removed from the queue')`, [g.work_id, g.release.title, g.release.guid]);
     await db.query(`update grab set status = 'failed', error = 'Removed', updated_at = now() where id = $1`, [req.params.id]);
+    await db.query(`update tracked_download set state = 'ignored', updated_at = now() where grab_id = $1`, [req.params.id]).catch(() => undefined);
     return reply.code(204).send();
   });
 
@@ -837,22 +841,260 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return reply.code(202).send({ queued: true });
   });
 
-  /** Admin: blocklist all recent failed grabs and queue replacement searches in one click. */
+  /** Admin: blocklist genuinely failed downloads (excluding local path/root errors and manual cancellations) and search replacements. */
   app.post('/api/queue/retry-failed', async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can retry downloads' });
-    const { rows } = await db.query<{ id: string; work_id: string; release: { title?: string; guid?: string } }>(
-      `select id, work_id, release from grab where status = 'failed' and updated_at > now() - interval '7 days'`,
+    const { rows } = await db.query<{
+      id: string;
+      work_id: string;
+      release: { title?: string; guid?: string };
+      client_item_id: string | null;
+      cid: string | null;
+      name: string | null;
+      implementation: string | null;
+      settings: Record<string, unknown> | null;
+      enabled: boolean | null;
+    }>(
+      `select g.id, g.work_id, g.release, g.client_item_id, c.id as cid, c.name, c.implementation, c.settings, c.enabled
+       from grab g left join download_client c on c.id = g.client_id
+       where g.status = 'failed'
+         and g.updated_at > now() - interval '7 days'
+         and coalesce(g.error, '') <> 'Removed'
+         and coalesce(g.error, '') not ilike '%can’t see%'
+         and coalesce(g.error, '') not ilike '%doesn’t know where%'`,
     );
+    const [mappings, allFiles, rootsRes] = rows.length
+      ? await Promise.all([
+        pathMappings(db),
+        db.query<{ path: string }>(`select path from file`),
+        db.query<{ path: string }>(`select path from root_folder`),
+      ])
+      : [[], { rows: [] as { path: string }[] }, { rows: [] as { path: string }[] }];
+    const filePaths = allFiles.rows.map((wf) => wf.path);
+    const rootPaths = rootsRes.rows.map((r) => r.path);
     const works = new Set<string>();
     for (const g of rows) {
+      if (g.cid && g.client_item_id && g.implementation && g.settings) {
+        const cli = clientFor({ id: g.cid, name: g.name!, implementation: g.implementation, settings: g.settings, enabled: Boolean(g.enabled) }, f);
+        const items = await cli.list().catch(() => []);
+        const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
+        const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.cid, hit, filePaths, rootPaths) : false;
+        await cli.remove(g.client_item_id, safeDelete).catch(() => undefined);
+      }
       if (g.release?.title) {
         await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Batch retry of failed downloads')`, [g.work_id, g.release.title, g.release.guid ?? null]);
       }
       works.add(g.work_id);
     }
-    if (rows.length) await db.query(`delete from grab where id = any ($1::uuid[])`, [rows.map((r) => r.id)]);
+    if (rows.length) {
+      const ids = rows.map((r) => r.id);
+      await db.query(`update tracked_download set state = 'ignored', updated_at = now() where grab_id = any($1::uuid[])`, [ids]).catch(() => undefined);
+      await db.query(`delete from grab where id = any ($1::uuid[])`, [ids]);
+    }
     for (const workId of works) await enqueue(db, 'search-work', { workId, manual: true }, { dedupeKey: `search-work:${workId}` });
     return { retried: rows.length, works: works.size };
+  });
+
+  // ---------- Unified Tracked Downloads API (MUSE-90) ----------
+  app.get('/api/downloads/overview', async (req) => {
+    const isAdmin = can(req.user, 'admin');
+    let visibleWorkIds: Set<string> | null = null;
+    if (req.user?.ratingCap) {
+      const { rows } = await db.query<{ work_id: string }>(`select distinct work_id from tracked_download where work_id is not null`);
+      visibleWorkIds = await visibleWorks(db, rows.map((r) => r.work_id), allowedRatings(req.user.ratingCap));
+    }
+    return getDownloadsOverview(db, { isAdmin, visibleWorkIds });
+  });
+
+  app.post('/api/downloads/poll', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can poll download clients' });
+    const res = await syncTrackedDownloads(db, f);
+    return { ok: true, ...res };
+  });
+
+  app.post<{ Params: { id: string }; Body?: { workId?: string; force?: boolean } }>('/api/downloads/:id/import', {
+    schema: {
+      params: uuidParam,
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          workId: { type: 'string', format: 'uuid' },
+          force: { type: 'boolean' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can import downloads' });
+    const res = await importTrackedDownload(db, req.params.id, {
+      workId: req.body?.workId,
+      force: Boolean(req.body?.force),
+      fetch: f,
+    });
+    if (!res.imported.length && res.blocked) return reply.code(409).send({ error: res.blocked, imported: [] });
+    return { ok: true, imported: res.imported };
+  });
+
+  app.delete<{ Params: { id: string }; Querystring: { deleteData?: string; blocklist?: string; search?: string; ignore?: string } }>('/api/downloads/:id', {
+    schema: { params: uuidParam },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can remove downloads' });
+    const { rows: [td] } = await db.query<{
+      id: string;
+      grab_id: string | null;
+      work_id: string | null;
+      client_id: string;
+      client_item_id: string;
+      title: string;
+      state: string;
+      client_name: string;
+      client_impl: string;
+      client_settings: Record<string, unknown>;
+      client_enabled: boolean;
+      grab_guid: string | null;
+    }>(
+      `select td.id, td.grab_id, td.work_id, td.client_id, td.client_item_id, td.title, td.state,
+              c.name as client_name, c.implementation as client_impl, c.settings as client_settings, c.enabled as client_enabled,
+              g.release->>'guid' as grab_guid
+       from tracked_download td
+       join download_client c on c.id = td.client_id
+       left join grab g on g.id = td.grab_id
+       where td.id = $1`,
+      [req.params.id],
+    );
+    if (!td) return reply.code(404).send({ error: 'Download not found' });
+
+    const wantIgnoreOnly = req.query.ignore === 'true';
+    const wantDeleteData = req.query.deleteData === 'true';
+    const wantBlocklist = req.query.blocklist === 'true';
+    const wantSearch = req.query.search === 'true';
+
+    if (wantDeleteData && td.state === 'imported') {
+      return reply.code(409).send({ error: 'Refused to delete download data for an already imported item' });
+    }
+
+    if (!wantIgnoreOnly) {
+      const cli = clientFor({ id: td.client_id, name: td.client_name, implementation: td.client_impl, settings: td.client_settings, enabled: td.client_enabled }, f);
+      let deleteData = false;
+      if (wantDeleteData) {
+        const [items, mappings, filesRes, rootsRes] = await Promise.all([
+          cli.list().catch(() => []),
+          pathMappings(db),
+          db.query<{ path: string }>(`select path from file`),
+          db.query<{ path: string }>(`select path from root_folder`),
+        ]);
+        const hit = items.find((i) => i.id.toLowerCase() === td.client_item_id.toLowerCase());
+        if (!hit || !canSafelyDeleteDownloadData(mappings, td.client_id, hit, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))) {
+          return reply.code(409).send({ error: 'Refused to delete download data because its folder overlaps a library folder' });
+        }
+        deleteData = true;
+      }
+      await cli.remove(td.client_item_id, deleteData).catch(() => undefined);
+    }
+
+    if (wantBlocklist && td.work_id) {
+      await db.query(
+        `insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Removed from downloads')`,
+        [td.work_id, td.title, td.grab_guid ?? null],
+      );
+    }
+    if (td.grab_id) {
+      await db.query(`update grab set status = 'failed', error = 'Removed', updated_at = now() where id = $1 and status <> 'imported'`, [td.grab_id]);
+    }
+    await db.query(`update tracked_download set state = 'ignored', updated_at = now() where id = $1`, [td.id]);
+    if (wantSearch && td.work_id) {
+      await enqueue(db, 'search-work', { workId: td.work_id, manual: true }, { dedupeKey: `search-work:${td.work_id}` });
+    }
+    return reply.code(204).send();
+  });
+
+  app.post<{ Body: { action: 'import' | 'remove' | 'ignore'; ids: string[]; deleteData?: boolean; blocklist?: boolean; search?: boolean; force?: boolean } }>('/api/downloads/bulk', {
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action', 'ids'],
+        properties: {
+          action: { type: 'string', enum: ['import', 'remove', 'ignore'] },
+          ids: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'string', format: 'uuid' } },
+          deleteData: { type: 'boolean' },
+          blocklist: { type: 'boolean' },
+          search: { type: 'boolean' },
+          force: { type: 'boolean' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run bulk download actions' });
+    const { action, ids, deleteData = false, blocklist = false, search = false, force = false } = req.body;
+    let processed = 0;
+    const errors: { id: string; error: string }[] = [];
+
+    if (action === 'ignore') {
+      const r = await db.query(`update tracked_download set state = 'ignored', updated_at = now() where id = any($1::uuid[])`, [ids]);
+      return { ok: true, processed: r.rowCount ?? 0, errors: [] };
+    }
+
+    if (action === 'import') {
+      for (const id of ids) {
+        const res = await importTrackedDownload(db, id, { force, fetch: f });
+        if (res.imported.length) processed++;
+        else errors.push({ id, error: res.blocked ?? 'Nothing imported' });
+      }
+      return { ok: true, processed, errors };
+    }
+
+    const [mappings, filesRes, rootsRes] = deleteData
+      ? await Promise.all([
+        pathMappings(db),
+        db.query<{ path: string }>(`select path from file`),
+        db.query<{ path: string }>(`select path from root_folder`),
+      ])
+      : [[], { rows: [] as { path: string }[] }, { rows: [] as { path: string }[] }];
+    const filePaths = filesRes.rows.map((r) => r.path);
+    const rootPaths = rootsRes.rows.map((r) => r.path);
+
+    for (const id of ids) {
+      const { rows: [td] } = await db.query<{
+        id: string; grab_id: string | null; work_id: string | null; client_id: string; client_item_id: string;
+        title: string; state: string; client_name: string; client_impl: string; client_settings: Record<string, unknown>;
+        client_enabled: boolean; grab_guid: string | null;
+      }>(
+        `select td.id, td.grab_id, td.work_id, td.client_id, td.client_item_id, td.title, td.state,
+                c.name as client_name, c.implementation as client_impl, c.settings as client_settings, c.enabled as client_enabled,
+                g.release->>'guid' as grab_guid
+         from tracked_download td
+         join download_client c on c.id = td.client_id
+         left join grab g on g.id = td.grab_id
+         where td.id = $1`,
+        [id],
+      );
+      if (!td) continue;
+      if (deleteData && td.state === 'imported') {
+        errors.push({ id, error: 'Already imported' });
+        continue;
+      }
+      const cli = clientFor({ id: td.client_id, name: td.client_name, implementation: td.client_impl, settings: td.client_settings, enabled: td.client_enabled }, f);
+      let safeDel = false;
+      if (deleteData) {
+        const items = await cli.list().catch(() => []);
+        const hit = items.find((i) => i.id.toLowerCase() === td.client_item_id.toLowerCase());
+        safeDel = Boolean(hit && canSafelyDeleteDownloadData(mappings, td.client_id, hit, filePaths, rootPaths));
+      }
+      await cli.remove(td.client_item_id, safeDel).catch(() => undefined);
+      if (blocklist && td.work_id) {
+        await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Bulk removed from downloads')`, [td.work_id, td.title, td.grab_guid ?? null]);
+      }
+      if (td.grab_id) {
+        await db.query(`update grab set status = 'failed', error = 'Removed', updated_at = now() where id = $1 and status <> 'imported'`, [td.grab_id]);
+      }
+      await db.query(`update tracked_download set state = 'ignored', updated_at = now() where id = $1`, [td.id]);
+      if (search && td.work_id) {
+        await enqueue(db, 'search-work', { workId: td.work_id, manual: true }, { dedupeKey: `search-work:${td.work_id}` });
+      }
+      processed++;
+    }
+    return { ok: true, processed, errors };
   });
 
   /** Admin: clear completed/failed history items from the active download queue view. */
