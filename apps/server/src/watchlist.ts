@@ -19,10 +19,26 @@ type Details = { id: number; title?: string; name?: string; release_date?: strin
 const key = (type: string, tmdbId: number) => `${type}:${tmdbId}`;
 
 /** TMDB details for a title, kept in source_record so posters and overviews show. Missing TMDB isn't fatal. */
-async function details(db: pg.Pool, tmdb: Tmdb | undefined, type: TmdbType, tmdbId: number): Promise<Details | undefined> {
+async function details(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  type: TmdbType,
+  tmdbId: number,
+  opts: { hasDirectTmdbKey?: boolean } = {},
+): Promise<Details | undefined> {
   const known = (await db.query<{ payload: Details }>(`select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2`, [type, String(tmdbId)])).rows[0]?.payload;
-  if (known || !tmdb) return known;
-  if (metadataCooldownRemainingMs(db) > 0) return undefined;
+  if (known) return known;
+  // Always check saved api_cache before deciding whether a live TMDB call is allowed during cooldown.
+  const cached = (await db.query<{ body: Details }>(
+    `select body from api_cache where key = $1 limit 1`,
+    [`tmdb:/${type}/${tmdbId}?`],
+  ).catch(() => ({ rows: [] as { body: Details }[] }))).rows[0]?.body;
+  if (cached && typeof cached.id === 'number') {
+    await saveTmdbRecord(db, type, cached as Parameters<typeof saveTmdbRecord>[2]).catch(() => undefined);
+    return cached;
+  }
+  if (!tmdb) return undefined;
+  if (!opts.hasDirectTmdbKey && metadataCooldownRemainingMs(db) > 0) return undefined;
   try {
     const d = await cachedJson<Details>(db, `/${type}/${tmdbId}`, {}, () => tmdb.get<Details>(`/${type}/${tmdbId}`), 'tmdb');
     await saveTmdbRecord(db, type, d as Parameters<typeof saveTmdbRecord>[2]);
@@ -33,7 +49,7 @@ async function details(db: pg.Pool, tmdb: Tmdb | undefined, type: TmdbType, tmdb
 }
 
 /** One person's watchlist against their Plex watchlist: each side's adds and removals reach the other. */
-export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: string, tmdb?: Tmdb, f?: Fetch) {
+export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: string, tmdb?: Tmdb, f?: Fetch, opts: { hasDirectTmdbKey?: boolean } = {}) {
   const o = { clientId: await plexClientId(db), fetch: f };
   const rows = (await db.query<Row>(`select type, tmdb_id, title, plex_key, on_trakt, removed_at from watchlist_item where user_id = $1`, [userId])).rows;
   const hasPendingLocalChanges = rows.some((r) => Boolean(r.removed_at) || !r.plex_key);
@@ -86,7 +102,7 @@ export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: stri
       `insert into watchlist_item (user_id, type, tmdb_id, title, year, source, plex_key) values ($1, $2, $3, $4, $5, 'plex', $6) on conflict do nothing`,
       [userId, it.type, it.tmdbId, it.title, it.year ?? null, it.ratingKey],
     );
-    await details(db, tmdb, it.type, it.tmdbId);
+    await details(db, tmdb, it.type, it.tmdbId, opts);
   }
   // Persist ETag only after full reconciliation succeeds, and drop it if we mutated Plex or Plex stopped sending a single-page ETag.
   if (mutatedPlex || !checked.etag) {
@@ -101,7 +117,7 @@ export async function syncPlexWatchlist(db: pg.Pool, userId: string, token: stri
  * turned it on, anything on their watchlist not asked for yet becomes a request with their own permissions, quota and
  * rating cap. Each title is tried once, unless the quota was full.
  */
-export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fetch, t?: TraktClient) {
+export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fetch, t?: TraktClient, opts: { hasDirectTmdbKey?: boolean } = {}) {
   // Trakt first, for everyone connected to it.
   if (t) {
     const { rows } = await db.query<{ user_id: string; username: string }>(`select i.user_id, u.username from identity i join app_user u on u.id = i.user_id where i.provider = 'trakt' and i.token is not null`);
@@ -120,7 +136,7 @@ export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fe
     const token = await userPlexToken(db, u.id);
     if (!token) continue;
     try {
-      await syncPlexWatchlist(db, u.id, token, tmdb, f);
+      await syncPlexWatchlist(db, u.id, token, tmdb, f, opts);
       await resolve(db, `watchlist:${u.id}`);
     } catch (err) {
       if (!(err instanceof HttpError) && !(err instanceof TypeError)) throw err; // TypeError: plex.tv unreachable
@@ -144,7 +160,7 @@ export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fe
 
 const SYNC_EVERY = 5 * 60_000;
 
-export function watchlistRoutes(app: FastifyInstance, { db, tmdb, fetch: f, t }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch; t?: TraktClient }) {
+export function watchlistRoutes(app: FastifyInstance, { db, tmdb, fetch: f, t, hasDirectTmdbKey }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch; t?: TraktClient; hasDirectTmdbKey?: boolean }) {
   const params = { type: 'object', required: ['type', 'tmdbId'], properties: { type: { enum: ['movie', 'tv'] }, tmdbId: { type: 'integer', minimum: 1 } } } as const;
 
   /** Your watchlist, newest first, with TMDB artwork where MUSE has it. Opening it pulls in Plex changes (at most every 5 minutes). */
@@ -168,7 +184,7 @@ export function watchlistRoutes(app: FastifyInstance, { db, tmdb, fetch: f, t }:
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const { type, tmdbId } = req.params;
-    const d = await details(db, tmdb, type, tmdbId);
+    const d = await details(db, tmdb, type, tmdbId, { hasDirectTmdbKey });
     const title = d?.title ?? d?.name ?? req.body?.title;
     if (!title) return reply.code(404).send({ error: 'MUSE can’t find this title' });
     const date = d?.release_date || d?.first_air_date;

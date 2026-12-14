@@ -249,12 +249,22 @@ test('backfill-metadata and hydratePageArtwork keep sweeping zero-quota cacheOnl
   });
 
   await db.query(`delete from job`);
-  const bf = await backfillMetadata(db, undefined, agg, { maxCacheBatches: 1, cachePauseMs: 0, livePauseMs: 0, reschedule: true });
-  assert.equal(bf.cacheHydrated, 1, 'Pass 1 hydrated Inception during cooldown');
-  assert.equal(bf.liveHydrated, 0);
+  await enqueue(db, 'backfill-metadata', {}, { dedupeKey: 'schedule:backfill-metadata' });
+  const bfWorkerRan = await runOne(db, {
+    'backfill-metadata': async () => {
+      const r = await backfillMetadata(db, undefined, agg, { maxCacheBatches: 1, cachePauseMs: 0, livePauseMs: 0, fromWorker: true });
+      assert.equal(r.cacheHydrated, 1, 'Pass 1 hydrated Inception during cooldown');
+      assert.equal(r.liveHydrated, 0);
+      assert.equal(r.needsContinue, true);
+      if (r.needsContinue) return { rescheduleAfterMs: 3000 };
+    },
+  });
+  assert.equal(bfWorkerRan, true);
   assert.equal(liveBatchCalls, 0, 'zero live batch calls during cooldown');
-  const { rows: rescheduled } = await db.query(`select kind from job where dedupe_key = 'schedule:backfill-metadata' and status = 'queued'`);
-  assert.equal(rescheduled.length, 1, 'backfill-metadata rescheduled itself because Pass 1 cacheOnly made progress');
+  const { rows: rescheduled } = await db.query<{ status: string; later: boolean }>(
+    `select status, run_after > now() as later from job where dedupe_key = 'schedule:backfill-metadata'`,
+  );
+  assert.deepEqual(rescheduled, [{ status: 'queued', later: true }], 'backfill-metadata continuation survives completion atomically');
 
   // Interactive page load during cooldown still hydrates cached posters via Phase 1 cacheOnly without firing Phase 2 live calls.
   const { rows: [m3] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at) values ('movie', 'The Matrix', 1999, now()) returning id`);

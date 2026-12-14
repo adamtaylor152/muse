@@ -31,15 +31,28 @@ const isHistoricalDate = (iso?: string | null, minDays = HISTORICAL_DAYS): boole
  */
 export const ttlFor = (path: string, body?: unknown) => {
   if (LIST.test(path)) return 6 * HOUR;
+  // Negative / null results must stay retryable so transient failures or newly-added upstream records recover.
+  if (body === null || body === undefined) return 6 * HOUR;
   const b = body as {
     in_production?: boolean;
     status?: string;
     release_date?: string | null;
     air_date?: string | null;
     episodes?: { air_date?: string | null }[];
+    movie_results?: unknown[];
+    tv_results?: unknown[];
     muse?: { partial?: boolean };
   } | undefined;
   if (b?.muse?.partial) return 24 * HOUR; // assembled while a secondary provider was down: retry once a day
+  if (/^\/find\//.test(path)) {
+    const hasHit = (Array.isArray(b?.movie_results) && b.movie_results.length > 0)
+      || (Array.isArray(b?.tv_results) && b.tv_results.length > 0);
+    return hasHit ? Number.POSITIVE_INFINITY : 24 * HOUR;
+  }
+  if (/^\/collection\/\d+$/.test(path)) {
+    // Recheck collections monthly so unmonitored franchises still pick up newly-announced sequels (stale copy covers outages).
+    return 30 * DAY;
+  }
   if (/^\/tv\/\d+$/.test(path)) {
     if (b?.in_production || b?.status === 'Returning Series' || b?.status === 'In Production' || b?.status === 'Planned' || b?.status === 'Pilot') {
       return 14 * DAY;
@@ -60,7 +73,7 @@ export const ttlFor = (path: string, body?: unknown) => {
     if (isHistoricalDate(b?.release_date, HISTORICAL_DAYS)) return Number.POSITIVE_INFINITY;
     return 30 * DAY;
   }
-  // Historical/reference endpoints (/person, /collection, /find, /alternative_titles, etc.): keep forever.
+  // Historical/reference endpoints (/person, /alternative_titles, positive /artwork, /releases, etc.): keep forever.
   return Number.POSITIVE_INFINITY;
 };
 
@@ -89,12 +102,12 @@ export function cachedJson<T>(
   query: Record<string, string>,
   fetchIt: () => Promise<T>,
   provider = 'tmdb',
-  opts?: { preferStale?: boolean },
+  opts?: { preferStale?: boolean; forceRefresh?: boolean },
 ): Promise<T> {
   const key = `${provider}:${path}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
   return once(`${dbId(db)}|${key}`, async () => {
     const { rows: [hit] } = await db.query<{ body: T; age: number }>(`select body, extract(epoch from now() - fetched_at)::float8 * 1000 as age from api_cache where key = $1`, [key]);
-    if (hit && (opts?.preferStale || hit.age < ttlFor(path, hit.body))) return hit.body;
+    if (hit && !opts?.forceRefresh && (opts?.preferStale || hit.age < ttlFor(path, hit.body))) return hit.body;
     let body: T;
     try {
       body = await fetchIt();
@@ -102,6 +115,7 @@ export function cachedJson<T>(
       if (hit) return hit.body; // Upstream down or rate-limiting: always serve the saved copy
       throw err;
     }
+    if (body === null && hit && hit.body !== null) return hit.body;
     await db.query(`insert into api_cache (key, body) values ($1, $2) on conflict (key) do update set body = excluded.body, fetched_at = now()`, [key, JSON.stringify(body)]);
     return body;
   });

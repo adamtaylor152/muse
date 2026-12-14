@@ -232,7 +232,7 @@ export function buildApp({
   // Trakt for each person (sign-in goes through the aggregator), their watchlist kept in step, and lists.
   const t = trakt(db, agg, fetchImpl);
   traktRoutes(app, { db, t });
-  watchlistRoutes(app, { db, tmdb, fetch: fetchImpl, t });
+  watchlistRoutes(app, { db, tmdb, fetch: fetchImpl, t, hasDirectTmdbKey: canDirectTmdb });
   listsRoutes(app, { db, tmdb, agg, fetch: fetchImpl, t, capped: (rows, cap, kindOf, limit) => capped(rows, cap, kindOf, limit) });
   plexSharingRoutes(app, { db, fetch: fetchImpl });
   plexOpsRoutes(app, { db, tmdb, fetch: fetchImpl });
@@ -516,11 +516,15 @@ export function buildApp({
     const tmdb = req.query.tmdb;
     const empty: AggregatorArtwork = { kind, id, source: 'none', clearLogo: null, clearArt: null, banner: null, thumb: null, backdrop: null, discArt: null, posters: [] };
     if (!agg) return empty;
-    const hit = await cachedJson<AggregatorArtwork | null>(
+    const hit = await cachedJson<AggregatorArtwork>(
       db,
       `/artwork/${kind}/${id}`,
       tmdb ? { tmdb: String(tmdb) } : {},
-      async () => (await agg.artwork(kind, id, tmdb).catch(() => undefined)) ?? null,
+      async () => {
+        const res = await agg.artwork(kind, id, tmdb);
+        if (!res) throw new Error('Artwork unavailable');
+        return res;
+      },
       'artwork',
     ).catch(() => null);
     return hit ?? empty;
@@ -539,11 +543,15 @@ export function buildApp({
     },
   }, async (req) => {
     if (!agg) return { found: false as const };
-    const rel = await cachedJson<AnimeRelations | null>(
+    const rel = await cachedJson<AnimeRelations>(
       db,
       `/anime/relations/${req.params.provider}/${req.params.id}`,
       {},
-      async () => (await agg.animeRelations(req.params.provider, req.params.id).catch(() => undefined)) ?? null,
+      async () => {
+        const res = await agg.animeRelations(req.params.provider, req.params.id);
+        if (!res) throw new Error('Anime relations unavailable');
+        return res;
+      },
       'anime',
     ).catch(() => null);
     if (!rel) return { found: false as const };
@@ -604,11 +612,15 @@ export function buildApp({
       bestAvailableDate: null, releasedDigitally: false, certification: null, streamingProviders: [],
     };
     if (!agg) return empty;
-    const hit = await cachedJson<MovieReleaseDates | null>(
+    const hit = await cachedJson<MovieReleaseDates>(
       db,
       `/releases/dates/${tmdbId}`,
       { region },
-      async () => (await agg.releaseDates(tmdbId, region).catch(() => undefined)) ?? null,
+      async () => {
+        const res = await agg.releaseDates(tmdbId, region);
+        if (!res) throw new Error('Release dates unavailable');
+        return res;
+      },
       'releases',
     ).catch(() => null);
     return hit ?? empty;

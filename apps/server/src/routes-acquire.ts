@@ -1776,9 +1776,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       else if (v) own[k] = v.trim();
     }
     await setSetting(db, 'metadataKeys', sealRecord(own));
-    // Apply TVDB key immediately for live TV metadata & episode sync without waiting for a restart.
-    if (own.tvdb) process.env.TVDB_API_KEY = own.tvdb;
-    else if ('tvdb' in req.body) delete process.env.TVDB_API_KEY;
+    // TVDB & OMDb keys are resolved dynamically from metadataKeys (falling back to deployment env vars without mutating process.env).
     return { tmdb: Boolean(own.tmdb), tvdb: Boolean(own.tvdb), omdb: Boolean(own.omdb), opensubtitles: Boolean(own.opensubtitles), restart: Boolean('tmdb' in req.body) };
   });
 

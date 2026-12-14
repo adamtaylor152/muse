@@ -1542,13 +1542,24 @@ export async function matchVideoItem(
         return { confidence: 'exact', match: cand, alternatives: [], signals: [srcLabel, `TMDB #${tmdbAlias.value}`], reason: '' };
       }
     }
-    if (tmdb && (imdbAlias || tvdbAlias) && !tmdbCoolingDown) {
+    if (imdbAlias || tvdbAlias) {
       const lookups: [Alias, 'imdb_id' | 'tvdb_id'][] = [];
       if (imdbAlias) lookups.push([imdbAlias, 'imdb_id']);
       if (tvdbAlias) lookups.push([tvdbAlias, 'tvdb_id']);
       for (const [al, src] of lookups) {
-        const found = await cachedTmdbFind(tmdb, cache, al.value, src);
-        const hit = (type === 'movie' ? found.movie_results : found.tv_results)[0];
+        let found: { movie_results: TmdbSearchRow[]; tv_results: TmdbSearchRow[] } | undefined;
+        // Always check saved /find mappings in api_cache even during TMDB cooldown.
+        if (cache.db && (tmdbCoolingDown || !tmdb)) {
+          const findKey = `tmdb:/find/${encodeURIComponent(al.value)}?external_source=${src}`;
+          found = (await cache.db.query<{ body: { movie_results?: TmdbSearchRow[]; tv_results?: TmdbSearchRow[] } }>(
+            `select body from api_cache where key = $1 limit 1`,
+            [findKey],
+          ).catch(() => ({ rows: [] as { body: { movie_results?: TmdbSearchRow[]; tv_results?: TmdbSearchRow[] } }[] }))).rows[0]?.body as
+            { movie_results: TmdbSearchRow[]; tv_results: TmdbSearchRow[] } | undefined;
+        } else if (tmdb && !tmdbCoolingDown) {
+          found = await cachedTmdbFind(tmdb, cache, al.value, src);
+        }
+        const hit = found ? (type === 'movie' ? (found.movie_results ?? []) : (found.tv_results ?? []))[0] : undefined;
         if (hit) {
           const cand = toTmdbCandidate(hit, item.kind, 99);
           cand.aliases = mergeAliases(cand.aliases, stage1Aliases);
@@ -1561,7 +1572,8 @@ export async function matchVideoItem(
       confidence: 'exact',
       match: {
         provider: 'tmdb',
-        id: tmdbAlias?.value ?? primary.value,
+        // Keep non-TMDB fallback IDs clearly prefixed so naming/dedupe never mistake a TVDB or IMDb ID for a TMDB ID.
+        id: tmdbAlias?.value ?? `${primary.provider}:${primary.value}`,
         title: msHint?.title || item.nfoTitle || item.parsedTitle,
         year: msHint?.year ?? item.parsedYear ?? item.nfoYear ?? null,
         score: 99,
@@ -3999,7 +4011,12 @@ async function computeNamingTargetPath(
 ): Promise<{ dir: string; filePath: string }> {
   const ext = extname(filePath);
   const facts = parse(basename(filePath, ext));
-  const idOf = (p: string) => match.aliases?.find((a) => a.provider === p)?.value ?? (match.provider === p ? match.id : undefined);
+  const idOf = (p: string) => {
+    const fromAlias = match.aliases?.find((a) => a.provider === p)?.value;
+    if (fromAlias) return fromAlias;
+    if (match.provider === p && (p !== 'tmdb' || /^\d+$/.test(match.id))) return match.id;
+    return undefined;
+  };
   const vars: Record<string, string | number | undefined> = {
     title: match.title,
     year: match.year ?? undefined,

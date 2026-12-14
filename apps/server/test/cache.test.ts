@@ -35,7 +35,10 @@ test('lists re-check after 6h, airing TV after 14d, recent movies after 30d, and
   assert.equal(ttlFor('/movie/999', { status: 'Released', release_date: recentRelease }), 30 * D);
   assert.equal(ttlFor('/movie/998', { status: 'In Production' }), 14 * D);
   assert.equal(ttlFor('/person/287', {}), Number.POSITIVE_INFINITY);
-  assert.equal(ttlFor('/collection/10', {}), Number.POSITIVE_INFINITY);
+  assert.equal(ttlFor('/collection/10', {}), 30 * D);
+  assert.equal(ttlFor('/artwork/movie/550', null), 6 * H);
+  assert.equal(ttlFor('/find/tt0137523', { movie_results: [], tv_results: [] }), 24 * H);
+  assert.equal(ttlFor('/find/tt0137523', { movie_results: [{ id: 550 }], tv_results: [] }), Number.POSITIVE_INFINITY);
   assert.equal(ttlFor('/tv/1399', { status: 'Ended', in_production: false }), Number.POSITIVE_INFINITY);
   assert.equal(ttlFor('/tv/1399/season/1', { air_date: '2011-04-17', episodes: [{ air_date: '2011-06-19' }] }), Number.POSITIVE_INFINITY);
   assert.equal(ttlFor('/tv/94997/season/2', { air_date: recentEpDate, episodes: [{ air_date: recentEpDate }] }), 7 * D);
