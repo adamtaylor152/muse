@@ -4493,6 +4493,8 @@ span.row-poster { display: block; }
 /* Desktop app: Music leaves a title strip above its columns, holding the way back to Muse 360.
    The desktop app moves the link clear of the macOS traffic lights. */
 html.desktop .music-studio.is-standalone { --studio-top: 44px; }
+/* With the back link gone from it, the logo stands on its own above the navigation, not in a card. */
+html.desktop .studio-rail-brand { padding: 2px 12px 6px; border: 0; border-radius: 0; background: none; }
 .studio-back {
   position: fixed; top: 13px; left: 14px; z-index: 52;
   display: inline-flex; align-items: center; height: 26px; padding: 0 8px; border-radius: 6px;
