@@ -300,6 +300,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/queue/pending/:id/grab` | Admin. Bypass the release delay and grab a pending release immediately. |
 | DELETE | `/api/queue/pending/:id` | Admin. Cancel a pending delayed release. |
 | GET, POST | `/api/downloads/throttle` | Streaming-aware QoS status; POST (admin) `{ limited, limitKbps? }` manually engages or releases download throttling across enabled clients. |
+| GET | `/api/downloads/overview` | Unified real-time Downloads overview: live client telemetry (`speed`, `freeSpaceBytes`, `paused`, `reachable`), tracked Muse grabs + external/untracked category downloads with artwork, episode labels, structured `statusMessages`, and aggregate summary counts. |
+| POST | `/api/downloads/poll` | Admin. Immediately run a single-writer Tracked Download poll across all enabled download clients. |
+| POST | `/api/downloads/:id/import` | Admin. Import a tracked download (Muse grab or external client item) with optional `{ workId?, force? }`; runs pre-import quality/sample gatekeeper unless `force: true`. |
+| DELETE | `/api/downloads/:id` | Admin. Remove or ignore a tracked download (`?deleteData&blocklist&search&ignore`) with library-overlap deletion protection. |
+| POST | `/api/downloads/bulk` | Admin. Run bulk `{ action: 'import' \| 'remove' \| 'ignore', ids, deleteData?, blocklist?, search?, force? }` over tracked downloads. |
 | GET | `/api/naming/presets` | Built-in naming format presets (`standard`, `plex`, `jellyfin`, `mediainfo`) and supported filename/folder tokens. |
 | POST | `/api/naming/preview` | `{ naming, colonReplacement? }`: render live Movie, TV, and Music sample paths for a naming format. |
 | GET, POST | `/api/rename/library` | Admin. Dry-run preview (`?limit`) or apply bulk renames (`{ workIds? }`) across the library to match the configured naming format. |

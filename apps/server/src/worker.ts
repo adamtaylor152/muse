@@ -2,6 +2,7 @@ import { isTmdbNotFoundError, Tvdb, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
 import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, processPendingReleases, searchWork } from './acquire.ts';
+import { importTrackedDownload } from './tracked-downloads.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
 import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
@@ -204,7 +205,14 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'sync-music-list': async ({ id }) => { await syncMusicSubscription(db, musicF, String(id), agg); },
     backup: async () => backupJob(db),
     'check-queue': async () => checkQueue(db, f),
-    'import-download': async ({ grabId, path, remote }) => importDownload(db, String(grabId), path ? String(path) : null, remote ? String(remote) : null),
+    'import-download': async ({ grabId, path, remote }) => importDownload(db, String(grabId), path ? String(path) : null, remote ? String(remote) : null, { fetch: f }),
+    'import-tracked-download': async ({ trackedId, workId, force }) => {
+      await importTrackedDownload(db, String(trackedId), {
+        workId: workId ? String(workId) : undefined,
+        force: Boolean(force),
+        fetch: f,
+      });
+    },
     'apply-import': async ({ id, kind, userMap }) => runImportJob(db, String(id), { kind: kind ? String(kind) : undefined, userMap: userMap as Record<string, string> | undefined }),
     'sync-imports': async () => syncImportSources(db, f),
     'media-sync': async ({ importMissing }) => syncMediaServers(db, { importMissing: Boolean(importMissing), fetch: f }),
