@@ -42,6 +42,9 @@ export interface JellyfinItem {
   lastPlayedAt?: string;
   isFavorite?: boolean;
   likes?: boolean;
+  rating?: number;
+  contentRating?: string;
+  overview?: string;
 }
 
 export interface JellyfinLibrary {
@@ -192,6 +195,11 @@ export function toJellyfinItem(i: Record<string, any>): JellyfinItem {
     lastPlayedAt: ud?.LastPlayedDate,
     ...(typeof ud?.IsFavorite === 'boolean' ? { isFavorite: ud.IsFavorite } : {}),
     ...(typeof ud?.Likes === 'boolean' ? { likes: ud.Likes } : {}),
+    ...(typeof i.CommunityRating === 'number' && Number.isFinite(i.CommunityRating) && i.CommunityRating > 0
+      ? { rating: Math.round(i.CommunityRating * 10) / 10 }
+      : {}),
+    ...(typeof i.OfficialRating === 'string' && i.OfficialRating.trim() ? { contentRating: i.OfficialRating.trim() } : {}),
+    ...(typeof i.Overview === 'string' && i.Overview.trim() ? { overview: i.Overview.trim() } : {}),
   };
 }
 
@@ -414,7 +422,7 @@ export class JellyfinServer {
       Recursive: true,
       IsPlayed: o.isPlayed,
       IsFavorite: o.isFavorite,
-      Fields: 'ProviderIds,Path,DateCreated,ParentId',
+      Fields: 'ProviderIds,Path,DateCreated,ParentId,Overview',
       StartIndex: startIndex,
       Limit: o.limit ?? 200,
     });

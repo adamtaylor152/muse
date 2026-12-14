@@ -182,3 +182,57 @@ test('keyless tmdbFetch does not trip global breaker on 429/403, never falls bac
 
   assert.deepEqual(seenPurposes.slice(0, 2), ['interactive', 'import']);
 });
+
+test('imageFetch and titlesBatch 429/403 responses never trip the shared keyless TMDB circuit breaker', async () => {
+  const aggJson = (body: unknown) => new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+  });
+  let imgCalls = 0;
+  let fallbackCalls = 0;
+  let batchMode: '429' | 'ok' = '429';
+  const f = (async (input: string | URL | Request) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/v1/img') {
+      imgCalls++;
+      return new Response('blocked', { status: 403, headers: { [AGGREGATOR_HEADER]: '1' } });
+    }
+    if (u.pathname === '/v1/titles/batch') {
+      if (batchMode === '429') {
+        return new Response('rate limited', { status: 429, headers: { [AGGREGATOR_HEADER]: '1', 'retry-after': '45' } });
+      }
+      return aggJson({ requested: 1, hydrated: 1, cacheHits: 1, items: { 'movie:550': { id: 550, title: 'Fight Club' } } });
+    }
+    if (u.pathname.startsWith('/v1/tmdb/')) {
+      return aggJson({ id: 550, title: 'Fight Club' });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+  const fallback = (async () => {
+    fallbackCalls++;
+    return new Response('jpeg-bytes', { status: 200 });
+  }) as typeof fetch;
+
+  const agg = aggregator('https://agg.test', { token: 'tok', fetch: f, fallbackFetch: fallback });
+  const tf = agg.tmdbFetch((async () => new Response('direct', { status: 500 })) as typeof fetch, { hasDirectKey: false });
+
+  // Image 403 falls back cleanly to fallbackFetch without tripping downUntil
+  const imgRes = await agg.imageFetch('https://image.tmdb.org/t/p/w500/poster.jpg');
+  assert.equal(imgRes.status, 200);
+  assert.equal(imgCalls, 1);
+  assert.equal(fallbackCalls, 1);
+
+  // Keyless TMDB request still succeeds right after image 403!
+  const tmdbRes = await tf('https://api.themoviedb.org/3/movie/550?api_key=none');
+  assert.equal(tmdbRes.status, 200);
+
+  // titlesBatch with throwOnRateLimit throws structured 429 with retryAfterSec without locking out subsequent calls
+  await assert.rejects(
+    () => agg.titlesBatch([{ kind: 'movie', id: 550 }], { cacheOnly: true, throwOnRateLimit: true }),
+    (err: { statusCode?: number; retryAfterSec?: number }) => err.statusCode === 429 && err.retryAfterSec === 45,
+  );
+  batchMode = 'ok';
+  const batchOk = await agg.titlesBatch([{ kind: 'movie', id: 550 }], { cacheOnly: true, throwOnRateLimit: true });
+  assert.equal(batchOk?.hydrated, 1);
+  assert.equal((await tf('https://api.themoviedb.org/3/movie/550?api_key=none')).status, 200);
+});

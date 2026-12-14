@@ -20,6 +20,8 @@ export type Item = {
   year?: number;
   overview: string;
   rating?: number;
+  contentRating?: string;
+  scores?: { imdb?: number; rottenTomatoes?: number; metacritic?: number };
   audioFormat?: string;
   poster?: string; // full URL
   backdrop?: string; // full URL
@@ -179,29 +181,34 @@ async function loadPopular(): Promise<Item[]> {
 }
 
 async function loadCatalog(): Promise<Catalog> {
-  try {
-    type Page = { results: TmdbResult[] };
-    const [trending, movies, tv, upcoming, popular] = await Promise.all([
-      tmdb<Page>('/trending/all/week'),
-      tmdb<Page>('/movie/popular'),
-      tmdb<Page>('/tv/popular'),
-      tmdb<Page>('/movie/upcoming'),
-      loadPopular(),
-    ]);
-    const typed = (p: Page, t?: 'movie' | 'tv') =>
-      p.results.filter((r) => t || r.media_type === 'movie' || r.media_type === 'tv').map((r) => fromTmdb(r, t ?? (r.media_type as 'movie' | 'tv')));
-    return { live: true, trending: typed(trending), movies: typed(movies, 'movie'), tv: typed(tv, 'tv'), upcoming: typed(upcoming, 'movie'), popular };
-  } catch {
-    const items = SAMPLE.map((s) => ({ ...s, status: simulatedStatus(s.id) }));
-    return {
-      live: false,
-      trending: items,
-      movies: items.filter((i) => i.type === 'movie'),
-      tv: items.filter((i) => i.type === 'tv'),
-      upcoming: items.slice().reverse(),
-      popular: [],
-    };
+  type Page = { results: TmdbResult[] };
+  const [tr, mv, tv, up, pop] = await Promise.allSettled([
+    tmdb<Page>('/trending/all/week'),
+    tmdb<Page>('/movie/popular'),
+    tmdb<Page>('/tv/popular'),
+    tmdb<Page>('/movie/upcoming'),
+    loadPopular(),
+  ]);
+  const ok = (r: PromiseSettledResult<Page>): Page | null => (r.status === 'fulfilled' && Array.isArray(r.value?.results) ? r.value : null);
+  const trending = ok(tr);
+  const movies = ok(mv);
+  const shows = ok(tv);
+  const upcoming = ok(up);
+  const popular = pop.status === 'fulfilled' ? pop.value : [];
+  const typed = (p: Page | null, t?: 'movie' | 'tv') =>
+    (p?.results ?? []).filter((r) => t || r.media_type === 'movie' || r.media_type === 'tv').map((r) => fromTmdb(r, t ?? (r.media_type as 'movie' | 'tv')));
+  if (trending || movies || shows || upcoming || popular.length) {
+    return { live: true, trending: typed(trending), movies: typed(movies, 'movie'), tv: typed(shows, 'tv'), upcoming: typed(upcoming, 'movie'), popular };
   }
+  const items = SAMPLE.map((s) => ({ ...s, status: simulatedStatus(s.id) }));
+  return {
+    live: false,
+    trending: items,
+    movies: items.filter((i) => i.type === 'movie'),
+    tv: items.filter((i) => i.type === 'tv'),
+    upcoming: items.slice().reverse(),
+    popular: [],
+  };
 }
 
 let cache: Promise<Catalog> | undefined;
@@ -210,7 +217,12 @@ export function useCatalog(): Catalog | undefined {
   const [catalog, setCatalog] = useState<Catalog>();
   useEffect(() => {
     let alive = true;
-    (cache ??= loadCatalog()).then((c) => alive && setCatalog(c));
+    const req = (cache ??= loadCatalog().then((c) => {
+      // Never lock the entire browser session into offline sample mode after a transient startup 429/503.
+      if (!c.live) setTimeout(() => { if (cache === req) cache = undefined; }, 15_000);
+      return c;
+    }));
+    req.then((c) => alive && setCatalog(c));
     return () => {
       alive = false;
     };

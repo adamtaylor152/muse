@@ -47,7 +47,9 @@ export const Icon = {
 // ---------- Artwork with generated fallback ----------
 export function Art({ item, kind, className = '' }: { item: Item; kind: 'poster' | 'backdrop'; className?: string }) {
   const src = kind === 'poster' ? item.poster : item.backdrop ?? item.poster;
-  if (src) return <img className={`art ${className}`} src={src} alt="" loading="lazy" decoding="async" />;
+  const [broken, setBroken] = useState(false);
+  useEffect(() => { setBroken(false); }, [src]);
+  if (src && !broken) return <img className={`art ${className}`} src={src} alt="" loading="lazy" decoding="async" onError={() => setBroken(true)} />;
   return (
     <div className={`art art-fallback art-${kind} ${className}`} style={{ '--h': hue(item.title) } as CSSProperties} aria-hidden="true">
       <span>{item.title}</span>
@@ -169,6 +171,7 @@ export const detailLink = (item: Item) =>
 export function PosterCard({ item, sub }: { item: Item; sub?: string }) {
   const lib = useLibrary();
   const status = statusOf(item, lib);
+  const autoSub = [item.year, item.rating ? `★ ${item.rating.toFixed(1)}` : null].filter(Boolean).join(' · ');
   return (
     <Link {...detailLink(item)} className={`card poster-card${item.type === 'music' ? ' square' : ''}`}>
       <div className="card-frame">
@@ -176,7 +179,7 @@ export function PosterCard({ item, sub }: { item: Item; sub?: string }) {
         <Badge status={status} resolution={resolutionOf(item, lib)} compact />
       </div>
       <span className="card-title">{item.title}</span>
-      <span className="card-sub" title={sub}>{sub ?? item.year ?? ''}</span>
+      <span className="card-sub" title={sub ?? autoSub}>{sub ?? autoSub}</span>
     </Link>
   );
 }

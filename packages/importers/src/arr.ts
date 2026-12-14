@@ -455,3 +455,52 @@ export function extractArrArtwork(images?: ArrImage[]): { posterPath?: string; b
     ...(backdropPath ? { backdropPath } : {}),
   };
 }
+
+export type ArrRatingEntry = { value?: number; votes?: number };
+export type ArrRatings = {
+  value?: number;
+  votes?: number;
+  tmdb?: ArrRatingEntry;
+  imdb?: ArrRatingEntry;
+  rottenTomatoes?: ArrRatingEntry;
+  metacritic?: ArrRatingEntry;
+};
+
+/** Extracts normalized TMDB/IMDb/RT/Metacritic ratings, US age certification, and genres from Radarr/Sonarr items. */
+export function extractArrRatings(input: {
+  ratings?: ArrRatings;
+  certification?: string;
+  genres?: string[];
+}): {
+  rating?: number;
+  certification?: string;
+  scores?: { imdb?: number; rottenTomatoes?: number; metacritic?: number };
+  genres?: string[];
+} {
+  const num = (v?: number, min = 0.1, max = 100) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : undefined;
+  const r = input.ratings;
+  const tmdbVal = num(r?.tmdb?.value, 0.1, 10) ?? num(r?.value, 0.1, 10);
+  const imdbVal = num(r?.imdb?.value, 0.1, 10);
+  const rtVal = num(r?.rottenTomatoes?.value, 0, 100);
+  const mcVal = num(r?.metacritic?.value, 0, 100);
+  const rating = tmdbVal !== undefined
+    ? Math.round(tmdbVal * 10) / 10
+    : imdbVal !== undefined
+      ? Math.round(imdbVal * 10) / 10
+      : undefined;
+  const scores: { imdb?: number; rottenTomatoes?: number; metacritic?: number } = {};
+  if (imdbVal !== undefined) scores.imdb = Math.round(imdbVal * 10) / 10;
+  if (rtVal !== undefined) scores.rottenTomatoes = Math.round(rtVal);
+  if (mcVal !== undefined) scores.metacritic = Math.round(mcVal);
+  const certification = typeof input.certification === 'string' && input.certification.trim() ? input.certification.trim() : undefined;
+  const genres = Array.isArray(input.genres)
+    ? [...new Set(input.genres.filter((g): g is string => typeof g === 'string' && g.trim().length > 0).map((g) => g.trim()))]
+    : undefined;
+  return {
+    ...(rating !== undefined ? { rating } : {}),
+    ...(certification ? { certification } : {}),
+    ...(Object.keys(scores).length ? { scores } : {}),
+    ...(genres?.length ? { genres } : {}),
+  };
+}

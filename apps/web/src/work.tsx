@@ -71,7 +71,7 @@ export function WorkPage() {
         {e.posterPath ? <img className={e.type === 'music' ? 'work-cover square' : 'work-cover'} src={e.posterPath.startsWith('http') ? img(e.posterPath) : tmdbImg('w342', e.posterPath)} alt="" /> : <div className="work-cover art-fallback" style={{ '--h': hue(e.title) } as CSSProperties}><span>{e.title}</span></div>}
         <div>
           <h1 className="page-title">{e.title}</h1>
-          <p className="muted">{[e.kind === 'track' ? 'Song' : e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.artistName, e.year].filter(Boolean).join(' · ')}</p>
+          <p className="muted">{[e.kind === 'track' ? 'Song' : e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.artistName, e.year, e.contentRating, e.rating ? `★ ${e.rating.toFixed(1)}` : null].filter(Boolean).join(' · ')}</p>
           <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album' && e.kind !== 'track'} rate />
         </div>
       </div>

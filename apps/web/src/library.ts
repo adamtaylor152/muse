@@ -35,6 +35,9 @@ export type Entry = IndexEntry & {
   albums?: { have: number; total: number } | null;
   overview: string | null;
   backdropPath: string | null;
+  rating?: number | null;
+  contentRating?: string | null;
+  scores?: { imdb?: number; rottenTomatoes?: number; metacritic?: number } | null;
   /** What most of its files are, e.g. 1080p. */
   resolution: string | null;
   audioFormat?: string | null;
@@ -201,6 +204,9 @@ export const entryToItem = (e: IndexEntry & Partial<Entry>): Item => ({
   lengthMs: e.lengthMs ?? undefined,
   year: e.year ?? undefined,
   overview: e.overview ?? '',
+  rating: e.rating ?? undefined,
+  contentRating: e.contentRating ?? undefined,
+  scores: e.scores ?? undefined,
   audioFormat: e.audioFormat ?? undefined,
   poster: e.posterPath ? (e.posterPath.startsWith('http') ? img(tvdbThumb(e.posterPath)) : tmdbImg('w500', e.posterPath)) : undefined,
   backdrop: e.backdropPath ? (e.backdropPath.startsWith('http') ? img(e.backdropPath) : tmdbImg('w1280', e.backdropPath)) : undefined,

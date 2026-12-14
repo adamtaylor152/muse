@@ -581,13 +581,14 @@ function LibraryTable({ entries, sort, dir, onSort, selecting = false, picked, o
   return (
     <div className="lib-table-wrap">
       <table className="lib-table">
-        <thead><tr>{selecting && <th className="col-check" />} {th('title', 'Title', 'col-title')}{th('year', 'Year', 'col-year')}<th className="col-status">Status</th><th className="col-extra">Episodes</th>{th('size', 'On disk', 'col-extra')}{th('added', 'Added', 'col-extra')}</tr></thead>
+        <thead><tr>{selecting && <th className="col-check" />} {th('title', 'Title', 'col-title')}{th('year', 'Year', 'col-year')}<th className="col-extra">Rating</th><th className="col-status">Status</th><th className="col-extra">Episodes</th>{th('size', 'On disk', 'col-extra')}{th('added', 'Added', 'col-extra')}</tr></thead>
         <tbody>
           {entries.map((e) => (
             <tr key={e.id}>
               {selecting && <td className="col-check"><input type="checkbox" aria-label={`Select ${e.title}`} checked={Boolean(picked?.has(e.id))} onChange={() => onToggle?.(e.id)} /></td>}
               <td className="col-title"><Link {...detailLink(entryToItem(e))}>{e.title}</Link></td>
               <td className="col-year">{e.year ?? ''}</td>
+              <td className="col-extra">{[e.rating ? `★ ${e.rating.toFixed(1)}` : null, e.contentRating].filter(Boolean).join(' · ')}</td>
               <td className="col-status"><span className="status-inline"><span className={`s-${e.status}`}>{STATUS_LABEL[e.status]}</span>{e.status === 'available' && e.resolution && <span className="tag tag-res">{e.resolution === '2160p' ? '4K' : e.resolution}</span>}</span></td>
               <td className="col-extra">{e.episodes ? `${e.episodes.have} of ${e.episodes.total}` : ''}</td>
               <td className="col-extra">{e.sizeOnDisk ? bytes(e.sizeOnDisk) : ''}</td>
@@ -842,6 +843,7 @@ export function Title() {
   const region = viewerRegion();
   const lang = navigator.language.slice(0, 2);
   const [details, setDetails] = useState<Details & About & Parameters<typeof fromTmdb>[0]>();
+  const [detailsDone, setDetailsDone] = useState(false);
   const [refused, setRefused] = useState<string>(); // over this profile's rating limit
   const [choosing, setChoosing] = useState(false);
   const [watching, setWatching] = useState(false);
@@ -849,21 +851,28 @@ export function Title() {
   // Titles found through search may not be in the catalog: build them from the details call.
   const entry = entryOf(id, lib) ?? undefined;
   const item = (c && allItems(c).find((i) => i.id === id)) ?? (details ? fromTmdb(details, type) : entry && entryToItem(entry));
+  const validTmdb = /^\d+$/.test(tmdbId ?? '');
 
   useEffect(() => {
     setDetails(undefined);
+    setDetailsDone(false);
     setRefused(undefined);
-    if (!c?.live || !/^\d+$/.test(tmdbId ?? '')) return;
+    if (!validTmdb) { setDetailsDone(true); return; }
     let live = true; // a slower answer for the previous title must not land on this one
     // One call: the title assembled from every provider (TMDB details, cast, related titles, IDs, trailers, age ratings,
-    // streaming services, plus IMDb / Rotten Tomatoes / Metacritic scores and TVDB's facts).
-    api<NonNullable<typeof details>>(`/title/${type}/${tmdbId}?include_video_language=${lang},en,null`).then((d) => { if (live) setDetails(d); })
-      .catch((e: Error) => { if (live && /limit of/.test(e.message)) setRefused(e.message); });
+    // streaming services, plus IMDb / Rotten Tomatoes / Metacritic scores and TVDB's facts). Never gated on Home catalog
+    // discovery so a transient shelf rate limit never blanks out title pages or ratings.
+    api<NonNullable<typeof details>>(`/title/${type}/${tmdbId}?include_video_language=${lang},en,null`)
+      .then((d) => { if (live) { setDetails(d); setDetailsDone(true); } })
+      .catch((e: Error) => {
+        if (!live) return;
+        if (/limit of/.test(e.message)) setRefused(e.message);
+        setDetailsDone(true);
+      });
     return () => { live = false; };
-  }, [type, tmdbId, c?.live]);
+  }, [type, tmdbId, validTmdb, lang]);
 
   const { data: play } = useApi<{ server: string; kind: string; url: string }[]>(entry ? `/works/${entry.id}/play` : null);
-  const validTmdb = Boolean(c?.live && /^\d+$/.test(tmdbId ?? ''));
   const artworkPath = !validTmdb
     ? null
     : type === 'movie'
@@ -881,7 +890,7 @@ export function Title() {
   const { data: animeRel, reload: reloadAnimeRel } = useApi<AnimeRelationsData>(isAnime ? `/anime/relations/tmdb/${tmdbId}` : null, ['activity']);
 
   if (refused) return <div className="page"><h1 className="page-title">Not available</h1><p className="empty">{refused}.</p></div>;
-  if (!c || (!item && c.live && !details)) return <div className="hero hero-loading" aria-busy="true" />;
+  if (!item && (!c || (validTmdb && !detailsDone))) return <div className="hero hero-loading" aria-busy="true" />;
   if (!item) return <div className="page"><h1 className="page-title">Not found</h1><p className="empty">This title isn’t in the catalog any more. Search for it with ⌘K.</p></div>;
 
   const status = statusOf(item, lib);
@@ -899,9 +908,15 @@ export function Title() {
   const seasons = entry ? [] : (details?.seasons ?? []).filter((s) => s.season_number > 0);
   const cast = (details?.aggregate_credits ?? details?.credits)?.cast.slice(0, 20) ?? [];
   const about = details && {
-    facts: facts(details, type, region), scores: scores(details, details.muse?.scores), crew: crew(details, type),
+    facts: facts(details, type, region), scores: scores(details, details.muse?.scores ?? entry?.scores ?? undefined), crew: crew(details, type),
     trailer: trailer(details, lang), watch: whereToWatch(details, region), links: links(details, type, tmdbId),
   };
+  const heroScores = about
+    ? about.scores
+    : entry
+      ? scores({ vote_average: entry.rating ?? undefined, vote_count: entry.rating ? 1 : 0 }, entry.scores ?? undefined)
+      : [];
+  const heroCert = (details && certification(details, region)) || entry?.contentRating || undefined;
   const showAbout = Boolean(about && (about.facts.length > 0 || about.watch));
   const serverName = (k: string) => (k === 'plex' ? 'Plex' : k === 'emby' ? 'Emby' : 'Jellyfin');
   const related = (details?.recommendations?.results.length ? details.recommendations.results : details?.similar?.results ?? [])
@@ -940,11 +955,11 @@ export function Title() {
         <div className="title-info">
           <Badge status={status} resolution={resolutionOf(item, lib)} />
           <HeroTitleLogo title={item.title} clearLogo={artwork?.clearLogo} />
-          <Meta item={item} extra={[details && certification(details, region), genres, runtime]} />
+          <Meta item={item} extra={[heroCert, genres, runtime]} />
           {type === 'movie' && <MovieReleaseDatesBar dates={releaseDates} />}
           {entry && <Watchers workId={entry.id} movie={type === 'movie'} rate={type === 'movie' || type === 'tv'} />}
-          {about && about.scores.length > 0 && (
-            <ul className="hero-scores" aria-label="Ratings">{about.scores.map((r) => <li key={r.label} title={`${r.label}: ${r.value}`}><RatingIcon score={r} /><strong>{r.value}</strong><span className="sr-only"> on {r.label}</span></li>)}</ul>
+          {heroScores.length > 0 && (
+            <ul className="hero-scores" aria-label="Ratings">{heroScores.map((r) => <li key={r.label} title={`${r.label}: ${r.value}`}><RatingIcon score={r} /><strong>{r.value}</strong><span className="sr-only"> on {r.label}</span></li>)}</ul>
           )}
           {details?.tagline && <p className="tagline">{details.tagline}</p>}
           <p className="overview">{item.overview}</p>

@@ -382,3 +382,36 @@ test('extractArrArtwork normalizes TMDB paths, keeps trusted TVDB/CAA/Fanart URL
     { coverType: 'poster', url: '/MediaCover/1/poster.jpg', remoteUrl: 'http://192.168.1.50:7878/MediaCover/1/poster.jpg' },
   ]), {});
 });
+
+test('extractArrRatings extracts Radarr multi-source scores, Sonarr ratings, certifications, and genres', async () => {
+  const { extractArrRatings } = await import('../src/arr.ts');
+  assert.deepEqual(extractArrRatings({
+    certification: 'PG-13',
+    genres: ['Science Fiction', 'Drama', 'Drama'],
+    ratings: {
+      tmdb: { value: 8.24, votes: 14000 },
+      imdb: { value: 8.5, votes: 900000 },
+      rottenTomatoes: { value: 93 },
+      metacritic: { value: 79 },
+    },
+  }), {
+    rating: 8.2,
+    certification: 'PG-13',
+    scores: { imdb: 8.5, rottenTomatoes: 93, metacritic: 79 },
+    genres: ['Science Fiction', 'Drama'],
+  });
+
+  // Sonarr flat rating shape
+  assert.deepEqual(extractArrRatings({
+    certification: 'TV-MA',
+    ratings: { value: 8.7, votes: 4200 },
+    genres: ['Thriller'],
+  }), {
+    rating: 8.7,
+    certification: 'TV-MA',
+    genres: ['Thriller'],
+  });
+
+  // Zero/empty values are omitted cleanly
+  assert.deepEqual(extractArrRatings({ ratings: { value: 0 }, certification: '  ', genres: [] }), {});
+});

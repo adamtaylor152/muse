@@ -561,7 +561,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       const key = '/v1/artwork';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
       const qs = tmdbId ? `?tmdb=${encodeURIComponent(String(tmdbId))}` : '';
-      const res = await ask(`${root}/v1/artwork/${encodeURIComponent(kind)}/${encodeURIComponent(String(id))}${qs}`, undefined, { allow501: true });
+      const res = await ask(`${root}/v1/artwork/${encodeURIComponent(kind)}/${encodeURIComponent(String(id))}${qs}`, undefined, { allow501: true, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -574,7 +574,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     async animeRelations(provider: string, id: string | number): Promise<AnimeRelations | undefined> {
       const key = '/v1/anime/relations';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}/v1/anime/relations/${encodeURIComponent(provider)}/${encodeURIComponent(String(id))}`, undefined, { allow501: true });
+      const res = await ask(`${root}/v1/anime/relations/${encodeURIComponent(provider)}/${encodeURIComponent(String(id))}`, undefined, { allow501: true, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -587,7 +587,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     async releaseDates(tmdbId: number, region = 'US'): Promise<MovieReleaseDates | undefined> {
       const key = '/v1/releases/dates';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}/v1/releases/dates/${encodeURIComponent(String(tmdbId))}?region=${encodeURIComponent(region)}`, undefined, { allow501: true });
+      const res = await ask(`${root}/v1/releases/dates/${encodeURIComponent(String(tmdbId))}?region=${encodeURIComponent(region)}`, undefined, { allow501: true, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -600,7 +600,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     async artistEvents(mbid: string): Promise<ArtistEvents | undefined> {
       const key = '/v1/music/artist/events';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}/v1/music/artist/${encodeURIComponent(mbid)}/events`, undefined, { allow501: true });
+      const res = await ask(`${root}/v1/music/artist/${encodeURIComponent(mbid)}/events`, undefined, { allow501: true, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -612,12 +612,32 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     /** 1-call batch hydration for up to 50 movie/TV titles from the aggregator. */
     async titlesBatch<T = Record<string, unknown>>(
       items: { kind: 'movie' | 'tv'; id: number }[],
-      batchOpts: { cacheOnly?: boolean; language?: string } = {},
+      batchOpts: { cacheOnly?: boolean; language?: string; throwOnRateLimit?: boolean; headers?: Record<string, string> } = {},
     ): Promise<{ requested: number; hydrated: number; cacheHits: number; items: Record<string, T | null> } | undefined> {
       const key = '/v1/titles/batch';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${key}`, { items: items.slice(0, 50), ...batchOpts }, { allow501: true, timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000) });
+      const { throwOnRateLimit, headers, ...payloadOpts } = batchOpts;
+      const res = await ask(`${root}${key}`, { items: items.slice(0, 50), ...payloadOpts }, {
+        allow501: true,
+        timeoutMs: Math.max(opts.timeoutMs ?? 8000, 20_000),
+        headers,
+        tripOn429: false,
+        tripOn403: false,
+        return429: true,
+        return403: true,
+      });
       if (!res) return undefined;
+      if (res.status === 429 || res.status === 403) {
+        if (throwOnRateLimit) {
+          const after = Number(res.headers.get('retry-after'));
+          const retryAfterSec = Number.isFinite(after) && after > 0 ? after : undefined;
+          throw Object.assign(
+            new Error(res.status === 429 ? 'Metadata batch hydration is temporarily rate limited.' : 'Metadata batch hydration is temporarily blocked.'),
+            { statusCode: res.status, ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) },
+          );
+        }
+        return undefined;
+      }
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
         return undefined;
@@ -631,7 +651,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     ): Promise<{ requested: number; items: Record<string, T | null> } | undefined> {
       const key = '/v1/music/batch';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${key}`, { items: items.slice(0, 50) }, { allow501: true, timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000) });
+      const res = await ask(`${root}${key}`, { items: items.slice(0, 50) }, { allow501: true, timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000), tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -929,6 +949,8 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       const res = await ask(`${root}/v1/img?direct=1&u=${encodeURIComponent(String(url))}`, undefined, {
         timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000),
         tripOnTimeout: false,
+        tripOn429: false,
+        tripOn403: false,
         signal: signal ?? undefined,
       });
       return res && (res.ok || res.status === 404) ? res : fallback(url, fallbackInit);

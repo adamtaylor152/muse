@@ -71,6 +71,7 @@ const ITEM_SCHEMA = {
         year: { type: ['integer', 'null'] },
         posterPath: { type: ['string', 'null'] },
         overview: { type: ['string', 'null'] },
+        rating: { type: ['number', 'null'] },
         aliases: {
           type: 'array',
           items: {

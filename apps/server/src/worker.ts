@@ -8,7 +8,7 @@ import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { enqueue, getSetting, pruneJobs, setSetting, type Handler } from './jobs.ts';
 import { pruneApiCache } from '@muse/cache';
 import { parse } from '@muse/parser';
-import { ALL_EPISODES, ALL_FILES, refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
+import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
 import { importServerHistory, refreshPlays } from './plays.ts';
@@ -218,10 +218,13 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
     'library-snapshot': async () => librarySnapshot(db),
     'plex-tokens': async () => { await refreshPlexTokens(db, f); },
     'import-plex-history': async ({ serverId }) => { await importServerHistory(db, String(serverId), f); },
+    'backfill-metadata': async () => {
+      await backfillMetadata(db, tmdb, agg);
+    },
     'refresh-metadata': async ({ workId }) => {
-      if (!tmdb) return;
+      if (!tmdb && !agg) return;
       try {
-        await refreshMetadata(db, tmdb, String(workId));
+        await refreshMetadata(db, tmdb, String(workId), agg);
       } catch (err) {
         if (!(err instanceof HttpError && err.status === 404)) throw err;
         // Gone from TMDB: mark the stale TMDB ID deleted and try automatic recovery via IMDb, TVDB,
@@ -238,7 +241,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
         }
         const recovered = await rematchWork(db, String(workId), tmdb, undefined, { enqueueRefresh: false }).catch(() => ({ status: 'unmatched' as const }));
         if (recovered.status === 'matched') {
-          await refreshMetadata(db, tmdb, String(workId)).catch(() => undefined);
+          await refreshMetadata(db, tmdb, String(workId), agg).catch(() => undefined);
           return;
         }
         if (recovered.status === 'merged' || recovered.status === 'skipped') return;

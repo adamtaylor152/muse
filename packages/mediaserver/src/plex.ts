@@ -367,6 +367,11 @@ export interface PlexItem {
   lastViewedAt?: number;
   /** The token's user's rating, 1–10. */
   userRating?: number;
+  /** Critic/audience rating from Plex metadata (0–10). */
+  rating?: number;
+  /** Content/age rating (e.g. "PG-13", "TV-MA"). */
+  contentRating?: string;
+  summary?: string;
   files: string[];
 }
 
@@ -591,6 +596,11 @@ export function toPlexItem(m: Record<string, any>): PlexItem {
     viewCount: Number(m.viewCount ?? 0),
     lastViewedAt: m.lastViewedAt,
     userRating: m.userRating === undefined ? undefined : Number(m.userRating),
+    ...(typeof (m.audienceRating ?? m.rating) === 'number' && Number.isFinite(Number(m.audienceRating ?? m.rating)) && Number(m.audienceRating ?? m.rating) > 0
+      ? { rating: Math.round(Number(m.audienceRating ?? m.rating) * 10) / 10 }
+      : {}),
+    ...(typeof m.contentRating === 'string' && m.contentRating.trim() ? { contentRating: m.contentRating.trim() } : {}),
+    ...(typeof m.summary === 'string' && m.summary.trim() ? { summary: m.summary.trim() } : {}),
     files,
   };
 }

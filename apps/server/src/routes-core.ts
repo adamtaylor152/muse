@@ -1,6 +1,7 @@
 import { constants as fsConstants } from 'node:fs';
 import { copyFile, link, lstat, mkdir, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
+import type { Aggregator } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import { upgradesWanted, whatWouldBeatThis } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
@@ -9,7 +10,7 @@ import { applyLibraryRename, currentFileFromRow, refreshHook, removeEmptyFolders
 import { authEvents, can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
-import { entryById, upsertWork } from './library.ts';
+import { entryById, hydratePageArtwork, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
 import { allowedRatings } from './routes-people.ts';
@@ -78,7 +79,7 @@ export const attentionActions: Record<string, (db: pg.Pool, payload: Record<stri
   },
 };
 
-export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tmdb?: Tmdb }) {
+export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Pool; tmdb?: Tmdb; agg?: Aggregator }) {
   // ---------- Root folders ----------
   app.get('/api/root-folders', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view root folders' });
@@ -230,8 +231,11 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tm
 
   // ---------- Works ----------
   app.get<{ Params: { id: string } }>('/api/works/:id', { schema: { params: uuidParam } }, async (req) => {
-    const entry = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
-    if (!entry) throw notFound('Title');
+    const initial = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
+    if (!initial) throw notFound('Title');
+    const [entry = initial] = (initial.kind === 'movie' || initial.kind === 'series')
+      ? await hydratePageArtwork(db, tmdb, [initial], { agg, inlineBudgetMs: 1500, inlineMax: 1 })
+      : [initial];
     const id = req.params.id;
     const [files, units, activity, requests, issues, origLang, workMeta] = await Promise.all([
       db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
