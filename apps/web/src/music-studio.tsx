@@ -1618,11 +1618,12 @@ export function MusicStudio({
       className={`music-studio${rightOpen ? ' has-right' : ''}${standaloneMode ? ' is-standalone' : ''}`}
       style={{ ['--player-accent' as string]: accentRgb }}
     >
+      {/* Desktop app: the way back to Muse 360 sits in the window's title strip, above the columns. */}
+      {desktop && <Link to="/" className="studio-back" aria-label="Back to Muse 360">‹ Muse 360</Link>}
       {/* COLUMN 1: LEFT LIBRARY RAIL */}
       <aside className="studio-rail" aria-label="Music navigation and library">
         {standaloneMode && (
-          <div className={`studio-rail-brand${desktop ? ' is-stacked' : ''}`}>
-            {desktop && <Link to="/" className="studio-switch-btn">← Back to 360</Link>}
+          <div className="studio-rail-brand">
             {/* Same lockup as the Muse Music mobile apps: the brand wordmark with "music" in the spectrum gradient. */}
             <Logo height={desktop ? 22 : 18} music label="Muse Music" />
             {!desktop && (

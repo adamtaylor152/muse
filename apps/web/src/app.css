@@ -4490,8 +4490,15 @@ span.row-poster { display: block; }
 .studio-switch-btn:hover { background: var(--glass-strong); color: var(--text); }
 .studio-switch-btn { flex-shrink: 0; white-space: nowrap; }
 .studio-rail-brand { gap: 8px; }
-/* Desktop app: the way back to 360 sits above the Muse Music lockup. */
-.studio-rail-brand.is-stacked { flex-direction: column; align-items: flex-start; gap: 10px; padding: 12px; }
+/* Desktop app: Music leaves a title strip above its columns, holding the way back to Muse 360.
+   The desktop app moves the link clear of the macOS traffic lights. */
+html.desktop .music-studio.is-standalone { --studio-top: 44px; }
+.studio-back {
+  position: fixed; top: 13px; left: 14px; z-index: 52;
+  display: inline-flex; align-items: center; height: 26px; padding: 0 8px; border-radius: 6px;
+  font-size: 13px; font-weight: 500; color: var(--muted); transition: background 0.15s, color 0.15s;
+}
+.studio-back:hover { background: var(--glass); color: var(--text); }
 
 /* The library shrinks first, down to its minimum; only then does the nav scroll, so no section is hidden on a normal window. */
 .studio-rail-nav {
