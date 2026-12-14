@@ -117,6 +117,8 @@ export const INDEXER_OPTIONS = {
   proxyUrl: '',
   /** Optional FlareSolverr v1 endpoint (e.g. http://flaresolverr:8191/v1) used on Cloudflare 403/503 challenges. */
   flaresolverrUrl: '',
+  /** Optional Newznab/Torznab category IDs (e.g. [2000, 5000]); empty uses media-kind defaults. */
+  categories: [] as number[],
   /** Optional sync manager tag (e.g. 'prowlarr') for live automated indexer syncing. */
   managedBy: '',
 };
@@ -165,6 +167,7 @@ export const optionsSchema = (table: 'indexer' | 'download_client') => ({
       dailyGrabLimit: { type: 'integer', minimum: 0, maximum: 1_000_000 },
       proxyUrl: { type: 'string', maxLength: 500, pattern: '^(|https?://.+)$' },
       flaresolverrUrl: { type: 'string', maxLength: 500, pattern: '^(|https?://.+)$' },
+      categories: { type: 'array', maxItems: 64, items: { type: 'integer', minimum: 1, maximum: 999_999 } },
       managedBy: { type: 'string', maxLength: 40 },
     }
     : {

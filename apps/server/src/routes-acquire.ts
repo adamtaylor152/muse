@@ -5,7 +5,7 @@ import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustom
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findPreviewReleases, findReleases, grab, grabPendingNow, indexerFor, invalidateDownloadClientCache, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, queueSnapshot, renamePlan, type Decision, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
+import { addToBlocklist, applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findPreviewReleases, findReleases, grab, grabPendingNow, indexerFor, invalidateDownloadClientCache, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, qualityLabel, queueSnapshot, renamePlan, type Decision, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { getDownloadsOverview, importTrackedDownload, syncTrackedDownloads } from './tracked-downloads.ts';
 import { can } from './auth.ts';
 import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
@@ -640,17 +640,38 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   });
 
   /** Admin: blocklist a bad/fake release directly from Interactive Search without downloading it first. */
-  app.post<{ Params: { id: string }; Body: { title: string; guid?: string; reason?: string } }>('/api/works/:id/blocklist', {
+  app.post<{ Params: { id: string }; Body: { title: string; guid?: string; infoHash?: string; indexer?: string; protocol?: string; sizeBytes?: number; reason?: string } }>('/api/works/:id/blocklist', {
     schema: {
       params: uuidParam,
-      body: { type: 'object', required: ['title'], additionalProperties: false, properties: { title: { type: 'string', minLength: 1, maxLength: 500 }, guid: { type: 'string', maxLength: 500 }, reason: { type: 'string', maxLength: 300 } } },
+      body: {
+        type: 'object',
+        required: ['title'],
+        additionalProperties: false,
+        properties: {
+          title: { type: 'string', minLength: 1, maxLength: 500 },
+          guid: { type: 'string', maxLength: 500 },
+          infoHash: { type: 'string', maxLength: 128 },
+          indexer: { type: 'string', maxLength: 200 },
+          protocol: { type: 'string', maxLength: 32 },
+          sizeBytes: { type: 'number', minimum: 0 },
+          reason: { type: 'string', maxLength: 300 },
+        },
+      },
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can blocklist releases' });
-    await db.query(
-      `insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, $4)`,
-      [req.params.id, req.body.title, req.body.guid ?? null, req.body.reason?.trim() || 'Blocked from interactive search'],
-    );
+    await addToBlocklist(db, {
+      workId: req.params.id,
+      title: req.body.title,
+      guid: req.body.guid ?? null,
+      infoHash: req.body.infoHash ?? null,
+      indexerName: req.body.indexer ?? null,
+      protocol: req.body.protocol ?? null,
+      sizeBytes: req.body.sizeBytes ?? null,
+      qualityLabel: qualityLabel(parse(req.body.title)),
+      reasonCode: 'manual',
+      reason: req.body.reason?.trim() || 'Blocked from interactive search',
+    });
     for (const k of [...recent.keys()]) if (k.includes(req.params.id)) recent.delete(k);
     await logActivity(db, { kind: 'blocklisted', workId: req.params.id, message: `Blocklisted ${req.body.title}` });
     return reply.code(201).send({ ok: true });
@@ -790,7 +811,21 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         return reply.code(502).send({ error: `Could not cancel download in ${g.name}: ${(err as Error).message}` });
       }
     }
-    if (req.query.blocklist === 'true') await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Removed from the queue')`, [g.work_id, g.release.title, g.release.guid]);
+    if (req.query.blocklist === 'true') {
+      await addToBlocklist(db, {
+        workId: g.work_id,
+        title: g.release.title,
+        guid: g.release.guid,
+        infoHash: g.release.infoHash,
+        indexerId: g.release.indexerId,
+        indexerName: g.release.indexer,
+        protocol: g.release.protocol,
+        sizeBytes: g.release.sizeBytes,
+        qualityLabel: qualityLabel(parse(g.release.title)),
+        reasonCode: 'queue-removed',
+        reason: 'Removed from the queue',
+      });
+    }
     await db.query(`update grab set status = 'failed', error = 'Removed', updated_at = now() where id = $1`, [req.params.id]);
     await db.query(`update tracked_download set state = 'ignored', updated_at = now() where grab_id = $1`, [req.params.id]).catch(() => undefined);
     return reply.code(204).send();
@@ -1007,10 +1042,14 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     }
 
     if (wantBlocklist && td.work_id) {
-      await db.query(
-        `insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Removed from downloads')`,
-        [td.work_id, td.title, td.grab_guid ?? null],
-      );
+      await addToBlocklist(db, {
+        workId: td.work_id,
+        title: td.title,
+        guid: td.grab_guid ?? null,
+        qualityLabel: qualityLabel(parse(td.title)),
+        reasonCode: 'download-removed',
+        reason: 'Removed from downloads',
+      });
     }
     if (td.grab_id) {
       await db.query(`update grab set status = 'failed', error = 'Removed', updated_at = now() where id = $1 and status <> 'imported'`, [td.grab_id]);
@@ -1102,7 +1141,14 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         continue;
       }
       if (blocklist && td.work_id) {
-        await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Bulk removed from downloads')`, [td.work_id, td.title, td.grab_guid ?? null]);
+        await addToBlocklist(db, {
+          workId: td.work_id,
+          title: td.title,
+          guid: td.grab_guid ?? null,
+          qualityLabel: qualityLabel(parse(td.title)),
+          reasonCode: 'bulk-removed',
+          reason: 'Bulk removed from downloads',
+        });
       }
       if (td.grab_id) {
         await db.query(`update grab set status = 'failed', error = 'Removed', updated_at = now() where id = $1 and status <> 'imported'`, [td.grab_id]);

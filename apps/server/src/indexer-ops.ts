@@ -1,15 +1,32 @@
 // Prowlarr & Jackett Live Auto-Sync, Proxy/FlareSolverr Bridge & Multi-Indexer Diagnostic Search.
-import { jackettIndexers, prowlarrInspect, type ClientDiagnostic } from '@muse/acquire';
+import { IndexerError, jackettIndexers, NewznabIndexer, prowlarrInspect, type ClientDiagnostic, type IndexerCaps } from '@muse/acquire';
 import { parse } from '@muse/parser';
 import { evaluate, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { defaultQualityTargets, engineOptions, indexerFor, indexerOptions, wrapIndexerFetch, type IntegrationRow } from './acquire.ts';
+import { defaultQualityTargets, engineOptions, indexerFor, indexerOptions, refreshIndexerCaps, wrapIndexerFetch, type IntegrationRow } from './acquire.ts';
 export { wrapIndexerFetch };
 import { can } from './auth.ts';
-import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
+import { listIndexerHealth, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { getSetting, logActivity, publish, setSetting } from './jobs.ts';
 import { normalizeSettingsUrlSecrets, redactUrlCredentials, sealFields } from './secrets.ts';
+
+function normalizeSyncUrlKey(raw: string | undefined): string {
+  return String(raw ?? '').trim().replace(/\/+$/, '').replace(/\/api$/i, '').toLowerCase();
+}
+
+const PRESERVED_LOCAL_INDEXER_KEYS = [
+  'proxyUrl',
+  'flaresolverrUrl',
+  'downloadClientId',
+  'categories',
+  'dailyApiLimit',
+  'dailyGrabLimit',
+  'minSeedRatio',
+  'minSeedTimeMinutes',
+  'seedRatioLimit',
+  'seedTimeMinutes',
+] as const;
 
 export type ProwlarrSyncConfig = {
   enabled: boolean;
@@ -115,7 +132,7 @@ export async function syncProwlarrIndexers(
   const { rows: existing } = await db.query<{
     id: string; name: string; implementation: string; settings: { url?: string; apiKey?: string }; options: Record<string, unknown>; enabled: boolean; priority: number;
   }>(`select id, name, implementation, settings, options, enabled, priority from indexer`);
-  const byUrl = new Map(existing.map((e) => [String(normalizeSettingsUrlSecrets(e.settings ?? {}).url ?? ''), e]));
+  const byUrl = new Map(existing.map((e) => [normalizeSyncUrlKey(String(normalizeSettingsUrlSecrets(e.settings ?? {}).url ?? '')), e]));
   const seenUrls = new Set<string>();
 
   let added = 0;
@@ -125,9 +142,10 @@ export async function syncProwlarrIndexers(
   for (const item of list) {
     const normSettings = normalizeSettingsUrlSecrets({ url: item.url, apiKey: item.apiKey });
     const normUrl = String(normSettings.url ?? item.url);
+    const normKey = normalizeSyncUrlKey(normUrl);
     const normApiKey = typeof normSettings.apiKey === 'string' ? normSettings.apiKey : item.apiKey;
-    seenUrls.add(normUrl);
-    const cur = byUrl.get(normUrl);
+    seenUrls.add(normKey);
+    const cur = byUrl.get(normKey);
     const incomingManagedOpts: Record<string, unknown> = { ...(item.options ?? {}), managedBy: 'prowlarr' };
     if (!cur) {
       await db.query(
@@ -136,16 +154,25 @@ export async function syncProwlarrIndexers(
       );
       added++;
     } else {
-      const mergedOptions = { ...(cur.options ?? {}), ...incomingManagedOpts };
-      const optionsChanged = Object.entries(incomingManagedOpts).some(([k, v]) => cur.options?.[k] !== v);
+      // Preserve admin's local overrides (proxyUrl, flaresolverrUrl, downloadClientId, categories, limits, H&R floors).
+      const mergedOptions: Record<string, unknown> = { ...incomingManagedOpts, ...(cur.options ?? {}), managedBy: 'prowlarr' };
+      for (const [k, v] of Object.entries(incomingManagedOpts)) {
+        if ((PRESERVED_LOCAL_INDEXER_KEYS as readonly string[]).includes(k)) {
+          const localVal = cur.options?.[k];
+          const hasLocal = localVal !== undefined && localVal !== null && localVal !== '' && !(Array.isArray(localVal) && localVal.length === 0) && localVal !== 0;
+          if (!hasLocal) mergedOptions[k] = v;
+        } else {
+          mergedOptions[k] = v;
+        }
+      }
+      const optionsChanged = JSON.stringify(mergedOptions) !== JSON.stringify(cur.options ?? {});
       const needsUpdate = cur.name !== item.name
         || cur.settings?.apiKey !== normApiKey
-        || cur.settings?.url !== normUrl
+        || normalizeSyncUrlKey(cur.settings?.url) !== normKey
         || cur.implementation !== item.kind
         || (item.priority !== undefined && cur.priority !== item.priority)
         || optionsChanged;
       if (needsUpdate) {
-        // Preserve admin's local `enabled` toggle and local Muse-only options (proxyUrl, flaresolverrUrl, downloadClientId).
         await db.query(
           `update indexer set name = $2, implementation = $3, settings = $4, priority = coalesce($5, priority), options = $6 where id = $1`,
           [cur.id, item.name, item.kind, sealFields(normSettings), item.priority ?? null, sealFields(mergedOptions)],
@@ -157,8 +184,8 @@ export async function syncProwlarrIndexers(
 
   if (cfg.removeMissing) {
     for (const cur of existing) {
-      const curUrl = String(normalizeSettingsUrlSecrets(cur.settings ?? {}).url ?? '');
-      if (cur.options?.managedBy === 'prowlarr' && cur.enabled && !seenUrls.has(curUrl)) {
+      const curKey = normalizeSyncUrlKey(String(normalizeSettingsUrlSecrets(cur.settings ?? {}).url ?? ''));
+      if (cur.options?.managedBy === 'prowlarr' && cur.enabled && !seenUrls.has(curKey)) {
         await db.query(`update indexer set enabled = false where id = $1`, [cur.id]);
         disabled++;
       }
@@ -237,7 +264,7 @@ export async function syncJackettIndexers(
   const { rows: existing } = await db.query<{
     id: string; name: string; implementation: string; settings: { url?: string; apiKey?: string }; options: Record<string, unknown>; enabled: boolean;
   }>(`select id, name, implementation, settings, options, enabled from indexer`);
-  const byUrl = new Map(existing.map((e) => [String(normalizeSettingsUrlSecrets(e.settings ?? {}).url ?? ''), e]));
+  const byUrl = new Map(existing.map((e) => [normalizeSyncUrlKey(String(normalizeSettingsUrlSecrets(e.settings ?? {}).url ?? '')), e]));
   const seenUrls = new Set<string>();
 
   let added = 0;
@@ -247,9 +274,10 @@ export async function syncJackettIndexers(
   for (const item of list) {
     const normSettings = normalizeSettingsUrlSecrets({ url: item.url, apiKey: item.apiKey });
     const normUrl = String(normSettings.url ?? item.url);
+    const normKey = normalizeSyncUrlKey(normUrl);
     const normApiKey = typeof normSettings.apiKey === 'string' ? normSettings.apiKey : item.apiKey;
-    seenUrls.add(normUrl);
-    const cur = byUrl.get(normUrl);
+    seenUrls.add(normKey);
+    const cur = byUrl.get(normKey);
     const incomingManagedOpts: Record<string, unknown> = { managedBy: 'jackett' };
     if (!cur) {
       await db.query(
@@ -261,7 +289,7 @@ export async function syncJackettIndexers(
       const mergedOptions = { ...(cur.options ?? {}), ...incomingManagedOpts };
       const needsUpdate = cur.name !== item.name
         || cur.settings?.apiKey !== normApiKey
-        || cur.settings?.url !== normUrl
+        || normalizeSyncUrlKey(cur.settings?.url) !== normKey
         || cur.implementation !== item.kind
         || cur.options?.managedBy !== 'jackett';
       if (needsUpdate) {
@@ -277,8 +305,8 @@ export async function syncJackettIndexers(
 
   if (cfg.removeMissing) {
     for (const cur of existing) {
-      const curUrl = String(normalizeSettingsUrlSecrets(cur.settings ?? {}).url ?? '');
-      if (cur.options?.managedBy === 'jackett' && cur.enabled && !seenUrls.has(curUrl)) {
+      const curKey = normalizeSyncUrlKey(String(normalizeSettingsUrlSecrets(cur.settings ?? {}).url ?? ''));
+      if (cur.options?.managedBy === 'jackett' && cur.enabled && !seenUrls.has(curKey)) {
         await db.query(`update indexer set enabled = false where id = $1`, [cur.id]);
         disabled++;
       }
@@ -614,6 +642,124 @@ export function indexerOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: p
       totalHits: results.reduce((s, r) => s + r.hitCount, 0),
       totalAccepted: results.reduce((s, r) => s + r.acceptedCount, 0),
       indexers: results,
+    };
+  });
+
+  /** Admin: unified Indexers overview combining redacted config, live health/budgets, cached caps, and RSS cursor state. */
+  app.get('/api/indexers/overview', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view indexers overview' });
+    const [healthList, { rows }] = await Promise.all([
+      listIndexerHealth(db),
+      db.query<{
+        id: string;
+        name: string;
+        implementation: string;
+        settings: Record<string, unknown>;
+        options: Record<string, unknown>;
+        enabled: boolean;
+        priority: number;
+        caps: IndexerCaps | null;
+        caps_fetched_at: Date | null;
+        rss_cursor_guid: string | null;
+        rss_cursor_pub_date: Date | null;
+        retry_after_until: Date | null;
+      }>(
+        `select id, name, implementation, settings, options, enabled, priority,
+                caps, caps_fetched_at, rss_cursor_guid, rss_cursor_pub_date, retry_after_until
+         from indexer
+         order by priority asc, name asc`,
+      ),
+    ]);
+    const healthById = new Map(healthList.map((h) => [h.indexerId, h]));
+    const indexers = rows.map((r) => {
+      const h = healthById.get(r.id);
+      const opts = indexerOptions(r);
+      const url = typeof r.settings?.url === 'string' ? redactUrlCredentials(r.settings.url) : '';
+      const caps = r.caps;
+      const supportedModes = caps
+        ? (['search', 'tvsearch', 'movie', 'music'] as const).filter((m) => caps.modes?.[m]?.available)
+        : [];
+      return {
+        id: r.id,
+        name: r.name,
+        implementation: r.implementation,
+        protocol: r.implementation.toLowerCase() === 'newznab' ? 'usenet' : r.implementation.toLowerCase() === 'slskd' ? 'soulseek' : 'torrent',
+        url,
+        enabled: r.enabled,
+        priority: r.priority,
+        options: {
+          ...opts,
+          proxyUrl: opts.proxyUrl ? redactUrlCredentials(opts.proxyUrl) : '',
+          flaresolverrUrl: opts.flaresolverrUrl ? redactUrlCredentials(opts.flaresolverrUrl) : '',
+        },
+        health: h ?? null,
+        caps: caps ? {
+          server: caps.server ?? null,
+          modes: supportedModes,
+          categoryCount: caps.categories?.length ?? 0,
+          limits: caps.limits ?? null,
+          fetchedAt: r.caps_fetched_at ? r.caps_fetched_at.toISOString() : null,
+        } : null,
+        rssCursorPubDate: r.rss_cursor_pub_date ? r.rss_cursor_pub_date.toISOString() : null,
+        retryAfterUntil: r.retry_after_until ? r.retry_after_until.toISOString() : null,
+      };
+    });
+    return {
+      indexers,
+      summary: {
+        total: indexers.length,
+        enabled: indexers.filter((i) => i.enabled).length,
+        healthy: indexers.filter((i) => i.health?.status === 'healthy').length,
+        cooldown: indexers.filter((i) => i.health?.status === 'cooldown').length,
+        budgetExceeded: indexers.filter((i) => i.health?.status === 'budget-exceeded').length,
+      },
+    };
+  });
+
+  /** Admin: force-refresh `<caps>` XML for one indexer and persist it to PostgreSQL. */
+  app.post<{ Params: { id: string } }>('/api/indexers/:id/refresh-caps', {
+    schema: { params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can refresh indexer capabilities' });
+    const { rows: [row] } = await db.query<IntegrationRow>(
+      `select id, name, implementation, settings, options, enabled, priority, caps, caps_fetched_at from indexer where id = $1`,
+      [req.params.id],
+    );
+    if (!row) return reply.code(404).send({ error: 'Indexer not found' });
+    const caps = await refreshIndexerCaps(db, row, f, true);
+    return { ok: true, id: row.id, caps };
+  });
+
+  /** Admin: test all enabled indexers in parallel, refreshing caps and unified health state. */
+  app.post('/api/indexers/test-all', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can test indexers' });
+    const { rows } = await db.query<IntegrationRow>(
+      `select id, name, implementation, settings, options, enabled, priority, caps, caps_fetched_at
+       from indexer where enabled order by priority, name`,
+    );
+    const results = await Promise.all(rows.map(async (row) => {
+      const idx = indexerFor(row, f);
+      const t0 = Date.now();
+      const res = await idx.test();
+      const latencyMs = idx.lastLatencyMs ?? Math.max(1, Date.now() - t0);
+      if (res.ok) {
+        if (idx instanceof NewznabIndexer) {
+          const freshCaps = await idx.caps(false).catch(() => null);
+          if (freshCaps) {
+            await db.query(`update indexer set caps = $2::jsonb, caps_fetched_at = now() where id = $1`, [row.id, JSON.stringify(freshCaps)]).catch(() => undefined);
+          }
+        }
+        await recordIndexerOutcome(db, row.id, { ok: true, latencyMs, countRequest: true }).catch(() => undefined);
+      } else {
+        await recordIndexerOutcome(db, row.id, { ok: false, latencyMs, error: res.error, countRequest: true }).catch(() => undefined);
+      }
+      return { id: row.id, name: row.name, implementation: row.implementation, latencyMs, ...res };
+    }));
+    return {
+      tested: results.length,
+      passed: results.filter((r) => r.ok).length,
+      failed: results.filter((r) => !r.ok).length,
+      results,
     };
   });
 }

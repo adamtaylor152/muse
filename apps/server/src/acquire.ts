@@ -6,14 +6,14 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import { basename, dirname, extname, join, relative, resolve as resolvePath, sep } from 'node:path';
 import tls from 'node:tls';
-import { createDownloadClient, createIndexer, joinRemotePath, resolveTorrent, type DownloadClient, type IndexerRelease, type QueueItem } from '@muse/acquire';
+import { createDownloadClient, createIndexer, IndexerError, isLiveFetch, joinRemotePath, markLiveFetch, NewznabIndexer, resolveTorrent, type AddRequest, type DownloadClient, type IndexerCaps, type IndexerRelease, type QueueItem } from '@muse/acquire';
 import { cachedJson, type MovieReleaseDates } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type Context, type CurrentFile, type IndexerFlag, type MusicFormat, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
 import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, normalizeClientCategories, type ClientCategories, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
-import { evaluateHitAndRun, recordIndexerGrab, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
+import { canQueryIndexer, evaluateHitAndRun, recordIndexerGrab, recordIndexerGrabById, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { classifySampleOrCorrupt, evaluatePreImportQuality, isExcludedVideoSubdir } from './import-decision.ts';
 import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile, type MediaInfo } from './mediainfo.ts';
@@ -35,7 +35,18 @@ import { unpackDownloadArchives } from './unpack.ts';
 import { canonicalToScene, getSceneMappings, sceneToCanonical, type SceneMappingRule } from './xem.ts';
 
 type Fetch = typeof fetch;
-export type IntegrationRow = { id: string; name: string; implementation: string; settings: Record<string, unknown>; options?: Record<string, unknown>; enabled: boolean; category?: string; priority?: number };
+export type IntegrationRow = {
+  id: string;
+  name: string;
+  implementation: string;
+  settings: Record<string, unknown>;
+  options?: Record<string, unknown>;
+  enabled: boolean;
+  category?: string;
+  priority?: number;
+  caps?: IndexerCaps | null;
+  caps_fetched_at?: Date | string | null;
+};
 
 const CF_CLEARANCE_TTL_MS = 15 * 60_000;
 const MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -271,8 +282,9 @@ export function wrapIndexerFetch(
   const proxy = opts.proxyUrl?.trim();
   if (!solver && !proxy) return baseFetch;
 
+  const liveTransport = isLiveFetch(baseFetch);
   const directFetch = (urlStr: string, input: string | URL | Request, init?: RequestInit) => {
-    if (proxy && baseFetch === fetch && /^https?:\/\//i.test(urlStr)) {
+    if (proxy && liveTransport && /^https?:\/\//i.test(urlStr)) {
       const mergedInit: RequestInit = input instanceof Request
         ? {
             method: init?.method ?? input.method,
@@ -287,7 +299,7 @@ export function wrapIndexerFetch(
     return baseFetch(input, init);
   };
 
-  return (async (input: string | URL | Request, init?: RequestInit) => {
+  const wrappedFn = (async (input: string | URL | Request, init?: RequestInit) => {
     const urlStr = input instanceof Request ? input.url : String(input);
     const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
     let origin = '';
@@ -378,15 +390,64 @@ export function wrapIndexerFetch(
       headers: { 'content-type': contentType },
     });
   }) as Fetch;
+  return liveTransport ? markLiveFetch(wrappedFn) : wrappedFn;
 }
+
+const CAPS_TTL_MS = 24 * 3_600_000;
 
 export const indexerFor = (r: IntegrationRow, f?: Fetch) => {
   const opts = indexerOptions(r);
   const wrapped = (opts.flaresolverrUrl || opts.proxyUrl)
     ? wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: opts.flaresolverrUrl, proxyUrl: opts.proxyUrl })
     : f;
-  return createIndexer(r.implementation, { ...(r.settings as { url: string; apiKey: string }), name: r.name, fetch: wrapped });
+  const freshCaps = r.caps && r.caps_fetched_at && (Date.now() - new Date(r.caps_fetched_at).getTime() < CAPS_TTL_MS)
+    ? r.caps
+    : undefined;
+  return createIndexer(r.implementation, {
+    ...(r.settings as { url: string; apiKey: string }),
+    name: r.name,
+    fetch: wrapped,
+    ...(freshCaps ? { initialCaps: freshCaps } : {}),
+  });
 };
+
+/** Persists freshly fetched `<caps>` XML data to PostgreSQL (24h TTL) so subsequent searches skip `t=caps`. */
+export async function refreshIndexerCaps(
+  db: pg.Pool,
+  row: IntegrationRow,
+  f?: Fetch,
+  forceRefresh = false,
+): Promise<IndexerCaps | null> {
+  const idx = indexerFor(row, f);
+  if (!(idx instanceof NewznabIndexer)) return null;
+  if (!forceRefresh && row.caps && row.caps_fetched_at && (Date.now() - new Date(row.caps_fetched_at).getTime() < CAPS_TTL_MS)) {
+    return row.caps;
+  }
+  const caps = await idx.caps(true);
+  await db.query(`update indexer set caps = $2::jsonb, caps_fetched_at = now() where id = $1`, [row.id, JSON.stringify(caps)]).catch(() => undefined);
+  row.caps = caps;
+  row.caps_fetched_at = new Date();
+  return caps;
+}
+
+/** Resolves Newznab/Torznab category IDs for a search kind, honoring per-indexer custom categories when set. */
+export function resolveIndexerCategories(row: IntegrationRow, kind?: string | null): number[] | undefined {
+  const opts = indexerOptions(row);
+  const configured = Array.isArray(opts.categories)
+    ? opts.categories.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+    : [];
+  if (configured.length > 0) {
+    if (!kind) return configured;
+    const k = kind.toLowerCase();
+    const minCat = k === 'movie' ? 2000 : (k === 'series' || k === 'tv' || k === 'episode') ? 5000 : (k === 'music' || k === 'album' || k === 'track') ? 3000 : 0;
+    if (minCat > 0) {
+      const scoped = configured.filter((c) => c >= minCat && c < minCat + 1000);
+      if (scoped.length > 0) return scoped;
+    }
+    return configured;
+  }
+  return undefined;
+}
 export const indexerOptions = (r: IntegrationRow): IndexerOptions => ({ ...INDEXER_OPTIONS, ...r.options });
 export const clientOptions = (r: IntegrationRow): ClientOptions => ({
   ...CLIENT_OPTIONS,
@@ -473,7 +534,16 @@ const MODE_OPTION = { automatic: 'enableAutomaticSearch', interactive: 'enableIn
 
 /** Indexers usable right now for this kind of search (enabled, not backing off, and switched on for it). */
 export async function activeIndexers(db: pg.Pool, mode: SearchMode) {
-  const { rows } = await db.query<IntegrationRow>(`select id, name, implementation, settings, options, enabled from indexer where enabled and (disabled_until is null or disabled_until < now()) order by priority, name`);
+  const { rows } = await db.query<IntegrationRow>(
+    `select i.id, i.name, i.implementation, i.settings, i.options, i.enabled, i.priority, i.caps, i.caps_fetched_at
+     from indexer i
+     left join indexer_health h on h.indexer_id = i.id
+     where i.enabled
+       and (i.disabled_until is null or i.disabled_until < now())
+       and (i.retry_after_until is null or i.retry_after_until < now())
+       and (h.cooldown_until is null or h.cooldown_until < now())
+     order by i.priority, i.name`,
+  );
   return rows.filter((r) => indexerOptions(r)[MODE_OPTION[mode]]);
 }
 
@@ -723,7 +793,7 @@ export function mergeReleaseDates(
   };
 }
 
-async function movieAvailable(db: pg.Pool, w: WorkInfo) {
+export async function movieAvailable(db: pg.Pool, w: WorkInfo) {
   if (w.kind !== 'movie' || !w.release) return true; // no TMDB record: nothing to go on, so search
   const { movieAvailability, availabilityDaysEarly } = await getConfig(db, 'indexing');
   let release: ReleaseInfo | null = w.release;
@@ -774,40 +844,44 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
     const budget = await reserveIndexerSlot(db, row.id, indexerOptions(row), 'api');
     if (!budget.allowed) return;
     const idx = indexerFor(row, f);
+    const hadCachedCaps = Boolean(row.caps && row.caps_fetched_at && (Date.now() - new Date(row.caps_fetched_at).getTime() < CAPS_TTL_MS));
     const t0 = Date.now();
     try {
-      const q = text ? { type: 'search' as const, q: text }
+      const categories = resolveIndexerCategories(row, text ? null : w.kind);
+      const q = text ? { type: 'search' as const, q: text, limit: 100, ...(categories ? { categories } : {}) }
         : w.kind === 'album'
-        ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined, album: w.title }
+        ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined, album: w.title, limit: 100, ...(categories ? { categories } : {}) }
         : w.kind === 'track'
-        ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined }
+        ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined, limit: 100, ...(categories ? { categories } : {}) }
         : w.kind === 'movie'
-        ? { type: 'movie' as const, q: `${w.title}${w.year ? ` ${w.year}` : ''}`, imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined }
-        : { type: 'tvsearch' as const, q: w.title, tvdbId: Number(alias('tvdb')) || undefined, imdbId: alias('imdb'), season: querySeason, episode: queryEpisode };
+        ? { type: 'movie' as const, q: `${w.title}${w.year ? ` ${w.year}` : ''}`, imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined, limit: 100, ...(categories ? { categories } : {}) }
+        : { type: 'tvsearch' as const, q: w.title, tvdbId: Number(alias('tvdb')) || undefined, tmdbId: Number(alias('tmdb')) || undefined, imdbId: alias('imdb'), season: querySeason, episode: queryEpisode, limit: 100, ...(categories ? { categories } : {}) };
       const found = await idx.search(q);
       for (const r of found) r.indexerId = row.id;
       out.push(...found);
+      if (!hadCachedCaps && idx instanceof NewznabIndexer) {
+        const fresh = await idx.caps(false).catch(() => null);
+        if (fresh) {
+          await db.query(`update indexer set caps = $2::jsonb, caps_fetched_at = now() where id = $1`, [row.id, JSON.stringify(fresh)]).catch(() => undefined);
+        }
+      }
       const lat = idx.lastLatencyMs ?? Math.max(1, Date.now() - t0);
-      await db.query(`update indexer set last_ok_at = now(), last_error = null, failures = 0, disabled_until = null, latency_ms = $2 where id = $1`, [row.id, lat]);
       await recordIndexerOutcome(db, row.id, { ok: true, latencyMs: lat }).catch(() => undefined);
       await resolve(db, `indexer:${row.id}`);
     } catch (err) {
-      // Back off a failing indexer: 1h, 2h, 4h ... up to a day.
       const msg = (err as Error).message;
-      await recordIndexerOutcome(db, row.id, { ok: false, latencyMs: Date.now() - t0, error: msg }).catch(() => undefined);
-      const { rows: [r] } = await db.query<{ failures: number }>(
-        `update indexer
-         set failures = failures + 1,
-             last_error = $2,
-             disabled_until = case
-               when failures + 1 >= 2 then now() + make_interval(hours => least(power(2, least(failures, 5))::int, 24))
-               else disabled_until
-             end
-         where id = $1
-         returning failures`,
-        [row.id, msg],
-      );
-      await raise(db, { kind: 'indexer-failing', title: `${row.name} isn’t answering`, cause: err, detail: `${explainFailure(err, row.implementation, row.name)} MUSE will try it again later (${r?.failures ?? 1} failures in a row).`, actions: [{ label: 'Try now', action: 'indexer-retry', payload: { id: row.id } }, { label: 'Dismiss', action: 'dismiss' }], dedupeKey: `indexer:${row.id}` });
+      const errorKind = err instanceof IndexerError ? err.kind : undefined;
+      const retryAfterSeconds = err instanceof IndexerError ? err.retryAfterSeconds : undefined;
+      const outcome = await recordIndexerOutcome(db, row.id, {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        error: msg,
+        errorKind,
+        retryAfterSeconds,
+      }).catch(() => ({ failures: 1, cooldownUntil: null }));
+      if (errorKind !== 'param') {
+        await raise(db, { kind: 'indexer-failing', title: `${row.name} isn’t answering`, cause: err, detail: `${explainFailure(err, row.implementation, row.name)} MUSE will try it again later (${outcome.failures} failures in a row).`, actions: [{ label: 'Try now', action: 'indexer-retry', payload: { id: row.id } }, { label: 'Dismiss', action: 'dismiss' }], dedupeKey: `indexer:${row.id}` });
+      }
     }
   }));
   return out;
@@ -968,7 +1042,105 @@ function matches(
   return true;
 }
 
-export type Decision = Ranked & { release: IndexerRelease };
+export type DecisionAlternate = {
+  indexer: string;
+  indexerId?: string;
+  downloadUrl: string;
+  guid: string;
+  seeders?: number;
+};
+
+export type Decision = Ranked & {
+  release: IndexerRelease;
+  blocklisted?: boolean;
+  blocklistReason?: string;
+  alternates?: DecisionAlternate[];
+};
+
+export type BlocklistMatcher = {
+  titles: Map<string, string>;
+  guids: Map<string, string>;
+  hashes: Map<string, string>;
+  normTitles: Map<string, string>;
+};
+
+export async function addToBlocklist(
+  db: pg.Pool,
+  entry: {
+    workId: string | null;
+    title: string;
+    guid?: string | null;
+    infoHash?: string | null;
+    indexerId?: string | null;
+    indexerName?: string | null;
+    protocol?: string | null;
+    sizeBytes?: number | null;
+    qualityLabel?: string | null;
+    reasonCode?: string | null;
+    reason: string;
+  },
+): Promise<void> {
+  const normKey = normTitle(entry.title) || null;
+  await db.query(
+    `insert into blocklist (work_id, title, guid, info_hash, indexer_id, indexer_name, protocol, size_bytes, quality_label, reason_code, normalized_title, reason)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+    [
+      entry.workId,
+      entry.title,
+      entry.guid ?? null,
+      entry.infoHash ? entry.infoHash.toLowerCase() : null,
+      entry.indexerId ?? null,
+      entry.indexerName ?? null,
+      entry.protocol ?? null,
+      entry.sizeBytes && Number.isFinite(entry.sizeBytes) ? Math.round(entry.sizeBytes) : null,
+      entry.qualityLabel ?? null,
+      entry.reasonCode ?? null,
+      normKey,
+      entry.reason,
+    ],
+  );
+}
+
+export async function loadWorkBlocklist(db: pg.Pool, workId: string): Promise<BlocklistMatcher> {
+  const { rows } = await db.query<{
+    title: string;
+    guid: string | null;
+    info_hash: string | null;
+    normalized_title: string | null;
+    reason: string;
+  }>(
+    `select title, guid, info_hash, normalized_title, reason from blocklist where work_id = $1`,
+    [workId],
+  );
+  const matcher: BlocklistMatcher = {
+    titles: new Map(),
+    guids: new Map(),
+    hashes: new Map(),
+    normTitles: new Map(),
+  };
+  for (const r of rows) {
+    matcher.titles.set(r.title, r.reason);
+    if (r.guid) matcher.guids.set(r.guid, r.reason);
+    if (r.info_hash) matcher.hashes.set(r.info_hash.toLowerCase(), r.reason);
+    const nk = r.normalized_title || normTitle(r.title);
+    if (nk) matcher.normTitles.set(nk, r.reason);
+  }
+  return matcher;
+}
+
+export function matchBlocklistReason(matcher: BlocklistMatcher, r: Pick<IndexerRelease, 'title' | 'guid' | 'infoHash'>): string | null {
+  if (matcher.titles.has(r.title)) return matcher.titles.get(r.title)!;
+  if (r.guid && matcher.guids.has(r.guid)) return matcher.guids.get(r.guid)!;
+  if (r.infoHash && matcher.hashes.has(r.infoHash.toLowerCase())) return matcher.hashes.get(r.infoHash.toLowerCase())!;
+  const nk = normTitle(r.title);
+  if (nk && matcher.normTitles.has(nk)) return matcher.normTitles.get(nk)!;
+  return null;
+}
+
+export async function isReleaseBlocklisted(db: pg.Pool, workId: string, r: Pick<IndexerRelease, 'title' | 'guid' | 'infoHash'>): Promise<string | null> {
+  const matcher = await loadWorkBlocklist(db, workId);
+  return matchBlocklistReason(matcher, r);
+}
 
 async function rankRawReleases(
   db: pg.Pool,
@@ -982,31 +1154,40 @@ async function rankRawReleases(
     sceneRules?: SceneMappingRule[];
     anyTitle?: boolean;
     allowSingleEpisodesInSeason?: boolean;
+    includeBlocklisted?: boolean;
   } = {},
 ): Promise<Decision[]> {
   const needsSoulseekAge = Boolean(target.delay && (!target.delay.protocol || target.delay.protocol === 'soulseek'));
   const firstSeen = needsSoulseekAge ? await persistedFirstSeen(db, raw) : undefined;
-  const blocked = opts.workId
-    ? new Set((await db.query<{ title: string }>(`select title from blocklist where work_id = $1`, [opts.workId])).rows.map((r) => r.title))
-    : new Set<string>();
-  const seen = new Set<string>();
-  const candidates: (Candidate & { r: IndexerRelease })[] = [];
+  const blockMatcher = opts.workId ? await loadWorkBlocklist(db, opts.workId) : null;
+  const candidates: (Candidate & { r: IndexerRelease; blocklistReason: string | null })[] = [];
   for (const r of raw) {
-    const key = r.infoHash ?? r.title.toLowerCase();
-    if (seen.has(key) || blocked.has(r.title)) continue;
-    seen.add(key);
+    const blocklistReason = blockMatcher ? matchBlocklistReason(blockMatcher, r) : null;
+    if (blocklistReason && !opts.includeBlocklisted) continue;
     const release = parse(r.title);
     // A search in your own words shows everything it finds; you pick which episodes a release covers.
     if (!opts.anyTitle && !matches(w, wnt, release, r.title, opts.sceneRules ?? [], Boolean(opts.allowSingleEpisodesInSeason))) continue;
     const seenAt = firstSeen?.get(firstSeenKey(r));
     const effectiveRelease = seenAt && !r.publishedAt ? { ...r, publishedAt: seenAt } : r;
-    candidates.push({ ...candidateOf(effectiveRelease, seenAt), r: effectiveRelease });
+    candidates.push({ ...candidateOf(effectiveRelease, seenAt), r: effectiveRelease, blocklistReason });
   }
   const episodes = wnt.unitIds.length || 1;
   const current = opts.workId ? await currentFile(db, opts.workId, wnt.unitIds, opts.version ?? null) : undefined;
   const ctx = { runtimeMinutes: w.runtime ? w.runtime * episodes : undefined, episodes, originalLanguage: w.original_language ?? undefined, current, ...(await engineOptions(db)) };
-  return rank(candidates, target, ctx).map((d) => {
-    const release = (d.candidate as (typeof candidates)[number]).r;
+  const ranked: Decision[] = rank(candidates, target, ctx).map((d) => {
+    const wrapped = d.candidate as (typeof candidates)[number];
+    const release = wrapped.r;
+    if (wrapped.blocklistReason) {
+      return {
+        ...d,
+        accepted: false,
+        blocklisted: true,
+        blocklistReason: wrapped.blocklistReason,
+        verdict: `Blocklisted: ${wrapped.blocklistReason}`,
+        rejections: [`Blocklisted (${wrapped.blocklistReason})`, ...d.rejections],
+        release,
+      };
+    }
     if (release.passwordProtected) {
       return {
         ...d,
@@ -1018,6 +1199,29 @@ async function rankRawReleases(
     }
     return { ...d, release };
   });
+
+  // Post-score deduplication: rank ALL indexers first so we always keep the highest-scored / best-seeded copy,
+  // while retaining duplicate copies from other indexers as `alternates`.
+  const deduped: Decision[] = [];
+  const byKey = new Map<string, Decision>();
+  for (const d of ranked) {
+    const key = d.release.infoHash?.toLowerCase() || normTitle(d.release.title) || d.release.title.toLowerCase();
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, d);
+      deduped.push(d);
+    } else {
+      const alt: DecisionAlternate = {
+        indexer: d.release.indexer,
+        ...(d.release.indexerId ? { indexerId: d.release.indexerId } : {}),
+        downloadUrl: d.release.downloadUrl,
+        guid: d.release.guid,
+        ...(d.release.seeders !== undefined ? { seeders: d.release.seeders } : {}),
+      };
+      existing.alternates = existing.alternates ? [...existing.alternates, alt] : [alt];
+    }
+  }
+  return deduped;
 }
 
 /** Searches every indexer for one want and ranks what comes back against the work's Quality Target. */
@@ -1039,6 +1243,7 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
     sceneRules,
     anyTitle: opts.anyTitle,
     allowSingleEpisodesInSeason: mode === 'interactive',
+    includeBlocklisted: mode === 'interactive',
   });
   return { work: w, want: wnt, decisions, target };
 }
@@ -1225,7 +1430,7 @@ export async function engineOptions(db: pg.Pool) {
 }
 
 /** Monitored, in the library, and (movies) out by the release-date setting. Unreleased movies count as searched. */
-async function searchable(db: pg.Pool, w: WorkInfo): Promise<boolean> {
+export async function searchable(db: pg.Pool, w: WorkInfo): Promise<boolean> {
   if (w.kind === 'artist') return false;
   const { rows: [{ monitored, added, active } = { monitored: false, added: false, active: false }] } = await db.query(
     `select monitored, added_at is not null as added, status = 'active' as active from work where id = $1`,
@@ -1403,7 +1608,7 @@ async function revalidatePendingRow(
     const activeVersions = await versionsOf(db, row.work_id);
     if (!activeVersions.includes(row.version)) return { eligible: false };
   }
-  if ((await db.query(`select 1 from blocklist where work_id = $1 and title = $2`, [row.work_id, row.release.title])).rowCount) {
+  if (await isReleaseBlocklisted(db, row.work_id, row.release)) {
     return { eligible: false };
   }
   const target = await targetFor(db, row.work_id, row.version);
@@ -1540,7 +1745,7 @@ export async function cancelPending(db: pg.Pool, pendingId: string): Promise<boo
 export async function considerRelease(db: pg.Pool, workId: string, r: IndexerRelease, f?: Fetch) {
   const w = await workInfo(db, workId);
   if (!w || !(await searchable(db, w))) return false;
-  if ((await db.query(`select 1 from blocklist where work_id = $1 and title = $2`, [workId, r.title])).rowCount) return false;
+  if (await isReleaseBlocklisted(db, workId, r)) return false;
   if (r.passwordProtected) return false;
   const parsed = parse(r.title);
   const opts = await engineOptions(db);
@@ -1701,22 +1906,26 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
     await raise(db, { kind: 'no-client', title: `No ${protoLabel} download client`, detail: `MUSE found ${d.release.title} but has nowhere to send it. Add a download client in Settings.`, actions: [{ label: 'Open settings', action: 'open', payload: { to: '/settings' } }], dedupeKey: `no-client:${d.release.protocol}` });
     return undefined;
   }
-  if (ix) {
-    const slot = await reserveIndexerSlot(db, ix.id, indexerOptions(ix), 'grab');
-    if (!slot.allowed) {
-      throw Object.assign(new Error(slot.reason ?? `Indexer ${d.release.indexer} daily grab limit reached`), { statusCode: 429 });
+  const ixOpts = ix ? indexerOptions(ix) : undefined;
+  if (ix && ixOpts) {
+    const canGrab = await canQueryIndexer(db, ix.id, ixOpts, 'grab');
+    if (!canGrab.allowed) {
+      throw Object.assign(new Error(canGrab.reason ?? `Indexer ${d.release.indexer} daily grab limit reached`), { statusCode: 429 });
     }
   }
   const resolvedCategory = clientCategoryFor(row, wk?.kind);
-  const addReq: { url?: string; torrentFile?: Uint8Array; nzbFile?: Uint8Array; name?: string; category?: string; paused?: boolean } = {
+  const effectiveSeedRatio = Math.max(ixOpts?.seedRatioLimit ?? 0, ixOpts?.minSeedRatio ?? 0, d.release.minimumRatio ?? 0);
+  const effectiveSeedTime = Math.max(ixOpts?.seedTimeMinutes ?? 0, ixOpts?.minSeedTimeMinutes ?? 0, d.release.minimumSeedTimeMinutes ?? 0);
+  const addReq: AddRequest = {
     url: d.release.downloadUrl,
     name: d.release.title,
     ...(resolvedCategory ? { category: resolvedCategory } : {}),
     ...(clientOptions(row).addPaused ? { paused: true } : {}),
+    ...(d.release.protocol === 'torrent' && effectiveSeedRatio > 0 ? { seedRatioLimit: effectiveSeedRatio } : {}),
+    ...(d.release.protocol === 'torrent' && effectiveSeedTime > 0 ? { seedTimeMinutes: effectiveSeedTime } : {}),
   };
   // When the source indexer uses FlareSolverr or a proxy, fetch .torrent links through its wrapped fetch before handing to the client.
-  if (ix && d.release.protocol === 'torrent' && /^https?:\/\//i.test(d.release.downloadUrl)) {
-    const ixOpts = indexerOptions(ix);
+  if (ix && ixOpts && d.release.protocol === 'torrent' && /^https?:\/\//i.test(d.release.downloadUrl)) {
     if (ixOpts.flaresolverrUrl || ixOpts.proxyUrl) {
       const ixFetch = wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: ixOpts.flaresolverrUrl, proxyUrl: ixOpts.proxyUrl });
       const resolved = await resolveTorrent({ url: d.release.downloadUrl }, ixFetch);
@@ -1730,7 +1939,6 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
   }
   // For Usenet, download the NZB server-side and upload via addfile so SABnzbd/NZBGet assigns a permanent nzo_id immediately.
   if (d.release.protocol === 'usenet' && /^https?:\/\//i.test(d.release.downloadUrl)) {
-    const ixOpts = ix ? indexerOptions(ix) : undefined;
     const nzbFetch = ixOpts?.flaresolverrUrl || ixOpts?.proxyUrl
       ? wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: ixOpts.flaresolverrUrl, proxyUrl: ixOpts.proxyUrl })
       : (f ?? fetch);
@@ -1743,6 +1951,9 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
     }
   }
   const { id } = await clientFor(row, f).add(addReq);
+  // Only burn daily grab quota AFTER the download client confirmed adding the release.
+  if (ix) await recordIndexerGrabById(db, ix.id).catch(() => undefined);
+  else if (d.release.indexer) await recordIndexerGrab(db, d.release.indexer).catch(() => undefined);
   const pubDate = d.release.publishedAt ? new Date(d.release.publishedAt) : null;
   const { rows: [g] } = await db.query<{ id: string }>(
     `insert into grab (work_id, unit_ids, release, verdict, client_id, client_item_id) values ($1, $2, $3, $4, $5, $6) returning id`,
@@ -1766,7 +1977,6 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
     [workId, version, unitIds],
   );
   await logActivity(db, { kind: 'grabbed', workId, message: `Sent ${d.release.title} to ${row.name}`, data: { grabId: g!.id, verdict: d.verdict, indexer: d.release.indexer } });
-  if (!ix && d.release.indexer) await recordIndexerGrab(db, d.release.indexer).catch(() => undefined);
   await notifyHook.send?.(db, { type: 'grabbed', workId, quality: d.release.title });
   void dispatchAutomationHooks(db, { event: 'grab', workId, quality: d.release.title, message: `Sent ${d.release.title} to ${row.name}` }, { fetch: f }).catch(() => undefined);
   return g!.id;
@@ -1850,10 +2060,19 @@ export async function failGrab(
     [g.id, reason],
   );
   if (!updated.rowCount) return;
-  await db.query(
-    `insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, $4)`,
-    [g.work_id, g.release.title, g.release.guid, reason],
-  );
+  await addToBlocklist(db, {
+    workId: g.work_id,
+    title: g.release.title,
+    guid: g.release.guid,
+    infoHash: g.release.infoHash,
+    indexerId: g.release.indexerId,
+    indexerName: g.release.indexer,
+    protocol: g.release.protocol,
+    sizeBytes: g.release.sizeBytes,
+    qualityLabel: qualityLabel(parse(g.release.title)),
+    reasonCode: 'download-failed',
+    reason,
+  });
   if (handling.removeFailed && g.client_item_id) {
     const [mappings, filesRes, rootsRes] = await Promise.all([
       pathMappings(db),
@@ -3104,7 +3323,7 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
   for (const cand of candidates) {
     const w = await workInfo(db, cand.id);
     if (!w || !(await searchable(db, w))) continue;
-    if ((await db.query(`select 1 from blocklist where work_id = $1 and title = $2`, [w.id, release.title])).rowCount) {
+    if (await isReleaseBlocklisted(db, w.id, release)) {
       bestRejection = { matched: true, workId: w.id, workTitle: w.title, decision: 'rejected', verdict: 'Rejected: this release is blocklisted.', rejections: ['Blocklisted'] };
       continue;
     }

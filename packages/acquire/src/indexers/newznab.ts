@@ -12,12 +12,14 @@ export type IndexerErrorKind = 'auth' | 'rate-limit' | 'grab-limit' | 'param' | 
 export class IndexerError extends Error {
   readonly code?: string;
   readonly kind: IndexerErrorKind;
+  readonly retryAfterSeconds?: number;
 
-  constructor(message: string, kind: IndexerErrorKind, code?: string) {
+  constructor(message: string, kind: IndexerErrorKind, code?: string, retryAfterSeconds?: number) {
     super(message);
     this.name = 'IndexerError';
     this.kind = kind;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -61,6 +63,8 @@ export interface NewznabOptions {
   /** Display name used in results; defaults to the host name. */
   name?: string;
   fetch?: FetchFn;
+  /** Optional pre-loaded persistent capabilities cache (avoids redundant `t=caps` requests). */
+  initialCaps?: IndexerCaps;
 }
 
 const CAPS_TAGS: Record<SearchType, string[]> = {
@@ -92,6 +96,22 @@ function looksLikeHtml(body: string, contentType: string): boolean {
   if (/text\/html|application\/xhtml/i.test(contentType)) return true;
   const head = body.trimStart().slice(0, 200).toLowerCase();
   return head.startsWith('<!doctype html') || head.startsWith('<html');
+}
+
+function parseRetryAfterSeconds(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return secs > 0 ? Math.min(secs, 86_400) : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const diffSec = Math.ceil((dateMs - Date.now()) / 1000);
+    return diffSec > 0 ? Math.min(diffSec, 86_400) : undefined;
+  }
+  return undefined;
 }
 
 function looksLikeCloudflare(body: string): boolean {
@@ -296,6 +316,7 @@ export class NewznabIndexer {
     this.apiKey = norm.apiKey;
     this.fetchFn = opts.fetch ?? fetch;
     this.name = opts.name ?? this.endpointUrl.hostname;
+    this.capsCache = opts.initialCaps;
   }
 
   private async get(params: Record<string, string>): Promise<string> {
@@ -319,9 +340,11 @@ export class NewznabIndexer {
         throw new IndexerError('API key rejected', 'auth', String(res.status));
       }
       if (res.status === 429) {
-        throw new IndexerError('Rate limit reached (HTTP 429)', 'rate-limit', '429');
+        const retryAfter = parseRetryAfterSeconds(res.headers.get('retry-after'));
+        throw new IndexerError('Rate limit reached (HTTP 429)', 'rate-limit', '429', retryAfter);
       }
       if (!res.ok) {
+        const retryAfter = res.status === 503 ? parseRetryAfterSeconds(res.headers.get('retry-after')) : undefined;
         // Many indexers still return a Newznab <error> body with a non-2xx status.
         if (body.trimStart().startsWith('<') && !looksLikeHtml(body, contentType)) {
           let parsed: ReturnType<typeof parseXml> | undefined;
@@ -331,7 +354,7 @@ export class NewznabIndexer {
         if (looksLikeCloudflare(body)) {
           throw new IndexerError('Blocked by a Cloudflare challenge — configure FlareSolverr for this indexer', 'html', String(res.status));
         }
-        throw new IndexerError(`Indexer returned HTTP ${res.status}`, 'server', String(res.status));
+        throw new IndexerError(`Indexer returned HTTP ${res.status}`, 'server', String(res.status), retryAfter);
       }
       if (looksLikeHtml(body, contentType)) {
         if (looksLikeCloudflare(body)) {
@@ -428,8 +451,8 @@ export class NewznabIndexer {
     }
   }
 
-  /** Builds request params, sending only ID params the caps support and falling back to a text query. */
-  buildSearchParams(query: SearchQuery, caps: IndexerCaps): Record<string, string> {
+  /** Builds request params, sending the single highest-priority supported ID (or text query when `forceText` is set). */
+  buildSearchParams(query: SearchQuery, caps: IndexerCaps, opts: { forceText?: boolean } = {}): Record<string, string> {
     let mode = caps.modes[query.type];
     let t: string = query.type;
     if (!mode.available) {
@@ -443,16 +466,25 @@ export class NewznabIndexer {
     const formattedImdb = imdbDigits
       ? (this.kind === 'torznab' ? `tt${imdbDigits.padStart(7, '0')}` : imdbDigits)
       : undefined;
-    const ids: [string, string | number | undefined][] = [
-      ['tvdbid', query.tvdbId],
-      ['tmdbid', query.tmdbId],
-      ['imdbid', formattedImdb],
-    ];
+    // Send ONLY the single highest-priority supported external ID so strict trackers do not AND-reject mismatched IDs.
+    const ids: [string, string | number | undefined][] = query.type === 'movie'
+      ? [
+          ['tmdbid', query.tmdbId],
+          ['imdbid', formattedImdb],
+        ]
+      : [
+          ['tvdbid', query.tvdbId],
+          ['tmdbid', query.tmdbId],
+          ['imdbid', formattedImdb],
+        ];
     let usedId = false;
-    for (const [key, value] of ids) {
-      if (value !== undefined && value !== '' && supports(key)) {
-        params[key] = String(value);
-        usedId = true;
+    if (!opts.forceText) {
+      for (const [key, value] of ids) {
+        if (value !== undefined && value !== '' && supports(key)) {
+          params[key] = String(value);
+          usedId = true;
+          break;
+        }
       }
     }
     let q = query.q ?? '';
@@ -495,15 +527,30 @@ export class NewznabIndexer {
   }
 
   async search(query: SearchQuery): Promise<IndexerRelease[]> {
-    const params = this.buildSearchParams(query, await this.caps());
-    return parseReleases(await this.get(params), this.protocol, this.name);
+    const caps = await this.caps();
+    const params = this.buildSearchParams(query, caps);
+    const primary = parseReleases(await this.get(params), this.protocol, this.name);
+    // Sonarr/Radarr parity: when an ID-based search returns 0 results, fall back to a text query if a title was provided.
+    const usedId = Boolean(params.tvdbid || params.tmdbid || params.imdbid);
+    if (primary.length === 0 && usedId && query.q?.trim()) {
+      const textParams = this.buildSearchParams(query, caps, { forceText: true });
+      if (textParams.q) {
+        try {
+          return parseReleases(await this.get(textParams), this.protocol, this.name);
+        } catch {
+          return primary;
+        }
+      }
+    }
+    return primary;
   }
 
-  /** Latest releases (RSS feed), optionally filtered by category. */
-  async rss(opts: { categories?: number[]; limit?: number } = {}): Promise<IndexerRelease[]> {
+  /** Latest releases (RSS feed), optionally filtered by category and paginated via offset. */
+  async rss(opts: { categories?: number[]; limit?: number; offset?: number } = {}): Promise<IndexerRelease[]> {
     const params: Record<string, string> = { t: 'search', extended: '1' };
     if (opts.categories?.length) params.cat = opts.categories.join(',');
     if (opts.limit !== undefined) params.limit = String(opts.limit);
+    if (opts.offset !== undefined && opts.offset > 0) params.offset = String(opts.offset);
     return parseReleases(await this.get(params), this.protocol, this.name);
   }
 }

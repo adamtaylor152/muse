@@ -1,3 +1,4 @@
+import { markLiveFetch } from '@muse/acquire';
 import { Tmdb } from '@muse/metadata';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -59,13 +60,15 @@ const hasDirectTmdbKey = Boolean(key);
 const tmdb = key || agg ? new Tmdb({ apiKey: key ?? 'none', fetch: agg ? agg.tmdbFetch(paced, { hasDirectKey: hasDirectTmdbKey }) : paced }) : undefined;
 // Demo only (docs/DEMO.md): plex.tv calls go to the stand-in in scripts/preview/fakes.ts; other outbound calls stay paced.
 const plexTv = process.env.MUSE_PLEX_TV_URL;
-const outbound: typeof fetch = plexTv
-  ? (((input: string | URL | Request, init?: RequestInit) => {
-      const url = input instanceof Request ? input.url : String(input);
-      if (url.startsWith('https://plex.tv/')) return fetch(url.replace(/^https:\/\/plex\.tv(?=\/)/, plexTv), init);
-      return paced(input, init);
-    }) as typeof fetch)
-  : paced;
+const outbound: typeof fetch = markLiveFetch(
+  plexTv
+    ? (((input: string | URL | Request, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.startsWith('https://plex.tv/')) return fetch(url.replace(/^https:\/\/plex\.tv(?=\/)/, plexTv), init);
+        return paced(input, init);
+      }) as typeof fetch)
+    : paced,
+);
 const app = buildApp({ db, tmdb, hasDirectTmdbKey, aggregator: agg, fetch: outbound, probeFetch: fetch });
 
 const HOUR = 3_600_000;

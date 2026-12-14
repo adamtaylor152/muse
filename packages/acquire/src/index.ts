@@ -1,5 +1,5 @@
 export * from './types.ts';
-export { joinRemotePath, isRemoteAbsolute, buildDigestAuthHeader, type FetchFn } from './http.ts';
+export { joinRemotePath, isRemoteAbsolute, buildDigestAuthHeader, markLiveFetch, isLiveFetch, type FetchFn } from './http.ts';
 export { parseXml, decodeEntities, escapeXml, child, children, textOf, type XmlElement } from './xml.ts';
 export { encodeCall, decodeResponse, type XmlRpcValue } from './xmlrpc.ts';
 export { magnetInfoHash, torrentInfoHash, resolveTorrent, type TorrentSource } from './torrent.ts';

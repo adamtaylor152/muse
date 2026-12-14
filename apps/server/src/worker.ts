@@ -1,7 +1,8 @@
+import { IndexerError } from '@muse/acquire';
 import { isTmdbNotFoundError, Tvdb, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, processPendingReleases, searchWork } from './acquire.ts';
+import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, normTitle, processPendingReleases, resolveIndexerCategories, searchWork } from './acquire.ts';
 import { importTrackedDownload } from './tracked-downloads.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
@@ -90,7 +91,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       await pruneLibraryImportSessions(db);
       await pruneOrphanStagedImports(db);
     },
-    // RSS: each new release on an indexer's feed is judged on its own against the title it names (any of its names).
+    // RSS: parallel, cursor-paginated feed sync across all active indexers; matches by external IDs first, then normalized title.
     'rss-sync': async (payload) => {
       // Scheduled every minute; runs when the configured interval (Settings → Release searching) has passed (manual runs bypass cooldown).
       const manual = Boolean(payload?.manual);
@@ -99,12 +100,42 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       if (!manual && (!rssIntervalMinutes || Date.now() - last < rssIntervalMinutes * 60_000 - 30_000)) return;
       await setSetting(db, 'rss.lastRun', Date.now());
       const idx = await activeIndexers(db, 'rss');
-      const { rows: works } = await db.query<{ id: string; kind: string; titles: string[]; artist: string | null }>(
-        `select w.id, w.kind, array[w.title] || ${ALT_TITLES_SQL} as titles, w.metadata->>'artistName' as artist from work w
-         left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
-         left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-         where w.added_at is not null and w.monitored and w.kind in ('movie', 'series', 'album', 'track')`);
-      const norm = (t: string) => t.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the /, '').trim();
+      if (!idx.length) return;
+
+      const [{ rows: works }, { rows: extIds }, { rows: cursorRows }] = await Promise.all([
+        db.query<{ id: string; kind: string; titles: string[]; artist: string | null }>(
+          `select w.id, w.kind, array[w.title] || ${ALT_TITLES_SQL} as titles, w.metadata->>'artistName' as artist from work w
+           left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+           left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+           where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series', 'album', 'track')`,
+        ),
+        db.query<{ work_id: string; provider: string; value: string }>(
+          `select e.work_id, e.provider, e.value
+           from external_id e
+           join work w on w.id = e.work_id
+           where w.added_at is not null and w.monitored and w.status = 'active'
+             and e.provider in ('imdb', 'tvdb', 'tmdb') and e.work_id is not null`,
+        ),
+        db.query<{ id: string; rss_cursor_guid: string | null; rss_cursor_pub_date: Date | null }>(
+          `select id, rss_cursor_guid, rss_cursor_pub_date from indexer where id = any($1::uuid[])`,
+          [idx.map((r) => r.id)],
+        ),
+      ]);
+
+      const byImdb = new Map<string, Set<string>>();
+      const byTvdb = new Map<string, Set<string>>();
+      const byTmdb = new Map<string, Set<string>>();
+      const addId = (map: Map<string, Set<string>>, key: string, workId: string) => {
+        let s = map.get(key);
+        if (!s) { s = new Set(); map.set(key, s); }
+        s.add(workId);
+      };
+      for (const e of extIds) {
+        if (e.provider === 'imdb') addId(byImdb, e.value.toLowerCase().replace(/^tt/, ''), e.work_id);
+        else if (e.provider === 'tvdb') addId(byTvdb, e.value, e.work_id);
+        else if (e.provider === 'tmdb') addId(byTmdb, e.value, e.work_id);
+      }
+
       // A title can belong to several works (remakes): each is asked, and the year decides.
       const byTitle = new Map<string, Set<string>>();
       const albums: { id: string; kind: 'album' | 'track'; artist: string | null; title: string }[] = [];
@@ -114,26 +145,90 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
           if (title) albums.push({ id: w.id, kind: w.kind, artist: w.artist, title });
           continue;
         }
-        for (const t of w.titles) if (t) byTitle.set(norm(t), (byTitle.get(norm(t)) ?? new Set()).add(w.id));
-      }
-      for (const row of idx) {
-        const slot = await reserveIndexerSlot(db, row.id, indexerOptions(row), 'api');
-        if (!slot.allowed) continue;
-        const client = indexerFor(row, f);
-        const t0 = Date.now();
-        let releases;
-        try {
-          releases = await client.rss({ limit: 100 });
-          const lat = client.lastLatencyMs ?? Math.max(1, Date.now() - t0);
-          await recordIndexerOutcome(db, row.id, { ok: true, latencyMs: lat }).catch(() => undefined);
-        } catch (err) {
-          await recordIndexerOutcome(db, row.id, { ok: false, latencyMs: Date.now() - t0, error: (err as Error).message }).catch(() => undefined);
-          continue;
+        for (const t of w.titles) {
+          const nk = t ? normTitle(t) : '';
+          if (nk) addId(byTitle, nk, w.id);
         }
-        for (const r of releases) {
-          r.indexerId = row.id;
+      }
+
+      const cursors = new Map(cursorRows.map((c) => [c.id, c]));
+      const RSS_PAGE_SIZE = 100;
+      const RSS_MAX_PAGES = 3;
+
+      const fetched = await Promise.allSettled(idx.map(async (row) => {
+        const client = indexerFor(row, f);
+        const categories = resolveIndexerCategories(row, null);
+        const cursor = cursors.get(row.id);
+        const cursorGuid = cursor?.rss_cursor_guid ?? null;
+        const cursorTime = cursor?.rss_cursor_pub_date ? cursor.rss_cursor_pub_date.getTime() : null;
+        const collected: Awaited<ReturnType<typeof client.rss>> = [];
+        let newestGuid: string | null = null;
+        let newestDate: Date | null = null;
+
+        for (let page = 0; page < RSS_MAX_PAGES; page++) {
+          const slot = await reserveIndexerSlot(db, row.id, indexerOptions(row), 'api');
+          if (!slot.allowed) break;
+          const t0 = Date.now();
+          let pageReleases;
+          try {
+            pageReleases = await client.rss({
+              ...(categories ? { categories } : {}),
+              limit: RSS_PAGE_SIZE,
+              ...(page > 0 ? { offset: page * RSS_PAGE_SIZE } : {}),
+            });
+            const lat = client.lastLatencyMs ?? Math.max(1, Date.now() - t0);
+            await recordIndexerOutcome(db, row.id, { ok: true, latencyMs: lat }).catch(() => undefined);
+          } catch (err) {
+            const errorKind = err instanceof IndexerError ? err.kind : undefined;
+            const retryAfterSeconds = err instanceof IndexerError ? err.retryAfterSeconds : undefined;
+            await recordIndexerOutcome(db, row.id, {
+              ok: false,
+              latencyMs: Date.now() - t0,
+              error: (err as Error).message,
+              errorKind,
+              retryAfterSeconds,
+            }).catch(() => undefined);
+            break;
+          }
+          if (!pageReleases.length) break;
+
+          let hitCursor = false;
+          for (const r of pageReleases) {
+            if (!newestGuid && r.guid) newestGuid = r.guid;
+            const pub = r.publishedAt ? new Date(r.publishedAt) : null;
+            if (pub && !Number.isNaN(pub.getTime()) && (!newestDate || pub > newestDate)) newestDate = pub;
+            if (cursorGuid && r.guid === cursorGuid) { hitCursor = true; break; }
+            if (cursorTime !== null && pub && !Number.isNaN(pub.getTime()) && pub.getTime() <= cursorTime) {
+              hitCursor = true;
+              break;
+            }
+            r.indexerId = row.id;
+            collected.push(r);
+          }
+          if (hitCursor || pageReleases.length < RSS_PAGE_SIZE || !cursorGuid) break;
+        }
+
+        if (newestGuid || newestDate) {
+          await db.query(
+            `update indexer set rss_cursor_guid = coalesce($2, rss_cursor_guid), rss_cursor_pub_date = coalesce($3, rss_cursor_pub_date) where id = $1`,
+            [row.id, newestGuid, newestDate],
+          ).catch(() => undefined);
+        }
+        return collected;
+      }));
+
+      for (const res of fetched) {
+        if (res.status !== 'fulfilled') continue;
+        for (const r of res.value) {
+          const candidateWorkIds = new Set<string>();
+          if (r.tvdbId) for (const id of byTvdb.get(String(r.tvdbId)) ?? []) candidateWorkIds.add(id);
+          if (r.tmdbId) for (const id of byTmdb.get(String(r.tmdbId)) ?? []) candidateWorkIds.add(id);
+          if (r.imdbId) for (const id of byImdb.get(r.imdbId.toLowerCase().replace(/^tt/, '')) ?? []) candidateWorkIds.add(id);
+          const parsedNorm = normTitle(parse(r.title).title);
+          if (parsedNorm) for (const id of byTitle.get(parsedNorm) ?? []) candidateWorkIds.add(id);
+
           let handled = false;
-          for (const id of byTitle.get(norm(parse(r.title).title)) ?? []) {
+          for (const id of candidateWorkIds) {
             if (await considerRelease(db, id, r, f).catch(() => false)) { handled = true; break; }
           }
           if (!handled && albums.length) {

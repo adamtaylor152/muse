@@ -649,6 +649,9 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | GET, PUT, DELETE | `/api/indexers/jackett/sync` | Admin. Read, configure, or disconnect scheduled Jackett auto-sync (URL, sealed API key, interval hours, disable-removed toggle; `DELETE ?removeIndexers=true` also removes Jackett-managed trackers). |
 | POST | `/api/indexers/jackett/sync/run` | Admin. Run a live Jackett tracker sync immediately. |
 | POST | `/api/indexers/test-search` | Admin. `{ query, kind?, targetId?, indexerIds? }`: query enabled indexers in parallel and compare latency, hit counts, and Quality Target verdicts side-by-side. |
+| GET | `/api/indexers/overview` | Admin. Unified Indexers overview combining redacted config, live daily API/grab budgets and health status, cached `<caps>` summary, and RSS cursor state. |
+| POST | `/api/indexers/test-all` | Admin. Test all enabled indexers in parallel, persisting refreshed `<caps>` and unified health state. |
+| POST | `/api/indexers/:id/refresh-caps` | Admin. Force-refresh `<caps>` XML for an indexer and persist it to PostgreSQL (24h cache). |
 
 ### Music Studio Cache, Local `.lrc` Lyrics & Sonic Intelligence (`music-discover.ts`, `music-power.ts`, `music-audio.ts`, `music-intelligence.ts`)
 | Method | Path | What it does |
