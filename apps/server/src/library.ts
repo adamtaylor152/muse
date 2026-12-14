@@ -1,5 +1,5 @@
 import type { Aggregator } from '@muse/cache';
-import { detectRedirect, episodeOrderings, HttpError, type Tmdb, type Tvdb, type TvdbEpisodeLike } from '@muse/metadata';
+import { detectRedirect, episodeOrderings, isTmdbNotFoundError, type Tmdb, type Tvdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
 import { enqueue, logActivity, metadataCooldownRemainingMs, publish, setMetadataCooldown, transientRateLimitDelaySec } from './jobs.ts';
 
@@ -460,10 +460,15 @@ const tmdbAliases = (type: TmdbType, d: TmdbDetails): Alias[] => {
 };
 
 export async function saveTmdbRecord(db: Db, type: TmdbType, details: TmdbDetails) {
+  // Strip null/undefined keys and merge into any existing payload so lightweight batch summaries
+  // never clobber richer fields (genres, certifications, external_ids, muse.scores) already cached.
+  const cleanPayload = Object.fromEntries(Object.entries(details).filter(([, v]) => v !== null && v !== undefined));
   await db.query(
     `insert into source_record (provider, namespace, value, payload) values ('tmdb', $1, $2, $3)
-     on conflict (provider, namespace, value) do update set payload = excluded.payload, fetched_at = now()`,
-    [type, String(details.id), details],
+     on conflict (provider, namespace, value) do update
+       set payload = source_record.payload || excluded.payload,
+           fetched_at = now()`,
+    [type, String(details.id), cleanPayload],
   );
 }
 
@@ -494,6 +499,11 @@ export async function applyTitleDetails(
     `update work set title = coalesce($2, title), year = coalesce($3, year), metadata = metadata || $4::jsonb, updated_at = now() where id = $1`,
     [workId, nextTitle ?? null, date && /^\d{4}/.test(date) ? Number(date.slice(0, 4)) : null, metaPatch],
   );
+  // Once valid TMDB metadata is saved for this work, clear any stale "TMDB removed ..." alert on it.
+  await db.query(
+    `update attention set resolved_at = now() where work_id = $1 and kind = 'metadata-deleted' and resolved_at is null`,
+    [workId],
+  ).catch(() => undefined);
   if (type === 'tv' && opts.enqueueEpisodes !== false) {
     await enqueue(db, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
   }
@@ -627,16 +637,121 @@ export async function removeFromLibrary(db: pg.Pool, id: string): Promise<boolea
   return true;
 }
 
+type DeletionGuardState = {
+  consecutiveNotFound: number;
+  canaryCheckedAt: Record<TmdbType, number>;
+  canaryOk: Record<TmdbType, boolean>;
+  stormTrippedUntil: number;
+};
+
+const deletionGuards = new WeakMap<pg.Pool, DeletionGuardState>();
+const CANARY_IDS: Record<TmdbType, number> = { movie: 550, tv: 1399 };
+const CANARY_CACHE_MS = 5 * 60_000;
+const DELETION_STORM_CANARY_THRESHOLD = 3;
+const DELETION_STORM_CONSECUTIVE_CAP = 25;
+const DELETION_STORM_PAUSE_MS = 15 * 60_000;
+
+function deletionGuardFor(db: pg.Pool): DeletionGuardState {
+  let g = deletionGuards.get(db);
+  if (!g) {
+    g = {
+      consecutiveNotFound: 0,
+      canaryCheckedAt: { movie: 0, tv: 0 },
+      canaryOk: { movie: true, tv: true },
+      stormTrippedUntil: 0,
+    };
+    deletionGuards.set(db, g);
+  }
+  return g;
+}
+
+/** Resets consecutive 404 tracking once any TMDB title fetch succeeds. */
+export function recordMetadataFetchSuccess(db: pg.Pool) {
+  const g = deletionGuards.get(db);
+  if (g) {
+    g.consecutiveNotFound = 0;
+    g.stormTrippedUntil = 0;
+  }
+}
+
+/** Clears per-database deletion-storm guard state (intended for tests). */
+export function resetDeletionGuard(db: pg.Pool) {
+  deletionGuards.delete(db);
+}
+
+/**
+ * Guards against mass false-positive "TMDB removed ..." storms.
+ * Isolated genuine 404s pass immediately; after 3+ consecutive 404s without a single 200 in between,
+ * verifies a known-good canary TMDB ID (movie/550 or tv/1399) and caps consecutive deletions at 25
+ * so a misbehaving upstream, proxy, or broken endpoint can never wipe out a library.
+ */
+export async function verifyTmdbDeletionSafe(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  agg: Aggregator | undefined,
+  type: TmdbType,
+): Promise<{ safe: boolean; reason?: string }> {
+  const g = deletionGuardFor(db);
+  const now = Date.now();
+  if (now < g.stormTrippedUntil) {
+    return { safe: false, reason: 'deletion-storm-breaker-active' };
+  }
+  g.consecutiveNotFound++;
+  if (g.consecutiveNotFound < DELETION_STORM_CANARY_THRESHOLD) {
+    return { safe: true };
+  }
+  if (g.consecutiveNotFound > DELETION_STORM_CONSECUTIVE_CAP) {
+    g.stormTrippedUntil = now + DELETION_STORM_PAUSE_MS;
+    setMetadataCooldown(db, 120_000);
+    return { safe: false, reason: 'consecutive-404-cap' };
+  }
+  if (now - g.canaryCheckedAt[type] < CANARY_CACHE_MS) {
+    if (!g.canaryOk[type]) {
+      g.stormTrippedUntil = now + DELETION_STORM_PAUSE_MS;
+      setMetadataCooldown(db, 120_000);
+      return { safe: false, reason: 'canary-failed' };
+    }
+    return { safe: true };
+  }
+
+  const canaryId = CANARY_IDS[type];
+  let alive = false;
+  try {
+    if (agg) {
+      const batch = await agg.titlesBatch<TmdbDetails>([{ kind: type, id: canaryId }], { throwOnRateLimit: true });
+      const hit = batch?.items?.[`${type}:${canaryId}`];
+      if (hit && typeof hit.id === 'number' && hit.id === canaryId) alive = true;
+    }
+    if (!alive && tmdb) {
+      const d = (type === 'movie' ? await tmdb.movie(canaryId) : await tmdb.tv(canaryId)) as Partial<TmdbDetails>;
+      if (d && typeof d.id === 'number' && d.id === canaryId) alive = true;
+    }
+  } catch {
+    alive = false;
+  }
+
+  g.canaryCheckedAt[type] = Date.now();
+  g.canaryOk[type] = alive;
+  if (!alive) {
+    g.stormTrippedUntil = Date.now() + DELETION_STORM_PAUSE_MS;
+    setMetadataCooldown(db, 120_000);
+    return { safe: false, reason: 'canary-failed' };
+  }
+  return { safe: true };
+}
+
 /** Fills in TMDB + assembled aggregator metadata for works created from imports or folders (resolving TMDB via IMDb/TVDB when needed). */
 export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb | undefined, workId: string, agg?: Aggregator) {
-  const { rows } = await db.query<{ kind: string; provider: string; value: string }>(
-    `select w.kind, e.provider, e.value from work w join external_id e on e.work_id = w.id and e.status = 'current' where w.id = $1`,
+  const { rows } = await db.query<{ kind: string; provider: string; namespace: string; value: string }>(
+    `select w.kind, e.provider, e.namespace, e.value from work w join external_id e on e.work_id = w.id and e.status = 'current' where w.id = $1`,
     [workId],
   );
   const kind = rows[0]?.kind;
   if (kind !== 'movie' && kind !== 'series') return;
   const type: TmdbType = kind === 'movie' ? 'movie' : 'tv';
-  let tmdbId = Number(rows.find((r) => r.provider === 'tmdb')?.value) || undefined;
+  const tmdbRow = rows.find((r) => r.provider === 'tmdb' && r.namespace === type)
+    ?? (type === 'tv' ? rows.find((r) => r.provider === 'tmdb' && r.namespace === 'series') : undefined);
+  let tmdbId = tmdbRow && /^\d+$/.test(tmdbRow.value) ? Number(tmdbRow.value) || undefined : undefined;
   if (!tmdbId && tmdb) {
     for (const [provider, source] of [['imdb', 'imdb_id'], ['tvdb', 'tvdb_id']] as const) {
       const v = rows.find((r) => r.provider === provider)?.value;
@@ -648,15 +763,15 @@ export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb | undefined, workI
   }
   if (!tmdbId) return;
   let details: TmdbDetails | undefined;
-  if (agg) {
+  if (tmdb) {
+    details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
+  } else if (agg) {
     const batch = await agg.titlesBatch<TmdbDetails>([{ kind: type, id: tmdbId }], { throwOnRateLimit: true });
     const hit = batch?.items?.[`${type}:${tmdbId}`];
     if (hit && typeof hit.id === 'number') details = hit;
   }
-  if (!details) {
-    if (!tmdb) return;
-    details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
-  }
+  if (!details) return;
+  recordMetadataFetchSuccess(db);
   await applyTitleDetails(db, workId, type, details, { enqueueEpisodes: type === 'tv' });
 }
 
@@ -665,6 +780,7 @@ type HydrationTracker = {
   failedAt: Map<string, number>;
   rateLimitedUntil: number;
   cacheMissAt: Map<string, number>;
+  reverifyMissAt: Map<string, number>;
 };
 const hydrationTrackers = new WeakMap<pg.Pool, HydrationTracker>();
 const HYDRATE_COOLDOWN_MS = 10 * 60_000;
@@ -673,7 +789,7 @@ const CACHE_MISS_TTL_MS = 60 * 60_000;
 function trackerFor(db: pg.Pool): HydrationTracker {
   let t = hydrationTrackers.get(db);
   if (!t) {
-    t = { inFlight: new Set(), failedAt: new Map(), rateLimitedUntil: 0, cacheMissAt: new Map() };
+    t = { inFlight: new Set(), failedAt: new Map(), rateLimitedUntil: 0, cacheMissAt: new Map(), reverifyMissAt: new Map() };
     hydrationTrackers.set(db, t);
   }
   return t;
@@ -727,7 +843,10 @@ async function hydrateBatchViaAggregator(
       misses.push(it);
     }
   }
-  if (hydrated.length) await markRefreshJobsDone(db, hydrated);
+  if (hydrated.length) {
+    recordMetadataFetchSuccess(db);
+    await markRefreshJobsDone(db, hydrated);
+  }
   return { supported: true, hydrated, misses };
 }
 
@@ -742,7 +861,7 @@ async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb | undefined, workId: strin
     if (!tmdb) return 'miss';
     // No TMDB/IMDb/TVDB hit yet (e.g. missing/unlinked IDs): try high-confidence rematch.
     const { rematchWork } = await import('./changes.ts');
-    const rec = await rematchWork(db, workId, tmdb, undefined, { enqueueRefresh: false }).catch((e) => {
+    const rec = await rematchWork(db, workId, tmdb, undefined, { enqueueRefresh: false, throwOnRateLimit: true, agg }).catch((e) => {
       if (transientRateLimitDelaySec(e, 'refresh-metadata') !== null) throw e;
       return { status: 'unmatched' as const };
     });
@@ -760,23 +879,41 @@ async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb | undefined, workId: strin
       setMetadataCooldown(db, rateDelay * 1000);
       return 'rate-limited';
     }
-    if (err instanceof HttpError && err.status === 404 && tmdb) {
-      // Stale TMDB ID (common in Radarr/Sonarr imports): try automatic recovery right away.
-      const { rows } = await db.query<{ namespace: string; value: string }>(
-        `select namespace, value from external_id where work_id = $1 and provider = 'tmdb' and status = 'current'`,
+    if (isTmdbNotFoundError(err, /^\/3\/(?:movie|tv)\/\d+$/) && tmdb) {
+      // Stale TMDB ID (confirmed TMDB 404 on /movie/:id or /tv/:id): verify no deletion storm before recovering,
+      // and never mark the existing ID deleted until rematch succeeds without transient errors.
+      const { rows } = await db.query<{ kind: string; namespace: string; value: string }>(
+        `select w.kind, e.namespace, e.value from work w join external_id e on e.work_id = w.id
+         where w.id = $1 and e.provider = 'tmdb' and e.status = 'current'`,
         [workId],
       );
-      for (const r of rows) {
-        await db.query(
-          `update external_id set status = 'deleted', last_seen = now() where provider = 'tmdb' and namespace = $1 and value = $2`,
-          [r.namespace, r.value],
-        );
+      const type: TmdbType = rows[0]?.kind === 'series' ? 'tv' : 'movie';
+      const guard = await verifyTmdbDeletionSafe(db, tmdb, agg, type);
+      if (!guard.safe) {
+        const tracker = trackerFor(db);
+        tracker.rateLimitedUntil = Math.max(tracker.rateLimitedUntil, Date.now() + 60_000);
+        return 'rate-limited';
       }
       const { rematchWork } = await import('./changes.ts');
-      const rec = await rematchWork(db, workId, tmdb, undefined, { enqueueRefresh: false }).catch((e) => {
-        if (transientRateLimitDelaySec(e, 'refresh-metadata') !== null) throw e;
-        return { status: 'unmatched' as const };
-      });
+      let rec: Awaited<ReturnType<typeof rematchWork>>;
+      try {
+        rec = await rematchWork(db, workId, tmdb, undefined, {
+          enqueueRefresh: false,
+          excludeTmdbIds: rows.map((r) => r.value),
+          verifyDeleted: false,
+          throwOnRateLimit: true,
+          agg,
+        });
+      } catch (inner) {
+        const innerDelay = transientRateLimitDelaySec(inner, 'refresh-metadata');
+        if (innerDelay !== null) {
+          const tracker = trackerFor(db);
+          tracker.rateLimitedUntil = Math.max(tracker.rateLimitedUntil, Date.now() + Math.min(innerDelay, 60) * 1000);
+          setMetadataCooldown(db, innerDelay * 1000);
+          return 'rate-limited';
+        }
+        return 'miss';
+      }
       if (rec.status === 'matched') {
         try {
           await refreshMetadata(db, tmdb, workId, agg);
@@ -1047,7 +1184,164 @@ export async function hydratePageArtwork(
   });
 }
 
+export type ReverifyResult = {
+  checked: number;
+  restored: number;
+  restoredWorkIds: string[];
+  rateLimited: boolean;
+};
+
+/**
+ * Self-healing recovery for installs affected by false-positive "TMDB removed ..." alerts:
+ * batch-verifies works whose TMDB alias was marked `status = 'deleted'` (with no current TMDB alias),
+ * restores any ID that still exists on TMDB back to `status = 'current'`, persists cover art + ratings,
+ * and resolves open `metadata-deleted` Needs Attention rows automatically.
+ */
+export async function reverifyDeletedWorks(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  agg?: Aggregator,
+  opts: { workIds?: string[]; maxBatches?: number; pauseMs?: number; isCancelled?: () => boolean } = {},
+): Promise<ReverifyResult> {
+  if (!tmdb && !agg) return { checked: 0, restored: 0, restoredWorkIds: [], rateLimited: false };
+  const tracker = trackerFor(db);
+  const now = Date.now();
+  for (const [id, at] of tracker.reverifyMissAt) {
+    if (now - at > CACHE_MISS_TTL_MS) tracker.reverifyMissAt.delete(id);
+  }
+
+  const maxBatches = opts.maxBatches ?? 10; // up to 500 works per automatic backfill cycle
+  const pauseMs = opts.pauseMs ?? 150;
+  const sleep = (ms: number) => (ms > 0 ? new Promise<void>((r) => setTimeout(r, ms).unref()) : Promise.resolve());
+  const excludeIds = opts.workIds ? [] : [...tracker.reverifyMissAt.keys()];
+
+  let checked = 0;
+  const restoredWorkIds: string[] = [];
+  let rateLimited = false;
+  let batchSupported = Boolean(agg);
+  const targetIds = opts.workIds ?? null;
+
+  for (let b = 0; b < maxBatches; b++) {
+    if (opts.isCancelled?.()) break;
+    const { rows } = await db.query<{ work_id: string; kind: string; namespace: string; tmdb_id: string }>(
+      `select distinct on (w.id)
+              w.id as work_id, w.kind, e.namespace, e.value as tmdb_id
+       from work w
+       join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'deleted'
+       left join attention a on a.work_id = w.id and a.kind = 'metadata-deleted' and a.resolved_at is null
+       where w.status = 'active' and w.kind in ('movie', 'series')
+         and e.value ~ '^[0-9]+$'
+         and e.namespace = (case when w.kind = 'movie' then 'movie' else 'tv' end)
+         and not exists (
+           select 1 from external_id cur
+           where cur.work_id = w.id and cur.provider = 'tmdb' and cur.status = 'current'
+         )
+         and ($1::uuid[] is null or w.id = any ($1::uuid[]))
+         and not (w.id = any ($2::uuid[]))
+       order by w.id, (a.id is not null) desc, e.last_seen desc nulls last
+       limit $3`,
+      [targetIds, excludeIds, batchSupported ? 50 : 20],
+    );
+    if (!rows.length) break;
+
+    const candidates = rows.map((r) => ({
+      workId: r.work_id,
+      type: (r.kind === 'movie' ? 'movie' : 'tv') as TmdbType,
+      namespace: r.namespace,
+      tmdbId: Number(r.tmdb_id),
+    }));
+    checked += candidates.length;
+
+    const restoredInBatch: { workId: string; type: TmdbType; namespace: string; tmdbId: number; details: TmdbDetails }[] = [];
+    const missedInBatch: typeof candidates = [];
+
+    if (agg && batchSupported) {
+      try {
+        const res = await agg.titlesBatch<TmdbDetails>(
+          candidates.map((c) => ({ kind: c.type, id: c.tmdbId })),
+          { cacheOnly: false, throwOnRateLimit: true },
+        );
+        if (!res || !res.items || typeof res.items !== 'object') {
+          batchSupported = false;
+        } else {
+          for (const c of candidates) {
+            const details = res.items[`${c.type}:${c.tmdbId}`];
+            if (details && typeof details === 'object' && typeof details.id === 'number' && details.id > 0) {
+              restoredInBatch.push({ ...c, details });
+            } else {
+              missedInBatch.push(c);
+            }
+          }
+        }
+      } catch (err) {
+        const delay = transientRateLimitDelaySec(err, 'backfill-metadata');
+        if (delay !== null) {
+          rateLimited = true;
+          setMetadataCooldown(db, delay * 1000);
+          break;
+        }
+        batchSupported = false;
+      }
+    }
+
+    if (!batchSupported && tmdb) {
+      for (const c of candidates) {
+        if (opts.isCancelled?.()) break;
+        try {
+          const details = (c.type === 'movie' ? await tmdb.movie(c.tmdbId) : await tmdb.tv(c.tmdbId)) as Partial<TmdbDetails>;
+          if (details && typeof details.id === 'number' && details.id > 0) {
+            restoredInBatch.push({ ...c, details: details as TmdbDetails });
+          } else {
+            missedInBatch.push(c);
+          }
+        } catch (err) {
+          const delay = transientRateLimitDelaySec(err, 'backfill-metadata');
+          if (delay !== null) {
+            rateLimited = true;
+            setMetadataCooldown(db, delay * 1000);
+            break;
+          }
+          missedInBatch.push(c);
+        }
+      }
+    } else if (!batchSupported && !tmdb) {
+      break;
+    }
+
+    if (restoredInBatch.length) {
+      recordMetadataFetchSuccess(db);
+      for (const hit of restoredInBatch) {
+        await db.query(
+          `update external_id set status = 'current', last_seen = now()
+           where work_id = $1 and provider = 'tmdb' and namespace = $2 and value = $3`,
+          [hit.workId, hit.namespace, String(hit.tmdbId)],
+        );
+        await applyTitleDetails(db, hit.workId, hit.type, hit.details, { enqueueEpisodes: hit.type === 'tv' });
+        restoredWorkIds.push(hit.workId);
+        tracker.reverifyMissAt.delete(hit.workId);
+        excludeIds.push(hit.workId);
+      }
+      await markRefreshJobsDone(db, restoredInBatch.map((h) => h.workId));
+    }
+
+    const missAt = Date.now();
+    for (const m of missedInBatch) {
+      tracker.reverifyMissAt.set(m.workId, missAt);
+      excludeIds.push(m.workId);
+    }
+
+    if (rateLimited) break;
+    if (pauseMs > 0) await sleep(pauseMs);
+  }
+
+  if (restoredWorkIds.length) {
+    publish('attention', { bulk: true });
+  }
+  return { checked, restored: restoredWorkIds.length, restoredWorkIds, rateLimited };
+}
+
 export type BackfillResult = {
+  reverified: number;
   cacheHydrated: number;
   liveHydrated: number;
   directHydrated: number;
@@ -1057,6 +1351,7 @@ export type BackfillResult = {
 
 /**
  * High-throughput, rate-limit-safe batch metadata backfill for large libraries (30k+ movies / 30k+ episodes):
+ * - Pass 0: Self-heals works falsely marked `status = 'deleted'` / `"TMDB removed ..."` via 50-title batch re-verification.
  * - Pass 1: Fast `cacheOnly` sweep via `agg.titlesBatch` (50 titles per call, zero upstream TMDB cost) — fills
  *   most of a 30k library in minutes.
  * - Pass 2: Paced live batch hydration via `agg.titlesBatch` (20 titles per call) for cold misses.
@@ -1069,6 +1364,7 @@ export async function backfillMetadata(
   tmdb: Tmdb | undefined,
   agg?: Aggregator,
   opts: {
+    maxReverifyBatches?: number;
     maxCacheBatches?: number;
     maxLiveBatches?: number;
     maxDirect?: number;
@@ -1077,9 +1373,9 @@ export async function backfillMetadata(
     reschedule?: boolean;
   } = {},
 ): Promise<BackfillResult> {
-  if (!tmdb && !agg) return { cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: false };
+  if (!tmdb && !agg) return { reverified: 0, cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: false };
   if (metadataCooldownRemainingMs(db) > 0) {
-    return { cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: true };
+    return { reverified: 0, cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: true };
   }
 
   const tracker = trackerFor(db);
@@ -1088,6 +1384,7 @@ export async function backfillMetadata(
     if (now - at > CACHE_MISS_TTL_MS) tracker.cacheMissAt.delete(id);
   }
 
+  const maxReverifyBatches = opts.maxReverifyBatches ?? 10; // up to 500 falsely-deleted works restored per cycle
   const maxCacheBatches = opts.maxCacheBatches ?? 40; // up to 2,000 cache hits per cycle
   const maxLiveBatches = opts.maxLiveBatches ?? 10;   // up to 200 live misses per cycle
   const maxDirect = opts.maxDirect ?? (agg ? 40 : 200);
@@ -1095,14 +1392,25 @@ export async function backfillMetadata(
   const livePauseMs = opts.livePauseMs ?? 600;
   const sleep = (ms: number) => (ms > 0 ? new Promise<void>((r) => setTimeout(r, ms).unref()) : Promise.resolve());
 
+  let reverified = 0;
   let cacheHydrated = 0;
   let liveHydrated = 0;
   let directHydrated = 0;
   let rateLimited = false;
   let batchSupported = Boolean(agg);
 
+  // Pass 0: Re-verify and restore any works whose TMDB alias was falsely marked deleted.
+  if (maxReverifyBatches > 0) {
+    const rev = await reverifyDeletedWorks(db, tmdb, agg, {
+      maxBatches: maxReverifyBatches,
+      pauseMs: cachePauseMs,
+    });
+    reverified = rev.restored;
+    if (rev.rateLimited) rateLimited = true;
+  }
+
   // Pass 1: Fast cacheOnly batch sweep over works that have a current TMDB ID and no source_record yet.
-  if (agg && batchSupported) {
+  if (agg && batchSupported && !rateLimited) {
     const excludeIds = [...tracker.cacheMissAt.keys()];
     for (let b = 0; b < maxCacheBatches; b++) {
       const { rows } = await db.query<{ work_id: string; kind: string; tmdb_id: string }>(
@@ -1240,7 +1548,7 @@ export async function backfillMetadata(
     }
   }
 
-  const totalHydrated = cacheHydrated + liveHydrated + directHydrated;
+  const totalHydrated = reverified + cacheHydrated + liveHydrated + directHydrated;
   if (totalHydrated > 0) {
     publish('activity', { kind: 'artwork-hydrated', count: totalHydrated });
   }
@@ -1274,7 +1582,7 @@ export async function backfillMetadata(
     });
   }
 
-  return { cacheHydrated, liveHydrated, directHydrated, remaining, rateLimited };
+  return { reverified, cacheHydrated, liveHydrated, directHydrated, remaining, rateLimited };
 }
 
 type TmdbSeason = { season_number: number; name: string; air_date: string | null; poster_path?: string | null; overview?: string; episodes?: { id: number; episode_number: number; season_number: number; name: string; air_date: string | null; overview: string; runtime?: number | null; still_path?: string | null }[] };

@@ -956,6 +956,7 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
     const result = await startBulkAttentionRematch(db, tmdb, {
       kind: req.body?.kind ?? 'all',
       onUnmatched: req.body?.onUnmatched ?? 'keep',
+      agg,
     });
     if (result.error) return reply.code(400).send({ error: result.error, status: result.status });
     return result;

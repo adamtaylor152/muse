@@ -1,4 +1,4 @@
-export { HttpError, type Fetch } from './http.ts';
+export { HttpError, isTmdbNotFoundError, type Fetch } from './http.ts';
 export { Tvdb, tvdbChangeEvents, type TvdbEntityUpdate } from './tvdb.ts';
 export { Tmdb, detectRedirect, exportDeletionCandidates } from './tmdb.ts';
 export { Tvmaze } from './tvmaze.ts';
