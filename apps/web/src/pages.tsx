@@ -1,9 +1,9 @@
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { queueLabel, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { allItems, fromTmdb, img, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
+import { allItems, fromTmdb, img, nextImageFallback, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
 import { entryOf, entryToItem, reloadLibrary, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { Art, Badge, detailLink, HeroTitleLogo, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
@@ -602,14 +602,36 @@ function LibraryTable({ entries, sort, dir, onSort, selecting = false, picked, o
 }
 
 // ---------- Title page (Seerr-style) ----------
+function ResilientImg({ src: initial, className, fallback = null }: { src: string; className?: string; fallback?: ReactNode }) {
+  const [src, setSrc] = useState(initial);
+  const [broken, setBroken] = useState(false);
+  useEffect(() => { setSrc(initial); setBroken(false); }, [initial]);
+  if (broken) return <>{fallback}</>;
+  return (
+    <img
+      className={className}
+      src={src}
+      alt=""
+      loading="lazy"
+      decoding="async"
+      onError={() => {
+        const next = nextImageFallback(src);
+        if (next && next !== src) setSrc(next);
+        else setBroken(true);
+      }}
+    />
+  );
+}
+
 function PersonCard({ person: p }: { person: CastMember }) {
   const role = p.character ?? p.roles?.map((r) => r.character).filter(Boolean).slice(0, 2).join(', ');
+  const initials = <div className="art person-initials" aria-hidden="true">{p.name.split(/\s+/).map((w) => w[0]).slice(0, 2).join('')}</div>;
   return (
     <Link to="/person/$id" params={{ id: String(p.id) }} className="card person-card">
       <div className="card-frame">
         {p.profile_path
-          ? <img className="art" src={tmdbImg('w185', p.profile_path)} alt="" loading="lazy" decoding="async" />
-          : <div className="art person-initials" aria-hidden="true">{p.name.split(/\s+/).map((w) => w[0]).slice(0, 2).join('')}</div>}
+          ? <ResilientImg className="art" src={tmdbImg('w185', p.profile_path)} fallback={initials} />
+          : initials}
       </div>
       <span className="card-title">{p.name}</span>
       {role && <span className="card-sub" title={role}>{role}</span>}
@@ -924,7 +946,7 @@ export function Title() {
 
   // Reference facts sit in About at the foot of the page. Where to watch leads only while there is nothing here to play.
   const info = about && showAbout ? about : undefined;
-  const logo = (p: Provider) => p.logo_path && <img src={tmdbImg('w92', p.logo_path)} alt="" loading="lazy" />;
+  const logo = (p: Provider) => p.logo_path && <ResilientImg src={tmdbImg('w92', p.logo_path)} />;
   // The first service that includes the title, offered next to the other actions while no media server here can play it.
   const stream = !play?.length && info?.watch?.link ? info.watch.services[0] : undefined;
   const watch = (H: 'h2' | 'h3') => info?.watch && (

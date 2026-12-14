@@ -1245,6 +1245,20 @@ export async function backfillMetadata(
     publish('activity', { kind: 'artwork-hydrated', count: totalHydrated });
   }
 
+  // Also queue sync-episodes for active TV series that already have a TMDB ID but zero season/episode units yet.
+  await db.query(
+    `insert into job (kind, payload, dedupe_key, priority)
+     select 'sync-episodes', jsonb_build_object('workId', w.id), 'sync-episodes:' || w.id, -11
+     from work w
+     join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.namespace = 'tv' and e.status = 'current'
+     where w.added_at is not null and w.status = 'active' and w.kind = 'series'
+       and not exists (select 1 from unit u where u.work_id = w.id and u.status = 'active')
+       and not exists (select 1 from job j where j.dedupe_key = 'sync-episodes:' || w.id and j.status in ('queued', 'running'))
+     order by w.added_at desc
+     limit 200
+     on conflict do nothing`,
+  ).catch(() => undefined);
+
   const { rows: [rem] } = await db.query<{ n: number }>(
     `select count(*)::int as n from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
@@ -1301,9 +1315,24 @@ export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
     `select metadata->'importedMonitoring' as m, metadata->>'importedMonitorPreset' as preset from work where id = $1`, [workId],
   );
   const monitoredSeason = (n: number) => w?.m?.[n] ?? n > 0;
+  const seasons = show.seasons ?? [];
+  // Fetch up to 4 seasons in parallel so opening a multi-season show hydrates quickly.
+  const fetched: ({ s: TmdbSeason; season: TmdbSeason } | null)[] = new Array(seasons.length).fill(null);
+  let nextIdx = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(4, seasons.length) }, async () => {
+      while (nextIdx < seasons.length) {
+        const i = nextIdx++;
+        const s = seasons[i]!;
+        const season = await tmdb.get<TmdbSeason>(`/tv/${t.value}/season/${s.season_number}`);
+        fetched[i] = { s, season };
+      }
+    }),
+  );
   const seen = new Set<string>();
-  for (const s of show.seasons) {
-    const season = await tmdb.get<TmdbSeason>(`/tv/${t.value}/season/${s.season_number}`);
+  for (const item of fetched) {
+    if (!item) continue;
+    const { s, season } = item;
     const seasonUnit = await upsertUnit(db, workId, null, 'season', `tmdb-season:${t.value}:${s.season_number}`, { title: s.name, airDate: s.air_date, numbering: { aired: { season: s.season_number } }, monitored: monitoredSeason(s.season_number), metadata: { poster: season.poster_path ?? s.poster_path ?? null, overview: season.overview || null } });
     seen.add(seasonUnit);
     for (const e of season.episodes ?? []) {
@@ -1323,6 +1352,80 @@ export async function syncEpisodes(db: pg.Pool, tmdb: Tmdb, workId: string) {
     await applyMonitorPreset(db, workId, w.preset);
     await db.query(`update work set metadata = metadata - 'importedMonitorPreset' where id = $1`, [workId]);
   }
+}
+
+const episodeHydrateInFlight = new WeakMap<pg.Pool, Map<string, Promise<boolean>>>();
+const episodeHydrateFailedAt = new WeakMap<pg.Pool, Map<string, number>>();
+
+/**
+ * On-demand season/episode hydration for a TV show page (`GET /api/works/:id`): when a series has 0 units
+ * because `sync-episodes` is queued behind tens of thousands of jobs, syncs seasons/episodes and maps files
+ * immediately within a bounded inline budget (continuing in the background + notifying via SSE if longer).
+ */
+export async function hydrateSeriesEpisodes(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  workId: string,
+  opts: { inlineBudgetMs?: number } = {},
+): Promise<boolean> {
+  if (!tmdb) return false;
+  const tracker = trackerFor(db);
+  if (Date.now() < tracker.rateLimitedUntil) return false;
+
+  const { rows: [hasUnits] } = await db.query<{ ok: boolean }>(
+    `select exists (select 1 from unit where work_id = $1 and status = 'active') as ok`,
+    [workId],
+  );
+  if (hasUnits?.ok) return false;
+
+  let failedMap = episodeHydrateFailedAt.get(db);
+  if (!failedMap) { failedMap = new Map(); episodeHydrateFailedAt.set(db, failedMap); }
+  const prevFail = failedMap.get(workId);
+  if (prevFail && Date.now() - prevFail < 2 * 60_000) return false;
+
+  let inflightMap = episodeHydrateInFlight.get(db);
+  if (!inflightMap) { inflightMap = new Map(); episodeHydrateInFlight.set(db, inflightMap); }
+
+  let inlineDone = false;
+  let req = inflightMap.get(workId);
+  if (!req) {
+    req = (async () => {
+      try {
+        await syncEpisodes(db, tmdb, workId);
+        const { mapFileUnits } = await import('./scanner.ts');
+        await mapFileUnits(db, workId);
+        await db.query(
+          `update job set status = 'done', finished_at = now(), error = null where dedupe_key = $1 and status in ('queued', 'failed')`,
+          [`sync-episodes:${workId}`],
+        ).catch(() => undefined);
+        failedMap.delete(workId);
+        if (inlineDone) publish('activity', { kind: 'episodes-hydrated', workId });
+        return true;
+      } catch (err) {
+        const delay = transientRateLimitDelaySec(err, 'sync-episodes');
+        if (delay !== null) {
+          tracker.rateLimitedUntil = Math.max(tracker.rateLimitedUntil, Date.now() + Math.min(delay, 60) * 1000);
+          setMetadataCooldown(db, delay * 1000);
+        } else {
+          failedMap.set(workId, Date.now());
+        }
+        return false;
+      } finally {
+        inflightMap.delete(workId);
+      }
+    })();
+    inflightMap.set(workId, req);
+  }
+
+  const budget = opts.inlineBudgetMs ?? 2500;
+  const res = budget > 0
+    ? await Promise.race([
+        req,
+        new Promise<null>((r) => setTimeout(() => r(null), budget).unref()),
+      ])
+    : null;
+  inlineDone = true;
+  return res === true;
 }
 
 /** Absolute numbers (anime) from aired order: specials excluded, counting across seasons. TVDB's own numbers replace these when available. */

@@ -10,7 +10,7 @@ import { applyLibraryRename, currentFileFromRow, refreshHook, removeEmptyFolders
 import { authEvents, can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
-import { entryById, hydratePageArtwork, upsertWork } from './library.ts';
+import { entryById, hydratePageArtwork, hydrateSeriesEpisodes, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
 import { allowedRatings } from './routes-people.ts';
@@ -231,11 +231,16 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
 
   // ---------- Works ----------
   app.get<{ Params: { id: string } }>('/api/works/:id', { schema: { params: uuidParam } }, async (req) => {
-    const initial = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
+    const allowed = allowedRatings(req.user?.ratingCap);
+    const initial = await entryById(db, req.params.id, allowed);
     if (!initial) throw notFound('Title');
-    const [entry = initial] = (initial.kind === 'movie' || initial.kind === 'series')
+    let [entry = initial] = (initial.kind === 'movie' || initial.kind === 'series')
       ? await hydratePageArtwork(db, tmdb, [initial], { agg, inlineBudgetMs: 1500, inlineMax: 1 })
       : [initial];
+    if (entry.kind === 'series' && entry.tmdbId && (!entry.episodes || entry.episodes.total === 0)) {
+      const hydrated = await hydrateSeriesEpisodes(db, tmdb, entry.id);
+      if (hydrated) entry = (await entryById(db, req.params.id, allowed)) ?? entry;
+    }
     const id = req.params.id;
     const [files, units, activity, requests, issues, origLang, workMeta] = await Promise.all([
       db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),

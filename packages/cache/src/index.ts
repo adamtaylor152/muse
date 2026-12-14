@@ -1,6 +1,6 @@
 // Ask each provider once: TMDB responses are kept in Postgres, images on disk.
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type pg from 'pg';
@@ -98,6 +98,7 @@ const sniff = (b: Buffer) =>
   : b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG' ? 'image/png'
   : b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' ? 'image/webp'
   : b.toString('latin1', 0, 3) === 'GIF' ? 'image/gif'
+  : b.length >= 12 && b.toString('latin1', 4, 8) === 'ftyp' && /^(?:avif|avis|mif1)$/.test(b.toString('latin1', 8, 12)) ? 'image/avif'
   : null;
 
 export type Image = { status: 200; type: string; body: Buffer } | { status: 400 | 404 | 502 };
@@ -217,9 +218,15 @@ export async function cachedImage(dir: string, url: string, fetchImpl: typeof fe
       }
       if (result.kind === 'err') return { status: 502 } as const; // not remembered: may work next time
       const body = result.kind === 'ok' ? result.body : Buffer.alloc(0);
-      await mkdir(dirname(file), { recursive: true });
-      await writeFile(`${file}.part`, body);
-      await rename(`${file}.part`, file);
+      const part = `${file}.${process.pid}.${Date.now()}.part`;
+      try {
+        await mkdir(dirname(file), { recursive: true });
+        await writeFile(part, body);
+        await rename(part, file);
+      } catch {
+        // Disk full or unwritable cache dir: clean up any partial file and still serve the downloaded bytes.
+        await unlink(part).catch(() => undefined);
+      }
       return serve(body);
     });
   };
@@ -953,7 +960,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         tripOn403: false,
         signal: signal ?? undefined,
       });
-      return res && (res.ok || res.status === 404) ? res : fallback(url, fallbackInit);
+      return res && res.ok ? res : fallback(url, fallbackInit);
     }) as typeof fetch,
     /**
      * A fetch for the TMDB client: its reads go to the aggregator, and to TMDB itself (with this install's key, through

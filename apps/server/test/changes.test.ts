@@ -501,3 +501,61 @@ test('Large-library batch hydration & backfill: 1-call titlesBatch covers poster
     await app.close();
   }
 });
+
+test('GET /api/works/:id hydrates TV seasons & episodes on demand and maps existing files instead of showing 0 of 0 episodes', { skip }, async () => {
+  await db.query(`delete from file; delete from unit; delete from external_id; delete from source_record; delete from job; delete from work`);
+
+  const { rows: [show] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at, monitored) values ('series', 'Percy Jackson and the Olympians', 2023, now(), false) returning id`,
+  );
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'tv', '103540', $1)`, [show!.id]);
+  await db.query(
+    `insert into source_record (provider, namespace, value, payload) values ('tmdb', 'tv', '103540', $1)`,
+    [{ id: 103540, name: 'Percy Jackson and the Olympians', poster_path: '/pj.jpg', vote_average: 7.3 }],
+  );
+  await db.query(
+    `insert into file (work_id, path, size, facts) values ($1, '/tv/Percy Jackson/S01E01.mkv', 1000, '{"season":1,"episodes":[1],"resolution":"1080p"}')`,
+    [show!.id],
+  );
+  await db.query(
+    `insert into job (kind, payload, dedupe_key, priority, status) values ('sync-episodes', $1, $2, -11, 'queued')`,
+    [{ workId: show!.id }, `sync-episodes:${show!.id}`],
+  );
+
+  const tmdb = new Tmdb({
+    apiKey: 'test-key',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname === '/3/tv/103540') {
+        return Response.json({ id: 103540, name: 'Percy Jackson and the Olympians', seasons: [{ season_number: 1, name: 'Season 1', air_date: '2023-12-19', poster_path: '/s1.jpg' }] });
+      }
+      if (u.pathname === '/3/tv/103540/season/1') {
+        return Response.json({
+          season_number: 1,
+          name: 'Season 1',
+          air_date: '2023-12-19',
+          poster_path: '/s1.jpg',
+          episodes: [
+            { id: 5001, season_number: 1, episode_number: 1, name: 'I Accidentally Vaporize My Pre-Algebra Teacher', air_date: '2023-12-19', overview: 'Ep 1' },
+            { id: 5002, season_number: 1, episode_number: 2, name: 'I Become Supreme Lord of the Bathroom', air_date: '2023-12-19', overview: 'Ep 2' },
+          ],
+        });
+      }
+      return Response.json({});
+    },
+  });
+
+  const app = buildApp({ db, tmdb });
+  try {
+    const res = (await app.inject({ url: `/api/works/${show!.id}` })).json();
+    assert.equal(res.seasons.length, 1);
+    assert.equal(res.seasons[0].episodes.length, 2);
+    assert.equal(res.seasons[0].episodes[0].hasFile, true, 'existing S01E01 file mapped to episode 1 immediately');
+    assert.equal(res.entry.episodes.have, 1);
+    assert.equal(res.entry.episodes.total, 2);
+    const jobStatus = (await db.query(`select status from job where dedupe_key = $1`, [`sync-episodes:${show!.id}`])).rows[0]?.status;
+    assert.equal(jobStatus, 'done', 'queued sync-episodes job marked done after inline hydration');
+  } finally {
+    await app.close();
+  }
+});
