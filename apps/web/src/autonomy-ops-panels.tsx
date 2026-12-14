@@ -3,7 +3,7 @@
 // 2. Dual-Version 4K + 1080p Companion Manager
 // 3. Rich Weekly Household Newsletter & Digest Studio
 // 4. Actionable Media Issue Auto-Fix Bar (Overseerr Issues 2.0)
-// 5. Prowlarr Live Auto-Sync, Aggregator Indexer Presets & Multi-Indexer Search Tester
+// 5. Indexer Managers (Prowlarr & Jackett) & Multi-Indexer Search Tester
 import { Link } from '@tanstack/react-router';
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, bytes, useApi } from './api.ts';
@@ -668,19 +668,6 @@ type JackettSyncRes = {
   lastResult: { added: number; updated: number; disabled: number; total: number; error?: string } | null;
 };
 
-type IndexerPresetItem = {
-  id: string;
-  name: string;
-  implementation: 'torznab' | 'newznab';
-  privacy: 'public' | 'semi-private' | 'private';
-  url: string;
-  description: string;
-  categories: string[];
-  requiresApiKey: boolean;
-  needsFlareSolverr: boolean;
-  installed: boolean;
-};
-
 type TestSearchRes = {
   query: string;
   targetName: string;
@@ -700,99 +687,84 @@ type TestSearchRes = {
   }[];
 };
 
-export function IndexerOpsPanel({ onIndexersChanged }: { onIndexersChanged?: () => void }) {
+function hostOf(raw?: string | null): string {
+  if (!raw) return '';
+  try {
+    return new URL(raw).host;
+  } catch {
+    return raw;
+  }
+}
+
+export function IndexerManagersPanel({
+  indexers,
+  onIndexersChanged,
+}: {
+  indexers?: { id: string; options?: Record<string, unknown> }[];
+  onIndexersChanged?: () => void;
+}) {
   const { data: syncData, reload: reloadSync } = useApi<ProwlarrSyncRes>('/indexers/prowlarr/sync');
   const { data: jackettData, reload: reloadJackett } = useApi<JackettSyncRes>('/indexers/jackett/sync');
-  const { data: presetsData, reload: reloadPresets } = useApi<{ source: string; version: string; presets: IndexerPresetItem[] }>('/indexers/presets');
+
+  const [open, setOpen] = useState<'prowlarr' | 'jackett' | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
 
   const [pUrl, setPUrl] = useState('');
   const [pKey, setPKey] = useState('');
-  const [pEnabled, setPEnabled] = useState(false);
+  const [pEnabled, setPEnabled] = useState(true);
   const [pHours, setPHours] = useState(6);
   const [pRemove, setPRemove] = useState(false);
-  const [syncInit, setSyncInit] = useState(false);
 
   const [jUrl, setJUrl] = useState('');
   const [jKey, setJKey] = useState('');
-  const [jEnabled, setJEnabled] = useState(false);
+  const [jEnabled, setJEnabled] = useState(true);
   const [jHours, setJHours] = useState(6);
   const [jRemove, setJRemove] = useState(false);
-  const [jInit, setJInit] = useState(false);
-  const [busy, setBusy] = useState(false);
 
-  // Preset install inline state
-  const [installingId, setInstallingId] = useState<string | null>(null);
-  const [presetKey, setPresetKey] = useState('');
-  const [presetUrl, setPresetUrl] = useState('');
-  const [presetSolver, setPresetSolver] = useState('');
+  const pConnected = Boolean(syncData?.url);
+  const jConnected = Boolean(jackettData?.url);
 
-  // Multi-indexer diagnostic search
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchKind, setSearchKind] = useState<'movie' | 'series' | 'music'>('movie');
-  const [searching, setSearching] = useState(false);
-  const [searchRes, setSearchRes] = useState<TestSearchRes | null>(null);
+  const prowlarrCount = (indexers ?? []).filter((i) => i.options?.managedBy === 'prowlarr').length;
+  const jackettCount = (indexers ?? []).filter((i) => i.options?.managedBy === 'jackett').length;
 
   useEffect(() => {
-    if (syncData && !syncInit) {
-      setPUrl(syncData.url);
-      setPEnabled(syncData.enabled);
-      setPHours(syncData.intervalHours);
-      setPRemove(syncData.removeMissing);
-      setSyncInit(true);
-    }
-  }, [syncData, syncInit]);
+    if (!syncData) return;
+    setPUrl(syncData.url || '');
+    setPEnabled(syncData.url ? syncData.enabled : true);
+    setPHours(syncData.intervalHours || 6);
+    setPRemove(syncData.removeMissing);
+  }, [syncData]);
 
   useEffect(() => {
-    if (jackettData && !jInit) {
-      setJUrl(jackettData.url);
-      setJEnabled(jackettData.enabled);
-      setJHours(jackettData.intervalHours);
-      setJRemove(jackettData.removeMissing);
-      setJInit(true);
-    }
-  }, [jackettData, jInit]);
+    if (!jackettData) return;
+    setJUrl(jackettData.url || '');
+    setJEnabled(jackettData.url ? jackettData.enabled : true);
+    setJHours(jackettData.intervalHours || 6);
+    setJRemove(jackettData.removeMissing);
+  }, [jackettData]);
 
-  const saveJackettSync = async (ev: FormEvent) => {
+  const connectProwlarr = async (ev: FormEvent) => {
     ev.preventDefault();
-    setBusy(true);
+    setBusy('p-connect');
     try {
-      await api('/indexers/jackett/sync', {
-        method: 'PUT',
-        json: {
-          enabled: jEnabled,
-          url: jUrl.trim(),
-          ...(jKey.trim() ? { apiKey: jKey.trim() } : {}),
-          intervalHours: jHours,
-          removeMissing: jRemove,
-        },
+      const r = await api<{ added: number; total: number; failingCount?: number }>('/indexers/prowlarr', {
+        json: { url: pUrl.trim(), apiKey: pKey.trim() },
       });
-      setJKey('');
-      toast('Saved Jackett live sync settings.');
-      reloadJackett();
-    } catch (e) {
-      toast((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const runJackettSync = async () => {
-    setBusy(true);
-    try {
-      const r = await api<{ added: number; updated: number; disabled: number; total: number }>('/indexers/jackett/sync/run', { method: 'POST', json: {} });
-      toast(`Jackett synced: ${r.added} added, ${r.updated} updated, ${r.disabled} disabled (${r.total} total).`);
-      reloadJackett();
+      setPKey('');
+      setOpen(null);
+      toast(`Connected Prowlarr — synced ${r.total} indexer${r.total === 1 ? '' : 's'}${r.added ? ` (${r.added} new)` : ''}.${r.failingCount ? ` (${r.failingCount} failing in Prowlarr)` : ''}`);
+      reloadSync();
       onIndexersChanged?.();
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
-  const saveProwlarrSync = async (ev: FormEvent) => {
+  const saveProwlarrSettings = async (ev: FormEvent) => {
     ev.preventDefault();
-    setBusy(true);
+    setBusy('p-save');
     try {
       await api('/indexers/prowlarr/sync', {
         method: 'PUT',
@@ -805,54 +777,407 @@ export function IndexerOpsPanel({ onIndexersChanged }: { onIndexersChanged?: () 
         },
       });
       setPKey('');
-      toast('Saved Prowlarr live sync settings.');
+      toast('Saved Prowlarr connection settings.');
+      setOpen(null);
       reloadSync();
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
   const runProwlarrSync = async () => {
-    setBusy(true);
+    setBusy('p-run');
     try {
       const r = await api<{ added: number; updated: number; disabled: number; total: number }>('/indexers/prowlarr/sync/run', { method: 'POST', json: {} });
-      toast(`Prowlarr synced: ${r.added} added, ${r.updated} updated, ${r.disabled} disabled (${r.total} total).`);
+      toast(`Prowlarr synced: ${r.total} indexers (${r.added} added, ${r.updated} updated, ${r.disabled} disabled).`);
       reloadSync();
-      reloadPresets();
       onIndexersChanged?.();
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
-  const installPreset = async (p: IndexerPresetItem) => {
-    setBusy(true);
+  const disconnectProwlarr = async (removeIndexers: boolean) => {
+    const msg = removeIndexers
+      ? 'Disconnect Prowlarr and remove all indexers synced from it?'
+      : 'Disconnect Prowlarr auto-sync? Your existing synced indexers will remain until removed manually.';
+    if (!confirm(msg)) return;
+    setBusy('p-disconnect');
     try {
-      await api(`/indexers/presets/${p.id}/install`, {
-        method: 'POST',
-        json: {
-          url: presetUrl.trim() || p.url,
-          ...(presetKey.trim() ? { apiKey: presetKey.trim() } : {}),
-          ...(presetSolver.trim() ? { flaresolverrUrl: presetSolver.trim() } : {}),
-        },
-      });
-      toast(`Installed ${p.name} with recommended H&R and API budget defaults.`);
-      setInstallingId(null);
-      setPresetKey('');
-      setPresetUrl('');
-      setPresetSolver('');
-      reloadPresets();
+      await api(`/indexers/prowlarr/sync?removeIndexers=${removeIndexers ? 'true' : 'false'}`, { method: 'DELETE' });
+      setPUrl('');
+      setPKey('');
+      setOpen(null);
+      toast(removeIndexers ? 'Disconnected Prowlarr and removed its synced indexers.' : 'Disconnected Prowlarr.');
+      reloadSync();
       onIndexersChanged?.();
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
+
+  const connectJackett = async (ev: FormEvent) => {
+    ev.preventDefault();
+    setBusy('j-connect');
+    try {
+      const r = await api<{ added: number; total: number }>('/indexers/jackett', {
+        json: { url: jUrl.trim(), apiKey: jKey.trim() },
+      });
+      setJKey('');
+      setOpen(null);
+      toast(`Connected Jackett — synced ${r.total} tracker${r.total === 1 ? '' : 's'}${r.added ? ` (${r.added} new)` : ''}.`);
+      reloadJackett();
+      onIndexersChanged?.();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const saveJackettSettings = async (ev: FormEvent) => {
+    ev.preventDefault();
+    setBusy('j-save');
+    try {
+      await api('/indexers/jackett/sync', {
+        method: 'PUT',
+        json: {
+          enabled: jEnabled,
+          url: jUrl.trim(),
+          ...(jKey.trim() ? { apiKey: jKey.trim() } : {}),
+          intervalHours: jHours,
+          removeMissing: jRemove,
+        },
+      });
+      setJKey('');
+      toast('Saved Jackett connection settings.');
+      setOpen(null);
+      reloadJackett();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const runJackettSync = async () => {
+    setBusy('j-run');
+    try {
+      const r = await api<{ added: number; updated: number; disabled: number; total: number }>('/indexers/jackett/sync/run', { method: 'POST', json: {} });
+      toast(`Jackett synced: ${r.total} trackers (${r.added} added, ${r.updated} updated, ${r.disabled} disabled).`);
+      reloadJackett();
+      onIndexersChanged?.();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const disconnectJackett = async (removeIndexers: boolean) => {
+    const msg = removeIndexers
+      ? 'Disconnect Jackett and remove all trackers synced from it?'
+      : 'Disconnect Jackett auto-sync? Your existing synced trackers will remain until removed manually.';
+    if (!confirm(msg)) return;
+    setBusy('j-disconnect');
+    try {
+      await api(`/indexers/jackett/sync?removeIndexers=${removeIndexers ? 'true' : 'false'}`, { method: 'DELETE' });
+      setJUrl('');
+      setJKey('');
+      setOpen(null);
+      toast(removeIndexers ? 'Disconnected Jackett and removed its synced trackers.' : 'Disconnected Jackett.');
+      reloadJackett();
+      onIndexersChanged?.();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Panel
+      title="Indexer managers"
+      lede="Muse 360 connects to Prowlarr or Jackett rather than third-party indexer sites directly. Add your trackers and Usenet indexers there, and Muse 360 syncs them automatically."
+    >
+      <ul className="rows">
+        {/* Prowlarr */}
+        <li className={`row${open === 'prowlarr' ? ' row-open' : ''}`}>
+          <div className="row-main">
+            <span className="row-title">
+              Prowlarr
+              {pConnected ? (
+                syncData?.lastResult?.error ? (
+                  <StatusPill tone="bad">Sync error</StatusPill>
+                ) : (
+                  <StatusPill tone="ok">{syncData?.lastResult?.version ? `v${syncData.lastResult.version}` : 'Connected'}</StatusPill>
+                )
+              ) : (
+                <StatusPill tone="muted">Not connected</StatusPill>
+              )}
+              {pConnected && syncData?.enabled && (
+                <span className="tag" style={{ fontSize: 10 }}>Auto-sync every {syncData.intervalHours}h</span>
+              )}
+            </span>
+            <small className="muted">
+              {pConnected
+                ? [
+                    hostOf(syncData?.url),
+                    `${prowlarrCount} synced ${prowlarrCount === 1 ? 'indexer' : 'indexers'}`,
+                    syncData?.lastSyncAt ? `synced ${syncData.lastSyncAt.slice(0, 10)}` : null,
+                    syncData?.lastResult?.failingCount ? `${syncData.lastResult.failingCount} failing in Prowlarr` : null,
+                  ].filter(Boolean).join(' · ')
+                : 'Recommended — manages both Torrent and Usenet indexers and brings in H&R ratios, seed times, and daily caps automatically.'}
+            </small>
+            {syncData?.lastResult?.error && (
+              <div className="callout callout-bad" style={{ marginTop: '0.45rem' }}>
+                <span className="s-problem">Last sync failed: {syncData.lastResult.error}</span>
+              </div>
+            )}
+            {(syncData?.lastResult?.healthWarnings ?? []).map((w, idx) => (
+              <div key={`${w.code}-${idx}`} className={`callout${w.severity === 'error' ? ' callout-bad' : ' callout-warn'}`} style={{ marginTop: '0.45rem' }}>
+                <strong>{w.title}</strong> — <small className="muted">{w.detail}</small>
+              </div>
+            ))}
+          </div>
+          <div className="row-actions">
+            {pConnected ? (
+              <>
+                <button type="button" className="pill pill-white pill-sm" disabled={busy !== null} onClick={() => void runProwlarrSync()}>
+                  {busy === 'p-run' ? 'Syncing…' : 'Sync now'}
+                </button>
+                <button
+                  type="button"
+                  className="pill pill-glass pill-sm"
+                  aria-expanded={open === 'prowlarr'}
+                  onClick={() => setOpen(open === 'prowlarr' ? null : 'prowlarr')}
+                >
+                  {open === 'prowlarr' ? 'Close' : 'Settings'}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="pill pill-white pill-sm"
+                aria-expanded={open === 'prowlarr'}
+                onClick={() => setOpen(open === 'prowlarr' ? null : 'prowlarr')}
+              >
+                {open === 'prowlarr' ? 'Cancel' : 'Connect Prowlarr'}
+              </button>
+            )}
+          </div>
+          {open === 'prowlarr' && (
+            <div className="row-detail">
+              {!pConnected ? (
+                <form onSubmit={(e) => void connectProwlarr(e)} style={{ display: 'grid', gap: '0.65rem' }}>
+                  <div className="inline-form" style={{ flexWrap: 'wrap' }}>
+                    <label className="select-label grow">
+                      <span>Prowlarr address</span>
+                      <input type="url" placeholder="http://192.168.1.10:9696" value={pUrl} onChange={(e) => setPUrl(e.target.value)} required />
+                    </label>
+                    <label className="select-label grow">
+                      <span>Prowlarr API key</span>
+                      <input type="password" placeholder="Settings → General in Prowlarr" value={pKey} onChange={(e) => setPKey(e.target.value)} required />
+                    </label>
+                  </div>
+                  <div className="toolbar" style={{ gap: '0.4rem' }}>
+                    <button type="submit" className="pill pill-white pill-sm" disabled={busy !== null}>
+                      {busy === 'p-connect' ? 'Connecting…' : 'Connect & sync Prowlarr'}
+                    </button>
+                    <button type="button" className="pill pill-glass pill-sm" onClick={() => setOpen(null)}>Cancel</button>
+                  </div>
+                </form>
+              ) : (
+                <form onSubmit={(e) => void saveProwlarrSettings(e)} style={{ display: 'grid', gap: '0.65rem' }}>
+                  <div className="inline-form" style={{ flexWrap: 'wrap' }}>
+                    <label className="select-label grow">
+                      <span>Prowlarr address</span>
+                      <input type="url" placeholder="http://prowlarr:9696" value={pUrl} onChange={(e) => setPUrl(e.target.value)} required />
+                    </label>
+                    <label className="select-label">
+                      <span>Prowlarr API key {syncData?.hasApiKey ? '(saved)' : ''}</span>
+                      <input type="password" placeholder={syncData?.hasApiKey ? 'Leave blank to keep saved key' : 'Paste Prowlarr key'} value={pKey} onChange={(e) => setPKey(e.target.value)} />
+                    </label>
+                    <label className="select-label">
+                      <span>Sync every (hrs)</span>
+                      <input type="number" min={1} max={168} value={pHours} onChange={(e) => setPHours(Number(e.target.value) || 6)} style={{ width: '5rem' }} />
+                    </label>
+                  </div>
+                  <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
+                    <span>Keep indexers synced automatically on a schedule</span>
+                    <input type="checkbox" checked={pEnabled} onChange={(e) => setPEnabled(e.target.checked)} />
+                  </label>
+                  <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
+                    <span>Disable indexers removed from Prowlarr</span>
+                    <input type="checkbox" checked={pRemove} onChange={(e) => setPRemove(e.target.checked)} />
+                  </label>
+                  <div className="toolbar" style={{ gap: '0.4rem', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                      <button type="submit" className="pill pill-white pill-sm" disabled={busy !== null}>
+                        {busy === 'p-save' ? 'Saving…' : 'Save settings'}
+                      </button>
+                      <button type="button" className="pill pill-glass pill-sm" onClick={() => setOpen(null)}>Cancel</button>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                      <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={busy !== null} onClick={() => void disconnectProwlarr(false)}>
+                        Disconnect
+                      </button>
+                      {prowlarrCount > 0 && (
+                        <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={busy !== null} onClick={() => void disconnectProwlarr(true)}>
+                          Disconnect &amp; remove {prowlarrCount} synced
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
+        </li>
+
+        {/* Jackett */}
+        <li className={`row${open === 'jackett' ? ' row-open' : ''}`}>
+          <div className="row-main">
+            <span className="row-title">
+              Jackett
+              {jConnected ? (
+                jackettData?.lastResult?.error ? (
+                  <StatusPill tone="bad">Sync error</StatusPill>
+                ) : (
+                  <StatusPill tone="ok">Connected</StatusPill>
+                )
+              ) : (
+                <StatusPill tone="muted">Not connected</StatusPill>
+              )}
+              {jConnected && jackettData?.enabled && (
+                <span className="tag" style={{ fontSize: 10 }}>Auto-sync every {jackettData.intervalHours}h</span>
+              )}
+            </span>
+            <small className="muted">
+              {jConnected
+                ? [
+                    hostOf(jackettData?.url),
+                    `${jackettCount} synced ${jackettCount === 1 ? 'tracker' : 'trackers'}`,
+                    jackettData?.lastSyncAt ? `synced ${jackettData.lastSyncAt.slice(0, 10)}` : null,
+                  ].filter(Boolean).join(' · ')
+                : 'Connects each configured Jackett tracker individually (never the slow /all aggregate feed).'}
+            </small>
+            {jackettData?.lastResult?.error && (
+              <div className="callout callout-bad" style={{ marginTop: '0.45rem' }}>
+                <span className="s-problem">Last sync failed: {jackettData.lastResult.error}</span>
+              </div>
+            )}
+          </div>
+          <div className="row-actions">
+            {jConnected ? (
+              <>
+                <button type="button" className="pill pill-white pill-sm" disabled={busy !== null} onClick={() => void runJackettSync()}>
+                  {busy === 'j-run' ? 'Syncing…' : 'Sync now'}
+                </button>
+                <button
+                  type="button"
+                  className="pill pill-glass pill-sm"
+                  aria-expanded={open === 'jackett'}
+                  onClick={() => setOpen(open === 'jackett' ? null : 'jackett')}
+                >
+                  {open === 'jackett' ? 'Close' : 'Settings'}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="pill pill-glass pill-sm"
+                aria-expanded={open === 'jackett'}
+                onClick={() => setOpen(open === 'jackett' ? null : 'jackett')}
+              >
+                {open === 'jackett' ? 'Cancel' : 'Connect Jackett'}
+              </button>
+            )}
+          </div>
+          {open === 'jackett' && (
+            <div className="row-detail">
+              {!jConnected ? (
+                <form onSubmit={(e) => void connectJackett(e)} style={{ display: 'grid', gap: '0.65rem' }}>
+                  <div className="inline-form" style={{ flexWrap: 'wrap' }}>
+                    <label className="select-label grow">
+                      <span>Jackett address</span>
+                      <input type="url" placeholder="http://192.168.1.10:9117" value={jUrl} onChange={(e) => setJUrl(e.target.value)} required />
+                    </label>
+                    <label className="select-label grow">
+                      <span>Jackett API key</span>
+                      <input type="password" placeholder="Top-right of Jackett dashboard" value={jKey} onChange={(e) => setJKey(e.target.value)} required />
+                    </label>
+                  </div>
+                  <div className="toolbar" style={{ gap: '0.4rem' }}>
+                    <button type="submit" className="pill pill-white pill-sm" disabled={busy !== null}>
+                      {busy === 'j-connect' ? 'Connecting…' : 'Connect & sync Jackett'}
+                    </button>
+                    <button type="button" className="pill pill-glass pill-sm" onClick={() => setOpen(null)}>Cancel</button>
+                  </div>
+                </form>
+              ) : (
+                <form onSubmit={(e) => void saveJackettSettings(e)} style={{ display: 'grid', gap: '0.65rem' }}>
+                  <div className="inline-form" style={{ flexWrap: 'wrap' }}>
+                    <label className="select-label grow">
+                      <span>Jackett address</span>
+                      <input type="url" placeholder="http://jackett:9117" value={jUrl} onChange={(e) => setJUrl(e.target.value)} required />
+                    </label>
+                    <label className="select-label">
+                      <span>Jackett API key {jackettData?.hasApiKey ? '(saved)' : ''}</span>
+                      <input type="password" placeholder={jackettData?.hasApiKey ? 'Leave blank to keep saved key' : 'Paste Jackett key'} value={jKey} onChange={(e) => setJKey(e.target.value)} />
+                    </label>
+                    <label className="select-label">
+                      <span>Sync every (hrs)</span>
+                      <input type="number" min={1} max={168} value={jHours} onChange={(e) => setJHours(Number(e.target.value) || 6)} style={{ width: '5rem' }} />
+                    </label>
+                  </div>
+                  <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
+                    <span>Keep trackers synced automatically on a schedule</span>
+                    <input type="checkbox" checked={jEnabled} onChange={(e) => setJEnabled(e.target.checked)} />
+                  </label>
+                  <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
+                    <span>Disable trackers removed from Jackett</span>
+                    <input type="checkbox" checked={jRemove} onChange={(e) => setJRemove(e.target.checked)} />
+                  </label>
+                  <div className="toolbar" style={{ gap: '0.4rem', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                      <button type="submit" className="pill pill-white pill-sm" disabled={busy !== null}>
+                        {busy === 'j-save' ? 'Saving…' : 'Save settings'}
+                      </button>
+                      <button type="button" className="pill pill-glass pill-sm" onClick={() => setOpen(null)}>Cancel</button>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                      <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={busy !== null} onClick={() => void disconnectJackett(false)}>
+                        Disconnect
+                      </button>
+                      {jackettCount > 0 && (
+                        <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={busy !== null} onClick={() => void disconnectJackett(true)}>
+                          Disconnect &amp; remove {jackettCount} synced
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
+        </li>
+      </ul>
+    </Panel>
+  );
+}
+
+export function IndexerDiagnosticSearchPanel() {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchKind, setSearchKind] = useState<'movie' | 'series' | 'music'>('movie');
+  const [searching, setSearching] = useState(false);
+  const [searchRes, setSearchRes] = useState<TestSearchRes | null>(null);
 
   const runDiagnosticSearch = async (ev: FormEvent) => {
     ev.preventDefault();
@@ -872,215 +1197,52 @@ export function IndexerOpsPanel({ onIndexersChanged }: { onIndexersChanged?: () 
   };
 
   return (
-    <>
-      <Panel
-        title="Prowlarr live auto-sync"
-        lede="Keep your Prowlarr indexers, URLs, API keys, and enabled states synced automatically on a schedule."
-        badge={syncData?.lastSyncAt ? <StatusPill tone={syncData.lastResult?.error ? 'bad' : 'ok'}>Last synced {syncData.lastSyncAt.slice(0, 10)}</StatusPill> : undefined}
-      >
-        <form onSubmit={(e) => void saveProwlarrSync(e)} style={{ display: 'grid', gap: '0.65rem' }}>
-          <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
-            <span>Enable scheduled Prowlarr sync</span>
-            <input type="checkbox" checked={pEnabled} onChange={(e) => setPEnabled(e.target.checked)} />
-          </label>
-          <div className="inline-form" style={{ flexWrap: 'wrap' }}>
-            <label className="select-label grow">
-              <span>Prowlarr URL</span>
-              <input type="url" placeholder="http://prowlarr:9696" value={pUrl} onChange={(e) => setPUrl(e.target.value)} />
-            </label>
-            <label className="select-label">
-              <span>Prowlarr key {syncData?.hasApiKey ? '(saved)' : ''}</span>
-              <input type="password" placeholder={syncData?.hasApiKey ? '••••••••' : 'Paste Prowlarr key'} value={pKey} onChange={(e) => setPKey(e.target.value)} />
-            </label>
-            <label className="select-label">
-              <span>Every (hrs)</span>
-              <input type="number" min={1} max={168} value={pHours} onChange={(e) => setPHours(Number(e.target.value) || 6)} style={{ width: '5rem' }} />
-            </label>
-          </div>
-          <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
-            <span>Disable indexers removed from Prowlarr</span>
-            <input type="checkbox" checked={pRemove} onChange={(e) => setPRemove(e.target.checked)} />
-          </label>
-          <div className="toolbar" style={{ gap: '0.4rem' }}>
-            <button type="submit" className="pill pill-white pill-sm" disabled={busy}>Save Prowlarr sync</button>
-            <button type="button" className="pill pill-glass pill-sm" disabled={busy || !pUrl.trim()} onClick={() => void runProwlarrSync()}>Sync now</button>
-          </div>
-        </form>
-        {syncData?.lastResult && (
-          <div style={{ marginTop: '0.65rem', display: 'grid', gap: '0.35rem' }}>
-            {syncData.lastResult.error ? (
-              <div className="callout callout-bad"><span className="s-problem">Last sync failed: {syncData.lastResult.error}</span></div>
-            ) : (
-              <small className="muted">
-                Last sync{syncData.lastResult.version ? ` (Prowlarr v${syncData.lastResult.version})` : ''}: {syncData.lastResult.total} indexers ({syncData.lastResult.added} added, {syncData.lastResult.updated} updated, {syncData.lastResult.disabled} disabled)
-                {syncData.lastResult.failingCount ? ` · ${syncData.lastResult.failingCount} failing in Prowlarr` : ''}
-              </small>
-            )}
-            {(syncData.lastResult.healthWarnings ?? []).map((w, idx) => (
-              <div key={`${w.code}-${idx}`} className={`callout${w.severity === 'error' ? ' callout-bad' : ' callout-warn'}`}>
-                <strong>{w.title}</strong> — <small className="muted">{w.detail}</small>
-              </div>
-            ))}
-          </div>
-        )}
-      </Panel>
+    <Panel
+      title="Multi-indexer diagnostic search"
+      lede="Test a search query across your synced indexers to compare latency, hit counts, and Quality Target accept/reject decisions."
+    >
+      <form onSubmit={(e) => void runDiagnosticSearch(e)} className="inline-form" style={{ flexWrap: 'wrap', marginBottom: '0.65rem' }}>
+        <input
+          type="text"
+          className="grow"
+          placeholder="e.g. Dune Part Two 2024 or Severance S02E01"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+        />
+        <select value={searchKind} onChange={(e) => setSearchKind(e.target.value as 'movie' | 'series' | 'music')}>
+          <option value="movie">Movies</option>
+          <option value="series">TV shows</option>
+          <option value="music">Music</option>
+        </select>
+        <button type="submit" className="pill pill-white pill-sm" disabled={searching || !searchQuery.trim()}>
+          {searching ? 'Querying…' : 'Test search'}
+        </button>
+      </form>
 
-      <Panel
-        title="Jackett live auto-sync"
-        lede="Keep individual Jackett trackers synced automatically (without using Jackett’s slow /all aggregate endpoint)."
-        badge={jackettData?.lastSyncAt ? <StatusPill tone={jackettData.lastResult?.error ? 'bad' : 'ok'}>Last synced {jackettData.lastSyncAt.slice(0, 10)}</StatusPill> : undefined}
-      >
-        <form onSubmit={(e) => void saveJackettSync(e)} style={{ display: 'grid', gap: '0.65rem' }}>
-          <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
-            <span>Enable scheduled Jackett sync</span>
-            <input type="checkbox" checked={jEnabled} onChange={(e) => setJEnabled(e.target.checked)} />
-          </label>
-          <div className="inline-form" style={{ flexWrap: 'wrap' }}>
-            <label className="select-label grow">
-              <span>Jackett URL</span>
-              <input type="url" placeholder="http://jackett:9117" value={jUrl} onChange={(e) => setJUrl(e.target.value)} />
-            </label>
-            <label className="select-label">
-              <span>Jackett key {jackettData?.hasApiKey ? '(saved)' : ''}</span>
-              <input type="password" placeholder={jackettData?.hasApiKey ? '••••••••' : 'Paste Jackett key'} value={jKey} onChange={(e) => setJKey(e.target.value)} />
-            </label>
-            <label className="select-label">
-              <span>Every (hrs)</span>
-              <input type="number" min={1} max={168} value={jHours} onChange={(e) => setJHours(Number(e.target.value) || 6)} style={{ width: '5rem' }} />
-            </label>
-          </div>
-          <label className="setting-row is-switch switch" style={{ padding: 0, border: 0 }}>
-            <span>Disable trackers removed from Jackett</span>
-            <input type="checkbox" checked={jRemove} onChange={(e) => setJRemove(e.target.checked)} />
-          </label>
-          <div className="toolbar" style={{ gap: '0.4rem' }}>
-            <button type="submit" className="pill pill-white pill-sm" disabled={busy}>Save Jackett sync</button>
-            <button type="button" className="pill pill-glass pill-sm" disabled={busy || !jUrl.trim()} onClick={() => void runJackettSync()}>Sync now</button>
-          </div>
-        </form>
-        {jackettData?.lastResult && (
-          <div style={{ marginTop: '0.65rem' }}>
-            {jackettData.lastResult.error ? (
-              <div className="callout callout-bad"><span className="s-problem">Last sync failed: {jackettData.lastResult.error}</span></div>
-            ) : (
-              <small className="muted">
-                Last sync: {jackettData.lastResult.total} trackers ({jackettData.lastResult.added} added, {jackettData.lastResult.updated} updated, {jackettData.lastResult.disabled} disabled)
-              </small>
-            )}
-          </div>
-        )}
-      </Panel>
-
-      <Panel
-        title="Curated indexer presets"
-        lede="One-click Newznab and Torznab templates with recommended daily API budgets, FlareSolverr hints, and private tracker H&R defaults."
-        badge={presetsData ? <StatusPill tone={presetsData.source === 'aggregator' ? 'ok' : 'info'}>{presetsData.source === 'aggregator' ? `Aggregator · v${presetsData.version}` : 'Built-in'}</StatusPill> : undefined}
-      >
-        {!presetsData ? (
-          <p className="muted">Loading indexer catalog…</p>
-        ) : (
+      {searchRes && (
+        <div style={{ display: 'grid', gap: '0.55rem' }}>
+          <small className="muted">
+            Queried {searchRes.queriedCount} indexer(s) against <strong>{searchRes.targetName}</strong> · {searchRes.totalHits} raw hit(s) · {searchRes.totalAccepted} accepted
+          </small>
           <ul className="rows">
-            {presetsData.presets.map((p) => (
-              <li key={p.id} className="row row-wrap">
+            {searchRes.indexers.map((idx) => (
+              <li key={idx.indexerId} className="row row-wrap">
                 <div className="row-main">
                   <span className="row-title">
-                    {p.name}{' '}
-                    <span className="tag" style={{ fontSize: 10 }}>{p.implementation}</span>{' '}
-                    <span className="tag" style={{ fontSize: 10 }}>{p.privacy}</span>
-                    {p.installed && <StatusPill tone="ok">Installed</StatusPill>}
+                    {idx.name}{' '}
+                    <StatusPill tone={idx.ok ? 'ok' : 'bad'}>{idx.ok ? `${idx.latencyMs}ms · ${idx.acceptedCount}/${idx.hitCount} accepted` : idx.error ?? 'Failed'}</StatusPill>
                   </span>
-                  <small className="muted row-sub">{p.description}</small>
+                  {idx.topResults.slice(0, 3).map((r) => (
+                    <small key={r.title} className={r.accepted ? 's-available row-sub' : 'muted row-sub'}>
+                      {r.accepted ? '✓' : '✕'} {r.title}{r.seeders !== undefined ? ` (${r.seeders} seeds)` : ''} — {r.verdict}
+                    </small>
+                  ))}
                 </div>
-                <div className="row-actions">
-                  <button
-                    type="button"
-                    className="pill pill-glass pill-sm"
-                    onClick={() => {
-                      setInstallingId(installingId === p.id ? null : p.id);
-                      setPresetUrl(p.url);
-                      setPresetKey('');
-                      setPresetSolver('');
-                    }}
-                  >
-                    {installingId === p.id ? 'Cancel' : 'Configure'}
-                  </button>
-                </div>
-                {installingId === p.id && (
-                  <div className="callout" style={{ width: '100%', marginTop: '0.5rem', display: 'grid', gap: '0.5rem' }}>
-                    <div className="inline-form" style={{ flexWrap: 'wrap' }}>
-                      <label className="select-label grow">
-                        <span>URL</span>
-                        <input type="url" value={presetUrl} onChange={(e) => setPresetUrl(e.target.value)} />
-                      </label>
-                      {p.requiresApiKey && (
-                        <label className="select-label">
-                          <span>Preset key</span>
-                          <input type="password" placeholder="Required" value={presetKey} onChange={(e) => setPresetKey(e.target.value)} />
-                        </label>
-                      )}
-                      {p.needsFlareSolverr && (
-                        <label className="select-label">
-                          <span>FlareSolverr URL (optional)</span>
-                          <input type="url" placeholder="http://flaresolverr:8191/v1" value={presetSolver} onChange={(e) => setPresetSolver(e.target.value)} />
-                        </label>
-                      )}
-                      <button type="button" className="pill pill-white pill-sm" disabled={busy} onClick={() => void installPreset(p)}>Add indexer</button>
-                    </div>
-                  </div>
-                )}
               </li>
             ))}
           </ul>
-        )}
-      </Panel>
-
-      <Panel
-        title="Multi-indexer diagnostic search"
-        lede="Test any search query across all enabled indexers at once to compare latency, hit counts, and Quality Target accept/reject decisions."
-      >
-        <form onSubmit={(e) => void runDiagnosticSearch(e)} className="inline-form" style={{ flexWrap: 'wrap', marginBottom: '0.65rem' }}>
-          <input
-            type="text"
-            className="grow"
-            placeholder="e.g. Dune Part Two 2024 or Severance S02E01"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-          <select value={searchKind} onChange={(e) => setSearchKind(e.target.value as 'movie' | 'series' | 'music')}>
-            <option value="movie">Movies</option>
-            <option value="series">TV shows</option>
-            <option value="music">Music</option>
-          </select>
-          <button type="submit" className="pill pill-white pill-sm" disabled={searching || !searchQuery.trim()}>
-            {searching ? 'Querying…' : 'Test search'}
-          </button>
-        </form>
-
-        {searchRes && (
-          <div style={{ display: 'grid', gap: '0.55rem' }}>
-            <small className="muted">
-              Queried {searchRes.queriedCount} indexer(s) against <strong>{searchRes.targetName}</strong> · {searchRes.totalHits} raw hit(s) · {searchRes.totalAccepted} accepted
-            </small>
-            <ul className="rows">
-              {searchRes.indexers.map((idx) => (
-                <li key={idx.indexerId} className="row row-wrap">
-                  <div className="row-main">
-                    <span className="row-title">
-                      {idx.name}{' '}
-                      <StatusPill tone={idx.ok ? 'ok' : 'bad'}>{idx.ok ? `${idx.latencyMs}ms · ${idx.acceptedCount}/${idx.hitCount} accepted` : idx.error ?? 'Failed'}</StatusPill>
-                    </span>
-                    {idx.topResults.slice(0, 3).map((r) => (
-                      <small key={r.title} className={r.accepted ? 's-available row-sub' : 'muted row-sub'}>
-                        {r.accepted ? '✓' : '✕'} {r.title}{r.seeders !== undefined ? ` (${r.seeders} seeds)` : ''} — {r.verdict}
-                      </small>
-                    ))}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-      </Panel>
-    </>
+        </div>
+      )}
+    </Panel>
   );
 }

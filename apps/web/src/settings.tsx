@@ -14,7 +14,7 @@ import { SystemHealthPanel } from './system-panel.tsx';
 import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, IndexerHealthPanel, MediaOptimizerPanel, PosterOverlaysPanel, SeedingManagerPanel } from './ecosystem-panels.tsx';
 import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
 import { QualityPacksAndDebuggerPanel, StorageIntelPanel } from './power-intelligence-panels.tsx';
-import { BacklogHunterPanel, Companion4kPanel, IndexerOpsPanel, NewsletterStudioPanel } from './autonomy-ops-panels.tsx';
+import { BacklogHunterPanel, Companion4kPanel, IndexerDiagnosticSearchPanel, IndexerManagersPanel, NewsletterStudioPanel } from './autonomy-ops-panels.tsx';
 import { RequestRulesAndSeasonPackPanel, StorageAutopilotAndAlertsPanel } from './movies-tv-power.tsx';
 import { SmartHomePanel } from './smart-home-panel.tsx';
 import { AlexaSkillCard } from './music-alexa.tsx';
@@ -33,7 +33,7 @@ const GROUPS = [
   ['Library', [['folders', 'Folders'], ['servers', 'Plex and Jellyfin'], ['quality', 'Quality'], ['files', 'Naming and files']]],
   ['Downloads', [['indexers', 'Indexers'], ['clients', 'Download clients'], ['lists', 'Lists']]],
   ['People', [['people', 'People'], ['signin', 'Sign-in'], ['notifications', 'Notifications']]],
-  ['System', [['health', 'Health and tasks'], ['cleanup', 'Backup and clean-up'], ['keys', 'Metadata keys'], ['import', 'Move from another app']]],
+  ['System', [['integrations', 'External apps & smart home'], ['health', 'Health and tasks'], ['cleanup', 'Backup and clean-up'], ['keys', 'Metadata keys'], ['import', 'Move from another app']]],
   ['You', [['account', 'Your account']]],
 ] as const;
 type SectionId = (typeof GROUPS)[number][1][number][0];
@@ -50,6 +50,7 @@ const SECTION_ICON: Record<SectionId, ReactNode> = {
   people: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></>,
   signin: <><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>,
   notifications: <><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></>,
+  integrations: <><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" /></>,
   health: <><path d="M22 12h-4l-3 9L9 3l-3 9H2" /></>,
   cleanup: <><path d="M3 6h18M8 6V4h8v2" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></>,
   keys: <><circle cx="7.5" cy="15.5" r="4.5" /><path d="m11 12 9-9M16 7l3 3M19 4l2 2" /></>,
@@ -69,12 +70,13 @@ function NavIcon({ id }: { id: SectionId }) {
 const PANELS: Partial<Record<SectionId, string[]>> = {
   servers: ['Plex, Jellyfin & Navidrome', 'Poster overlays'],
   files: ['Naming', 'Automatic subtitles', 'Importing files'],
-  indexers: ['Indexers', 'Prowlarr live auto-sync', 'Curated indexer presets', 'Multi-indexer diagnostic search', 'Smart Backlog Hunter', 'Release push', 'External app bridge (*arr v3)', 'Release searching'],
+  indexers: ['Indexer managers', 'Synced indexers', 'Multi-indexer diagnostic search', 'Smart Backlog Hunter', 'Release searching'],
   clients: ['Download clients', 'Seeding and cross-seed manager', 'Folder names', 'Download handling'],
-  people: ['People', 'Invites', 'Request routing rules', 'Household request voting'],
+  people: ['People', 'Invites', 'Request routing rules', 'Automated request rules & season-pack upgrades', 'Household request voting'],
   notifications: ['Notifications', 'Household newsletter & digest studio', 'Automated stream policies'],
+  integrations: ['External app bridge (*arr v3)', 'Release push', 'Home Assistant, MQTT & Room Presets'],
   health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks', 'Live logs'],
-  cleanup: ['Storage intelligence & disk runway', 'Clean-up & Leaving Soon', 'Backup'],
+  cleanup: ['Clean-up & Leaving Soon', 'Storage intelligence & disk runway', 'Storage reclaim autopilot & 4K→1080p downgrade', 'Backup'],
   quality: ['Quality targets', 'TRaSH Guides quality packs', 'Release decision debugger', 'Dual-version 4K + 1080p companion manager'],
   lists: ['Your subscriptions', 'Excluded titles'],
   account: ['Your account', 'Connected services', 'Sign-in & security'],
@@ -177,7 +179,7 @@ export function Settings() {
   };
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hits = words.length ? searchIndex().filter((e) => words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12) : undefined;
-  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualitySection, files: Files, notifications: Notifications, people: People, signin: SignInSettings, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
+  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualitySection, files: Files, notifications: Notifications, people: People, signin: SignInSettings, integrations: ExternalIntegrations, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
   return (
     <div className="page settings" data-open={picked ? '' : undefined}>
       <div className="page-title-block">
@@ -1158,6 +1160,7 @@ function Indexers() {
   const { data: clients } = useApi<Integration[]>('/download-clients');
   const { data: health, reload: reloadHealth } = useApi<IntegrationHealthRes>('/system/integrations/health');
   const [recentWarnings, setRecentWarnings] = useState<ClientDiagnostic[]>([]);
+  const [showAdvancedDirect, setShowAdvancedDirect] = useState(false);
   const options: Field[] = [
     { name: 'enableRss', label: 'Watch its feed for new releases', type: 'checkbox' },
     { name: 'enableAutomaticSearch', label: 'Use it in automatic searches', type: 'checkbox' },
@@ -1169,114 +1172,119 @@ function Indexers() {
     { name: 'minSeedTimeMinutes', label: 'Hit-and-Run min seed time', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Protect active torrents from removal/retention until seeded at least this many minutes.' },
     { name: 'dailyApiLimit', label: 'Daily API search budget', type: 'number', zero: 'Unlimited', hint: 'Pause automatic searches on this indexer after this many UTC daily requests.' },
     { name: 'dailyGrabLimit', label: 'Daily grab limit', type: 'number', zero: 'Unlimited', hint: 'Maximum downloads grabbed per UTC day from this indexer.' },
-    { name: 'flaresolverrUrl', label: 'FlareSolverr URL', type: 'url', placeholder: 'http://flaresolverr:8191/v1', hint: 'Optional FlareSolverr v1 endpoint used automatically on Cloudflare 403/503 challenges.' },
-    { name: 'proxyUrl', label: 'Proxy URL', type: 'url', placeholder: 'http://proxy:8080', hint: 'Optional HTTP proxy passed to FlareSolverr for this indexer.' },
     { name: 'downloadClientId', label: 'Send its downloads to', type: 'select', options: [['', 'Any suitable client'], ...(clients ?? []).map((c): [string, string] => [c.id, c.name])] },
   ];
-  const [mode, setMode] = useState<'prowlarr' | 'jackett' | 'manual'>();
   const healthById = new Map((health?.indexers ?? []).map((i) => [i.id, i]));
+  const refreshAll = () => { reload(); reloadHealth(); };
   return (
     <>
+    <IndexerManagersPanel indexers={data} onIndexersChanged={refreshAll} />
     <Panel
-      title="Indexers"
-      lede="The sites Muse 360 searches for releases. One list for movies, TV and music; slow or failing ones are skipped automatically."
-      actions={
-        <>
-          <button className="pill pill-white" onClick={() => setMode(mode === 'prowlarr' ? undefined : 'prowlarr')}>Bring them in from Prowlarr</button>
-          <button className="pill pill-glass" onClick={() => setMode(mode === 'jackett' ? undefined : 'jackett')}>Bring them in from Jackett</button>
-          <button className="pill pill-glass" onClick={() => setMode(mode === 'manual' ? undefined : 'manual')}>Add one by hand</button>
-        </>
-      }
+      title="Synced indexers"
+      lede="Search sources synced from Prowlarr or Jackett. One list for movies, TV and music; slow or failing ones are backed off automatically."
     >
       {recentWarnings.length > 0 && <DiagnosticCallouts diagnostics={recentWarnings} />}
       <IntegrationList
         base="/indexers"
         rows={data}
-        reload={() => { reload(); reloadHealth(); }}
+        reload={refreshAll}
         options={options}
         healthById={healthById}
         onMapped={reloadHealth}
-        editFields={(r) => ({
-          fields: [
-            { name: 'name', label: 'Name', required: true },
-            { name: 'url', label: 'Address', type: 'url', required: true },
-            { name: 'apiKey', label: 'API key', type: 'password', placeholder: 'Leave blank to keep saved key' },
-            { name: 'priority', label: 'Priority', type: 'number', hint: 'Lower numbers are preferred (default 25).' },
-          ],
-          initial: { name: r.name, url: r.settings.url ?? '', apiKey: '', priority: String(r.priority ?? 25) },
-          buildPatch: (v) => ({
-            name: v.name,
-            priority: Number(v.priority || 25),
-            settings: clean({ url: v.url, ...(v.apiKey ? { apiKey: v.apiKey } : {}) }),
-          }),
-        })}
-        emptyText="No indexers configured yet. Import them in one step from Prowlarr or Jackett, or add a Torznab / Newznab indexer by hand."
-        label={(r) => `${r.implementation === 'newznab' ? 'Usenet' : r.implementation === 'slskd' ? 'Soulseek' : 'Torrent'}, ${safeHost(r.settings.url)}`}
+        editFields={(r) => {
+          const manager = r.options?.managedBy === 'prowlarr'
+            ? 'Prowlarr'
+            : r.options?.managedBy === 'jackett'
+              ? 'Jackett'
+              : null;
+          if (manager) {
+            const initial: Record<string, string> = { name: r.name, priority: String(r.priority ?? 25) };
+            return {
+              fields: [
+                { name: 'name', label: 'Display name', required: true },
+                { name: 'priority', label: 'Priority', type: 'number', hint: `Lower numbers are preferred (default 25). URL and API key are managed by ${manager} — update them there and click Sync now.` },
+              ],
+              initial,
+              buildPatch: (v) => ({
+                name: v.name,
+                priority: Number(v.priority || 25),
+              }),
+            };
+          }
+          const initial: Record<string, string> = { name: r.name, url: r.settings.url ?? '', apiKey: '', priority: String(r.priority ?? 25) };
+          return {
+            fields: [
+              { name: 'name', label: 'Name', required: true },
+              { name: 'url', label: 'Endpoint URL', type: 'url', required: true },
+              { name: 'apiKey', label: 'API key', type: 'password', placeholder: 'Leave blank to keep saved key' },
+              { name: 'priority', label: 'Priority', type: 'number', hint: 'Lower numbers are preferred (default 25).' },
+            ],
+            initial,
+            buildPatch: (v) => ({
+              name: v.name,
+              priority: Number(v.priority || 25),
+              settings: clean({ url: v.url, ...(v.apiKey ? { apiKey: v.apiKey } : {}) }),
+            }),
+          };
+        }}
+        emptyText="No indexers synced yet. Connect Prowlarr or Jackett above to bring in your configured trackers and Usenet indexers."
+        label={(r) => {
+          const source = r.options?.managedBy === 'prowlarr'
+            ? 'Prowlarr'
+            : r.options?.managedBy === 'jackett'
+              ? 'Jackett'
+              : 'Direct';
+          const proto = r.implementation === 'newznab' ? 'Usenet' : r.implementation === 'slskd' ? 'Soulseek' : 'Torrent';
+          return `${source} · ${proto} · ${safeHost(r.settings.url)}`;
+        }}
       />
-      {mode === 'prowlarr' && (
-        <div className="settings-subcard">
-          <div className="subcard-head">
-            <strong>Import from Prowlarr</strong>
-          </div>
-          <Form submit="Bring in indexers" onCancel={() => setMode(undefined)} fields={[{ name: 'url', label: 'Prowlarr address', type: 'url', placeholder: 'http://192.168.1.10:9696', required: true }, { name: 'apiKey', label: 'API key', type: 'password', required: true, hint: 'Settings → General in Prowlarr. Imports H&R ratios, seed times, and daily limits automatically.' }]}
-            onSubmit={async (v) => {
-              const r = await api<{ added: number; total: number; failingCount?: number; healthWarnings?: ClientDiagnostic[] }>('/indexers/prowlarr', { json: v });
-              setRecentWarnings(r.healthWarnings ?? []);
-              toast(`Added ${r.added} of ${r.total} indexers from Prowlarr.${r.failingCount ? ` (${r.failingCount} currently failing in Prowlarr)` : ''}`);
-              setMode(undefined);
-              reload();
-              reloadHealth();
+      <div className="panel-sub">
+        <button
+          type="button"
+          className="link-btn"
+          aria-expanded={showAdvancedDirect}
+          onClick={() => setShowAdvancedDirect((v) => !v)}
+        >
+          {showAdvancedDirect ? '▾' : '▸'} Advanced: add a direct Newznab, Torznab, or Soulseek (slskd) endpoint
+        </button>
+        {showAdvancedDirect && (
+          <div className="settings-subcard">
+            <div className="subcard-head">
+              <strong>Add direct endpoint</strong>
+            </div>
+            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+              Most setups connect Prowlarr or Jackett above. Only add a direct endpoint if you use a standalone Usenet (Newznab) provider or Soulseek (<code>slskd</code>) without an indexer manager.
+            </p>
+            <Form submit="Test and add" onCancel={() => setShowAdvancedDirect(false)} fields={[
+              { name: 'implementation', label: 'Protocol', type: 'select', options: [['newznab', 'Newznab (Usenet)'], ['slskd', 'Soulseek (slskd — music)'], ['torznab', 'Torznab (custom)']] },
+              { name: 'name', label: 'Name', required: true },
+              { name: 'url', label: 'Endpoint URL', type: 'url', required: true, placeholder: 'http://localhost:9696/1/api' },
+              { name: 'apiKey', label: 'API key', type: 'password' },
+            ]} onSubmit={async (v) => {
+              const res = await api<IntegrationTestRes>('/indexers', { json: { name: v.name, implementation: v.implementation, settings: clean({ url: v.url, apiKey: v.apiKey }) } });
+              setRecentWarnings(res.warnings ?? []);
+              setShowAdvancedDirect(false);
+              refreshAll();
             }} />
-        </div>
-      )}
-      {mode === 'jackett' && (
-        <div className="settings-subcard">
-          <div className="subcard-head">
-            <strong>Import individual trackers from Jackett</strong>
           </div>
-          <Form submit="Bring in trackers" onCancel={() => setMode(undefined)} fields={[
-            { name: 'url', label: 'Jackett address', type: 'url', placeholder: 'http://192.168.1.10:9117', required: true, hint: 'Imports each configured Jackett tracker separately instead of the slow /all aggregate feed.' },
-            { name: 'apiKey', label: 'Jackett API key', type: 'password', required: true, hint: 'Top-right corner of the Jackett dashboard.' },
-          ]}
-            onSubmit={async (v) => {
-              const r = await api<{ added: number; total: number }>('/indexers/jackett', { json: v });
-              toast(`Added ${r.added} of ${r.total} Jackett trackers.`);
-              setMode(undefined);
-              reload();
-              reloadHealth();
-            }} />
-        </div>
-      )}
-      {mode === 'manual' && (
-        <div className="settings-subcard">
-          <div className="subcard-head">
-            <strong>Add indexer manually</strong>
-          </div>
-          <Form submit="Test and add" onCancel={() => setMode(undefined)} fields={[
-            { name: 'implementation', label: 'Type', type: 'select', options: [['torznab', 'Torznab (torrents)'], ['newznab', 'Newznab (Usenet)'], ['slskd', 'Soulseek (slskd — music)']] },
-            { name: 'name', label: 'Name', required: true },
-            { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'https://indexer.example/api' },
-            { name: 'apiKey', label: 'API key', type: 'password' },
-          ]} onSubmit={async (v) => {
-            const res = await api<IntegrationTestRes>('/indexers', { json: { name: v.name, implementation: v.implementation, settings: clean({ url: v.url, apiKey: v.apiKey }) } });
-            setRecentWarnings(res.warnings ?? []);
-            setMode(undefined);
-            reload();
-            reloadHealth();
-          }} />
-        </div>
-      )}
+        )}
+      </div>
     </Panel>
     <IndexerHealthPanel />
-    <IndexerOpsPanel onIndexersChanged={() => { reload(); reloadHealth(); }} />
+    <IndexerDiagnosticSearchPanel />
     <BacklogHunterPanel />
-    <RequestRulesAndSeasonPackPanel />
-    <StorageAutopilotAndAlertsPanel />
-    <SmartHomePanel />
-    <AlexaSkillCard />
-    <ReleasePushPanel />
-    <ExternalAppsBridgePanel />
     <ConfigPanel section="indexing" />
+    </>
+  );
+}
+
+function ExternalIntegrations() {
+  return (
+    <>
+      <ExternalAppsBridgePanel />
+      <ReleasePushPanel />
+      <SmartHomePanel />
+      <AlexaSkillCard />
     </>
   );
 }
@@ -1715,12 +1723,13 @@ function searchIndex(): Found[] {
     ...extra('files', 'Automatic subtitles', 'OpenSubtitles SRT'),
     ...extra('keys', 'TMDB key', 'TheTVDB key', 'OMDb key (IMDb, Rotten Tomatoes scores)', 'OpenSubtitles key'),
     ...extra('servers', 'Emby', 'Webhook for instant updates', 'Import watch history', 'Unmatched titles', 'Server health'),
-    ...extra('indexers', 'Prowlarr', 'Torznab and Newznab', 'Minimum seeders'),
+    ...extra('indexers', 'Prowlarr', 'Jackett', 'Torznab and Newznab', 'Minimum seeders'),
+    ...extra('integrations', 'External app bridge (*arr v3)', 'nzb360, LunaSea, Homarr, autobrr', 'Release push', 'Home Assistant & MQTT', 'Amazon Alexa skill'),
     ...extra('clients', 'qBittorrent, Transmission, Deluge, rTorrent', 'SABnzbd, NZBGet', 'Remote path mappings (Docker)'),
-    ...extra('people', 'Invites', 'Plex libraries shared with each person', 'Roles and limits', 'Rating limit and request quota', 'Request routing rules'),
+    ...extra('people', 'Invites', 'Plex libraries shared with each person', 'Roles and limits', 'Rating limit and request quota', 'Request routing rules', 'Season-pack upgrades'),
     ...extra('signin', 'Single sign-on (OpenID Connect)', 'Muse 360’s address'),
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
-    ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles'),
+    ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles', 'Storage reclaim autopilot', '4K to 1080p downgrade'),
     ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr', 'Tautulli'),
     ...extra('account', 'Password', 'API key', 'Trakt', 'ListenBrainz', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account', 'Plex Home profiles', 'Switch profile'),
   ];
@@ -2031,6 +2040,7 @@ function People() {
     </Panel>
     <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
     <RequestRulesPanel people={data ?? []} />
+    <RequestRulesAndSeasonPackPanel />
     <HouseholdVotingPanel />
     </>
   );
@@ -2627,6 +2637,7 @@ function Cleanup() {
         )}
       </Panel>
       <StorageIntelPanel />
+      <StorageAutopilotAndAlertsPanel />
       <Backup />
     </>
   );

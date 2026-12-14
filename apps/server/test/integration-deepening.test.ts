@@ -261,7 +261,7 @@ test('Jackett individual import, live sync, local probe, /all/ warning, and pass
   assert.equal(allRes.statusCode, 201);
   assert.ok(allRes.json().warnings?.some((w: { code: string }) => w.code === 'jackett-all-endpoint'));
 
-  // 2. One-click Jackett import adds both individual trackers cleanly.
+  // 2. One-click Jackett import adds both individual trackers cleanly and persists auto-sync.
   const impRes = await app.inject({
     method: 'POST',
     url: '/api/indexers/jackett',
@@ -269,6 +269,12 @@ test('Jackett individual import, live sync, local probe, /all/ warning, and pass
   });
   assert.equal(impRes.statusCode, 200);
   assert.deepEqual(impRes.json(), { added: 2, total: 2 });
+
+  const jackSyncCfg = await app.inject({ url: '/api/indexers/jackett/sync' });
+  assert.equal(jackSyncCfg.statusCode, 200);
+  assert.equal(jackSyncCfg.json().enabled, true);
+  assert.equal(jackSyncCfg.json().url, 'http://jackett.local:9117');
+  assert.equal(jackSyncCfg.json().hasApiKey, true);
 
   // 3. Jackett live sync disables removed tracker when removeMissing is on.
   await app.inject({
@@ -282,6 +288,11 @@ test('Jackett individual import, live sync, local probe, /all/ warning, and pass
   const sync2 = await app.inject({ method: 'POST', url: '/api/indexers/jackett/sync/run', payload: {} });
   assert.equal(sync2.statusCode, 200);
   assert.equal(sync2.json().disabled, 1);
+
+  const jackDisc = await app.inject({ method: 'DELETE', url: '/api/indexers/jackett/sync?removeIndexers=true' });
+  assert.equal(jackDisc.statusCode, 200);
+  assert.equal(jackDisc.json().ok, true);
+  assert.equal(jackDisc.json().removedIndexers, 2);
 
   // 4. probeLocalServices detects Jackett on 127.0.0.1:9117.
   const probed = await probeLocalServices((async (input) => {

@@ -1,6 +1,5 @@
-// Prowlarr & Jackett Live Auto-Sync, Proxy/FlareSolverr Bridge, Aggregator Indexer Presets & Multi-Indexer Diagnostic Search.
+// Prowlarr & Jackett Live Auto-Sync, Proxy/FlareSolverr Bridge & Multi-Indexer Diagnostic Search.
 import { jackettIndexers, prowlarrInspect, type ClientDiagnostic } from '@muse/acquire';
-import type { Aggregator } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { evaluate, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
@@ -11,107 +10,6 @@ import { can } from './auth.ts';
 import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { getSetting, logActivity, publish, setSetting } from './jobs.ts';
 import { normalizeSettingsUrlSecrets, redactUrlCredentials, sealFields } from './secrets.ts';
-
-export type IndexerPresetItem = {
-  id: string;
-  name: string;
-  implementation: 'torznab' | 'newznab';
-  privacy: 'public' | 'semi-private' | 'private';
-  url: string;
-  description: string;
-  categories: ('movies' | 'tv' | 'anime' | 'music')[];
-  defaultCategories: number[];
-  requiresApiKey: boolean;
-  needsFlareSolverr: boolean;
-  recommendedOptions: {
-    apiDailyLimit?: number;
-    grabDailyLimit?: number;
-    minimumSeeders?: number;
-    minSeedRatio?: number;
-    minSeedTimeMinutes?: number;
-  };
-};
-
-export const BUILTIN_INDEXER_PRESETS: readonly IndexerPresetItem[] = [
-  {
-    id: 'nzbgeek',
-    name: 'NZBgeek',
-    implementation: 'newznab',
-    privacy: 'private',
-    url: 'https://api.nzbgeek.info',
-    description: 'Popular community Usenet indexer covering movies, TV, anime, and music.',
-    categories: ['movies', 'tv', 'anime', 'music'],
-    defaultCategories: [2000, 5000, 5070, 3000],
-    requiresApiKey: true,
-    needsFlareSolverr: false,
-    recommendedOptions: { apiDailyLimit: 2000, grabDailyLimit: 500 },
-  },
-  {
-    id: 'drunkenslug',
-    name: 'DrunkenSlug',
-    implementation: 'newznab',
-    privacy: 'private',
-    url: 'https://api.drunkenslug.com',
-    description: 'High-completion Usenet indexer for movies, TV, and 4K/remux releases.',
-    categories: ['movies', 'tv', 'music'],
-    defaultCategories: [2000, 5000, 3000],
-    requiresApiKey: true,
-    needsFlareSolverr: false,
-    recommendedOptions: { apiDailyLimit: 1000, grabDailyLimit: 100 },
-  },
-  {
-    id: 'animetosho-newznab',
-    name: 'AnimeTosho (Usenet)',
-    implementation: 'newznab',
-    privacy: 'public',
-    url: 'https://feed.animetosho.org',
-    description: 'Keyless anime Usenet/NZB indexer mirroring seasonal fansub and Blu-ray releases.',
-    categories: ['anime', 'tv'],
-    defaultCategories: [5070, 5000],
-    requiresApiKey: false,
-    needsFlareSolverr: false,
-    recommendedOptions: { apiDailyLimit: 1000 },
-  },
-  {
-    id: 'animetosho-torznab',
-    name: 'AnimeTosho (Torznab)',
-    implementation: 'torznab',
-    privacy: 'public',
-    url: 'https://feed.animetosho.org',
-    description: 'Keyless anime Torznab feed with direct magnet/torrent support.',
-    categories: ['anime', 'tv'],
-    defaultCategories: [5070, 5000],
-    requiresApiKey: false,
-    needsFlareSolverr: false,
-    recommendedOptions: { apiDailyLimit: 1000, minimumSeeders: 2 },
-  },
-  {
-    id: 'torrentleech',
-    name: 'TorrentLeech (via Prowlarr/Jackett)',
-    implementation: 'torznab',
-    privacy: 'private',
-    url: 'http://prowlarr:9696/1/api',
-    description: 'General private tracker with 10-day / 1.0 ratio H&R protection defaults.',
-    categories: ['movies', 'tv', 'anime', 'music'],
-    defaultCategories: [2000, 5000, 5070, 3000],
-    requiresApiKey: true,
-    needsFlareSolverr: true,
-    recommendedOptions: { apiDailyLimit: 1000, minimumSeeders: 2, minSeedRatio: 1.0, minSeedTimeMinutes: 14400 },
-  },
-  {
-    id: 'generic-prowlarr-torznab',
-    name: 'Custom Torznab (Prowlarr / Jackett)',
-    implementation: 'torznab',
-    privacy: 'semi-private',
-    url: 'http://localhost:9696/1/api',
-    description: 'Generic Torznab endpoint template for any Prowlarr or Jackett indexer bridge.',
-    categories: ['movies', 'tv', 'anime', 'music'],
-    defaultCategories: [2000, 5000, 5070, 3000],
-    requiresApiKey: true,
-    needsFlareSolverr: false,
-    recommendedOptions: { apiDailyLimit: 1500, minimumSeeders: 2 },
-  },
-];
 
 export type ProwlarrSyncConfig = {
   enabled: boolean;
@@ -403,132 +301,7 @@ export async function syncJackettIndexers(
   return { ran: true, ...lastResult };
 }
 
-function isValidPreset(p: Record<string, unknown>): p is IndexerPresetItem {
-  return typeof p.id === 'string'
-    && typeof p.name === 'string'
-    && (p.implementation === 'torznab' || p.implementation === 'newznab')
-    && typeof p.url === 'string'
-    && Array.isArray(p.categories);
-}
-
-export function indexerOpsRoutes(app: FastifyInstance, { db, fetch: f, agg }: { db: pg.Pool; fetch?: typeof fetch; agg?: Aggregator }) {
-  /** Curated indexer presets from Aggregator with local built-in fallback. */
-  app.get<{ Querystring: { protocol?: string; privacy?: string; category?: string } }>('/api/indexers/presets', {
-    schema: {
-      querystring: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          protocol: { enum: ['torznab', 'newznab'] },
-          privacy: { enum: ['public', 'semi-private', 'private'] },
-          category: { enum: ['movies', 'tv', 'anime', 'music'] },
-        },
-      },
-    },
-  }, async (req, reply) => {
-    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can browse indexer presets' });
-    let source: 'aggregator' | 'builtin' = 'builtin';
-    let version = '2026.12.1';
-    let presets: IndexerPresetItem[] = [...BUILTIN_INDEXER_PRESETS];
-
-    if (agg) {
-      const remote = await agg.indexerPresets(req.query).catch(() => undefined);
-      if (remote && Array.isArray(remote.presets)) {
-        const valid = remote.presets.filter(isValidPreset);
-        if (valid.length > 0 || remote.count === 0) {
-          presets = valid;
-          version = typeof remote.version === 'string' ? remote.version : version;
-          source = 'aggregator';
-        }
-      }
-    }
-
-    if (source === 'builtin') {
-      if (req.query.protocol) presets = presets.filter((p) => p.implementation === req.query.protocol);
-      if (req.query.privacy) presets = presets.filter((p) => p.privacy === req.query.privacy);
-      if (req.query.category) presets = presets.filter((p) => p.categories.includes(req.query.category as 'movies' | 'tv' | 'anime' | 'music'));
-    }
-
-    const { rows: installed } = await db.query<{ name: string; settings: { url?: string } }>(`select name, settings from indexer`);
-    const installedUrls = new Set(installed.map((i) => String(i.settings?.url ?? '').toLowerCase()).filter(Boolean));
-    const installedNames = new Set(installed.map((i) => i.name.toLowerCase()));
-
-    return {
-      source,
-      version,
-      presets: presets.map((p) => ({
-        ...p,
-        installed: installedUrls.has(p.url.toLowerCase()) || installedNames.has(p.name.toLowerCase()),
-      })),
-    };
-  });
-
-  /** One-click install an indexer from a preset with recommended H&R / daily API budget defaults. */
-  app.post<{
-    Params: { id: string };
-    Body: { name?: string; url?: string; apiKey?: string; proxyUrl?: string; flaresolverrUrl?: string; dailyApiLimit?: number; dailyGrabLimit?: number };
-  }>('/api/indexers/presets/:id/install', {
-    schema: {
-      params: { type: 'object', properties: { id: { type: 'string', pattern: '^[a-z0-9-]{2,60}$' } } },
-      body: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          name: { type: 'string', minLength: 1, maxLength: 120 },
-          url: { type: 'string', maxLength: 500 },
-          apiKey: { type: 'string', maxLength: 300 },
-          proxyUrl: { type: 'string', maxLength: 500 },
-          flaresolverrUrl: { type: 'string', maxLength: 500 },
-          dailyApiLimit: { type: 'integer', minimum: 0, maximum: 1_000_000 },
-          dailyGrabLimit: { type: 'integer', minimum: 0, maximum: 1_000_000 },
-        },
-      },
-    },
-  }, async (req, reply) => {
-    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can install indexers' });
-    let list: IndexerPresetItem[] = [...BUILTIN_INDEXER_PRESETS];
-    if (agg) {
-      const remote = await agg.indexerPresets().catch(() => undefined);
-      if (remote && Array.isArray(remote.presets)) {
-        const valid = remote.presets.filter(isValidPreset);
-        if (valid.length) list = valid;
-      }
-    }
-    const presetItem = list.find((p) => p.id === req.params.id);
-    if (!presetItem) return reply.code(404).send({ error: 'Indexer preset not found' });
-
-    const finalUrl = validateHttpEndpoint(req.body.url?.trim() || presetItem.url);
-    const proxyUrl = validateHttpEndpoint(req.body.proxyUrl);
-    const flaresolverrUrl = validateHttpEndpoint(req.body.flaresolverrUrl);
-    const apiKey = req.body.apiKey?.trim() ?? '';
-    if (presetItem.requiresApiKey && !apiKey) {
-      return reply.code(400).send({ error: `${presetItem.name} requires an API key` });
-    }
-
-    const name = req.body.name?.trim() || presetItem.name;
-    const options = {
-      dailyApiLimit: req.body.dailyApiLimit ?? presetItem.recommendedOptions.apiDailyLimit ?? 0,
-      dailyGrabLimit: req.body.dailyGrabLimit ?? presetItem.recommendedOptions.grabDailyLimit ?? 0,
-      minimumSeeders: presetItem.recommendedOptions.minimumSeeders ?? 1,
-      minSeedRatio: presetItem.recommendedOptions.minSeedRatio ?? 0,
-      minSeedTimeMinutes: presetItem.recommendedOptions.minSeedTimeMinutes ?? 0,
-      ...(proxyUrl ? { proxyUrl } : {}),
-      ...(flaresolverrUrl ? { flaresolverrUrl } : {}),
-    };
-
-    const { rows: [created] } = await db.query<{ id: string; name: string }>(
-      `insert into indexer (name, implementation, settings, options) values ($1, $2, $3, $4) returning id, name`,
-      [name, presetItem.implementation, sealFields(normalizeSettingsUrlSecrets({ url: finalUrl, apiKey })), sealFields(options)],
-    );
-    publish('activity', { kind: 'indexer-installed', indexerId: created!.id });
-    const safeOptions = {
-      ...options,
-      ...(options.proxyUrl ? { proxyUrl: redactUrlCredentials(options.proxyUrl) } : {}),
-      ...(options.flaresolverrUrl ? { flaresolverrUrl: redactUrlCredentials(options.flaresolverrUrl) } : {}),
-    };
-    return reply.code(201).send({ id: created!.id, name: created!.name, implementation: presetItem.implementation, options: safeOptions });
-  });
-
+export function indexerOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: typeof fetch }) {
   /** Read Prowlarr live auto-sync configuration (API key and URL credentials redacted). */
   app.get('/api/indexers/prowlarr/sync', async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view Prowlarr sync' });
@@ -597,6 +370,26 @@ export function indexerOpsRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
     }
   });
 
+  /** Disconnect Prowlarr sync (optionally deleting indexers managed by Prowlarr). */
+  app.delete<{ Querystring: { removeIndexers?: string } }>('/api/indexers/prowlarr/sync', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { removeIndexers: { enum: ['true', 'false', '1', '0'] } },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can disconnect Prowlarr' });
+    await db.query(`delete from setting where key = 'prowlarr.sync'`);
+    let removedIndexers = 0;
+    if (req.query.removeIndexers === 'true' || req.query.removeIndexers === '1') {
+      const del = await db.query(`delete from indexer where options->>'managedBy' = 'prowlarr'`);
+      removedIndexers = del.rowCount ?? 0;
+    }
+    return { ok: true, removedIndexers };
+  });
+
   /** Read Jackett live auto-sync configuration (API key and URL credentials redacted). */
   app.get('/api/indexers/jackett/sync', async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view Jackett sync' });
@@ -663,6 +456,26 @@ export function indexerOpsRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
     } catch (err) {
       return reply.code(502).send({ error: (err as Error).message });
     }
+  });
+
+  /** Disconnect Jackett sync (optionally deleting trackers managed by Jackett). */
+  app.delete<{ Querystring: { removeIndexers?: string } }>('/api/indexers/jackett/sync', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { removeIndexers: { enum: ['true', 'false', '1', '0'] } },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can disconnect Jackett' });
+    await db.query(`delete from setting where key = 'jackett.sync'`);
+    let removedIndexers = 0;
+    if (req.query.removeIndexers === 'true' || req.query.removeIndexers === '1') {
+      const del = await db.query(`delete from indexer where options->>'managedBy' = 'jackett'`);
+      removedIndexers = del.rowCount ?? 0;
+    }
+    return { ok: true, removedIndexers };
   });
 
   /**

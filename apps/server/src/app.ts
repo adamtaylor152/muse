@@ -261,7 +261,7 @@ export function buildApp({
   companion4kRoutes(app, { db, fetch: fetchImpl });
   newsletterRoutes(app, { db, fetch: fetchImpl });
   issueRemediationRoutes(app, { db, fetch: fetchImpl, agg, optimizerRunner });
-  indexerOpsRoutes(app, { db, fetch: fetchImpl, agg });
+  indexerOpsRoutes(app, { db, fetch: fetchImpl });
   integrationHealthRoutes(app, { db, fetch: fetchImpl });
   attentionActions['media-sync'] = async (d) => void (await enqueue(d, 'media-sync', {}, { dedupeKey: 'media-sync' }));
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
