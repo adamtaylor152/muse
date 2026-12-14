@@ -89,8 +89,9 @@ test('aggregator musicFetch never bypasses aggregator on 501/429/403/502/timeout
 
   mode = '502';
   const r502 = await mf2('https://musicbrainz.org/ws/2/artist?query=Ciara&fmt=json');
-  assert.equal(r502.status, 503);
+  assert.equal(r502.status, 502);
   assert.equal(r502.headers.get('x-muse-no-retry'), '1');
+  assert.equal(r502.headers.get('x-muse-routed-url'), 'https://agg.test/v1/music/mb/artist?query=Ciara&fmt=json');
   assert.equal(directCalls.length, directBefore, '502 must never fall back to direct MusicBrainz');
 
   // TMDB/JSON reads MUST STILL use the aggregator (global downUntil was NOT tripped by any music failure!)
@@ -425,4 +426,51 @@ test('aggregator tvdbSearch queries /v1/tvdb/search cleanly and handles 501 with
   });
   assert.equal(await agg501.tvdbSearch('Yellowstone', { type: 'series' }), undefined);
   assert.equal((await agg501.json<{ id: number }>('/v1/tmdb/movie/550')).id, 550, 'missing /v1/tvdb/search must not trip global breaker');
+});
+
+test('tmdbFetch & musicFetch annotate x-muse-routed-url with aggregator URL and preserve real aggregator 5xx errors', async () => {
+  const futureIso = new Date(Date.now() + 8 * 60 * 60_000).toISOString();
+  const agg = aggregator('https://agg.test', {
+    token: 'tok',
+    fetch: (async (input: string | URL) => {
+      const u = String(input);
+      if (u.includes('/v1/tmdb/')) {
+        return new Response(JSON.stringify({ error: `Provider tmdb is cooling down until ${futureIso}` }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '60', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      if (u.includes('/v1/music/mb/')) {
+        return new Response(JSON.stringify({ error: 'Upstream MusicBrainz answered 503' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json', 'retry-after': '90', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      if (u.includes('/v1/titles/batch')) {
+        return new Response(JSON.stringify({ error: `Provider tmdb is cooling down until ${futureIso}` }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '60', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      return new Response('ok', { status: 200, headers: { [AGGREGATOR_HEADER]: '1' } });
+    }) as typeof fetch,
+  });
+
+  const tf = agg.tmdbFetch((async () => { throw new Error('must not call direct'); }) as typeof fetch, { hasDirectKey: false });
+  const tmdbRes = await tf('https://api.themoviedb.org/3/movie/53565?language=en-US&api_key=none');
+  assert.equal(tmdbRes.status, 429);
+  assert.equal(tmdbRes.headers.get('x-muse-routed-url'), 'https://agg.test/v1/tmdb/movie/53565?language=en-US');
+
+  const mf = agg.musicFetch((async () => { throw new Error('must not call direct'); }) as typeof fetch);
+  const mbRes = await mf('https://musicbrainz.org/ws/2/artist?query=DJ+Technoboy&limit=5&fmt=json');
+  assert.equal(mbRes.status, 502, 'preserves real aggregator 502 status instead of masking as generic 503');
+  assert.equal(mbRes.headers.get('x-muse-routed-url'), 'https://agg.test/v1/music/mb/artist?query=DJ+Technoboy&limit=5&fmt=json');
+  assert.equal(mbRes.headers.get('x-muse-no-retry'), '1');
+  assert.match(await mbRes.text(), /Upstream MusicBrainz answered 503/);
+
+  await assert.rejects(
+    () => agg.titlesBatch([{ kind: 'movie', id: 53565 }], { throwOnRateLimit: true }),
+    (err: { statusCode?: number; cooldownUntilMs?: number; retryAfterSec?: number }) =>
+      err.statusCode === 429 && err.cooldownUntilMs !== undefined && (err.retryAfterSec ?? 0) > 7 * 3600,
+  );
 });

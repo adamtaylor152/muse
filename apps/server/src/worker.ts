@@ -228,7 +228,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       } catch (err) {
         // Only treat a confirmed TMDB resource-not-found 404 on /movie/:id or /tv/:id as a deleted ID.
         // Proxy/HTML 404s, Fastify missing-route 404s, or /find/... 404s must never mark a work deleted.
-        if (!isTmdbNotFoundError(err, /^\/3\/(?:movie|tv)\/\d+$/)) throw err;
+        if (!isTmdbNotFoundError(err, /^(?:\/3|\/v1\/tmdb)\/(?:movie|tv)\/\d+$/)) throw err;
         const { rows } = await db.query<{ kind: string; namespace: string; value: string }>(
           `select w.kind, e.namespace, e.value from work w join external_id e on e.work_id = w.id
            where w.id = $1 and e.provider = 'tmdb' and e.status = 'current'`,

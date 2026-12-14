@@ -21,18 +21,42 @@ export function redactUrlSecrets(raw: string): string {
   }
 }
 
+const MAX_COOLDOWN_MS = 24 * 60 * 60_000;
+
+/**
+ * Extracts an explicit future cooldown timestamp from an aggregator/provider error payload,
+ * e.g. `{"error":"Provider tmdb is cooling down until 2026-12-15T00:00:05.000Z"}` or `{"cooldownUntil":"..."}`.
+ */
+export function parseCooldownUntilMs(text: string): number | undefined {
+  if (!text) return undefined;
+  const m = /cooling down until\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))/i.exec(text)
+    ?? /"cooldownUntil"\s*:\s*"(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))"/i.exec(text);
+  if (!m) return undefined;
+  const ts = Date.parse(m[1]!);
+  if (!Number.isFinite(ts)) return undefined;
+  const now = Date.now();
+  if (ts <= now) return undefined;
+  return Math.min(ts, now + MAX_COOLDOWN_MS);
+}
+
 export class HttpError extends Error {
   readonly status: number;
   readonly url: string;
   readonly body: string;
   readonly retryAfterSec?: number;
+  readonly cooldownUntilMs?: number;
   constructor(status: number, url: string, body: string, retryAfterSec?: number) {
     const safeUrl = redactUrlSecrets(url);
     super(`HTTP ${status} for ${safeUrl}: ${body.slice(0, 200)}`);
     this.status = status;
     this.url = safeUrl;
     this.body = body.slice(0, 2000);
-    if (retryAfterSec !== undefined) this.retryAfterSec = retryAfterSec;
+    const cooldownUntilMs = parseCooldownUntilMs(this.body);
+    if (cooldownUntilMs !== undefined) this.cooldownUntilMs = cooldownUntilMs;
+    const effectiveRetryAfter = cooldownUntilMs !== undefined
+      ? Math.max(retryAfterSec ?? 0, Math.ceil((cooldownUntilMs - Date.now()) / 1000))
+      : retryAfterSec;
+    if (effectiveRetryAfter !== undefined && effectiveRetryAfter > 0) this.retryAfterSec = effectiveRetryAfter;
   }
 }
 
@@ -94,9 +118,12 @@ export async function requestJson<T>(fetchImpl: Fetch, url: string, init: Reques
     if (res.ok) return (await res.json()) as T;
     const after = Number(res.headers.get('retry-after'));
     const retryAfterSec = Number.isFinite(after) && after > 0 ? after : undefined;
-    const noRetry = res.headers.get('x-muse-no-retry') === '1' || (retryAfterSec !== undefined && retryAfterSec >= 30);
-    const retryable = !noRetry && (res.status === 429 || res.status >= 500);
-    if (!retryable || i >= attempts) throw new HttpError(res.status, url, await res.text(), retryAfterSec);
+    const routedUrl = res.headers.get('x-muse-routed-url') || res.url || url;
+    const noRetryHeader = res.headers.get('x-muse-no-retry') === '1' || (retryAfterSec !== undefined && retryAfterSec >= 30);
+    const body = await res.text();
+    const hasLongCooldown = parseCooldownUntilMs(body) !== undefined;
+    const retryable = !noRetryHeader && !hasLongCooldown && (res.status === 429 || res.status >= 500);
+    if (!retryable || i >= attempts) throw new HttpError(res.status, routedUrl, body, retryAfterSec);
     const delayMs = retryAfterSec !== undefined
       ? Math.min(retryAfterSec * 1000, MAX_RETRY_AFTER_MS)
       : Math.min(500 * 2 ** i, MAX_RETRY_AFTER_MS);

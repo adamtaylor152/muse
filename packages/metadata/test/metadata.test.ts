@@ -108,6 +108,39 @@ test('isTmdbNotFoundError only accepts confirmed JSON TMDB/aggregator resource 4
   assert.equal(isTmdbNotFoundError(new HttpError(500, 'https://api.themoviedb.org/3/movie/123', JSON.stringify({ status_code: 34 })), pathRe), false);
 });
 
+test('parseCooldownUntilMs & requestJson honor provider cooldownUntil without retrying and report routed aggregator URL', async () => {
+  const { parseCooldownUntilMs } = await import('../src/index.ts');
+  const futureIso = new Date(Date.now() + 6 * 60 * 60_000).toISOString();
+  const parsed = parseCooldownUntilMs(JSON.stringify({ error: `Provider tmdb is cooling down until ${futureIso}` }));
+  assert.ok(parsed && Math.abs(parsed - Date.parse(futureIso)) < 1000);
+  assert.equal(parseCooldownUntilMs(JSON.stringify({ error: 'Provider tmdb is cooling down until 2020-01-01T00:00:00.000Z' })), undefined);
+
+  let calls = 0;
+  const tmdb = new Tmdb({
+    apiKey: 'none',
+    fetch: (async () => {
+      calls++;
+      return new Response(JSON.stringify({ error: `Provider tmdb is cooling down until ${futureIso}` }), {
+        status: 429,
+        headers: {
+          'content-type': 'application/json',
+          'retry-after': '10',
+          'x-muse-routed-url': 'https://api.ajtaylor.net/v1/tmdb/movie/53565?language=en-US',
+        },
+      });
+    }) as typeof fetch,
+  });
+  await assert.rejects(
+    () => tmdb.movie(53565),
+    (err: unknown) => err instanceof HttpError
+      && err.status === 429
+      && err.url === 'https://api.ajtaylor.net/v1/tmdb/movie/53565?language=en-US'
+      && err.cooldownUntilMs !== undefined
+      && (err.retryAfterSec ?? 0) > 5 * 3600,
+  );
+  assert.equal(calls, 1, 'long cooldownUntil 429 must not retry 3 times');
+});
+
 test('requestJson fails fast on x-muse-no-retry or long Retry-After instead of amplifying rate limits 3x', async () => {
   const { requestJson } = await import('../src/http.ts');
   let hits = 0;
