@@ -998,7 +998,11 @@ export function Title() {
             {status === 'available' && entry ? play && !play.length && <PrimaryAction item={item} large /> : <PrimaryAction item={item} large />}
             <WatchlistButton item={item} />
             {about?.trailer && <button className="pill pill-glass pill-lg" onClick={() => setWatching(true)}><Icon.play /> Watch trailer</button>}
-            {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}><Icon.search /> Choose a release</button>}
+            {(entry || validTmdb) && canDo(me, 'admin') && (
+              <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>
+                <Icon.search /> Interactive search
+              </button>
+            )}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove} title="Remove from library">Remove</button>}
           </div>
         </div>
@@ -1009,7 +1013,27 @@ export function Title() {
           <iframe src={about.trailer} title={`${item.title} trailer`} allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowFullScreen />
         </dialog>
       )}
-      {choosing && entry && <ReleaseSearch workId={entry.id} label={item.title} onClose={() => setChoosing(false)} />}
+      {choosing && (entry || validTmdb) && (
+        <ReleaseSearch
+          workId={entry?.id}
+          isSeries={type === 'tv'}
+          preview={!entry && validTmdb ? {
+            type,
+            tmdbId: Number(tmdbId),
+            title: item.title,
+            year: item.year ?? null,
+            imdbId: details?.external_ids?.imdb_id ?? null,
+            tvdbId: details?.external_ids?.tvdb_id ?? null,
+          } : undefined}
+          seasons={!entry && type === 'tv'
+            ? (details?.seasons ?? [])
+                .filter((s) => s.season_number >= 0)
+                .map((s) => ({ number: s.season_number, episodeCount: s.episode_count }))
+            : undefined}
+          label={item.title}
+          onClose={() => setChoosing(false)}
+        />
+      )}
       {(() => {
         const castShelf = cast.length > 0 ? <div className="shelves title-shelves"><Shelf title="Cast">{cast.map((p) => <PersonCard key={p.id} person={p} />)}</Shelf></div> : null;
         if (entry) {

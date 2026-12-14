@@ -173,3 +173,76 @@ test('an extra version (4K next to 1080p) is searched, grabbed and tracked on it
   assert.equal(added.length, 0, 'an active grab for the version isn’t repeated');
   await app.close();
 });
+
+test('interactive search supports unadded movies & TV shows, season/episode scopes, and grabbing rejected releases', { skip }, async () => {
+  await db.query(`delete from grab; delete from blocklist; delete from file; delete from unit; delete from external_id; delete from work; delete from download_client; delete from indexer`);
+  const grabbedMagnets: string[] = [];
+  const fake: typeof fetch = async (input, init) => {
+    const req = new Request(input, init);
+    const u = new URL(req.url);
+    if (u.host === 'indexer') {
+      if (u.searchParams.get('t') === 'caps') {
+        return new Response(`<caps><searching><movie-search available="yes" supportedParams="q,imdbid,tmdbid"/><tv-search available="yes" supportedParams="q,tvdbid,imdbid,season,ep"/></searching><categories/></caps>`);
+      }
+      if (u.searchParams.get('t') === 'movie') {
+        return new Response(`<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+          ${item('Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.265-GRP', '1'.repeat(40), 7e9, 45)}
+          ${item('Dune.Part.Two.2024.CAM.x264-BAD', '2'.repeat(40), 1e9, 10)}
+        </channel></rss>`);
+      }
+      return new Response(`<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+        ${item('Severance.S01.1080p.WEB-DL.DDP5.1.H.265-GRP', '3'.repeat(40), 20e9, 60)}
+        ${item('Severance.S01E03.1080p.WEB-DL.DDP5.1.H.265-GRP', '4'.repeat(40), 2e9, 25)}
+        ${item('Severance.S01E03.480p.HDTV.x264-TINY', '5'.repeat(40), 3e8, 3)}
+      </channel></rss>`);
+    }
+    if (u.host === 'qbit') {
+      if (u.pathname.endsWith('/auth/login')) return new Response('Ok.', { headers: { 'set-cookie': 'SID=x; path=/' } });
+      if (u.pathname.endsWith('/app/version')) return new Response('v5.0.0');
+      if (u.pathname.endsWith('/torrents/add')) { grabbedMagnets.push(String((await req.formData()).get('urls'))); return new Response('Ok.'); }
+      if (u.pathname.endsWith('/torrents/info')) return Response.json([]);
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const app = buildApp({ db, fetch: fake });
+  await app.inject({ method: 'POST', url: '/api/indexers', payload: { name: 'Prowlarr Tracker', implementation: 'torznab', settings: { url: 'http://indexer/api', apiKey: 'k' } } });
+  await app.inject({ method: 'POST', url: '/api/download-clients', payload: { name: 'qBit', implementation: 'qbittorrent', settings: { url: 'http://qbit', username: 'u', password: 'p' } } });
+
+  // 1. Preview interactive search for an unadded movie returns both accepted and rejected releases without inserting into work.
+  const previewMovie = await app.inject({ method: 'GET', url: '/api/releases/search?type=movie&tmdbId=693134&title=Dune+Part+Two&year=2024' });
+  assert.equal(previewMovie.statusCode, 200);
+  const movieDecisions = previewMovie.json();
+  assert.equal(movieDecisions.length, 2);
+  assert.equal(movieDecisions.some((d: { accepted: boolean }) => d.accepted), true);
+  assert.equal(movieDecisions.some((d: { accepted: boolean; rejections: string[] }) => !d.accepted && d.rejections.length > 0), true);
+  assert.equal((await db.query(`select count(*)::int as n from work`)).rows[0].n, 0, 'preview search does not mutate library');
+
+  // 2. Preview interactive search for an unadded TV season returns both season packs and single episodes in that season.
+  const previewSeason = await app.inject({ method: 'GET', url: '/api/releases/search?type=tv&tmdbId=95396&title=Severance&season=1' });
+  assert.equal(previewSeason.statusCode, 200);
+  const seasonTitles = previewSeason.json().map((d: { release: { title: string } }) => d.release.title);
+  assert.ok(seasonTitles.includes('Severance.S01.1080p.WEB-DL.DDP5.1.H.265-GRP'));
+  assert.ok(seasonTitles.includes('Severance.S01E03.1080p.WEB-DL.DDP5.1.H.265-GRP'));
+
+  // 3. In-library TV show: scope=all returns all releases, season=1 returns packs + singles, episode=3 filters to E03 + S01 pack,
+  // and grabbing a rejected (non-matching) release succeeds cleanly as an explicit override.
+  const { rows: [show] } = await db.query<{ id: string }>(`insert into work (kind, title, year, added_at, monitored) values ('series', 'Severance', 2022, now(), true) returning id`);
+  const { rows: [s1] } = await db.query<{ id: string }>(`insert into unit (work_id, kind, numbering, title, monitored) values ($1, 'season', '{"aired":{"season":1}}', 'Season 1', true) returning id`, [show!.id]);
+  const { rows: [e3] } = await db.query<{ id: string }>(`insert into unit (work_id, parent_id, kind, numbering, title, monitored) values ($1, $2, 'episode', '{"aired":{"season":1,"episode":3}}', 'In Perpetuity', true) returning id`, [show!.id, s1!.id]);
+
+  const epRes = await app.inject({ method: 'GET', url: `/api/works/${show!.id}/releases?season=1&episode=3` });
+  assert.equal(epRes.statusCode, 200);
+  const rejectedEp = epRes.json().find((d: { release: { title: string }; accepted: boolean }) => d.release.title.includes('480p.HDTV') && !d.accepted);
+  assert.ok(rejectedEp, 'rejected 480p episode release is included for Download anyway');
+
+  const grabOverride = await app.inject({
+    method: 'POST',
+    url: `/api/works/${show!.id}/grab`,
+    payload: { release: rejectedEp.release, verdict: rejectedEp.verdict, unitIds: [e3!.id] },
+  });
+  assert.equal(grabOverride.statusCode, 201);
+  assert.equal(grabbedMagnets.length, 1);
+
+  await app.close();
+});

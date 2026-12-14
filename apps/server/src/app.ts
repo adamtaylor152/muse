@@ -180,7 +180,7 @@ export function buildApp({
     return { ...page, items: await hydratePageArtwork(db, tmdb, page.items, { agg }) };
   });
 
-  app.post<{ Body: { type: TmdbType; tmdbId: number } }>(
+  app.post<{ Body: { type: TmdbType; tmdbId: number; monitored?: boolean; search?: boolean } }>(
     '/api/library',
     {
       schema: {
@@ -188,11 +188,19 @@ export function buildApp({
           type: 'object',
           required: ['type', 'tmdbId'],
           additionalProperties: false,
-          properties: { type: { enum: ['movie', 'tv'] }, tmdbId: { type: 'integer', minimum: 1 } },
+          properties: {
+            type: { enum: ['movie', 'tv'] },
+            tmdbId: { type: 'integer', minimum: 1 },
+            monitored: { type: 'boolean' },
+            search: { type: 'boolean' },
+          },
         },
       },
     },
-    async (req, reply) => reply.code(201).send(await addToLibrary(db, needTmdb(), req.body.type, req.body.tmdbId)),
+    async (req, reply) => reply.code(201).send(await addToLibrary(db, needTmdb(), req.body.type, req.body.tmdbId, {
+      ...(req.body.monitored !== undefined ? { monitored: req.body.monitored } : {}),
+      ...(req.body.search !== undefined ? { search: req.body.search } : {}),
+    })),
   );
 
   app.delete<{ Params: { id: string } }>(

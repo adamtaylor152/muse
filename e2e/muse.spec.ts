@@ -101,7 +101,7 @@ test('connect an indexer, a client and Plex; pick a release, and it downloads, l
   await db.end();
 
   await page.goto(`/#/work/${w.id}`);
-  await page.getByRole('button', { name: 'Choose a release' }).click();
+  await page.getByRole('button', { name: 'Interactive search' }).click();
   await expect(page.getByText('Quiet.Harbour.2003.1080p.WEB-DL.DDP5.1.H.264-GRP')).toBeVisible();
   const grabbed = page.waitForResponse((r) => r.url().endsWith('/grab'));
   await page.getByRole('button', { name: 'Download' }).first().click();

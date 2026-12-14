@@ -285,7 +285,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, POST | `/api/quality/targets` | List; add `{ name, config, isDefault? }`. |
 | PUT, DELETE | `/api/quality/targets/:id` | Change or remove. |
 | POST | `/api/quality/test` | `{ config, sampleTitles? }`: try a target against default or custom pasted release names. |
-| GET | `/api/works/:id/releases` | `?season&episode&version&q&fresh`: every release the indexers have, ranked, with why each fits or not (plus parsed `music` metadata for audio releases). |
+| GET | `/api/works/:id/releases` | `?season&episode&scope=all&version&q&fresh`: interactive release search across connected indexers, ranked against the work's Quality Target with acceptance/rejection reasons (returns both matches and non-matching releases; `scope=all` searches across all seasons of a TV show; plus parsed `music` metadata for audio releases). |
+| GET | `/api/releases/search` | Admin. `?type=movie\|tv&tmdbId&title?&year?&imdbId?&tvdbId?&season?&episode?&q?&fresh?`: interactive release search for any TMDB movie or TV show (including titles not yet added to the library, without mutating the library until a release is grabbed). |
 | POST | `/api/works/:id/grab` | `{ release, unitIds? \| season+episodes?, verdict?, version? }`: download a release. |
 | POST | `/api/works/:id/blocklist` | Admin. `{ title, indexer? }`: blocklist a release directly from Interactive Search without grabbing it. |
 | POST | `/api/works/:id/season/:season/search` | Admin. Queue an automatic search and grab for a single TV season. |
