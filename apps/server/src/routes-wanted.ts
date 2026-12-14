@@ -6,9 +6,9 @@ import type { parse } from '@muse/parser';
 import { label, parseMusic, upgradesWanted, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { availableFrom, currentFileFromRow, defaultQualityTargets, mapPath, pathMappings, qualityLabel, type ReleaseInfo } from './acquire.ts';
+import { availableFrom, clientFor, currentFileFromRow, defaultQualityTargets, mapPath, pathMappings, qualityLabel, type IntegrationRow, type ReleaseInfo } from './acquire.ts';
 import { auditIntegrations } from './integration-health.ts';
-import { deletePathMapping, retryStuckPathMismatchGrabs, upsertPathMapping } from './path-healing.ts';
+import { deletePathMapping, recoverClientFailedGrabs, retryStuckPathMismatchGrabs, upsertPathMapping } from './path-healing.ts';
 import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
 import { formatPathProbeError, probeLocalDirectory } from './storage-audit.ts';
 import { can } from './auth.ts';
@@ -367,15 +367,27 @@ export function wantedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Po
     const healed = reachableClients
       .map((c) => c.autoHealedMapping)
       .filter((m): m is NonNullable<typeof m> => Boolean(m));
-    const healedClientIds = new Set(healed.map((h) => h.clientId));
     let retriedGrabs = healed.reduce((sum, h) => sum + h.retriedGrabs, 0);
-    // Also sweep eligible failed path-mismatch grabs on reachable clients whose existing mapping now works (e.g. after a restored mount).
-    for (const c of reachableClients) {
-      if (healedClientIds.has(c.id)) continue;
-      const sweep = await retryStuckPathMismatchGrabs(db, c.id).catch(() => ({ retried: 0, remainingFailed: 1 }));
-      retriedGrabs += sweep.retried;
-      if (sweep.retried > 0 && sweep.remainingFailed === 0) {
-        await resolve(db, `path-mismatch:${c.id}`).catch(() => undefined);
+    // Sweep eligible failed grabs across all reachable clients (path-mismatch, disappeared/re-linked IDs, or cross-fs hardlink failures).
+    if (reachableClients.length > 0) {
+      const { rows: clientRows } = await db.query<IntegrationRow>(
+        `select id, name, implementation, settings, options, enabled, category from download_client where id = any ($1::uuid[])`,
+        [reachableClients.map((c) => c.id)],
+      );
+      for (const row of clientRows) {
+        const liveItems = await clientFor(row, f).list().catch(() => []);
+        const sweep = await recoverClientFailedGrabs(db, row.id, liveItems).catch(() => ({
+          retried: 0,
+          remainingPathFailed: 1,
+          remainingDisappeared: 1,
+        }));
+        retriedGrabs += sweep.retried;
+        if (sweep.retried > 0 && sweep.remainingPathFailed === 0) {
+          await resolve(db, `path-mismatch:${row.id}`).catch(() => undefined);
+        }
+        if (sweep.retried > 0 && sweep.remainingDisappeared === 0) {
+          await resolve(db, `client-auto-removed:${row.id}`).catch(() => undefined);
+        }
       }
     }
     return {

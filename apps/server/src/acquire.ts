@@ -1,6 +1,6 @@
 import { explainFailure } from './explain.ts';
 import { createHash } from 'node:crypto';
-import { access, copyFile, link, lstat, mkdir, readdir, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
+import { access, copyFile, link, lstat, mkdir, readdir, realpath, rename, rm, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
@@ -1549,6 +1549,75 @@ export async function unitsFor(db: pg.Pool, workId: string, season?: number, epi
   return rows.map((r) => r.id);
 }
 
+const MAX_NZB_BYTES = 25 * 1024 * 1024;
+
+/** Normalized release title key for matching a download client item when its provisional ID changed (e.g. SABnzbd addurl). */
+export function releaseMatchKey(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/\.(?:nzb|torrent)$/i, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Downloads an NZB payload server-side so Muse can push it via `addfile` (giving SABnzbd/NZBGet a permanent nzo_id
+ * immediately and avoiding indexer network-isolation issues). Throws if the indexer returns an HTML error/login page;
+ * returns `null` on transport/HTTP failures so the caller can fall back to URL submission.
+ */
+async function fetchNzbPayload(url: string, fetchFn: Fetch): Promise<Uint8Array | null> {
+  let res: Response;
+  try {
+    res = await fetchFn(url, {
+      headers: { Accept: 'application/x-nzb, application/xml, text/xml, */*' },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    return null;
+  }
+  if (!res.ok) return null;
+  const contentLength = Number(res.headers.get('content-length') ?? '0');
+  if (Number.isFinite(contentLength) && contentLength > MAX_NZB_BYTES) return null;
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (res.body) {
+    const reader = res.body.getReader();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_NZB_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return null;
+        }
+        chunks.push(value);
+      }
+    } catch {
+      return null;
+    }
+  } else {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > MAX_NZB_BYTES) return null;
+    chunks.push(buf);
+    total = buf.byteLength;
+  }
+  if (total === 0) return null;
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    bytes.set(c, offset);
+    offset += c.byteLength;
+  }
+  const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 2048));
+  if (/<nzb\b/i.test(head)) return bytes;
+  if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(head)) {
+    throw new Error('Indexer returned an HTML page instead of an NZB file — check your indexer API key or login.');
+  }
+  return null;
+}
+
 /**
  * Sends a release to the first enabled download client for its protocol. A season pack or multi-episode release counts
  * for every episode it holds, so the other episodes don't send the same release again.
@@ -1598,7 +1667,7 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
     }
   }
   const resolvedCategory = clientCategoryFor(row, wk?.kind);
-  const addReq: { url?: string; torrentFile?: Uint8Array; name?: string; category?: string; paused?: boolean } = {
+  const addReq: { url?: string; torrentFile?: Uint8Array; nzbFile?: Uint8Array; name?: string; category?: string; paused?: boolean } = {
     url: d.release.downloadUrl,
     name: d.release.title,
     ...(resolvedCategory ? { category: resolvedCategory } : {}),
@@ -1616,6 +1685,20 @@ export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { 
       } else {
         addReq.url = resolved.uri;
       }
+    }
+  }
+  // For Usenet, download the NZB server-side and upload via addfile so SABnzbd/NZBGet assigns a permanent nzo_id immediately.
+  if (d.release.protocol === 'usenet' && /^https?:\/\//i.test(d.release.downloadUrl)) {
+    const ixOpts = ix ? indexerOptions(ix) : undefined;
+    const nzbFetch = ixOpts?.flaresolverrUrl || ixOpts?.proxyUrl
+      ? wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: ixOpts.flaresolverrUrl, proxyUrl: ixOpts.proxyUrl })
+      : (f ?? fetch);
+    const nzbBytes = await fetchNzbPayload(d.release.downloadUrl, nzbFetch);
+    if (nzbBytes) {
+      delete addReq.url;
+      addReq.nzbFile = nzbBytes;
+      const safeBase = sanitizeFilenameSegment(d.release.title) || 'release';
+      addReq.name = safeBase.toLowerCase().endsWith('.nzb') ? safeBase : `${safeBase}.nzb`;
     }
   }
   const { id } = await clientFor(row, f).add(addReq);
@@ -1734,6 +1817,12 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
       return unfilteredItems;
     };
 
+    const { rows: claimedRows } = await db.query<{ client_item_id: string }>(
+      `select client_item_id from grab where client_id = $1 and client_item_id is not null and updated_at > now() - interval '30 days'`,
+      [clientId],
+    );
+    const claimedItemIds = new Set(claimedRows.map((r) => r.client_item_id.toLowerCase()));
+
     for (const g of gs) {
       const expectedCat = clientCategoryFor(row, g.work_kind);
       let item = items.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
@@ -1742,7 +1831,22 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
         // Check unfiltered list to detect category mismatches (e.g. missing SABnzbd/NZBGet category or manually moved torrent).
         const allItems = await loadUnfiltered();
         if (allItems === null) continue; // transient client error — do not falsely fail the grab on this poll
-        const moved = allItems.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
+        let moved = allItems.find((i) => i.id.toLowerCase() === g.client_item_id.toLowerCase());
+        // If SABnzbd replaced a provisional addurl nzo_id with a new permanent ID, re-link by exact normalized release name.
+        if (!moved) {
+          const wantKey = releaseMatchKey(g.release.title ?? '');
+          if (wantKey.length >= 6) {
+            const nameMatches = allItems
+              .filter((i) => !claimedItemIds.has(i.id.toLowerCase()) && releaseMatchKey(i.name) === wantKey)
+              .sort((a, b) => Number(b.state === 'completed') - Number(a.state === 'completed'));
+            if (nameMatches.length > 0) {
+              moved = nameMatches[0]!;
+              claimedItemIds.add(moved.id.toLowerCase());
+              await db.query(`update grab set client_item_id = $2, updated_at = now() where id = $1`, [g.id, moved.id]);
+              g.client_item_id = moved.id;
+            }
+          }
+        }
         if (moved) {
           item = moved;
           if (expectedCat && moved.category?.toLowerCase() !== expectedCat.toLowerCase()) {
@@ -1757,6 +1861,7 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
           }
         } else {
           // Download vanished completely before Muse could import it (e.g., auto-remove or history purge enabled in client).
+          // Never auto-re-download here: re-searching without blocklisting creates a runaway download loop that fills disks.
           const ageMs = Date.now() - Math.max(g.grabbed_at.getTime(), g.updated_at.getTime());
           if (ageMs >= MISSING_GRACE_MS) {
             const reason = `Disappeared from ${row.name} before import — check if ${row.name} is set to auto-remove completed downloads or clear history`;
@@ -1769,9 +1874,6 @@ export async function checkQueue(db: pg.Pool, f?: Fetch) {
               dedupeKey: `client-auto-removed:${row.id}`,
             });
             await logActivity(db, { kind: 'failed', workId: g.work_id, message: `${g.release.title} disappeared from ${row.name} before import.` });
-            if (handling.redownloadFailed) {
-              await enqueue(db, 'search-work', { workId: g.work_id }, { dedupeKey: `search-work:${g.work_id}` });
-            }
           }
           continue;
         }
@@ -2402,10 +2504,59 @@ export async function finalizeImportedWorkRequests(db: pg.Pool, w: Pick<WorkInfo
   await autoResolveIssuesOnImport(db, w.id).catch(() => undefined);
 }
 
-/** Imports a finished download: hardlinks (or copies) into the library under the naming format, records facts from the release name, replaces worse files. */
+const PROTECTED_JOB_DIR_NAMES = new Set([
+  'movies', 'movie', 'films', 'tv', 'shows', 'series', 'music', 'audio',
+  'radarr', 'sonarr', 'lidarr', 'muse', 'default', 'media', 'data', 'files',
+]);
+
+/**
+ * Safely removes a completed Usenet per-job folder (e.g. `/downloads/complete/Movie.2024.1080p-GRP`)
+ * after its media files have been moved into the library. Strictly refuses to remove mount roots,
+ * library folders, mapped download roots, generic category folders, or any folder still containing media files.
+ */
+async function cleanupUsenetJobFolder(db: pg.Pool, jobPath: string): Promise<boolean> {
+  const lst = await lstat(jobPath).catch(() => null);
+  if (!lst || !lst.isDirectory() || lst.isSymbolicLink()) return false;
+  const resJob = resolvePath(jobPath);
+  if (resJob === '/' || resJob === '/config' || resJob === '/cache') return false;
+  const name = basename(resJob);
+  if (!name || DOWNLOAD_FOLDER_HINT_RE.test(name) || PROTECTED_JOB_DIR_NAMES.has(name.toLowerCase())) return false;
+
+  const [{ rows: rootRows }, mappings, mounts] = await Promise.all([
+    db.query<{ path: string }>(`select path from root_folder`),
+    pathMappings(db),
+    readContainerUserMounts(),
+  ]);
+  const roots = rootRows.map((r) => resolvePath(r.path));
+  if (roots.some((r) => isPathInside(r, resJob) || isPathInside(resJob, r))) return false;
+  if (mounts.some((m) => resolvePath(m) === resJob)) return false;
+  if (mappings.some((m) => resolvePath(m.local) === resJob)) return false;
+
+  const [remVideo, remAudio] = await Promise.all([
+    mediaFiles(jobPath, VIDEO).catch(() => ['keep']),
+    mediaFiles(jobPath, AUDIO).catch(() => ['keep']),
+  ]);
+  if (remVideo.length > 0 || remAudio.length > 0) return false;
+
+  await rm(jobPath, { recursive: true, force: true });
+  return true;
+}
+
+/** Imports a finished download: moves Usenet downloads (and cleans empty job folders) or hardlinks/copies torrents into the library. */
 export async function importDownload(db: pg.Pool, grabId: string, path: string | null, remote: string | null = path) {
-  const { rows: [g] } = await db.query<{ work_id: string; status: string; release: IndexerRelease & { version?: string }; unit_ids: string[]; client_id: string | null; client: string | null }>(
-    `select g.work_id, g.status, g.release, g.unit_ids, g.client_id, c.name as client from grab g left join download_client c on c.id = g.client_id where g.id = $1`, [grabId]);
+  const { rows: [g] } = await db.query<{
+    work_id: string;
+    status: string;
+    release: IndexerRelease & { version?: string };
+    unit_ids: string[];
+    client_id: string | null;
+    client: string | null;
+    client_impl: string | null;
+  }>(
+    `select g.work_id, g.status, g.release, g.unit_ids, g.client_id, c.name as client, c.implementation as client_impl
+     from grab g left join download_client c on c.id = g.client_id where g.id = $1`,
+    [grabId],
+  );
   if (!g || g.status === 'imported') return;
   const w = await workInfo(db, g.work_id);
   if (!w) return;
@@ -2419,6 +2570,9 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   const claimed = await db.query(`update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported'`, [grabId]);
   if (!claimed.rowCount) return;
   const wantExt = isMusicKind(w.kind) ? AUDIO : VIDEO;
+  const isUsenet = g.release?.protocol === 'usenet'
+    || g.client_impl?.toLowerCase() === 'sabnzbd'
+    || g.client_impl?.toLowerCase() === 'nzbget';
   let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
   let unpackMissingTool: string | null = null;
   try {
@@ -2448,6 +2602,12 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       if (!healedPath) return cantSeeDownload(db, grabId, g, w, path, rawRemote);
       path = healedPath;
     }
+    const { rows: rootRows } = await db.query<{ path: string }>(`select path from root_folder`);
+    const resSource = resolvePath(path);
+    const sourceOutsideLibrary = !rootRows.some((r) => {
+      const resRoot = resolvePath(r.path);
+      return isPathInside(resRoot, resSource) || isPathInside(resSource, resRoot);
+    });
     let files = await mediaFiles(path, wantExt);
     if (!files.length) {
       const dlCfg = await getConfig(db, 'downloads');
@@ -2500,6 +2660,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   const releaseFacts = parse(g.release.title);
   const sceneRules = w.kind === 'series' ? await getSceneMappings(db, w.id).catch(() => []) : [];
   const { renameOnImport } = await getConfig(db, 'media');
+  const importMode: ImportMode = isUsenet && !unpacked && sourceOutsideLibrary ? 'move' : 'keep';
   const imported: string[] = [];
   for (const file of files) {
     // Facts come from the release name (richest), with the file name filling episode numbers for season packs.
@@ -2535,7 +2696,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       ...(g.release.version ? { version: g.release.version } : {}),
     };
     try {
-      imported.push(await importFile(db, w, file, g.release.title, facts));
+      imported.push(await importFile(db, w, file, g.release.title, facts, importMode));
     } catch (err) {
       if ((err as { code?: string }).code === 'no-root') {
         await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, (err as Error).message]);
@@ -2607,6 +2768,9 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     await postProcessMusicImport(db, w.id, imported).catch(() => undefined);
   }
   await db.query(`update grab set status = 'imported', updated_at = now() where id = $1`, [grabId]);
+  if (isUsenet && sourceOutsideLibrary) {
+    await cleanupUsenetJobFolder(db, path).catch(() => undefined);
+  }
   await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}${unpacked ? ` (unpacked ${unpacked.archives} archive${unpacked.archives === 1 ? '' : 's'})` : ''}`, data: { files: imported } });
   await notifyHook.send?.(db, { type: 'imported', workId: w.id, quality: qualityLabel(releaseFacts) });
   void dispatchAutomationHooks(db, { event: 'import', workId: w.id, title: w.title, year: w.year, kind: w.kind, quality: qualityLabel(releaseFacts), path: imported[0] }).catch(() => undefined);

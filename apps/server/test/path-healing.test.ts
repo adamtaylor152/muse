@@ -430,3 +430,203 @@ test('ENOTDIR guard: file blocking parent path is reported unreadable, not pendi
   assert.equal(moviesDir.status, 'unreadable', 'child under a regular file must never be reported as readable/pending');
   assert.equal(report.diagnostics.some((d) => d.code === 'download-dir-subdir-pending'), false);
 });
+
+test('SABnzbd grab uploads NZB via addfile, checkQueue relinks changed nzo_id without runaway redownload, and Usenet import moves file & cleans job folder', { skip }, async (t) => {
+  const { db, drop } = await testDb('sab_addfile_move_loop');
+  const dir = await mkdtemp(join(tmpdir(), 'muse-sab-move-'));
+  t.after(async () => {
+    await drop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const moviesRoot = join(dir, 'array-movies');
+  const sabComplete = join(dir, 'downloads', 'complete');
+  const release = 'Interstellar.2014.2160p.UHD.BluRay.x265-GRP';
+  const jobDir = join(sabComplete, release);
+  await mkdir(moviesRoot, { recursive: true });
+  await mkdir(jobDir, { recursive: true });
+  await writeFile(join(jobDir, `${release}.mkv`), Buffer.alloc(4096));
+  await writeFile(join(jobDir, `${release}.nfo`), 'release info');
+
+  await db.query(`insert into root_folder (path, kind) values ($1, 'movie')`, [moviesRoot]);
+  // Turn on hardlinkOnly (for torrents) — Usenet moves must still succeed without hardlink errors!
+  await db.query(`insert into setting (key, value) values ('hardlinkOnly', 'true') on conflict (key) do update set value = 'true'`);
+
+  const { rows: [sabRow] } = await db.query<{ id: string }>(
+    `insert into download_client (name, implementation, settings, options, enabled, category)
+     values ('SABnzbd', 'sabnzbd', '{"url":"http://sab.local:8080","apiKey":"sabkey"}', '{}', true, '') returning id`,
+  );
+  const { rows: [work] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at, monitored, root_folder_id)
+     values ('movie', 'Interstellar', 2014, now(), true, (select id from root_folder limit 1)) returning id`,
+  );
+
+  const sabModes: string[] = [];
+  let historyLimitSeen: string | null = null;
+  let queueLimitSeen: string | null = null;
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    if (u.hostname === 'nzb.indexer.local') {
+      if (u.pathname.includes('html-error')) {
+        return new Response('<!doctype html><html><body>Login required</body></html>', { headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file subject="test"><segments><segment bytes="1" number="1">id</segment></segments></file></nzb>', {
+        headers: { 'content-type': 'application/x-nzb' },
+      });
+    }
+    if (u.hostname === 'sab.local') {
+      const mode = u.searchParams.get('mode') ?? '';
+      sabModes.push(mode);
+      if (mode === 'addfile') {
+        assert.equal(init?.method, 'POST');
+        return Response.json({ status: true, nzo_ids: ['SABnzbd_nzo_perm_1'] });
+      }
+      if (mode === 'queue') {
+        queueLimitSeen = u.searchParams.get('limit');
+        return Response.json({ queue: { slots: [] } });
+      }
+      if (mode === 'history') {
+        historyLimitSeen = u.searchParams.get('limit');
+        return Response.json({
+          history: {
+            slots: [
+              {
+                nzo_id: 'SABnzbd_nzo_relinked_99',
+                name: release,
+                bytes: 4096,
+                status: 'Completed',
+                storage: jobDir,
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({ status: true });
+    }
+    return new Response('', { status: 404 });
+  };
+
+  const { grab, checkQueue } = await import('../src/acquire.ts');
+
+  // 1. HTML login page from indexer is rejected cleanly before ever hitting SABnzbd.
+  await assert.rejects(
+    grab(db, work!.id, [], {
+      release: { title: release, guid: 'g-html', downloadUrl: 'https://nzb.indexer.local/html-error.nzb', protocol: 'usenet', indexer: 'Geek', categories: [2000] },
+    }, fakeFetch),
+    /HTML page instead of an NZB/i,
+  );
+
+  // 2. Valid NZB is fetched server-side and uploaded via mode=addfile!
+  const grabId = await grab(db, work!.id, [], {
+    release: { title: release, guid: 'g-ok', downloadUrl: 'https://nzb.indexer.local/get/1.nzb', protocol: 'usenet', indexer: 'Geek', categories: [2000] },
+  }, fakeFetch);
+  assert.ok(grabId);
+  assert.ok(sabModes.includes('addfile'), 'Usenet grab must use mode=addfile when NZB is fetched');
+
+  // 3. Simulate provisional addurl nzo_id shift + an unrelated disappeared grab (must NOT enqueue runaway search-work!).
+  await db.query(`update grab set client_item_id = 'SABnzbd_nzo_old_temp' where id = $1`, [grabId]);
+  const { rows: [work2] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at, monitored) values ('movie', 'Gone Film', 2020, now(), true) returning id`,
+  );
+  await db.query(
+    `insert into grab (work_id, unit_ids, release, client_id, client_item_id, status, grabbed_at, updated_at)
+     values ($1, '{}', '{"title":"Gone.Film.2020.1080p-GRP","guid":"g-gone","protocol":"usenet","indexer":"Geek"}', $2, 'SABnzbd_nzo_missing', 'downloading', now() - interval '10 minutes', now() - interval '10 minutes')`,
+    [work2!.id, sabRow!.id],
+  );
+
+  await checkQueue(db, fakeFetch);
+  assert.equal(queueLimitSeen, '500', 'SABnzbd queue poll requests up to 500 items');
+  assert.equal(historyLimitSeen, '2000', 'SABnzbd history poll requests up to 2000 items');
+
+  // Grab 1 was re-linked by normalized release name and queued for import!
+  const { rows: [gAfterPoll] } = await db.query<{ client_item_id: string; status: string }>(`select client_item_id, status from grab where id = $1`, [grabId]);
+  assert.equal(gAfterPoll?.client_item_id, 'SABnzbd_nzo_relinked_99');
+  assert.equal(gAfterPoll?.status, 'importing');
+
+  // Disappeared grab did NOT enqueue a runaway search-work loop!
+  const { rows: searchJobs } = await db.query(`select id from job where kind = 'search-work' and payload->>'workId' = $1`, [work2!.id]);
+  assert.equal(searchJobs.length, 0, 'disappeared grab must NOT trigger infinite redownload loop');
+
+  // 4. Import moves the Usenet file onto the array (bypassing hardlinkOnly) and cleans up the leftover job folder!
+  await importDownload(db, grabId!, jobDir, jobDir);
+  const { rows: [gImported] } = await db.query<{ status: string }>(`select status from grab where id = $1`, [grabId]);
+  assert.equal(gImported?.status, 'imported');
+  assert.deepEqual(await readdir(join(moviesRoot, 'Interstellar (2014)')), ['Interstellar (2014) [2160p Blu-ray].mkv']);
+  // Verify the job folder in /downloads/complete was cleaned up (file moved off downloads drive)!
+  assert.deepEqual(await readdir(sabComplete), [], 'Usenet job folder should be removed after moving media to library');
+});
+
+test('POST /api/path-mappings/auto-detect recovers failed Disappeared-from-SABnzbd grabs by relinking history items', { skip }, async (t) => {
+  const { db, drop } = await testDb('sab_recover_disappeared');
+  const dir = await mkdtemp(join(tmpdir(), 'muse-sab-rec-'));
+  t.after(async () => {
+    await drop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const moviesRoot = join(dir, 'movies');
+  const completeDir = join(dir, 'downloads', 'complete');
+  const release = 'Tenet.2020.2160p.WEB-DL.x265-GRP';
+  const jobDir = join(completeDir, release);
+  await mkdir(moviesRoot, { recursive: true });
+  await mkdir(jobDir, { recursive: true });
+  await writeFile(join(jobDir, `${release}.mkv`), Buffer.alloc(4096));
+
+  await db.query(`insert into root_folder (path, kind) values ($1, 'movie')`, [moviesRoot]);
+  const { rows: [sabRow] } = await db.query<{ id: string }>(
+    `insert into download_client (name, implementation, settings, options, enabled, category)
+     values ('SABnzbd', 'sabnzbd', '{"url":"http://sab.local:8080","apiKey":"sabkey"}', '{}', true, '') returning id`,
+  );
+  const { rows: [work] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at, monitored, root_folder_id)
+     values ('movie', 'Tenet', 2020, now(), true, (select id from root_folder limit 1)) returning id`,
+  );
+  const { rows: [failedGrab] } = await db.query<{ id: string }>(
+    `insert into grab (work_id, unit_ids, release, client_id, client_item_id, status, error, updated_at)
+     values ($1, '{}', $2, $3, 'SABnzbd_nzo_old_temp', 'failed', 'Disappeared from SABnzbd before import', now()) returning id`,
+    [work!.id, { title: release, guid: 'g-tenet', protocol: 'usenet', indexer: 'Geek' }, sabRow!.id],
+  );
+
+  const fakeFetch: typeof fetch = async (input) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    const mode = u.searchParams.get('mode');
+    if (mode === 'version') return Response.json({ version: '4.3.2' });
+    if (mode === 'queue') return Response.json({ queue: { slots: [], paused: false, diskspace2: '100' } });
+    if (mode === 'warnings') return Response.json({ warnings: [] });
+    if (mode === 'get_config') {
+      return Response.json({
+        config: {
+          misc: { complete_dir: completeDir, download_dir: join(dir, 'downloads', 'incomplete') },
+          categories: [{ name: '*', dir: '' }],
+          servers: [{ name: 'news', host: 'news.example', enable: 1 }],
+        },
+      });
+    }
+    if (mode === 'history') {
+      return Response.json({
+        history: {
+          slots: [
+            { nzo_id: 'SABnzbd_nzo_real_55', name: release, bytes: 4096, status: 'Completed', storage: jobDir },
+          ],
+        },
+      });
+    }
+    return new Response('', { status: 404 });
+  };
+
+  const app = buildApp({ db, fetch: fakeFetch });
+  t.after(() => app.close());
+
+  const res = await app.inject({ method: 'POST', url: '/api/path-mappings/auto-detect' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.retriedGrabs, 1, 'should recover and re-queue the disappeared grab');
+
+  const { rows: [gAfter] } = await db.query<{ status: string; client_item_id: string; error: string | null }>(
+    `select status, client_item_id, error from grab where id = $1`,
+    [failedGrab!.id],
+  );
+  assert.equal(gAfter?.status, 'importing');
+  assert.equal(gAfter?.client_item_id, 'SABnzbd_nzo_real_55');
+  assert.equal(gAfter?.error, null);
+});

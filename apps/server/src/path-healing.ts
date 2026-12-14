@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { access, readdir, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve as resolvePath } from 'node:path';
+import type { QueueItem } from '@muse/acquire';
+import { joinRemotePath } from '@muse/acquire';
 import type pg from 'pg';
 import { enqueue, getSetting, logActivity, resolve as resolveAttention, setSetting } from './jobs.ts';
 import { isPathInside, normalizeRootPath } from './paths.ts';
@@ -695,6 +697,113 @@ export async function discoverClientPathMapping(
     fixedDirs: top.fixedDirs,
     ambiguous,
   };
+}
+
+function normalizeReleaseTitleKey(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/\.(?:nzb|torrent)$/i, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Recovers recently failed grabs for a client (`MUSE can't see ...`, `Disappeared from ...`, or `Couldn't hardlink ...`)
+ * by matching them against live completed/seeding items from the download client (by ID or normalized release name),
+ * verifying the mapped path is readable on disk, and atomically queueing `import-download`.
+ */
+export async function recoverClientFailedGrabs(
+  db: pg.Pool,
+  clientId: string,
+  liveItems: QueueItem[],
+  opts: { excludeGrabId?: string } = {},
+): Promise<{ retried: number; remainingPathFailed: number; remainingDisappeared: number }> {
+  const [allMappings, stuckRes, claimedRes] = await Promise.all([
+    pathMappings(db),
+    db.query<{ id: string; client_item_id: string | null; error: string | null; release: { title?: string } | null; remote: string | null }>(
+      `select g.id, g.client_item_id, g.error, g.release,
+              (select j.payload->>'remote' from job j where j.kind = 'import-download' and j.payload->>'grabId' = g.id::text order by j.created_at desc limit 1) as remote
+       from grab g
+       where g.client_id = $1
+         and g.status = 'failed'
+         and (g.error like 'MUSE can’t see %' or g.error like 'Disappeared from %' or g.error like 'Couldn’t hardlink %')
+         and g.updated_at > now() - interval '7 days'`,
+      [clientId],
+    ),
+    db.query<{ client_item_id: string }>(
+      `select client_item_id from grab where client_id = $1 and client_item_id is not null and status in ('grabbed', 'downloading', 'importing', 'imported') and updated_at > now() - interval '30 days'`,
+      [clientId],
+    ),
+  ]);
+  const claimedIds = new Set(claimedRes.rows.map((r) => r.client_item_id.toLowerCase()));
+  const completedItems = liveItems.filter((i) => i.state === 'completed' || i.state === 'seeding');
+
+  let retried = 0;
+  let remainingPathFailed = 0;
+  let remainingDisappeared = 0;
+
+  for (const s of stuckRes.rows) {
+    if (s.id === opts.excludeGrabId) continue;
+    const isPathErr = Boolean(s.error?.startsWith('MUSE can’t see '));
+    const isDisappearedErr = Boolean(s.error?.startsWith('Disappeared from '));
+
+    let matched = s.client_item_id
+      ? completedItems.find((i) => i.id.toLowerCase() === s.client_item_id!.toLowerCase())
+      : undefined;
+    let relinkedId: string | null = null;
+    if (!matched) {
+      const wantKey = normalizeReleaseTitleKey(s.release?.title ?? '');
+      if (wantKey.length >= 6) {
+        matched = completedItems.find((i) => !claimedIds.has(i.id.toLowerCase()) && normalizeReleaseTitleKey(i.name) === wantKey);
+        if (matched) relinkedId = matched.id;
+      }
+    }
+
+    const remote = matched
+      ? (matched.contentPath?.trim() || (matched.savePath?.trim() ? joinRemotePath(matched.savePath.trim(), matched.name) : null))
+      : s.remote;
+    if (!remote) {
+      if (isPathErr) remainingPathFailed++;
+      if (isDisappearedErr) remainingDisappeared++;
+      continue;
+    }
+
+    const mapped = mapPath(allMappings, clientId, remote);
+    if (!(await isReadableEntry(mapped))) {
+      if (isPathErr) remainingPathFailed++;
+      if (isDisappearedErr) remainingDisappeared++;
+      continue;
+    }
+
+    const tx = await db.connect();
+    try {
+      await tx.query('BEGIN');
+      const upd = relinkedId
+        ? await tx.query(
+          `update grab set status = 'importing', error = null, client_item_id = $2, updated_at = now() where id = $1 and status = 'failed'`,
+          [s.id, relinkedId],
+        )
+        : await tx.query(
+          `update grab set status = 'importing', error = null, updated_at = now() where id = $1 and status = 'failed'`,
+          [s.id],
+        );
+      if (upd.rowCount) {
+        await enqueue(tx, 'import-download', { grabId: s.id, path: mapped, remote }, { dedupeKey: `import-download:${s.id}` });
+        await tx.query('COMMIT');
+        if (relinkedId) claimedIds.add(relinkedId.toLowerCase());
+        retried++;
+      } else {
+        await tx.query('ROLLBACK');
+      }
+    } catch (err) {
+      await tx.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      tx.release();
+    }
+  }
+
+  return { retried, remainingPathFailed, remainingDisappeared };
 }
 
 /** Retries recently failed path-mismatch grabs for a client atomically (status update + job enqueue in one transaction). */
