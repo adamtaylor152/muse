@@ -24,13 +24,47 @@ export function redactUrlSecrets(raw: string): string {
 export class HttpError extends Error {
   readonly status: number;
   readonly url: string;
+  readonly body: string;
   readonly retryAfterSec?: number;
   constructor(status: number, url: string, body: string, retryAfterSec?: number) {
     const safeUrl = redactUrlSecrets(url);
     super(`HTTP ${status} for ${safeUrl}: ${body.slice(0, 200)}`);
     this.status = status;
     this.url = safeUrl;
+    this.body = body.slice(0, 2000);
     if (retryAfterSec !== undefined) this.retryAfterSec = retryAfterSec;
+  }
+}
+
+/**
+ * Confirms an HTTP 404 genuinely represents a missing TMDB resource (TMDB `status_code: 34` or
+ * aggregator `"Not found on TMDB"`) on the expected resource path — never a proxy/HTML 404,
+ * Fastify missing-route 404, or a 404 from an unrelated endpoint like `/find/...`.
+ */
+export function isTmdbNotFoundError(err: unknown, expectedPath?: RegExp): err is HttpError {
+  if (!(err instanceof HttpError) || err.status !== 404) return false;
+  if (expectedPath) {
+    let pathname = err.url;
+    try {
+      pathname = new URL(err.url).pathname;
+    } catch {
+      // keep raw url fallback
+    }
+    if (!expectedPath.test(pathname)) return false;
+  }
+  const trimmed = err.body.trim();
+  if (!trimmed || trimmed.startsWith('<')) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as { status_code?: unknown; status_message?: unknown; error?: unknown; message?: unknown };
+    if (!parsed || typeof parsed !== 'object') return false;
+    if (typeof parsed.message === 'string' && /^Route [A-Z]+:\//.test(parsed.message)) return false;
+    if (parsed.status_code === 34) return true;
+    if (typeof parsed.status_message === 'string' && /not\s*found/i.test(parsed.status_message)) return true;
+    if (typeof parsed.error === 'string' && /not\s*found/i.test(parsed.error)) return true;
+    if (typeof parsed.message === 'string' && /not\s*found/i.test(parsed.message)) return true;
+    return false;
+  } catch {
+    return false;
   }
 }
 

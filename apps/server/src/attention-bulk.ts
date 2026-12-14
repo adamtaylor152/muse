@@ -2,11 +2,12 @@
 // Processes thousands of open items with bounded concurrency, shared local api_cache + 429 backoff,
 // live throttled SSE progress (`attention-bulk`), and clean pause/cancel support.
 import { basename } from 'node:path';
+import type { Aggregator } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import type pg from 'pg';
 import { rematchWork } from './changes.ts';
 import { enqueue, logActivity, publish, type AttentionAction } from './jobs.ts';
-import { upsertWork } from './library.ts';
+import { reverifyDeletedWorks, upsertWork } from './library.ts';
 import { buildMediaServerIndex, createMatchCache, extractEmbeddedIds, extractFolderMeta, lookupMediaServerHint, matchVideoItem } from './library-import.ts';
 
 export type BulkRematchKind = 'metadata-deleted' | 'unmatched-folder' | 'all';
@@ -99,9 +100,9 @@ type AttentionRowDb = {
 export async function startBulkAttentionRematch(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
-  opts: { kind?: BulkRematchKind; onUnmatched?: BulkUnmatchedPolicy; concurrency?: number } = {},
+  opts: { kind?: BulkRematchKind; onUnmatched?: BulkUnmatchedPolicy; concurrency?: number; agg?: Aggregator } = {},
 ): Promise<{ started: boolean; alreadyRunning: boolean; status: BulkRematchStatus; error?: string }> {
-  if (!tmdb) {
+  if (!tmdb && !opts.agg) {
     return {
       started: false,
       alreadyRunning: false,
@@ -199,7 +200,7 @@ export async function startBulkAttentionRematch(
           await resolveRow(row.id);
           return;
         }
-        const res = await rematchWork(db, workId, tmdb, cache);
+        const res = await rematchWork(db, workId, tmdb, cache, { agg: opts.agg });
         if (res.status === 'matched') {
           state.status.matched++;
           await resolveRow(row.id);
@@ -219,6 +220,10 @@ export async function startBulkAttentionRematch(
       }
 
       if (row.kind === 'unmatched-folder') {
+        if (!tmdb) {
+          state.status.unmatched++;
+          return;
+        }
         const matchAction = (row.actions ?? []).find((a) => a.action === 'match-folder');
         const dir = typeof matchAction?.payload?.dir === 'string'
           ? matchAction.payload.dir
@@ -284,11 +289,51 @@ export async function startBulkAttentionRematch(
 
   const run = async () => {
     try {
-      const workers = Array.from({ length: Math.min(concurrency, rows.length) }, async () => {
+      // Fast batch pre-pass for `metadata-deleted`: verify up to 50 titles per aggregator call so
+      // thousands of false-positive "TMDB removed ..." items self-heal in seconds before per-item rematch.
+      let remainingRows = rows;
+      const deletedRows = rows.filter((r) => r.kind === 'metadata-deleted');
+      if (opts.agg && deletedRows.length > 0 && !state.cancelRequested) {
+        const workIdForRow = (r: AttentionRowDb) => {
+          const rematchAction = (r.actions ?? []).find((a) => a.action === 'rematch');
+          return r.work_id ?? (typeof rematchAction?.payload?.workId === 'string' ? rematchAction.payload.workId : null);
+        };
+        const candidateWorkIds = [...new Set(deletedRows.map(workIdForRow).filter((id): id is string => Boolean(id)))];
+        if (candidateWorkIds.length > 0) {
+          state.status.currentTitle = `Verifying ${candidateWorkIds.length} flagged TMDB IDs in batches…`;
+          emitProgress(true);
+          const rev = await reverifyDeletedWorks(db, tmdb, opts.agg, {
+            workIds: candidateWorkIds,
+            maxBatches: Math.ceil(candidateWorkIds.length / 50) + 2,
+            pauseMs: 100,
+            isCancelled: () => state.cancelRequested,
+          });
+          if (rev.restoredWorkIds.length > 0) {
+            const restoredSet = new Set(rev.restoredWorkIds);
+            const nextRows: AttentionRowDb[] = [];
+            for (const r of rows) {
+              if (r.kind === 'metadata-deleted') {
+                const wid = workIdForRow(r);
+                if (wid && restoredSet.has(wid)) {
+                  await resolveRow(r.id);
+                  state.status.matched++;
+                  state.status.processed++;
+                  continue;
+                }
+              }
+              nextRows.push(r);
+            }
+            remainingRows = nextRows;
+            emitProgress(true);
+          }
+        }
+      }
+
+      const workers = Array.from({ length: Math.min(concurrency, remainingRows.length) }, async () => {
         while (!state.cancelRequested) {
           const idx = cursor++;
-          if (idx >= rows.length) break;
-          await processOne(rows[idx]!);
+          if (idx >= remainingRows.length) break;
+          await processOne(remainingRows[idx]!);
         }
       });
       await Promise.all(workers);

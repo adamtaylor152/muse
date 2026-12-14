@@ -559,3 +559,161 @@ test('GET /api/works/:id hydrates TV seasons & episodes on demand and maps exist
     await app.close();
   }
 });
+
+test('Deletion-storm guards prevent false "TMDB removed" alerts on proxy 404s, 429 rematches & canary failures; backfillMetadata & bulk rematch self-heal falsely deleted movies', { skip }, async () => {
+  await db.query(`delete from attention; delete from file; delete from unit; delete from external_id; delete from source_record; delete from api_cache; delete from job; delete from work`);
+
+  const { aggregator } = await import('@muse/cache');
+  const { clearMetadataCooldown } = await import('../src/jobs.ts');
+  const { backfillMetadata, resetDeletionGuard, saveTmdbRecord } = await import('../src/library.ts');
+  const { coreHandlers } = await import('../src/worker.ts');
+  resetDeletionGuard(db);
+  clearMetadataCooldown(db);
+
+  // Helper to seed a movie
+  const addMovie = async (title: string, year: number, tmdbId: string, status: 'current' | 'deleted' = 'current') => {
+    const { rows: [w] } = await db.query<{ id: string }>(
+      `insert into work (kind, title, year, added_at) values ('movie', $1, $2, now()) returning id`,
+      [title, year],
+    );
+    await db.query(
+      `insert into external_id (provider, namespace, value, work_id, status) values ('tmdb', 'movie', $1, $2, $3)`,
+      [tmdbId, w!.id, status],
+    );
+    return w!.id;
+  };
+
+  // 1. Proxy HTML 404 must NEVER mark a movie deleted or raise "TMDB removed ..."
+  const mHtml = await addMovie('Fight Club', 1999, '550');
+  const htmlTmdb = new Tmdb({
+    apiKey: 'k',
+    fetch: async () => new Response('<html>404 Not Found</html>', { status: 404, headers: { 'content-type': 'text/html' } }),
+  });
+  const htmlHandlers = coreHandlers(db, htmlTmdb);
+  await assert.rejects(() => htmlHandlers['refresh-metadata']!({ workId: mHtml }));
+  assert.equal((await db.query(`select status from external_id where work_id = $1`, [mHtml])).rows[0]?.status, 'current');
+  assert.equal((await db.query(`select count(*)::int as n from attention where kind = 'metadata-deleted'`)).rows[0].n, 0);
+
+  // 2. Rate-limited rematch after a 404 must propagate 429 and NEVER mutate external_id to deleted or raise an alert
+  const mRate = await addMovie('The Matrix', 1999, '603');
+  const rateTmdb = new Tmdb({
+    apiKey: 'k',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname === '/3/movie/603') {
+        return new Response(JSON.stringify({ status_code: 34, status_message: 'The resource you requested could not be found.' }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('rate limited', { status: 429, headers: { 'retry-after': '1' } });
+    },
+  });
+  resetDeletionGuard(db);
+  const rateHandlers = coreHandlers(db, rateTmdb);
+  await assert.rejects(() => rateHandlers['refresh-metadata']!({ workId: mRate }), (e: unknown) => e instanceof HttpError && e.status === 429);
+  assert.equal((await db.query(`select status from external_id where work_id = $1`, [mRate])).rows[0]?.status, 'current', 'ID stays current when rematch is rate limited');
+  assert.equal((await db.query(`select count(*)::int as n from attention where kind = 'metadata-deleted'`)).rows[0].n, 0);
+  clearMetadataCooldown(db);
+
+  // 3. Deletion-storm canary breaker: 3 consecutive movie 404s when canary movie/550 also 404s stops deleting works!
+  const mStorm1 = await addMovie('Storm One', 2020, '880001');
+  const mStorm2 = await addMovie('Storm Two', 2020, '880002');
+  const mStorm3 = await addMovie('Storm Three', 2020, '880003');
+  const stormTmdb = new Tmdb({
+    apiKey: 'k',
+    fetch: async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname.startsWith('/3/movie/')) {
+        return new Response(JSON.stringify({ status_code: 34, status_message: 'Not found' }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return Response.json({ results: [] });
+    },
+  });
+  resetDeletionGuard(db);
+  const stormHandlers = coreHandlers(db, stormTmdb);
+  await stormHandlers['refresh-metadata']!({ workId: mStorm1 });
+  await stormHandlers['refresh-metadata']!({ workId: mStorm2 });
+  // On the 3rd consecutive 404, canary movie/550 fails -> breaker trips and throws transient 503 without deleting Storm Three!
+  await assert.rejects(() => stormHandlers['refresh-metadata']!({ workId: mStorm3 }), (e: { statusCode?: number }) => e.statusCode === 503);
+  assert.equal((await db.query(`select status from external_id where work_id = $1`, [mStorm3])).rows[0]?.status, 'current', 'breaker prevented 3rd movie from being marked deleted');
+  clearMetadataCooldown(db);
+  resetDeletionGuard(db);
+
+  // 4. applyChanges skips a mass burst of >50 upstream delete events in a single feed batch
+  const mFeed = await addMovie('Feed Safe', 2021, '770001');
+  const burst = Array.from({ length: 55 }, (_, i) => ({
+    kind: 'deleted' as const,
+    provider: 'tmdb',
+    namespace: 'movie',
+    value: i === 0 ? '770001' : String(770002 + i),
+    at: 0,
+  }));
+  await applyChanges(db, burst);
+  assert.equal((await db.query(`select status from external_id where work_id = $1`, [mFeed])).rows[0]?.status, 'current');
+
+  // 5. Self-healing recovery: falsely deleted movies with open "TMDB removed ..." alerts are restored in batches
+  //    using the live aggregator array `titlesBatch` shape, keeping existing rich source_record fields intact!
+  await db.query(`delete from attention`);
+  const mHeal1 = await addMovie('Forrest Gump', 1994, '13', 'deleted');
+  const mHeal2 = await addMovie('Pulp Fiction', 1994, '680', 'deleted');
+  await saveTmdbRecord(db, 'movie', {
+    id: 13,
+    title: 'Forrest Gump',
+    genres: [{ id: 18, name: 'Drama' }],
+    muse: { scores: { imdb: 8.8 } },
+  } as Parameters<typeof saveTmdbRecord>[2]);
+  await raise(db, {
+    kind: 'metadata-deleted',
+    workId: mHeal1,
+    title: 'TMDB removed Forrest Gump (1994)',
+    detail: 'Your files are safe.',
+    actions: [{ label: 'Find a new match', action: 'rematch', payload: { workId: mHeal1 } }],
+    dedupeKey: 'deleted:tmdb:movie:13',
+  });
+  await raise(db, {
+    kind: 'metadata-deleted',
+    workId: mHeal2,
+    title: 'TMDB removed Pulp Fiction (1994)',
+    detail: 'Your files are safe.',
+    actions: [{ label: 'Find a new match', action: 'rematch', payload: { workId: mHeal2 } }],
+    dedupeKey: 'deleted:tmdb:movie:680',
+  });
+
+  const healAggFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/v1/titles/batch') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { items: { kind: string; id: number }[] };
+      const arr: Record<string, unknown>[] = [];
+      for (const it of body.items) {
+        if (it.kind === 'movie' && it.id === 13) {
+          arr.push({ kind: 'movie', id: 13, title: 'Forrest Gump', release_date: '1994-07-06', poster_path: '/fg.jpg', vote_average: 8.5 });
+        } else if (it.kind === 'movie' && it.id === 680) {
+          arr.push({ kind: 'movie', id: 680, title: 'Pulp Fiction', release_date: '1994-10-14', poster_path: '/pf.jpg', vote_average: 8.5 });
+        }
+      }
+      return new Response(JSON.stringify({ requested: body.items.length, hydrated: arr.length, cacheHits: arr.length, items: arr }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'x-muse-aggregator': '1' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'Not found on TMDB' }), { status: 404, headers: { 'content-type': 'application/json', 'x-muse-aggregator': '1' } });
+  }) as typeof fetch;
+
+  const healAgg = aggregator('https://agg.test', { token: 'tok', fetch: healAggFetch });
+  const bf = await backfillMetadata(db, undefined, healAgg, { maxCacheBatches: 0, maxLiveBatches: 0, maxDirect: 0, cachePauseMs: 0, reschedule: false });
+  assert.equal(bf.reverified, 2, 'backfillMetadata self-healed both falsely deleted movies in 1 batch call');
+  assert.equal((await db.query(`select status from external_id where work_id = $1`, [mHeal1])).rows[0]?.status, 'current');
+  assert.equal((await db.query(`select status from external_id where work_id = $1`, [mHeal2])).rows[0]?.status, 'current');
+  assert.equal((await db.query(`select count(*)::int as n from attention where kind = 'metadata-deleted' and resolved_at is null`)).rows[0].n, 0, 'false metadata-deleted alerts automatically resolved');
+  const fgPayload = (await db.query<{ payload: { poster_path?: string; genres?: unknown[]; muse?: { scores?: { imdb?: number } } } }>(
+    `select payload from source_record where provider = 'tmdb' and namespace = 'movie' and value = '13'`,
+  )).rows[0]?.payload;
+  assert.equal(fgPayload?.poster_path, '/fg.jpg', 'poster_path hydrated from live array batch response');
+  assert.equal(fgPayload?.muse?.scores?.imdb, 8.8, 'existing rich source_record fields preserved on merge');
+  clearMetadataCooldown(db);
+  resetDeletionGuard(db);
+});

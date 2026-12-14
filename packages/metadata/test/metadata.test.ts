@@ -94,3 +94,16 @@ test('TVmaze show parses a recorded real response with cross-provider IDs', asyn
   assert.equal(show.externals.imdb, 'tt1553656');
   assert.equal(show._embedded?.episodes[0]?.name, 'Pilot');
 });
+
+test('isTmdbNotFoundError only accepts confirmed JSON TMDB/aggregator resource 404s on expected paths', async () => {
+  const { isTmdbNotFoundError } = await import('../src/index.ts');
+  const pathRe = /^\/3\/(?:movie|tv)\/\d+$/;
+  assert.equal(isTmdbNotFoundError(new HttpError(404, 'https://api.themoviedb.org/3/movie/123?api_key=k', JSON.stringify({ status_code: 34, status_message: 'The resource you requested could not be found.' })), pathRe), true);
+  assert.equal(isTmdbNotFoundError(new HttpError(404, 'https://api.themoviedb.org/3/tv/456', JSON.stringify({ error: 'Not found on TMDB' })), pathRe), true);
+  // Reject non-resource paths, HTML proxy 404s, Fastify missing-route 404s, empty bodies, and non-404s.
+  assert.equal(isTmdbNotFoundError(new HttpError(404, 'https://api.themoviedb.org/3/find/tt0137523', JSON.stringify({ status_code: 34 })), pathRe), false);
+  assert.equal(isTmdbNotFoundError(new HttpError(404, 'https://api.themoviedb.org/3/movie/123', '<html><body>404 Not Found</body></html>'), pathRe), false);
+  assert.equal(isTmdbNotFoundError(new HttpError(404, 'https://api.themoviedb.org/3/movie/123', JSON.stringify({ message: 'Route GET:/v1/tmdb/movie/123 not found' })), pathRe), false);
+  assert.equal(isTmdbNotFoundError(new HttpError(404, 'https://api.themoviedb.org/3/movie/123', ''), pathRe), false);
+  assert.equal(isTmdbNotFoundError(new HttpError(500, 'https://api.themoviedb.org/3/movie/123', JSON.stringify({ status_code: 34 })), pathRe), false);
+});

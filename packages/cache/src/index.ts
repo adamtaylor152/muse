@@ -650,7 +650,35 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         return undefined;
       }
       if (!res.ok) return undefined;
-      return (await res.json()) as { requested: number; hydrated: number; cacheHits: number; items: Record<string, T | null> };
+      const raw = (await res.json()) as {
+        requested?: number;
+        hydrated?: number;
+        cacheHits?: number;
+        items?: Record<string, T | null> | (T & { kind?: unknown; id?: unknown })[];
+      };
+      if (!raw || typeof raw !== 'object' || !raw.items) return undefined;
+      let normalized: Record<string, T | null>;
+      if (Array.isArray(raw.items)) {
+        normalized = {};
+        for (const entry of raw.items) {
+          if (!entry || typeof entry !== 'object') continue;
+          const kind = (entry as { kind?: unknown }).kind;
+          const id = (entry as { id?: unknown }).id;
+          if ((kind === 'movie' || kind === 'tv') && typeof id === 'number' && Number.isFinite(id)) {
+            normalized[`${kind}:${id}`] = entry;
+          }
+        }
+      } else if (typeof raw.items === 'object') {
+        normalized = raw.items;
+      } else {
+        return undefined;
+      }
+      return {
+        requested: typeof raw.requested === 'number' ? raw.requested : items.length,
+        hydrated: typeof raw.hydrated === 'number' ? raw.hydrated : Object.values(normalized).filter(Boolean).length,
+        cacheHits: typeof raw.cacheHits === 'number' ? raw.cacheHits : 0,
+        items: normalized,
+      };
     },
     /** 1-call batch hydration for up to 50 music artists/albums from the aggregator. */
     async musicBatch<T = Record<string, unknown>>(
@@ -982,7 +1010,13 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
           return429: !hasDirectKey,
           return403: !hasDirectKey,
         });
-        if (res && (res.ok || res.status === 404 || (!hasDirectKey && (res.status === 429 || res.status === 403)))) return res;
+        if (res && res.ok) return res;
+        if (res && res.status === 404) {
+          // Only pass through genuine JSON TMDB/aggregator not-found responses; ignore Fastify missing-route 404s or HTML/proxy 404s.
+          const ct = res.headers.get('content-type') ?? '';
+          if (ct.includes('application/json') && !(await isRouteMissing(res))) return res;
+        }
+        if (res && !hasDirectKey && (res.status === 429 || res.status === 403)) return res;
         if (!hasDirectKey) {
           return new Response(
             JSON.stringify({ status_message: 'Metadata service is temporarily unavailable. Try again shortly or add your own TMDB API key in Settings → Media.' }),

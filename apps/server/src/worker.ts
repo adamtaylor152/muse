@@ -1,14 +1,14 @@
-import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
+import { isTmdbNotFoundError, Tvdb, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
 import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, processPendingReleases, searchWork } from './acquire.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
 import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
-import { enqueue, getSetting, pruneJobs, setSetting, type Handler } from './jobs.ts';
+import { enqueue, getSetting, pruneJobs, setMetadataCooldown, setSetting, transientRateLimitDelaySec, type Handler } from './jobs.ts';
 import { pruneApiCache } from '@muse/cache';
 import { parse } from '@muse/parser';
-import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, syncEpisodes, syncTvdbOrderings } from './library.ts';
+import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, syncEpisodes, syncTvdbOrderings, verifyTmdbDeletionSafe } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
 import { importServerHistory, refreshPlays } from './plays.ts';
@@ -226,27 +226,57 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       try {
         await refreshMetadata(db, tmdb, String(workId), agg);
       } catch (err) {
-        if (!(err instanceof HttpError && err.status === 404)) throw err;
-        // Gone from TMDB: mark the stale TMDB ID deleted and try automatic recovery via IMDb, TVDB,
-        // or high-confidence title+year match before creating a Needs attention item.
-        const { rows } = await db.query<{ namespace: string; value: string }>(
-          `select namespace, value from external_id where work_id = $1 and provider = 'tmdb' and status = 'current'`,
+        // Only treat a confirmed TMDB resource-not-found 404 on /movie/:id or /tv/:id as a deleted ID.
+        // Proxy/HTML 404s, Fastify missing-route 404s, or /find/... 404s must never mark a work deleted.
+        if (!isTmdbNotFoundError(err, /^\/3\/(?:movie|tv)\/\d+$/)) throw err;
+        const { rows } = await db.query<{ kind: string; namespace: string; value: string }>(
+          `select w.kind, e.namespace, e.value from work w join external_id e on e.work_id = w.id
+           where w.id = $1 and e.provider = 'tmdb' and e.status = 'current'`,
           [workId],
         );
-        for (const r of rows) {
-          await db.query(
-            `update external_id set status = 'deleted', last_seen = now() where provider = 'tmdb' and namespace = $1 and value = $2`,
-            [r.namespace, r.value],
+        if (!rows.length) return;
+        const type = rows[0]!.kind === 'series' ? 'tv' : 'movie';
+        const matchingRows = rows.filter((r) => r.namespace === type || (type === 'tv' && r.namespace === 'series'));
+        if (!matchingRows.length) return;
+
+        // Deletion-storm & canary guard: if multiple consecutive titles return 404 without a single 200,
+        // verify a known-good canary TMDB ID before marking anything deleted or raising Needs Attention.
+        const guard = await verifyTmdbDeletionSafe(db, tmdb, agg, type);
+        if (!guard.safe) {
+          throw Object.assign(
+            new Error(`Metadata deletion guard paused (${guard.reason ?? 'upstream anomaly'}): retrying later`),
+            { statusCode: 503 },
           );
         }
-        const recovered = await rematchWork(db, String(workId), tmdb, undefined, { enqueueRefresh: false }).catch(() => ({ status: 'unmatched' as const }));
+
+        // Try automatic recovery via IMDb, TVDB, or high-confidence title+year match BEFORE marking the
+        // existing TMDB ID deleted. Rate-limit errors must propagate so jobs back off instead of raising
+        // false "TMDB removed ..." alerts.
+        let recovered: Awaited<ReturnType<typeof rematchWork>>;
+        try {
+          recovered = await rematchWork(db, String(workId), tmdb, undefined, {
+            enqueueRefresh: false,
+            excludeTmdbIds: matchingRows.map((r) => r.value),
+            verifyDeleted: false,
+            throwOnRateLimit: true,
+            agg,
+          });
+        } catch (rematchErr) {
+          const delay = transientRateLimitDelaySec(rematchErr, 'refresh-metadata');
+          if (delay !== null) {
+            setMetadataCooldown(db, delay * 1000);
+            throw rematchErr;
+          }
+          recovered = { status: 'unmatched' as const, message: '' };
+        }
         if (recovered.status === 'matched') {
           await refreshMetadata(db, tmdb, String(workId), agg).catch(() => undefined);
           return;
         }
         if (recovered.status === 'merged' || recovered.status === 'skipped') return;
-        // Automatic recovery didn't find a confident replacement: flag it in Needs attention (files untouched).
-        await applyChanges(db, rows.map((r) => ({ kind: 'deleted' as const, provider: 'tmdb', namespace: r.namespace, value: r.value, at: 0 })));
+        // Confirmed TMDB 404, canary healthy, and rematch ran cleanly without finding a replacement:
+        // mark the stale TMDB ID deleted and flag it in Needs Attention (files untouched).
+        await applyChanges(db, matchingRows.map((r) => ({ kind: 'deleted' as const, provider: 'tmdb', namespace: r.namespace, value: r.value, at: 0 })));
       }
     },
     // Artist folders found by the scanner: exact-name match on MusicBrainz, then the discography.

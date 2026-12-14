@@ -1,8 +1,10 @@
 import { readFile } from 'node:fs/promises';
+import type { Aggregator } from '@muse/cache';
 import type { ChangeEvent, Tmdb } from '@muse/metadata';
 import { applyAttributePack, type AttributePack } from '@muse/parser';
 import type pg from 'pg';
-import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
+import { enqueue, getSetting, logActivity, raise, setSetting, transientRateLimitDelaySec } from './jobs.ts';
+import { applyTitleDetails, recordMetadataFetchSuccess } from './library.ts';
 import { createMatchCache, extractFolderMeta, matchVideoItem } from './library-import.ts';
 import { resolveServerAsset } from './paths.ts';
 import { attentionActions, undoActions } from './routes-core.ts';
@@ -54,10 +56,17 @@ undoActions.unmerge = async (db, u) => {
   return `Split the titles apart again (was merged into ${into})`;
 };
 
+/** Maximum number of upstream `deleted` events accepted in a single feed batch before tripping the deletion-storm guard. */
+const MAX_FEED_DELETES_PER_BATCH = 50;
+
 /** Applies upstream changes to the library: refresh, re-point redirects (merging duplicates), and flag deletions. Files are never touched. */
-export async function applyChanges(db: pg.Pool, events: ChangeEvent[]) {
+export async function applyChanges(db: pg.Pool, events: ChangeEvent[], opts: { maxBatchDeletes?: number } = {}) {
+  const maxDeletes = opts.maxBatchDeletes ?? MAX_FEED_DELETES_PER_BATCH;
+  const deleteCount = events.reduce((n, e) => (e.kind === 'deleted' ? n + 1 : n), 0);
+  const skipMassDeletes = deleteCount > maxDeletes;
   let applied = 0;
   for (const e of events) {
+    if (e.kind === 'deleted' && skipMassDeletes) continue;
     const { rows: [owner] } = await db.query<{ work_id: string | null; unit_id: string | null }>(
       `select work_id, unit_id from external_id where provider = $1 and namespace = $2 and value = $3`, [e.provider, e.namespace, e.value],
     );
@@ -194,9 +203,15 @@ export async function rematchWork(
   workId: string,
   tmdb: Tmdb | undefined,
   cache?: ReturnType<typeof createMatchCache>,
-  opts: { enqueueRefresh?: boolean } = {},
+  opts: {
+    enqueueRefresh?: boolean;
+    excludeTmdbIds?: string[];
+    verifyDeleted?: boolean;
+    throwOnRateLimit?: boolean;
+    agg?: Aggregator;
+  } = {},
 ): Promise<RematchResult> {
-  if (!tmdb) return { status: 'skipped', message: 'No TMDB client configured.' };
+  if (!tmdb && !opts.agg) return { status: 'skipped', message: 'No TMDB client configured.' };
   const { rows: [w] } = await db.query<{ id: string; title: string; year: number | null; kind: string; status: string }>(
     `select id, title, year, kind, status from work where id = $1`,
     [workId],
@@ -210,9 +225,67 @@ export async function rematchWork(
     [workId],
   )).rows;
 
-  const deletedTmdbIds = new Set(
-    extRows.filter((r) => r.provider === 'tmdb' && r.status === 'deleted').map((r) => r.value),
-  );
+  const excludedIds = new Set(opts.excludeTmdbIds ?? []);
+  const deletedTmdbRows = extRows.filter((r) => r.provider === 'tmdb' && r.status === 'deleted');
+
+  // Step 0: When re-matching a previously flagged `metadata-deleted` work, verify whether its existing
+  // deleted TMDB ID actually still exists on TMDB (self-heals false-positive deletion alerts instead of
+  // blacklisting the work's valid ID).
+  if (opts.verifyDeleted !== false && deletedTmdbRows.length) {
+    for (const row of deletedTmdbRows) {
+      if (excludedIds.has(row.value)) continue;
+      if (row.namespace !== type && !(type === 'tv' && row.namespace === 'series')) continue;
+      if (!/^\d+$/.test(row.value)) continue;
+      const numericId = Number(row.value);
+      if (!numericId) continue;
+      try {
+        let details: ({ id?: number } & Record<string, unknown>) | undefined;
+        if (opts.agg) {
+          const batch = await opts.agg.titlesBatch<{ id?: number } & Record<string, unknown>>(
+            [{ kind: type, id: numericId }],
+            { cacheOnly: false, throwOnRateLimit: Boolean(opts.throwOnRateLimit) },
+          );
+          const hit = batch?.items?.[`${type}:${numericId}`];
+          if (hit && typeof hit.id === 'number' && hit.id > 0) details = hit;
+        }
+        if (!details && tmdb) {
+          const d = (type === 'movie' ? await tmdb.movie(numericId) : await tmdb.tv(numericId)) as { id?: number } & Record<string, unknown>;
+          if (d && typeof d.id === 'number' && d.id > 0) details = d;
+        }
+        if (details && typeof details.id === 'number' && details.id > 0) {
+          const verifiedId = String(details.id);
+          recordMetadataFetchSuccess(db);
+          await db.query(
+            `update external_id set status = 'current', last_seen = now()
+             where work_id = $1 and provider = 'tmdb' and namespace = $2 and value = $3`,
+            [workId, row.namespace, row.value],
+          );
+          await applyTitleDetails(db, workId, type, details as { id: number } & Record<string, unknown>, {
+            enqueueEpisodes: type === 'tv',
+          });
+          await db.query(
+            `update attention set resolved_at = now() where work_id = $1 and kind = 'metadata-deleted' and resolved_at is null`,
+            [workId],
+          ).catch(() => undefined);
+          return {
+            status: 'matched',
+            tmdbId: verifiedId,
+            message: `Verified existing TMDB ${verifiedId} is still active and restored it.`,
+          };
+        }
+      } catch (err) {
+        if (opts.throwOnRateLimit && transientRateLimitDelaySec(err, 'refresh-metadata') !== null) throw err;
+        // Confirmed missing or non-matching: continue to IMDb/TVDB/title rematch.
+      }
+    }
+  }
+
+  if (!tmdb) return { status: 'unmatched', message: 'No match found on TMDB. Your files are untouched.' };
+
+  const deletedTmdbIds = new Set([
+    ...deletedTmdbRows.map((r) => r.value),
+    ...excludedIds,
+  ]);
 
   // Step 1: Deterministic ID lookup via IMDb (most stable) then TVDB (critical for Sonarr TV imports).
   let newId: string | undefined;
@@ -231,7 +304,8 @@ export async function rematchWork(
         newId = String(valid.id);
         break;
       }
-    } catch {
+    } catch (err) {
+      if (opts.throwOnRateLimit && transientRateLimitDelaySec(err, 'refresh-metadata') !== null) throw err;
       // Fall through to next ID or title search.
     }
   }
@@ -240,7 +314,7 @@ export async function rematchWork(
   if (!newId) {
     const importKind = w.kind === 'movie' ? 'movie' : 'series';
     const meta = extractFolderMeta(w.title, importKind);
-    const matchCache = cache ?? createMatchCache({ purpose: 'import', attempts: 1 });
+    const matchCache = cache ?? createMatchCache({ purpose: 'import', attempts: 1, throwOnError: Boolean(opts.throwOnRateLimit) });
     const outcome = await matchVideoItem(tmdb, {
       kind: importKind,
       parsedTitle: meta.title || w.title,
@@ -268,6 +342,10 @@ export async function rematchWork(
   );
   if (owner && owner.work_id !== workId) {
     await mergeWorks(db, workId, owner.work_id, `Rematched to TMDB ${newId}`);
+    await db.query(
+      `update attention set resolved_at = now() where work_id = $1 and kind = 'metadata-deleted' and resolved_at is null`,
+      [workId],
+    ).catch(() => undefined);
     return { status: 'merged', tmdbId: newId, mergedInto: owner.work_id, message: `Merged into existing TMDB ${newId} entry.` };
   }
 
@@ -281,6 +359,10 @@ export async function rematchWork(
      on conflict (provider, namespace, value) do update set work_id = excluded.work_id, status = 'current', last_seen = now()`,
     [type, newId, workId],
   );
+  await db.query(
+    `update attention set resolved_at = now() where work_id = $1 and kind = 'metadata-deleted' and resolved_at is null`,
+    [workId],
+  ).catch(() => undefined);
   if (opts.enqueueRefresh !== false) {
     await enqueue(db, 'refresh-metadata', { workId }, { dedupeKey: `refresh-metadata:${workId}` });
   }

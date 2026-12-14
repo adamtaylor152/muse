@@ -259,3 +259,60 @@ test('imageFetch falls back to direct upstream on aggregator 404, and cachedImag
     assert.equal(img.body.length, jpeg.length);
   }
 });
+
+test('titlesBatch normalizes live aggregator array items into a keyed map, and tmdbFetch rejects non-TMDB/route-missing 404s', async () => {
+  let mode: 'route-404' | 'html-404' | 'tmdb-404' = 'route-404';
+  const agg = aggregator('https://agg.test', {
+    token: 'tok',
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname === '/v1/titles/batch') {
+        return new Response(
+          JSON.stringify({
+            requested: 2,
+            hydrated: 2,
+            cacheHits: 1,
+            items: [
+              { kind: 'movie', id: 550, title: 'Fight Club', poster_path: '/fc.jpg', vote_average: 8.4 },
+              { kind: 'tv', id: 1399, title: 'Game of Thrones', poster_path: '/got.jpg', vote_average: 8.5 },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' } },
+        );
+      }
+      if (mode === 'route-404') {
+        return new Response(JSON.stringify({ message: 'Route GET:/v1/tmdb/movie/550 not found' }), {
+          status: 404,
+          headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      if (mode === 'html-404') {
+        return new Response('<html>404</html>', {
+          status: 404,
+          headers: { 'content-type': 'text/html', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'Not found on TMDB' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+      });
+    }) as typeof fetch,
+  });
+
+  const batch = await agg.titlesBatch<{ id: number; title: string; poster_path: string }>([
+    { kind: 'movie', id: 550 },
+    { kind: 'tv', id: 1399 },
+  ]);
+  assert.equal(batch?.hydrated, 2);
+  assert.equal(batch?.items['movie:550']?.title, 'Fight Club');
+  assert.equal(batch?.items['tv:1399']?.poster_path, '/got.jpg');
+
+  const tfKeyless = agg.tmdbFetch((async () => { throw new Error('must not call direct'); }) as typeof fetch, { hasDirectKey: false });
+  // Fastify missing-route 404 and HTML proxy 404 must become 503 (never passed to Tmdb as a 404 deletion!).
+  assert.equal((await tfKeyless('https://api.themoviedb.org/3/movie/550?api_key=none')).status, 503);
+  mode = 'html-404';
+  assert.equal((await tfKeyless('https://api.themoviedb.org/3/movie/550?api_key=none')).status, 503);
+  // Genuine JSON TMDB not-found 404 still passes through as 404.
+  mode = 'tmdb-404';
+  assert.equal((await tfKeyless('https://api.themoviedb.org/3/movie/999999?api_key=none')).status, 404);
+});
