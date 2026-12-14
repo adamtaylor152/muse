@@ -110,7 +110,7 @@ export function isPathInside(
   const win = platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(root) || root.startsWith('\\\\');
   const norm = (p: string) => {
     const cleaned = normalizeRootPath(p, win ? 'win32' : 'linux');
-    const unified = cleaned.replace(/\\/g, '/');
+    const unified = win ? cleaned.replace(/\\/g, '/') : cleaned;
     const isUnc = unified.startsWith('//');
     const driveMatch = /^([a-zA-Z]:)(.*)$/.exec(unified);
     let prefix = '';

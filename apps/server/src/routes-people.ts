@@ -1237,7 +1237,8 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f, musicFe
       await mkdir(dir, { recursive: true });
       await dumpToFile(safety);
       await writeFile(file, body);
-      await runPg('pg_restore', ['--clean', '--if-exists', '--no-owner', '--single-transaction', file]);
+      const pgEnv = pgToolEnv();
+      await runPg('pg_restore', ['--clean', '--if-exists', '--no-owner', '--single-transaction', '--dbname', pgEnv.PGDATABASE || 'postgres', file]);
     } catch (err) {
       return reply.code(500).send({ error: `Restore failed, nothing was changed: ${sanitizeErrorMessage(err, 300)}` });
     } finally {
