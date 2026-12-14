@@ -174,12 +174,12 @@ test('Multi-user RBAC & non-admin flows: Settings, Music, Queue redaction, Calen
   await expect(page.getByText(/Amazon Alexa \(Echo AudioPlayer\)/i)).toHaveCount(0);
   expect(forbiddenResponses).toEqual([]);
 
-  // Downloads Queue page renders cleanly without admin-only 403s, and GET /api/queue scrubs internal fields
-  const queueDone = page.waitForResponse((r) => r.url().endsWith('/api/queue'));
+  // Downloads page renders cleanly without admin-only 403s, and both /api/downloads/overview and /api/queue scrub internal fields
+  const overviewDone = page.waitForResponse((r) => r.url().endsWith('/api/downloads/overview'));
   await page.goto('/#/downloads');
-  await queueDone;
-  await expect(page.getByText('Family Adventure E2E')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText('Midnight Slasher E2E')).toBeVisible({ timeout: 15_000 });
+  await overviewDone;
+  await expect(page.getByText('Family Adventure E2E').first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Midnight Slasher E2E').first()).toBeVisible({ timeout: 15_000 });
   const downloadsText = (await page.locator('main').textContent()) ?? '';
   expect(downloadsText).not.toContain('topsecret');
   expect(downloadsText).not.toContain('SECRET');

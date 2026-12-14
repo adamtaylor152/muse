@@ -1,7 +1,7 @@
 // Activity, Needs attention, Downloads (queue) and Calendar: the live views of what Muse 360 is doing.
 import { localDay } from './ui.tsx';
 import { Link } from '@tanstack/react-router';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { absolute, ago, api, bytes, useApi, useLive } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
@@ -32,6 +32,7 @@ export function Activity() {
   const [hasMore, setHasMore] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [open, setOpen] = useState<string>();
+  const filterGenRef = useRef(0);
 
   useEffect(() => {
     const t = setTimeout(() => setTerm(q.trim()), 220);
@@ -39,8 +40,10 @@ export function Activity() {
   }, [q]);
 
   useEffect(() => {
+    filterGenRef.current += 1;
     setExtraRows([]);
     setHasMore(true);
+    setLoadingMore(false);
   }, [kind, term]);
 
   const qs = new URLSearchParams({ limit: '100' });
@@ -58,18 +61,20 @@ export function Activity() {
   const loadMore = async () => {
     const lastId = allRows.at(-1)?.id;
     if (!lastId) return;
+    const gen = filterGenRef.current;
     setLoadingMore(true);
     try {
       const moreQs = new URLSearchParams({ limit: '100', before: lastId });
       if (kind) moreQs.set('kind', kind);
       if (term) moreQs.set('q', term);
       const next = await api<ActivityRow[]>(`/activity?${moreQs.toString()}`);
+      if (gen !== filterGenRef.current) return;
       if (next.length < 100) setHasMore(false);
       setExtraRows((prev) => [...prev, ...next]);
     } catch (e) {
-      toast((e as Error).message);
+      if (gen === filterGenRef.current) toast((e as Error).message);
     } finally {
-      setLoadingMore(false);
+      if (gen === filterGenRef.current) setLoadingMore(false);
     }
   };
 
@@ -77,7 +82,10 @@ export function Activity() {
     try {
       await api(`/activity/${a.id}/undo`, { method: 'POST' });
       toast('Undone.');
+      filterGenRef.current += 1;
       setExtraRows([]);
+      setHasMore(true);
+      setLoadingMore(false);
       reload();
     } catch (e) {
       toast((e as Error).message);

@@ -8,9 +8,11 @@ import type { IndexerRelease } from '@muse/acquire';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { allClientCategories, AUDIO, canSafelyDeleteDownloadData, clientFor, downloadRemotePath, finalizeImportedWorkRequests, importFile, localPath, pathMappings, qualityLabel, refreshHook, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
+import { allClientCategories, AUDIO, canSafelyDeleteDownloadData, clientFor, downloadRemotePath, finalizeImportedWorkRequests, importFile, localPath, pathMappings, qualityLabel, refreshHook, targetFor, VIDEO, workInfo, type IntegrationRow, type WorkInfo } from './acquire.ts';
 import { can } from './auth.ts';
+import { getConfig } from './config.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
+import { evaluatePreImportQuality } from './import-decision.ts';
 import { enqueue, logActivity, publish, resolve as resolveAttention } from './jobs.ts';
 import { mapMusicFiles } from './music.ts';
 import { mapFileUnits } from './scanner.ts';
@@ -453,6 +455,43 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
         prepared.push({ work: w, absFile, unitIds: uniqueUnitIds, season, episodes, manual });
       }
 
+      const releaseFacts = parse(g.release?.title ?? '');
+      const mode = req.body.mode ?? 'keep';
+
+      if (!req.body.force) {
+        const mediaCfg = await getConfig(db, 'media');
+        for (const p of prepared) {
+          if (!VIDEO.test(p.absFile)) continue;
+          const own = parse(basename(p.absFile, extname(p.absFile)));
+          const baseFacts = {
+            ...releaseFacts,
+            ...own,
+            ...(p.season !== undefined ? { season: p.season } : {}),
+            ...(p.episodes?.length ? { episodes: p.episodes } : {}),
+            ...(g.release?.version ? { version: g.release.version } : {}),
+          };
+          const target = await targetFor(db, p.work.id, null);
+          const decision = await evaluatePreImportQuality(db, {
+            workId: p.work.id,
+            workKind: p.work.kind,
+            runtimeMin: p.work.runtime ?? null,
+            filePath: p.absFile,
+            releaseTitle: g.release?.title ?? basename(p.absFile),
+            facts: baseFacts,
+            unitIds: p.unitIds,
+            version: g.release?.version ?? null,
+            target,
+            propersMode: mediaCfg.propers,
+            force: false,
+          });
+          if (!decision.allowed) {
+            return reply.code(409).send({
+              error: decision.reason ?? `Blocked ${basename(p.absFile)} by quality/sample check (enable Override quality & sample checks to force import)`,
+            });
+          }
+        }
+      }
+
       // Atomically claim the grab so concurrent automated/manual imports cannot race.
       const claimed = await db.query(
         `update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported' returning id`,
@@ -466,8 +505,6 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
 
       const imported: string[] = [];
       const touchedWorks = new Map<string, WorkInfo>();
-      const releaseFacts = parse(g.release?.title ?? '');
-      const mode = req.body.mode ?? 'keep';
 
       try {
         for (const p of prepared) {
@@ -500,6 +537,12 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       }
 
       await db.query(`update grab set status = 'imported', error = null, updated_at = now() where id = $1`, [g.id]);
+      await db.query(
+        `update tracked_download
+         set state = 'imported', status = 'ok', stage = null, status_messages = '[]'::jsonb, importing_started_at = null, updated_at = now()
+         where grab_id = $1`,
+        [g.id],
+      );
       for (const [, w] of touchedWorks) {
         await finalizeImportedWorkRequests(db, w, releaseFacts);
       }
@@ -508,6 +551,7 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       await refreshHook.refresh?.(db, [...new Set(imported.map((p) => dirname(p)))]);
       void dispatchAutomationHooks(db, { event: 'import', workId: g.work_id, quality: qualityLabel(releaseFacts), path: imported[0] }, { fetch: f }).catch(() => undefined);
       publish('queue', { rescued: g.id });
+      publish('downloads', { rescued: g.id });
       return { ok: true, grabId: g.id, imported };
     } finally {
       if (claimedStaging) {

@@ -3,6 +3,7 @@
 // safe remove dialog (with H&R guard), and fixed Slide-Over Manual Import & Rescue Inspector.
 import { Link } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ago, api, bytes, speed, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { img, tmdbImg } from './data.ts';
@@ -427,6 +428,19 @@ export function DownloadsCenter() {
     }
   };
 
+  const clearFailed = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ cleared: number }>('/queue/failed', { method: 'DELETE' });
+      toast(`Cleared ${r.cleared} failed ${r.cleared === 1 ? 'download' : 'downloads'}.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const grabPending = async (p: PendingReleaseRow) => {
     try {
       await api(`/queue/pending/${p.id}/grab`, { method: 'POST' });
@@ -521,9 +535,14 @@ export function DownloadsCenter() {
               </button>
             )}
             {(summary?.failedCount ?? 0) > 0 && (
-              <button type="button" className="dl-btn-ghost" disabled={busy} onClick={() => void retryAllFailed()}>
-                Retry failed ({summary!.failedCount})
-              </button>
+              <>
+                <button type="button" className="dl-btn-ghost" disabled={busy} onClick={() => void retryAllFailed()}>
+                  Retry failed ({summary!.failedCount})
+                </button>
+                <button type="button" className="dl-btn-ghost" disabled={busy} onClick={() => void clearFailed()}>
+                  Clear failed
+                </button>
+              </>
             )}
           </div>
         )}
@@ -923,6 +942,7 @@ function SafeRemoveModal({
   const [deleteData, setDeleteData] = useState(false);
   const [blocklist, setBlocklist] = useState(false);
   const [search, setSearch] = useState(false);
+  const [confirmStopSeeding, setConfirmStopSeeding] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -944,7 +964,7 @@ function SafeRemoveModal({
         await api(`/downloads/${one.id}?${qs.toString()}`, { method: 'DELETE' });
         toast(`Removed ${one.workTitle}${blocklist ? ' and blocklisted release' : ''}.`);
       } else {
-        await api('/downloads/bulk', {
+        const res = await api<{ processed: number; errors?: { id: string; error: string }[] }>('/downloads/bulk', {
           method: 'POST',
           json: {
             action: 'remove',
@@ -954,7 +974,12 @@ function SafeRemoveModal({
             search,
           },
         });
-        toast(`Removed ${items.length} downloads.`);
+        const errCount = res.errors?.length ?? 0;
+        if (errCount > 0) {
+          toast(`Removed ${res.processed} download${res.processed === 1 ? '' : 's'}; ${errCount} failed (${res.errors![0]!.error}).`);
+        } else {
+          toast(`Removed ${res.processed} download${res.processed === 1 ? '' : 's'}.`);
+        }
       }
       onDone();
     } catch (e) {
@@ -966,7 +991,7 @@ function SafeRemoveModal({
 
   const heading = items.length === 1 ? `Remove “${items[0]!.workTitle}”?` : `Remove ${items.length} downloads?`;
 
-  return (
+  return createPortal(
     <div className="dl-modal-backdrop" role="dialog" aria-modal="true" aria-label={heading} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="dl-dialog">
         <div className="dl-dialog-head">
@@ -980,7 +1005,7 @@ function SafeRemoveModal({
           {anySeedingTorrent && (
             <div className="dl-dialog-warn">
               <span className="dl-dot dl-dot-warn" aria-hidden="true" />
-              <span>Active seeding torrent detected. Deleting files early may trigger a private tracker hit-and-run warning.</span>
+              <span>Active seeding torrent detected. Removing it from your download client stops seeding immediately — even if you keep the files — which may trigger a private tracker hit-and-run warning.</span>
             </div>
           )}
 
@@ -1023,15 +1048,26 @@ function SafeRemoveModal({
               </label>
             </>
           )}
+
+          {anySeedingTorrent && (
+            <label className="dl-check-row">
+              <input type="checkbox" checked={confirmStopSeeding} onChange={(e) => setConfirmStopSeeding(e.target.checked)} />
+              <span>
+                <strong>Confirm stopping active seed</strong>
+                <small>I understand this removes the torrent from the client and stops seeding.</small>
+              </span>
+            </label>
+          )}
         </div>
         <div className="dl-dialog-foot">
           <button type="button" className="dl-btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="button" className="dl-btn-danger" disabled={busy} onClick={() => void submit()}>
+          <button type="button" className="dl-btn-danger" disabled={busy || (anySeedingTorrent && !confirmStopSeeding)} onClick={() => void submit()}>
             {busy ? 'Removing…' : 'Remove'}
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -1092,17 +1128,34 @@ function ManualImportDrawer({
   const isGrab = Boolean(item.grabId);
   const [customPath, setCustomPath] = useState(item.localPath ?? '');
   const [queryPath, setQueryPath] = useState('');
+  const [scanSeq, setScanSeq] = useState(0);
   const [wantUnpack, setWantUnpack] = useState(false);
   const [assignedWorkId, setAssignedWorkId] = useState(item.workId ?? '');
+  const [assignedWorkLabel, setAssignedWorkLabel] = useState(item.workId ? item.workTitle : '');
   const [workQuery, setWorkQuery] = useState(item.workId ? item.workTitle : '');
   const [workHits, setWorkHits] = useState<IndexEntry[]>([]);
   const [workPickerOpen, setWorkPickerOpen] = useState(false);
+  const [activeHit, setActiveHit] = useState(0);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [unitOverrides, setUnitOverrides] = useState<Record<string, string>>({});
   const [mode, setMode] = useState<'keep' | 'move'>(item.protocol === 'usenet' ? 'move' : 'keep');
   const [forceImport, setForceImport] = useState(item.state === 'import_blocked');
   const [busy, setBusy] = useState(false);
   const sheetRef = useRef<HTMLDivElement>(null);
+
+  type ScanState =
+    | { status: 'loading' }
+    | { status: 'error'; error: string }
+    | {
+        status: 'ready';
+        downloadPath: string | null;
+        archiveCount: number;
+        stagingId: string | null;
+        units: { id: string; title: string | null; season: number | null; episode: number | null }[];
+        files: RescueInspectRes['files'];
+      };
+
+  const [scanState, setScanState] = useState<ScanState>({ status: 'loading' });
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -1113,60 +1166,93 @@ function ManualImportDrawer({
   useEffect(() => {
     if (!workPickerOpen || workQuery.trim().length < 2) {
       setWorkHits([]);
+      setActiveHit(0);
       return;
     }
     const t = setTimeout(() => {
       void api<IndexEntry[]>(`/library/search?q=${encodeURIComponent(workQuery.trim())}&limit=8`)
-        .then((l) => setWorkHits(l.filter((e) => e.kind !== 'artist')), () => setWorkHits([]));
+        .then((l) => {
+          setWorkHits(l.filter((e) => e.kind !== 'artist'));
+          setActiveHit(0);
+        }, () => setWorkHits([]));
     }, 180);
     return () => clearTimeout(t);
   }, [workQuery, workPickerOpen]);
 
-  const grabUrl = useMemo(() => {
-    if (!item.grabId) return null;
+  const inspectUrl = useMemo(() => {
     const qs = new URLSearchParams();
     if (queryPath) qs.set('path', queryPath);
-    if (wantUnpack) qs.set('unpack', '1');
-    const s = qs.toString();
-    return `/queue/rescue/${item.grabId}${s ? `?${s}` : ''}`;
-  }, [item.grabId, queryPath, wantUnpack]);
-
-  const trackedUrl = useMemo(() => {
-    if (item.grabId) return null;
-    const qs = new URLSearchParams();
-    if (queryPath) qs.set('path', queryPath);
+    if (isGrab && item.grabId) {
+      if (wantUnpack) qs.set('unpack', '1');
+      const s = qs.toString();
+      return `/queue/rescue/${item.grabId}${s ? `?${s}` : ''}`;
+    }
     if (assignedWorkId) qs.set('workId', assignedWorkId);
     const s = qs.toString();
     return `/downloads/${item.id}/inspect${s ? `?${s}` : ''}`;
-  }, [item.grabId, item.id, queryPath, assignedWorkId]);
+  }, [isGrab, item.grabId, item.id, queryPath, wantUnpack, assignedWorkId]);
 
-  const grabInspect = useApi<RescueInspectRes>(grabUrl);
-  const trackedInspect = useApi<TrackedInspectRes>(trackedUrl);
-
-  const inspectError = isGrab ? grabInspect.error : trackedInspect.error;
-  const loading = isGrab ? !grabInspect.data && !grabInspect.error : !trackedInspect.data && !trackedInspect.error;
-  const files = isGrab ? (grabInspect.data?.files ?? []) : (trackedInspect.data?.files ?? []);
-  const units = isGrab ? (grabInspect.data?.units ?? []) : (trackedInspect.data?.units ?? []);
-  const downloadPath = isGrab ? grabInspect.data?.downloadPath : trackedInspect.data?.downloadPath;
-  const archiveCount = isGrab ? (grabInspect.data?.archiveCount ?? 0) : (trackedInspect.data?.archiveCount ?? 0);
-  const stagingId = isGrab ? grabInspect.data?.stagingId : null;
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setScanState({ status: 'loading' });
+    setSelected({});
+    setUnitOverrides({});
+    void api<RescueInspectRes | TrackedInspectRes>(inspectUrl, { signal: ctrl.signal })
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        setScanState({
+          status: 'ready',
+          downloadPath: res.downloadPath,
+          archiveCount: res.archiveCount,
+          stagingId: 'stagingId' in res ? (res.stagingId ?? null) : null,
+          units: res.units,
+          files: res.files,
+        });
+      })
+      .catch((err: Error) => {
+        if (ctrl.signal.aborted || err.name === 'AbortError') return;
+        setScanState({ status: 'error', error: err.message });
+      });
+    return () => ctrl.abort();
+  }, [inspectUrl, scanSeq]);
 
   const scanFolder = useCallback(() => {
     const trimmed = customPath.trim();
-    if (trimmed === queryPath && !wantUnpack) {
-      if (isGrab) void grabInspect.reload();
-      else void trackedInspect.reload();
-    } else {
-      setWantUnpack(false);
-      setQueryPath(trimmed);
-    }
-  }, [customPath, queryPath, wantUnpack, isGrab, grabInspect, trackedInspect]);
+    setWantUnpack(false);
+    if (trimmed === queryPath) setScanSeq((n) => n + 1);
+    else setQueryPath(trimmed);
+  }, [customPath, queryPath]);
+
+  const pickWorkHit = (h: IndexEntry) => {
+    const label = `${h.title}${h.year ? ` (${h.year})` : ''}`;
+    setAssignedWorkId(h.id);
+    setAssignedWorkLabel(label);
+    setWorkQuery(label);
+    setWorkPickerOpen(false);
+  };
+
+  const loading = scanState.status === 'loading';
+  const inspectError = scanState.status === 'error' ? scanState.error : undefined;
+  const files = scanState.status === 'ready' ? scanState.files : [];
+  const units = scanState.status === 'ready' ? scanState.units : [];
+  const downloadPath = scanState.status === 'ready' ? scanState.downloadPath : null;
+  const archiveCount = scanState.status === 'ready' ? scanState.archiveCount : 0;
+  const stagingId = scanState.status === 'ready' ? scanState.stagingId : null;
+  const hasCommittedWork = Boolean(assignedWorkId);
+  const canImport = scanState.status === 'ready'
+    && hasCommittedWork
+    && (!isGrab || files.some((f) => selected[f.path] ?? true));
 
   const runImport = async () => {
+    if (scanState.status !== 'ready') return;
+    if (!assignedWorkId) {
+      toast('Select a title from the dropdown first.');
+      return;
+    }
     setBusy(true);
     try {
-      if (isGrab && item.grabId && files.length > 0) {
-        const pickedFiles = files.filter((f) => selected[f.path] ?? true);
+      if (isGrab && item.grabId) {
+        const pickedFiles = scanState.files.filter((f) => selected[f.path] ?? true);
         if (!pickedFiles.length) {
           toast('Select at least one file to import.');
           setBusy(false);
@@ -1177,7 +1263,7 @@ function ManualImportDrawer({
           const unitIds = overrideUnit ? [overrideUnit] : f.suggestedUnitIds;
           return {
             filePath: f.path,
-            ...(assignedWorkId && assignedWorkId !== item.workId ? { workId: assignedWorkId } : {}),
+            ...(assignedWorkId !== item.workId ? { workId: assignedWorkId } : {}),
             ...(!overrideUnit && f.mappedSeason !== null ? { season: f.mappedSeason } : {}),
             ...(!overrideUnit && f.mappedEpisodes.length ? { episodes: f.mappedEpisodes } : {}),
             ...(unitIds.length ? { unitIds } : {}),
@@ -1186,8 +1272,8 @@ function ManualImportDrawer({
         const r = await api<{ imported: string[] }>(`/queue/rescue/${item.grabId}/import`, {
           method: 'POST',
           json: {
-            downloadPath: downloadPath ?? (customPath.trim() || undefined),
-            ...(stagingId ? { stagingId } : {}),
+            downloadPath: scanState.downloadPath ?? undefined,
+            ...(scanState.stagingId ? { stagingId: scanState.stagingId } : {}),
             mode,
             force: forceImport,
             items: payloadItems,
@@ -1196,20 +1282,16 @@ function ManualImportDrawer({
         toast(`Imported ${r.imported.length} ${r.imported.length === 1 ? 'file' : 'files'} into your library.`);
         onDone();
       } else {
-        if (!assignedWorkId) {
-          toast('Pick a title from your library first.');
-          setBusy(false);
-          return;
-        }
-        const r = await api<{ status: string; message?: string }>(`/downloads/${item.id}/import`, {
+        const r = await api<{ status?: string; imported?: string[]; message?: string }>(`/downloads/${item.id}/import`, {
           method: 'POST',
           json: {
             workId: assignedWorkId,
-            ...(customPath.trim() ? { localPath: customPath.trim() } : {}),
+            ...(scanState.downloadPath ? { localPath: scanState.downloadPath } : {}),
+            mode,
             force: forceImport,
           },
         });
-        toast(r.status === 'imported' ? `Imported ${workQuery || item.workTitle}.` : (r.message ?? 'Import requested.'));
+        toast(r.imported?.length ? `Imported ${assignedWorkLabel || item.workTitle}.` : (r.message ?? 'Import completed.'));
         onDone();
       }
     } catch (e) {
@@ -1221,6 +1303,11 @@ function ManualImportDrawer({
 
   const blocklistAndRetry = async () => {
     if (!item.grabId) return;
+    const isSeeding = item.protocol === 'torrent' && (item.progress >= 0.99 || (item.seedingSeconds ?? 0) > 0);
+    const msg = isSeeding
+      ? `Hit-and-run warning: "${item.workTitle}" is an active seeding torrent. Blocklisting and grabbing the next release will remove it from ${item.clientName || 'your client'} and stop seeding immediately. Continue?`
+      : `Blocklist "${item.releaseTitle ?? item.workTitle}", remove it from ${item.clientName || 'your client'}, and search for the next best release?`;
+    if (!confirm(msg)) return;
     setBusy(true);
     try {
       await api(`/queue/rescue/${item.grabId}/retry-next`, { method: 'POST', json: { removeFromClient: true } });
@@ -1233,7 +1320,7 @@ function ManualImportDrawer({
     }
   };
 
-  return (
+  return createPortal(
     <div className="dl-drawer-backdrop" role="dialog" aria-modal="true" aria-label={`Inspect ${item.workTitle}`} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="dl-sheet" ref={sheetRef}>
         <div className="dl-sheet-head">
@@ -1277,29 +1364,54 @@ function ManualImportDrawer({
                 className="dl-field-input"
                 value={workQuery}
                 placeholder="Search movies, TV shows, or albums in your library…"
+                aria-expanded={workPickerOpen && workHits.length > 0}
+                aria-controls="dl-work-picker-list"
                 onFocus={() => setWorkPickerOpen(true)}
-                onBlur={() => setTimeout(() => setWorkPickerOpen(false), 160)}
-                onChange={(e) => { setWorkQuery(e.target.value); setWorkPickerOpen(true); }}
+                onBlur={() => setTimeout(() => setWorkPickerOpen(false), 180)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setWorkQuery(val);
+                  if (val !== assignedWorkLabel) {
+                    setAssignedWorkId('');
+                    setAssignedWorkLabel('');
+                  }
+                  setWorkPickerOpen(true);
+                }}
+                onKeyDown={(e) => {
+                  if (!workPickerOpen || !workHits.length) return;
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setActiveHit((i) => Math.min(i + 1, workHits.length - 1));
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setActiveHit((i) => Math.max(i - 1, 0));
+                  } else if (e.key === 'Enter' && workHits[activeHit]) {
+                    e.preventDefault();
+                    pickWorkHit(workHits[activeHit]!);
+                  }
+                }}
               />
               {workPickerOpen && workHits.length > 0 && (
-                <ul role="listbox">
-                  {workHits.map((h) => (
-                    <li
-                      key={h.id}
-                      role="option"
-                      aria-selected={h.id === assignedWorkId}
-                      onMouseDown={() => {
-                        setAssignedWorkId(h.id);
-                        setWorkQuery(`${h.title}${h.year ? ` (${h.year})` : ''}`);
-                        setWorkPickerOpen(false);
-                      }}
-                    >
-                      {h.title}{h.year ? ` (${h.year})` : ''} <small className="muted">{h.type === 'tv' ? 'TV' : h.type === 'music' ? 'Album' : 'Movie'}</small>
+                <ul id="dl-work-picker-list" role="listbox">
+                  {workHits.map((h, idx) => (
+                    <li key={h.id} role="option" aria-selected={idx === activeHit}>
+                      <button
+                        type="button"
+                        className="dl-picker-opt"
+                        onMouseDown={(e) => { e.preventDefault(); pickWorkHit(h); }}
+                        onClick={() => pickWorkHit(h)}
+                      >
+                        <span>{h.title}{h.year ? ` (${h.year})` : ''}</span>
+                        <small className="muted">{h.type === 'tv' ? 'TV' : h.type === 'music' ? 'Album' : 'Movie'}</small>
+                      </button>
                     </li>
                   ))}
                 </ul>
               )}
             </div>
+            {workQuery.trim() && !assignedWorkId && (
+              <small className="s-wanted">Choose a matching title from the list to confirm assignment.</small>
+            )}
           </div>
 
           {/* Local Folder Path Override */}
@@ -1333,7 +1445,7 @@ function ManualImportDrawer({
                 value={mode}
                 onChange={(e) => setMode(e.target.value as 'keep' | 'move')}
               >
-                <option value="keep">Hardlink / copy (keep seeding)</option>
+                <option value="keep">Hardlink / copy (keep originals)</option>
                 <option value="move">Move into library</option>
               </select>
             </div>
@@ -1348,6 +1460,8 @@ function ManualImportDrawer({
             <span className="dl-field-label">Detected files {files.length > 0 ? `(${files.length})` : ''}</span>
             {loading ? (
               <p className="muted">{wantUnpack ? 'Unpacking archives and scanning files…' : 'Inspecting folder…'}</p>
+            ) : inspectError ? (
+              <p className="s-problem">Fix the path or retry Scan before importing.</p>
             ) : files.length === 0 ? (
               <p className="muted">
                 No video or audio files detected at <span className="dl-mono">{downloadPath ?? 'resolved path'}</span>
@@ -1417,7 +1531,7 @@ function ManualImportDrawer({
             <button
               type="button"
               className="dl-btn-primary"
-              disabled={busy || (!isGrab && !assignedWorkId)}
+              disabled={busy || !canImport}
               onClick={() => void runImport()}
             >
               {busy ? 'Importing…' : forceImport ? 'Force import' : 'Import into library'}
@@ -1425,6 +1539,7 @@ function ManualImportDrawer({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

@@ -215,7 +215,7 @@ export function Shell() {
                   })}
                 </div>
               ))}
-              <Link to="/downloads" className="side-item" aria-current={inActivity && !path.startsWith('/attention') ? 'page' : undefined}>
+              <Link to="/downloads" className={`side-item${inActivity && !path.startsWith('/attention') ? ' is-active' : ''}`} aria-current={path === '/downloads' ? 'page' : undefined}>
                 <Icon.downloads />
                 <span className="side-text">Downloads</span>
                 {activeDownloads > 0 && <span className="side-count" aria-label={`${activeDownloads} active ${activeDownloads === 1 ? 'download' : 'downloads'}`}>{activeDownloads}</span>}
@@ -264,7 +264,7 @@ export function Shell() {
                 {MORE.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
               </div>
             </details>
-            <Link to="/downloads" className="nav-downloads-link" aria-current={inActivity && !path.startsWith('/attention') ? 'page' : undefined}>
+            <Link to="/downloads" className={`nav-downloads-link${inActivity && !path.startsWith('/attention') ? ' is-active' : ''}`} aria-current={path === '/downloads' ? 'page' : undefined}>
               Downloads
               {activeDownloads > 0 && <span className="nav-dl-count tabular">{activeDownloads}</span>}
               {admin && downloadIssues > 0 && <span className="nav-dl-warn-dot" aria-label={`${downloadIssues} download issues`} />}
@@ -325,7 +325,7 @@ export function Shell() {
               <Link
                 to="/downloads"
                 className={`mobile-sheet-item${inActivity && !path.startsWith('/attention') ? ' is-active' : ''}`}
-                aria-current={inActivity && !path.startsWith('/attention') ? 'page' : undefined}
+                aria-current={path === '/downloads' ? 'page' : undefined}
               >
                 <span className="mobile-sheet-icon">
                   <Icon.downloads />

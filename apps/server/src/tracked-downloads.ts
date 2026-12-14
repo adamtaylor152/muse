@@ -68,6 +68,7 @@ export type TrackedStatus = 'ok' | 'warning' | 'error';
 
 export type StatusMessage = {
   code: string;
+  level?: 'info' | 'warning' | 'error';
   message: string;
 };
 
@@ -688,7 +689,7 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
 export async function importTrackedDownload(
   db: pg.Pool,
   trackedId: string,
-  opts?: { workId?: string; force?: boolean; fetch?: Fetch },
+  opts?: { workId?: string; localPath?: string; mode?: 'keep' | 'move'; force?: boolean; fetch?: Fetch },
 ): Promise<{ imported: string[]; blocked?: string }> {
   const { rows: [td] } = await db.query<{
     id: string;
@@ -718,7 +719,7 @@ export async function importTrackedDownload(
 
   // If linked to a Muse grab, run the canonical grab importer (which also updates tracked_download).
   if (td.grab_id) {
-    const resolvedLocal = td.local_path ?? (td.output_path ? await localPath(db, td.client_id, td.output_path) : null);
+    const resolvedLocal = opts?.localPath?.trim() || td.local_path || (td.output_path ? await localPath(db, td.client_id, td.output_path) : null);
     await importDownload(db, td.grab_id, resolvedLocal, td.output_path ?? resolvedLocal, { force: opts?.force, fetch: opts?.fetch });
     const { rows: [after] } = await db.query<{ state: string; status_messages: StatusMessage[] }>(`select state, status_messages from tracked_download where id = $1`, [trackedId]);
     if (after?.state === 'imported') return { imported: [td.title] };
@@ -753,8 +754,8 @@ export async function importTrackedDownload(
       return { imported: [], blocked: msg };
     }
 
-    const rawRemote = td.output_path ?? td.local_path;
-    let path = td.local_path ?? (rawRemote ? await localPath(db, td.client_id, rawRemote) : null);
+    const rawRemote = td.output_path ?? opts?.localPath?.trim() ?? td.local_path;
+    let path = opts?.localPath?.trim() || td.local_path || (rawRemote ? await localPath(db, td.client_id, rawRemote) : null);
     if (!path || !rawRemote) {
       const msg = `${td.client_name} did not report a completed file path.`;
       await db.query(
@@ -836,7 +837,11 @@ export async function importTrackedDownload(
       const sceneRules = w.kind === 'series' ? await getSceneMappings(db, w.id).catch(() => []) : [];
       const mediaCfg = await getConfig(db, 'media');
       const target = await targetFor(db, w.id, null);
-      const importMode: ImportMode = isUsenet && !unpacked && sourceOutsideLibrary ? 'move' : 'keep';
+      const importMode: ImportMode = opts?.mode === 'keep'
+        ? 'keep'
+        : opts?.mode === 'move'
+          ? (!unpacked && sourceOutsideLibrary ? 'move' : 'keep')
+          : (isUsenet && !unpacked && sourceOutsideLibrary ? 'move' : 'keep');
 
       const unitBySE = new Map<string, string>();
       if (w.kind === 'series') {
@@ -912,10 +917,10 @@ export async function importTrackedDownload(
       }
 
       if (w.kind === 'album') await mapMusicFiles(db, w.id).catch(() => undefined);
-      if (isUsenet && sourceOutsideLibrary) await cleanupUsenetJobFolder(db, path).catch(() => undefined);
+      if (isUsenet && sourceOutsideLibrary && opts?.mode !== 'keep') await cleanupUsenetJobFolder(db, path).catch(() => undefined);
 
-      // Clean Usenet client history immediately after verified import.
-      if (isUsenet && effectiveRemoveCompleted({ implementation: td.client_impl, options: td.client_options ?? undefined })) {
+      // Clean Usenet client history immediately after verified import (unless user explicitly requested Keep).
+      if (isUsenet && opts?.mode !== 'keep' && effectiveRemoveCompleted({ implementation: td.client_impl, options: td.client_options ?? undefined })) {
         const cli = clientFor({
           id: td.client_id,
           name: td.client_name,
@@ -1029,7 +1034,7 @@ export async function getDownloadsOverview(
   db: pg.Pool,
   opts: { isAdmin: boolean; visibleWorkIds?: Set<string> | null },
 ): Promise<DownloadsOverviewResponse> {
-  const [{ rows: clientRows }, { rows: tdRows }] = await Promise.all([
+  const [{ rows: clientRows }, { rows: tdRows }, { rows: unpolledGrabRows }] = await Promise.all([
     db.query<{
       id: string;
       name: string;
@@ -1120,10 +1125,51 @@ export async function getDownloadsOverview(
          td.updated_at desc
        limit 250`,
     ),
+    db.query<{
+      id: string;
+      client_id: string | null;
+      client_name: string | null;
+      client_item_id: string | null;
+      protocol: string | null;
+      work_id: string;
+      work_title: string;
+      work_kind: string;
+      work_year: number | null;
+      poster_path: string | null;
+      backdrop_path: string | null;
+      unit_ids: string[];
+      title: string;
+      status: string;
+      error: string | null;
+      verdict: string | null;
+      indexer: string | null;
+      size_bytes: string | null;
+      grabbed_at: Date;
+    }>(
+      `select g.id, g.client_id, c.name as client_name, g.client_item_id,
+              g.release->>'protocol' as protocol, g.work_id,
+              w.title as work_title, w.kind as work_kind, w.year as work_year,
+              w.metadata->>'poster_path' as poster_path, w.metadata->>'backdrop_path' as backdrop_path,
+              coalesce(g.unit_ids, '{}'::uuid[]) as unit_ids,
+              coalesce(g.release->>'title', w.title) as title,
+              g.status, g.error, g.verdict, g.release->>'indexer' as indexer,
+              g.release->>'sizeBytes' as size_bytes, g.grabbed_at
+       from grab g
+       join work w on w.id = g.work_id
+       left join download_client c on c.id = g.client_id
+       where not exists (select 1 from tracked_download td where td.grab_id = g.id)
+         and (g.status in ('grabbed', 'downloading', 'importing', 'failed')
+              or (g.status = 'imported' and g.grabbed_at > now() - interval '24 hours'))
+       order by g.grabbed_at desc
+       limit 100`,
+    ),
   ]);
 
   // Resolve human-readable episode/track labels for unit_ids (fixes the "5 episodes all say Severance" UI bug!).
-  const allUnitIds = [...new Set(tdRows.flatMap((r) => r.unit_ids ?? []))];
+  const allUnitIds = [...new Set([
+    ...tdRows.flatMap((r) => r.unit_ids ?? []),
+    ...unpolledGrabRows.flatMap((r) => r.unit_ids ?? []),
+  ])];
   const unitMeta = new Map<string, { season: number | null; episode: number | null; title: string | null }>();
   if (allUnitIds.length) {
     const { rows: uRows } = await db.query<{ id: string; s: number | null; e: number | null; title: string | null }>(
@@ -1134,7 +1180,7 @@ export async function getDownloadsOverview(
     for (const u of uRows) unitMeta.set(u.id, { season: u.s, episode: u.e, title: u.title });
   }
 
-  const formatUnitLabel = (row: (typeof tdRows)[number]): string | null => {
+  const formatUnitLabel = (row: { unit_ids: string[]; title: string; work_year: number | null }): string | null => {
     if (row.unit_ids?.length) {
       const units = row.unit_ids.map((id) => unitMeta.get(id)).filter((u): u is NonNullable<typeof u> => Boolean(u));
       if (units.length === 1 && units[0]!.season !== null && units[0]!.episode !== null) {
@@ -1165,8 +1211,13 @@ export async function getDownloadsOverview(
     return true;
   });
 
-  const items = filteredRows.map((r) => {
-    const msgs = Array.isArray(r.status_messages) ? r.status_messages : [];
+  const trackedItems = filteredRows.map((r) => {
+    const msgs = Array.isArray(r.status_messages)
+      ? r.status_messages.map((m) => ({
+          ...m,
+          level: m.level ?? (r.status === 'error' ? 'error' as const : r.status === 'warning' ? 'warning' as const : 'info' as const),
+        }))
+      : [];
     if (msgs.some((m) => m.code === 'path-mismatch')) pathIssueClients.add(r.client_id);
     const parsed = parse(r.title);
     const qParts = [parsed.resolution, parsed.source, ...(parsed.hdr ?? []).slice(0, 1)].filter(Boolean);
@@ -1179,7 +1230,7 @@ export async function getDownloadsOverview(
       protocol: r.protocol,
       origin: r.origin,
       workId: r.work_id,
-      workTitle: r.work_title ?? r.title,
+      workTitle: r.work_title ?? (opts.isAdmin ? r.title : 'Download'),
       workKind: r.work_kind,
       workYear: r.work_year,
       posterPath: r.poster_path,
@@ -1210,6 +1261,64 @@ export async function getDownloadsOverview(
       updatedAt: r.updated_at.toISOString(),
     };
   });
+
+  const fallbackGrabItems = unpolledGrabRows
+    .filter((g) => !opts.visibleWorkIds || opts.visibleWorkIds.has(g.work_id))
+    .map((g) => {
+      const parsed = parse(g.title);
+      const qParts = [parsed.resolution, parsed.source, ...(parsed.hdr ?? []).slice(0, 1)].filter(Boolean);
+      const state: TrackedState = g.status === 'failed'
+        ? 'failed'
+        : g.status === 'imported'
+          ? 'imported'
+          : g.status === 'importing'
+            ? 'importing'
+            : g.status === 'downloading'
+              ? 'downloading'
+              : 'queued';
+      const status: TrackedStatus = g.status === 'failed' ? 'error' : 'ok';
+      return {
+        id: g.id,
+        grabId: g.id,
+        clientId: g.client_id ?? '',
+        clientName: opts.isAdmin ? (g.client_name ?? '') : '',
+        clientItemId: opts.isAdmin ? (g.client_item_id ?? '') : '',
+        protocol: g.protocol ?? 'torrent',
+        origin: 'muse' as const,
+        workId: g.work_id,
+        workTitle: g.work_title,
+        workKind: g.work_kind,
+        workYear: g.work_year,
+        posterPath: g.poster_path,
+        backdropPath: g.backdrop_path,
+        unitIds: g.unit_ids ?? [],
+        unitLabel: formatUnitLabel(g),
+        releaseTitle: opts.isAdmin ? g.title : null,
+        qualityLabel: qParts.length ? qParts.join(' ') : null,
+        indexer: opts.isAdmin ? g.indexer : null,
+        verdict: opts.isAdmin ? g.verdict : null,
+        category: null,
+        state,
+        status,
+        statusMessages: opts.isAdmin && g.error ? [{ code: 'grab-error', level: 'error' as const, message: g.error }] : [],
+        stage: null,
+        sizeBytes: Number(g.size_bytes) || 0,
+        downloadedBytes: 0,
+        progress: g.status === 'imported' ? 1 : 0,
+        speedBps: 0,
+        uploadSpeedBps: 0,
+        etaSeconds: null,
+        seeders: null,
+        leechers: null,
+        ratio: null,
+        seedingSeconds: null,
+        outputPath: null,
+        localPath: null,
+        updatedAt: g.grabbed_at.toISOString(),
+      };
+    });
+
+  const items = [...trackedItems, ...fallbackGrabItems];
 
   const clients = clientRows.map((c) => ({
     id: c.id,
