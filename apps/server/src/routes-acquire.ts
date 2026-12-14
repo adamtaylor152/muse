@@ -224,12 +224,26 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
       testResult = await test(next);
       if (!testResult.ok) return reply.code(400).send({ error: testResult.error });
     }
+    const indexerSettingsChanged = table === 'indexer' && Boolean(req.body.settings);
     await db.query(
       table === 'indexer'
-        ? `update indexer set name = $2, settings = $3, enabled = $4, priority = coalesce($5, priority), options = options || $6, failures = 0, disabled_until = null where id = $1`
+        ? `update indexer
+           set name = $2, settings = $3, enabled = $4, priority = coalesce($5, priority), options = options || $6,
+               failures = 0, disabled_until = null, retry_after_until = null, last_error = null,
+               rss_cursor_guid = case when $7 then null else rss_cursor_guid end,
+               rss_cursor_pub_date = case when $7 then null else rss_cursor_pub_date end
+           where id = $1`
         : `update download_client set name = $2, settings = $3, enabled = $4, category = coalesce($5, category), options = options || $6 where id = $1`,
-      [cur.id, next.name, sealFields(next.settings), next.enabled, table === 'indexer' ? req.body.priority ?? null : (req.body.category !== undefined ? nextCategory : null), sealFields(incomingOpts)],
+      table === 'indexer'
+        ? [cur.id, next.name, sealFields(next.settings), next.enabled, req.body.priority ?? null, sealFields(incomingOpts), indexerSettingsChanged]
+        : [cur.id, next.name, sealFields(next.settings), next.enabled, req.body.category !== undefined ? nextCategory : null, sealFields(incomingOpts)],
     );
+    if (indexerSettingsChanged) {
+      await db.query(
+        `update indexer_health set consecutive_failures = 0, last_error = null, cooldown_until = null, updated_at = now() where indexer_id = $1`,
+        [cur.id],
+      ).catch(() => undefined);
+    }
     if (table === 'indexer' && next.name !== cur.name) {
       await db.query(
         `update grab

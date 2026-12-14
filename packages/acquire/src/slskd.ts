@@ -478,10 +478,11 @@ export class SlskdClient implements DownloadClient {
         downloadsDir: opts.directories?.downloads?.trim() || undefined,
         subdirTemplate: opts.transfers?.download?.destination?.subdirectory,
       };
+      return this.#cachedOptions;
     } catch {
-      this.#cachedOptions = null;
+      // Do not permanently cache transient network/startup failures so subsequent polls recover automatically.
+      return null;
     }
-    return this.#cachedOptions;
   }
 
   async test(): Promise<TestResult> {

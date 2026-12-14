@@ -9,6 +9,8 @@ export interface IndexerRelease {
   infoUrl?: string;
   sizeBytes?: number;
   publishedAt?: Date;
+  /** Feed-level `<pubDate>` (distinct from `usenetdate`, used for monotonic RSS cursoring). */
+  feedPubDate?: Date;
   protocol: Protocol;
   seeders?: number;
   leechers?: number;

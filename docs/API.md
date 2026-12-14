@@ -33,7 +33,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Health and API description
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/health` | Liveness, public. |
+| GET | `/api/health` | Liveness & DB readiness (`SELECT 1`), public. Returns `200 { ok: true, db: true, tmdb }` or `503 { ok: false, db: false, error: 'database_unavailable' }`. |
 | GET | `/api/openapi.json` | OpenAPI 3.1 description of every route. |
 | GET | `/api/events` | Live updates as Server-Sent Events. Event names: `activity`, `queue`, `attention`. The web app reloads the matching data when one arrives. |
 
@@ -45,7 +45,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/auth/login` | `{ username, password }`: starts a session. |
 | POST | `/api/auth/logout` | Ends the session. |
 | POST | `/api/auth/plex` | Starts Plex PIN sign-in; returns the PIN and the URL to send the user to. |
-| GET | `/api/auth/plex/:id` | `?invite=` optional. Polls the PIN; signs in once approved. A new Plex account gets in if it's the first account, has a valid invite, or the owner shares Plex with it (friends and Plex Home). A shared account whose email matches an existing account is linked to it. A clashing username gets a number added. |
+| POST | `/api/auth/plex/:id` | `?invite=` optional. Polls the PIN; signs in once approved. A new Plex account gets in if it's the first account, has a valid invite, or the owner shares Plex with it (friends and Plex Home). A shared account whose email matches an existing account is linked to it. A clashing username gets a number added. |
 | GET | `/api/auth/invite/:token` | Public. `{ email, expiresAt }` for a valid invite; 410 if expired or used. |
 | POST | `/api/auth/invite/:token` | Public. `{ username, password }`: accepts the invite with a new account and signs in. 409 if the username is taken, 410 if the invite is gone. |
 | POST | `/api/auth/jellyfin` | `{ username, password }`: sign in with a Jellyfin/Emby account. |
@@ -64,7 +64,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/me/logins` | `{ plex, password, jellyfin, sso }`: how the signed-in user can sign in. |
 | POST | `/api/me/password` | `{ password, current? }`: sets or changes the user's password. `current` is required once one is set. |
 | POST | `/api/me/plex` | Starts Plex PIN sign-in to link a Plex account to the signed-in user. |
-| GET | `/api/me/plex/:id` | Polls the PIN; links once approved. 409 if that Plex account belongs to someone else. |
+| POST | `/api/me/plex/:id` | Polls the PIN; links once approved. 409 if that Plex account belongs to someone else. |
 | DELETE | `/api/me/plex` | Unlinks Plex. 400 unless the user has another way to sign in. |
 | POST, DELETE | `/api/me/jellyfin` | Self-service Jellyfin/Emby linking: `POST { username, password }` or `{ quickConnectSecret }` links the account (syncing stricter parental cap & avatar; 409 if linked elsewhere); `DELETE` unlinks (400 if last sign-in method). |
 | GET | `/api/me/plex-home` | The profiles in the signed-in person's Plex Home (`[{ id, name, thumb, pin, managed, admin, ratingCap, current }]`; empty without Plex or a Home). |
@@ -274,7 +274,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | Method | Path | What it does |
 |---|---|---|
 | GET, POST | `/api/indexers` | List; add `{ name, implementation, settings, enabled?, priority? }`. |
-| PATCH, DELETE | `/api/indexers/:id` | Change (pass `allowOffline: true` to save settings even when the indexer cannot be reached) or remove. |
+| GET | `/api/indexers/overview` | Unified indexer overview: per-indexer live health status, circuit-breaker cooldowns, daily API/grab quota usage, RSS cursor timestamps, and Prowlarr/Jackett sync manager metadata. |
+| PATCH, PUT, DELETE | `/api/indexers/:id` | Change (pass `allowOffline: true` to save settings even when the indexer cannot be reached; updating indexer `settings` resets stale RSS cursors and cooldown state) or remove. |
 | POST | `/api/indexers/:id/test` | Check it works. |
 | POST | `/api/indexers/prowlarr` | `{ url, apiKey }`: add every enabled Prowlarr indexer. |
 | GET, POST | `/api/download-clients` | List; add `{ name, implementation, settings, options?: { priority?, addPaused?, removeCompleted?, categories?: { movie?, series?, music? } }, enabled?, category? }`. When a new client has unreadable or pending directories, a post-create audit attempts file-verified path self-healing (saving a client-specific mapping, resolving alerts, retrying stuck imports, and returning `autoHealedMapping` when healed). |

@@ -959,7 +959,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
                     e.value as mbid
                from external_id e
                join work w on w.id = e.work_id
-              where e.provider = 'musicbrainz' and e.namespace = 'release_group' and lower(e.value) = lower($1)
+              where e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' and lower(e.value) = lower($1)
                 and w.kind = 'album' and w.added_at is not null and w.status = 'active'
               limit 1`,
             [req.query.mbid!],

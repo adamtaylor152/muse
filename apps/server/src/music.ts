@@ -301,7 +301,7 @@ export async function addTrack(db: pg.Pool, mb: MusicBrainz, mbid: string, rootF
   if (artistMbid) {
     const { rows: [a] } = await db.query<{ work_id: string }>(
       `select e.work_id from external_id e join work w on w.id = e.work_id
-       where e.provider = 'musicbrainz' and e.namespace = 'artist' and lower(e.value) = lower($1) and w.status = 'active' limit 1`,
+       where e.provider = 'musicbrainz' and e.namespace = 'artist' and e.status = 'current' and lower(e.value) = lower($1) and w.status = 'active' limit 1`,
       [artistMbid],
     );
     parentWorkId = a?.work_id ?? null;
@@ -768,7 +768,7 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
             db.query<{ value: string; id: string; has_file: boolean }>(
               `select lower(e.value) as value, w.id, exists (select 1 from file f where f.work_id = w.id) as has_file
                from external_id e join work w on w.id = e.work_id
-               where e.provider = 'musicbrainz' and e.namespace = 'recording' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1)`,
+               where e.provider = 'musicbrainz' and e.namespace = 'recording' and e.status = 'current' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1)`,
               [mbids],
             ),
             db.query<{ rec_mbid: string; album_id: string; has_file: boolean }>(

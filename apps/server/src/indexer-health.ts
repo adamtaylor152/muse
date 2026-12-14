@@ -138,9 +138,9 @@ export async function recordIndexerOutcome(
   const inc = result.countRequest ? 1 : 0;
   const lat = Math.max(1, Math.round(result.latencyMs));
   if (result.ok) {
-    await Promise.all([
-      db.query(
-        `insert into indexer_health (indexer_id, day, requests_today, grabs_today, consecutive_failures, last_error, cooldown_until, avg_latency_ms, last_success_at, updated_at)
+    await db.query(
+      `with up as (
+         insert into indexer_health (indexer_id, day, requests_today, grabs_today, consecutive_failures, last_error, cooldown_until, avg_latency_ms, last_success_at, updated_at)
          values ($1, (now() at time zone 'utc')::date, $3, 0, 0, null, null, $2, now(), now())
          on conflict (indexer_id) do update set
            requests_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.requests_today + $3 else $3 end,
@@ -151,16 +151,14 @@ export async function recordIndexerOutcome(
            cooldown_until = null,
            avg_latency_ms = case when indexer_health.avg_latency_ms = 0 then $2 else round(indexer_health.avg_latency_ms * 0.7 + $2 * 0.3)::int end,
            last_success_at = now(),
-           updated_at = now()`,
-        [indexerId, lat, inc],
-      ),
-      db.query(
-        `update indexer
-         set last_ok_at = now(), last_error = null, failures = 0, disabled_until = null, retry_after_until = null, latency_ms = $2
-         where id = $1`,
-        [indexerId, lat],
-      ),
-    ]);
+           updated_at = now()
+         returning indexer_id
+       )
+       update indexer
+       set last_ok_at = now(), last_error = null, failures = 0, disabled_until = null, retry_after_until = null, latency_ms = $2
+       where id = $1`,
+      [indexerId, lat, inc],
+    );
     return { failures: 0, cooldownUntil: null };
   }
 
@@ -181,49 +179,50 @@ export async function recordIndexerOutcome(
     : null;
 
   const { rows: [h] } = await db.query<{ consecutive_failures: number; cooldown_until: Date | null }>(
-    `insert into indexer_health (indexer_id, day, requests_today, grabs_today, consecutive_failures, last_error, cooldown_until, updated_at)
-     values (
-       $1,
-       (now() at time zone 'utc')::date,
-       $4,
-       0,
-       case when $7 then 0 else 1 end,
-       $2,
-       case
-         when $7 then null
-         when $6::int is not null then now() + make_interval(secs => $6::int)
-         when $3 then now() + make_interval(mins => ($5::int[])[1])
-         else null
-       end,
-       now()
+    `with up as (
+       insert into indexer_health (indexer_id, day, requests_today, grabs_today, consecutive_failures, last_error, cooldown_until, updated_at)
+       values (
+         $1,
+         (now() at time zone 'utc')::date,
+         $4,
+         0,
+         case when $7 then 0 else 1 end,
+         $2,
+         case
+           when $7 then null
+           when $6::int is not null then now() + make_interval(secs => $6::int)
+           when $3 then now() + make_interval(mins => ($5::int[])[1])
+           else null
+         end,
+         now()
+       )
+       on conflict (indexer_id) do update set
+         requests_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.requests_today + $4 else $4 end,
+         grabs_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.grabs_today else 0 end,
+         day = (now() at time zone 'utc')::date,
+         consecutive_failures = case when $7 then indexer_health.consecutive_failures else indexer_health.consecutive_failures + 1 end,
+         last_error = $2,
+         cooldown_until = case
+           when $7 then indexer_health.cooldown_until
+           when $6::int is not null then now() + make_interval(secs => $6::int)
+           when $3 or (indexer_health.consecutive_failures + 1) >= 2
+             then now() + make_interval(mins => ($5::int[])[least(array_length($5::int[], 1), indexer_health.consecutive_failures + 1)])
+           else indexer_health.cooldown_until
+         end,
+         updated_at = now()
+       returning consecutive_failures, cooldown_until
+     ),
+     sync_ix as (
+       update indexer
+       set failures = up.consecutive_failures,
+           last_error = $2,
+           disabled_until = up.cooldown_until,
+           retry_after_until = case when $6::int is not null then up.cooldown_until else retry_after_until end
+       from up
+       where indexer.id = $1
      )
-     on conflict (indexer_id) do update set
-       requests_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.requests_today + $4 else $4 end,
-       grabs_today = case when indexer_health.day = (now() at time zone 'utc')::date then indexer_health.grabs_today else 0 end,
-       day = (now() at time zone 'utc')::date,
-       consecutive_failures = case when $7 then indexer_health.consecutive_failures else indexer_health.consecutive_failures + 1 end,
-       last_error = $2,
-       cooldown_until = case
-         when $7 then indexer_health.cooldown_until
-         when $6::int is not null then now() + make_interval(secs => $6::int)
-         when $3 or (indexer_health.consecutive_failures + 1) >= 2
-           then now() + make_interval(mins => ($5::int[])[least(array_length($5::int[], 1), indexer_health.consecutive_failures + 1)])
-         else indexer_health.cooldown_until
-       end,
-       updated_at = now()
-     returning consecutive_failures, cooldown_until`,
+     select consecutive_failures, cooldown_until from up`,
     [indexerId, errText, isRateOrServer, inc, BACKOFF_MINUTES, explicitRetrySecs, isParamError],
-  );
-
-  // Keep `indexer` table in lockstep with `indexer_health` (eliminates split-brain cooldowns).
-  await db.query(
-    `update indexer
-     set failures = $2,
-         last_error = $3,
-         disabled_until = $4,
-         retry_after_until = case when $5::int is not null then $4 else retry_after_until end
-     where id = $1`,
-    [indexerId, h?.consecutive_failures ?? 1, errText, h?.cooldown_until ?? null, explicitRetrySecs],
   );
   return { failures: h?.consecutive_failures ?? 1, cooldownUntil: h?.cooldown_until ?? null };
 }

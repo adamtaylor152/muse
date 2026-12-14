@@ -241,6 +241,7 @@ function parseItem(item: XmlElement, protocol: Protocol, indexer: string): Index
     infoUrl: infoUrl || undefined,
     sizeBytes: num(attr('size')) ?? num(enclosure?.attrs.length) ?? num(textOf(item, 'size')),
     publishedAt: published,
+    feedPubDate: pubDate && !Number.isNaN(pubDate.getTime()) ? pubDate : undefined,
     seeders: num(attr('seeders')),
     leechers: num(attr('leechers')),
     peers: num(attr('peers')),
@@ -537,7 +538,10 @@ export class NewznabIndexer {
       if (textParams.q) {
         try {
           return parseReleases(await this.get(textParams), this.protocol, this.name);
-        } catch {
+        } catch (err) {
+          if (err instanceof IndexerError && (err.kind === 'rate-limit' || err.kind === 'grab-limit' || err.kind === 'auth' || err.kind === 'disabled')) {
+            throw err;
+          }
           return primary;
         }
       }

@@ -181,6 +181,10 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
   const totalEntries = buf.readUInt16LE(eocd + 10);
   const cdSize = buf.readUInt32LE(eocd + 12);
   const cdOffset = buf.readUInt32LE(eocd + 16);
+  // ZIP64 sentinels require external 64-bit extractors rather than misreading 32-bit offsets/sizes.
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw Object.assign(new Error('ZIP64 archive requires external extractor'), { code: 'ZIP_ENTRY_TOO_LARGE' });
+  }
   if (cdOffset + cdSize > buf.length) throw Object.assign(new Error('Corrupt ZIP central directory'), { code: 'ARCHIVE_CORRUPT' });
 
   const resolvedDest = resolve(destDir);
@@ -200,6 +204,9 @@ async function extractZipBuiltin(archivePath: string, destDir: string): Promise<
     const commentLen = buf.readUInt16LE(pos + 32);
     const extAttr = buf.readUInt32LE(pos + 38);
     const localOffset = buf.readUInt32LE(pos + 42);
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOffset === 0xffffffff) {
+      throw Object.assign(new Error('ZIP64 entry requires external extractor'), { code: 'ZIP_ENTRY_TOO_LARGE' });
+    }
     const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
     pos += 46 + nameLen + extraLen + commentLen;
     if (!name || name.endsWith('/') || name.startsWith('__MACOSX/')) continue;
@@ -525,6 +532,7 @@ export async function unpackDownloadArchives(
   let sawMissingNonZipTool = false;
   let sawEncrypted: string | null = null;
   let sawCorrupt: string | null = null;
+  let sawRejected: string | null = null;
   for (let i = 0; i < archives.length; i++) {
     const archive = archives[i]!;
     const ext = extname(archive).toLowerCase();
@@ -565,6 +573,7 @@ export async function unpackDownloadArchives(
       } else {
         if (extRes.encrypted) sawEncrypted = `Archive is password-protected (${basename(archive)})`;
         else if (extRes.corrupt) sawCorrupt = `Archive failed CRC/integrity check (${basename(archive)})`;
+        else if (extRes.rejected) sawRejected = extRes.error || `Archive rejected by safety preflight (${basename(archive)})`;
         else if (ext !== '.zip' && extRes.missingAllTools) sawMissingNonZipTool = true;
         await removeTree(archiveDest);
       }
@@ -580,6 +589,9 @@ export async function unpackDownloadArchives(
     }
     if (sawCorrupt) {
       throw Object.assign(new Error(sawCorrupt), { code: 'ARCHIVE_CORRUPT' });
+    }
+    if (sawRejected) {
+      throw Object.assign(new Error(sawRejected), { code: 'ARCHIVE_UNSAFE' });
     }
     if (sawMissingNonZipTool) {
       throw Object.assign(new Error('Archive contains .rar or .7z files, but no extractor (7z, unrar, or bsdtar) is installed'), { code: 'MISSING_UNPACK_TOOL' });

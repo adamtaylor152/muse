@@ -120,20 +120,34 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
   const pausedKinds: string[] = [];
   if (metadataCooldownRemainingMs(db) > 0) pausedKinds.push(...METADATA_JOB_KINDS);
   if (musicMetadataCooldownRemainingMs(db) > 0) pausedKinds.push(...MUSIC_METADATA_JOB_KINDS);
-  const { rows: [job] } = await db.query<{ id: string; kind: string; payload: Record<string, unknown>; attempts: number }>(
-    `update job set status = 'running', attempts = attempts + 1
-     where id = (
-       select id from job
-       where status = 'queued' and run_after <= now()
-         and not (kind = any ($1::text[]))
-         and not (kind = any ($2::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($2::text[])))
-         and not (kind = any ($3::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($3::text[])))
-         and not (kind = 'refresh-metadata' and exists (select 1 from job r where r.kind = 'backfill-metadata' and (r.status = 'running' or (r.status = 'queued' and r.run_after <= now() + interval '10 seconds'))))
-       order by priority desc, run_after, id for update skip locked limit 1
-     )
-     returning id, kind, payload, attempts`,
-    [pausedKinds, [...MUSIC_METADATA_JOB_KINDS], [...METADATA_JOB_KINDS]],
-  );
+  let job: { id: string; kind: string; payload: Record<string, unknown>; attempts: number } | undefined;
+  const claimClient = await db.connect();
+  try {
+    await claimClient.query('begin');
+    // Serialize claim checks briefly so single-flight metadata job families never race into double execution.
+    await claimClient.query(`select pg_advisory_xact_lock(78341299)`);
+    const { rows: [claimed] } = await claimClient.query<{ id: string; kind: string; payload: Record<string, unknown>; attempts: number }>(
+      `update job set status = 'running', attempts = attempts + 1
+       where id = (
+         select id from job
+         where status = 'queued' and run_after <= now()
+           and not (kind = any ($1::text[]))
+           and not (kind = any ($2::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($2::text[])))
+           and not (kind = any ($3::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($3::text[])))
+           and not (kind = 'refresh-metadata' and exists (select 1 from job r where r.kind = 'backfill-metadata' and (r.status = 'running' or (r.status = 'queued' and r.run_after <= now() + interval '10 seconds'))))
+         order by priority desc, run_after, id for update skip locked limit 1
+       )
+       returning id, kind, payload, attempts`,
+      [pausedKinds, [...MUSIC_METADATA_JOB_KINDS], [...METADATA_JOB_KINDS]],
+    );
+    await claimClient.query('commit');
+    job = claimed;
+  } catch (e) {
+    await claimClient.query('rollback').catch(() => undefined);
+    throw e;
+  } finally {
+    claimClient.release();
+  }
   if (!job) return false;
   try {
     const handler = handlers[job.kind];
@@ -188,13 +202,26 @@ export function startWorker(
   opts: { concurrency?: number } = {},
 ) {
   let stopped = false;
+  const sleepers = new Set<() => void>();
+  const sleep = (ms: number) => new Promise<void>((resolve) => {
+    const done = () => {
+      sleepers.delete(wake);
+      resolve();
+    };
+    const t = setTimeout(done, ms);
+    const wake = () => {
+      clearTimeout(t);
+      done();
+    };
+    sleepers.add(wake);
+  });
   const concurrency = Math.max(1, Math.min(opts.concurrency ?? 4, 8));
   const timers = schedules.map((s) => {
     const tick = () => void enqueue(db, s.kind, {}, { dedupeKey: `schedule:${s.kind}` }).catch(() => undefined);
     tick();
     return setInterval(tick, s.everyMs);
   });
-  void (async () => {
+  const loopPromise = (async () => {
     // Jobs left running by a crash go back to the queue, queued refresh-metadata jobs jump ahead of heavy episode syncs,
     // and previously rate-limited refresh-metadata failures recover automatically on startup.
     await db.query(`update job set status = 'queued' where status = 'running'`).catch(() => undefined);
@@ -217,14 +244,19 @@ export function startWorker(
       Array.from({ length: concurrency }, async () => {
         while (!stopped) {
           const worked = await runOne(db, handlers).catch(() => false);
-          if (!worked) await new Promise((r) => setTimeout(r, 1000));
+          if (!worked && !stopped) await sleep(1000);
         }
       }),
     );
   })();
-  return () => {
+  return async (timeoutMs = 5000) => {
     stopped = true;
     timers.forEach(clearInterval);
+    for (const wake of [...sleepers]) wake();
+    await Promise.race([
+      loopPromise.catch(() => undefined),
+      new Promise<void>((r) => { const t = setTimeout(r, timeoutMs); t.unref?.(); }),
+    ]);
   };
 }
 

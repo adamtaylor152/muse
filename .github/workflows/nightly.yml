@@ -21,20 +21,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 22, cache: pnpm }
-      - run: pnpm install --frozen-lockfile
+        with: { node-version: 24, cache: pnpm }
+      - id: install
+        run: pnpm install --frozen-lockfile
       - name: Live API smoke tests
         run: pnpm test:live
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         env:
           TVDB_API_KEY: ${{ secrets.TVDB_API_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           ACOUSTID_CLIENT_KEY: ${{ secrets.ACOUSTID_CLIENT_KEY }}
       - name: Importers against the real apps
         run: pnpm verify:importers
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
       - name: API performance budget
         run: pnpm perf
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
       - name: Scan and import budget
         run: pnpm perf:scan
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}

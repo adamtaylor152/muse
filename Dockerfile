@@ -8,7 +8,8 @@ COPY apps apps
 RUN CI=true pnpm install --frozen-lockfile \
  && pnpm build \
  && CI=true pnpm install --frozen-lockfile --prod \
- && rm -rf /root/.cache /root/.local/share/pnpm
+ && rm -rf /root/.cache /root/.local/share/pnpm \
+    packages/*/test apps/*/test apps/web/src apps/web/public
 
 FROM node:24-alpine AS runtime
 LABEL org.opencontainers.image.title="Muse 360" \

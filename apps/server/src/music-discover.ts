@@ -76,7 +76,7 @@ export async function lookupMusicOwnership(db: pg.Pool, items: { kind: 'artist' 
                or exists (select 1 from work a join file f on f.work_id = a.id where a.kind in ('album', 'track') and a.metadata->>'parentWorkId' = w.id::text)) as has_files,
               coalesce(w.metadata->>'poster_path', (select a.metadata->>'poster_path' from work a where a.kind = 'album' and a.metadata->>'parentWorkId' = w.id::text and a.metadata->>'poster_path' is not null limit 1)) as poster
        from external_id e join work w on w.id = e.work_id
-       where e.provider = 'musicbrainz' and e.namespace = 'artist' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
+       where e.provider = 'musicbrainz' and e.namespace = 'artist' and e.status = 'current' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
       [artistMbids],
     );
     for (const r of rows) {
@@ -93,7 +93,7 @@ export async function lookupMusicOwnership(db: pg.Pool, items: { kind: 'artist' 
               exists (select 1 from file f where f.work_id = w.id) as has_files,
               w.metadata->>'poster_path' as poster
        from external_id e join work w on w.id = e.work_id
-       where e.provider = 'musicbrainz' and e.namespace = 'release_group' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
+       where e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
       [albumMbids],
     );
     for (const r of rows) {
@@ -111,7 +111,7 @@ export async function lookupMusicOwnership(db: pg.Pool, items: { kind: 'artist' 
                 exists (select 1 from file f where f.work_id = w.id) as has_files,
                 w.metadata->>'poster_path' as poster
          from external_id e join work w on w.id = e.work_id
-         where e.provider = 'musicbrainz' and e.namespace = 'recording' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
+         where e.provider = 'musicbrainz' and e.namespace = 'recording' and e.status = 'current' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
         [trackMbids],
       ),
       db.query<{ mbid: string; album_id: string; poster: string | null }>(
@@ -666,7 +666,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
 
     const findLocalArtist = (id: string) => db.query<{ id: string; metadata: Record<string, unknown> }>(
       `select w.id, w.metadata from external_id e join work w on w.id = e.work_id
-       where e.provider = 'musicbrainz' and e.namespace = 'artist' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
+       where e.provider = 'musicbrainz' and e.namespace = 'artist' and e.status = 'current' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
       [id],
     ).then((r) => r.rows[0] ?? null);
 
@@ -746,7 +746,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
                   (select count(*) from file f where f.work_id = w.id)::int as files,
                   (select coalesce(nullif(f.facts->'mediaInfo'->>'musicFormat', ''), case when lower(f.path) like '%.flac' then 'flac' when lower(f.path) like '%.mp3' then 'mp3' end) from file f where f.work_id = w.id limit 1) as "audioFormat"
            from external_id e join work w on w.id = e.work_id
-           where e.provider = 'musicbrainz' and e.namespace = 'release_group' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
+           where e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
           [rgMbids],
         )
       : { rows: [] };
@@ -874,7 +874,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
     let rawSimilar: { artistMbid: string; name: string; coverUrl?: string | null }[];
     const findLocalAlbum = (id: string) => db.query<{ id: string; metadata: Record<string, unknown> }>(
       `select w.id, w.metadata from external_id e join work w on w.id = e.work_id
-       where e.provider = 'musicbrainz' and e.namespace = 'release_group' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
+       where e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
       [id],
     ).then((r) => r.rows[0] ?? null);
 
@@ -1037,7 +1037,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
             `select lower(e.value) as mbid, w.id, w.monitored, exists (select 1 from file f where f.work_id = w.id) as has_file,
                     (select f.id from file f where f.work_id = w.id and ${streamableAudioSql('f')} order by f.size desc limit 1) as file_id
              from external_id e join work w on w.id = e.work_id
-             where e.provider = 'musicbrainz' and e.namespace = 'recording' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
+             where e.provider = 'musicbrainz' and e.namespace = 'recording' and e.status = 'current' and w.added_at is not null and w.status = 'active' and lower(e.value) = any ($1::text[])`,
             [recMbids],
           )).rows.map((r) => [r.mbid, r]),
         )
@@ -1191,7 +1191,7 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       db.query<{ id: string; metadata: Record<string, unknown>; file_id: string | null }>(
         `select w.id, w.metadata, (select f.id from file f where f.work_id = w.id and ${streamableAudioSql('f')} order by f.size desc limit 1) as file_id
          from external_id e join work w on w.id = e.work_id
-         where e.provider = 'musicbrainz' and e.namespace = 'recording' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
+         where e.provider = 'musicbrainz' and e.namespace = 'recording' and e.status = 'current' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
         [rec.mbid],
       ).then((r) => r.rows[0] ?? null),
       db.query<{ album_id: string; album_title: string; has_file: boolean; file_id: string | null }>(

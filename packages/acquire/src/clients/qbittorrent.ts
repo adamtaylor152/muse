@@ -128,6 +128,7 @@ export class QBittorrentClient implements DownloadClient {
   private readonly settings: ClientSettings;
   private readonly fetchFn: FetchFn;
   private cookie?: string;
+  private loginPromise?: Promise<void>;
   private webApiVersion?: string;
 
   constructor(settings: ClientSettings) {
@@ -140,29 +141,37 @@ export class QBittorrentClient implements DownloadClient {
   }
 
   private async login(): Promise<void> {
-    const origin = new URL(this.settings.url).origin;
-    const body = new URLSearchParams({ username: this.settings.username ?? '', password: this.settings.password ?? '' });
-    const res = await send(this.fetchFn, this.url('auth/login'), {
-      method: 'POST',
-      headers: { referer: origin, origin },
-      body,
-    });
-    const text = (await res.text()).trim();
-    if (res.status === 403) {
-      if (/ban|too many/i.test(text)) {
+    if (this.loginPromise) return this.loginPromise;
+    this.loginPromise = (async () => {
+      const origin = new URL(this.settings.url).origin;
+      const body = new URLSearchParams({ username: this.settings.username ?? '', password: this.settings.password ?? '' });
+      const res = await send(this.fetchFn, this.url('auth/login'), {
+        method: 'POST',
+        headers: { referer: origin, origin },
+        body,
+      });
+      const text = (await res.text()).trim();
+      if (res.status === 403) {
+        if (/ban|too many/i.test(text)) {
+          throw new Error('qBittorrent has temporarily banned this IP after too many failed logins');
+        }
+        if (/host|csrf|unauthorized/i.test(text)) {
+          throw new Error('qBittorrent rejected the request due to Host Header or CSRF protection — disable Host Header Validation or check your reverse proxy headers');
+        }
         throw new Error('qBittorrent has temporarily banned this IP after too many failed logins');
       }
-      if (/host|csrf|unauthorized/i.test(text)) {
-        throw new Error('qBittorrent rejected the request due to Host Header or CSRF protection — disable Host Header Validation or check your reverse proxy headers');
-      }
-      throw new Error('qBittorrent has temporarily banned this IP after too many failed logins');
+      if (!res.ok) throw new Error(`qBittorrent returned HTTP ${res.status}`);
+      if (text === 'Fails.') throw new Error('Wrong username or password');
+      const cookies = res.headers.getSetCookie().map((c) => c.split(';')[0]!).filter(Boolean);
+      const sid = cookies.find((c) => /^(SID|QBT_SID_\d+)=/.test(c)) ?? cookies[0];
+      // No cookie with "Ok." means auth is bypassed for this address (localhost/whitelist).
+      this.cookie = sid ?? '';
+    })();
+    try {
+      await this.loginPromise;
+    } finally {
+      this.loginPromise = undefined;
     }
-    if (!res.ok) throw new Error(`qBittorrent returned HTTP ${res.status}`);
-    if (text === 'Fails.') throw new Error('Wrong username or password');
-    const cookies = res.headers.getSetCookie().map((c) => c.split(';')[0]!).filter(Boolean);
-    const sid = cookies.find((c) => /^(SID|QBT_SID_\d+)=/.test(c)) ?? cookies[0];
-    // No cookie with "Ok." means auth is bypassed for this address (localhost/whitelist).
-    this.cookie = sid ?? '';
   }
 
   private async call(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
