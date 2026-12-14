@@ -421,7 +421,7 @@ function Servers() {
     const ctrl = new AbortController();
     plexAbortRef.current = ctrl;
     try {
-      const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>('/plex/pin', (id) => `/plex/pin/${id}`, { signal: ctrl.signal });
+      const r = await plexPopup<{ done: boolean; user?: { username: string }; servers?: PlexServer[] }>('/plex/pin', (id) => `/plex/pin/${id}`, { signal: ctrl.signal, checkMethod: 'POST' });
       setPlex({ user: r.user!.username, servers: r.servers! });
       setJelly(false);
       setSubsonic(false);

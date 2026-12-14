@@ -1893,18 +1893,38 @@ export async function grab(
   opts?: { skipIfActive?: boolean },
 ) {
   const lockKey = `grab:${workId}:${version ?? ''}`;
-  const lockClient = await db.connect();
+  // Non-blocking pg_try_advisory_lock with release-between-retries avoids ever deadlocking pg.Pool under bursts.
+  let lockClient: pg.PoolClient | undefined;
   let locked = false;
   let unlockErr: Error | undefined;
+  const maxAttempts = opts?.skipIfActive ? 1 : 40;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const c = await db.connect();
+    try {
+      const { rows } = await c.query<{ ok: boolean }>(`select pg_try_advisory_lock(hashtext($1)) as ok`, [lockKey]);
+      if (rows[0]?.ok) {
+        lockClient = c;
+        locked = true;
+        break;
+      }
+      c.release();
+    } catch (err) {
+      c.release(err as Error);
+      throw err;
+    }
+    if (attempt + 1 < maxAttempts) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  if (!locked || !lockClient) {
+    if (opts?.skipIfActive) return undefined;
+    throw Object.assign(new Error('Another download grab for this title is already in progress; try again shortly.'), { statusCode: 409 });
+  }
   try {
-    await lockClient.query(`select pg_advisory_lock(hashtext($1))`, [lockKey]);
-    locked = true;
     if (opts?.skipIfActive && await activeGrab(db, workId, unitIds, version)) return undefined;
     return await grabUnlocked(db, workId, unitIds, d, f, version);
   } finally {
-    if (locked) {
-      await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [lockKey]).catch((e: Error) => { unlockErr = e; });
-    }
+    await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [lockKey]).catch((e: Error) => { unlockErr = e; });
     lockClient.release(unlockErr);
   }
 }
@@ -2997,7 +3017,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
     let unpackedSubs: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
     let unpackMissingTool: string | null = null;
-    let unpackFatalError: { code: 'ARCHIVE_ENCRYPTED' | 'ARCHIVE_CORRUPT'; message: string } | null = null;
+    let unpackFatalError: { code: 'ARCHIVE_ENCRYPTED' | 'ARCHIVE_CORRUPT' | 'ARCHIVE_UNSAFE'; message: string } | null = null;
     try {
       if (!(await exists(path))) {
         const rawRemote = remote ?? path;
@@ -3048,7 +3068,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
         } catch (err) {
           const code = (err as { code?: string }).code;
           if (code === 'MISSING_UNPACK_TOOL') unpackMissingTool = (err as Error).message;
-          else if (code === 'ARCHIVE_ENCRYPTED' || code === 'ARCHIVE_CORRUPT') {
+          else if (code === 'ARCHIVE_ENCRYPTED' || code === 'ARCHIVE_CORRUPT' || code === 'ARCHIVE_UNSAFE') {
             unpackFatalError = { code, message: (err as Error).message };
           }
         }
@@ -3065,7 +3085,11 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
         const detail = unpackFatalError?.message ?? unpackMissingTool ?? `No ${kindWord} files found in ${path}.`;
         await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, unpackFatalError?.message ?? unpackMissingTool ?? `No ${kindWord} files in the download`]);
         if (unpackFatalError) {
-          const reasonCode = unpackFatalError.code === 'ARCHIVE_ENCRYPTED' ? 'encrypted-archive' : 'corrupt-archive';
+          const reasonCode = unpackFatalError.code === 'ARCHIVE_ENCRYPTED'
+            ? 'encrypted-archive'
+            : unpackFatalError.code === 'ARCHIVE_UNSAFE'
+              ? 'unsafe-archive'
+              : 'corrupt-archive';
           await addToBlocklist(db, {
             workId: w.id,
             title: g.release.title,
@@ -3596,6 +3620,9 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
       }
       await logActivity(db, { kind: 'search', workId: w.id, message: `Pushed release ${release.title} (${release.indexer}): fits ${want.label}`, data: { considered: 1, accepted: 1, top: [{ title: release.title, indexer: release.indexer, verdict: d.verdict, rejections: [], accepted: true }] } });
       const grabId = await grab(db, w.id, want.unitIds, { release, verdict: d.verdict }, f, version, { skipIfActive: true });
+      if (!grabId && await activeGrab(db, w.id, want.unitIds, version)) {
+        return { matched: true, workId: w.id, workTitle: w.title, decision: 'ignored', verdict: 'Already downloading.', rejections: ['Already downloading'] };
+      }
       return { matched: true, workId: w.id, workTitle: w.title, decision: grabId ? 'grabbed' : 'rejected', verdict: grabId ? d.verdict : 'Accepted, but no download client is configured for this protocol.', rejections: grabId ? [] : ['No download client configured'], grabId };
     }
   }

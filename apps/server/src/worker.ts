@@ -96,7 +96,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       ).catch(() => undefined);
       await db.query(`delete from music_sync_tombstone where deleted_at < now() - interval '90 days'`).catch(() => undefined);
       await db.query(
-        `update music_spotify_import set payload = '{}'::jsonb where status in ('done', 'failed') and updated_at < now() - interval '7 days' and payload <> '{}'::jsonb`,
+        `update music_spotify_import set payload = '{}'::jsonb where status in ('done', 'error') and updated_at < now() - interval '7 days' and payload <> '{}'::jsonb`,
       ).catch(() => undefined);
     },
     // RSS: parallel, cursor-paginated feed sync across all active indexers; matches by external IDs first, then normalized title.

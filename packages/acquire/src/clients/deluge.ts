@@ -127,7 +127,7 @@ export class DelugeClient implements DownloadClient {
   }
 
   private async call<T>(method: string, params: unknown[] = []): Promise<T> {
-    if (!this.cookie) await this.login();
+    if (!this.cookie || this.loginPromise) await this.login();
     try {
       return await this.raw<T>(method, params);
     } catch (e) {

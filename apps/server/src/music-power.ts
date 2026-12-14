@@ -373,7 +373,7 @@ export async function foldableSingles(db: pg.Pool): Promise<FoldableAlbum[]> {
        and w.metadata->>'albumMbid' ~* $1
        and not exists (
          select 1 from external_id ae join work aw on aw.id = ae.work_id
-         where ae.provider = 'musicbrainz' and ae.namespace = 'release_group'
+         where ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
            and lower(ae.value) = lower(w.metadata->>'albumMbid') and aw.added_at is not null and aw.status = 'active'
        )
      order by w.added_at desc`,

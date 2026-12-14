@@ -236,11 +236,12 @@ export function useFocusTrap(
     const prevFocus = document.activeElement as HTMLElement | null;
     const el = containerRef.current;
     if (el) {
-      const focusables = [...el.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)];
+      const focusables = [...el.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter((n) => n.offsetParent !== null);
       (focusables[0] ?? el).focus();
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         if (onEscRef.current) {
           e.preventDefault();
           onEscRef.current();

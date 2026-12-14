@@ -123,10 +123,12 @@ export function isRemoteRequest(
     ? req.headers['x-forwarded-host'].split(',')[0]?.trim()
     : undefined;
   const host = typeof req.headers.host === 'string' ? req.headers.host : undefined;
-  const effectiveHost = fwdHost || host;
 
-  if (publicHost && effectiveHost && stripPort(effectiveHost) === publicHost.toLowerCase()) {
-    return true;
+  if (publicHost) {
+    const pub = publicHost.toLowerCase();
+    if ((fwdHost && stripPort(fwdHost) === pub) || (host && stripPort(host) === pub)) {
+      return true;
+    }
   }
 
   const xff = rightmostForwardedIp(req.headers['x-forwarded-for']);

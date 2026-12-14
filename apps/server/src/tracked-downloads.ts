@@ -92,9 +92,12 @@ function clientProtocol(implementation: string): 'usenet' | 'torrent' | 'soulsee
 
 function itemMatchesWatchedCategories(item: QueueItem, watchedCats: string[], clientImpl?: string): boolean {
   if (!watchedCats.length) return true;
+  if (watchedCats.some((c) => c === '*')) return true;
   const isSab = clientImpl?.toLowerCase() === 'sabnzbd';
-  if (watchedCats.some((c) => c === '*' || (isSab && c.toLowerCase() === 'default'))) return true;
   const cat = item.category?.trim().toLowerCase();
+  if (isSab && watchedCats.some((c) => c.toLowerCase() === 'default') && (!cat || cat === '*' || cat === 'default')) {
+    return true;
+  }
   if (!cat) return false;
   return watchedCats.some((c) => c.toLowerCase() === cat);
 }
@@ -534,11 +537,9 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
         const itemKey = item.id.toLowerCase();
         if (matchedItemIdsForGrabs.has(itemKey)) continue;
         if (!itemMatchesWatchedCategories(item, configuredCats, row.implementation)) continue;
-        // Deduplicate slskd child track items when a parent album grab already owns the same Soulseek user+folder.
+        // Deduplicate slskd child track items when a parent album grab already owns the same Soulseek user::folder prefix.
         if (proto === 'soulseek') {
-          const slskdParts = itemKey.split(':');
-          const albumPrefix = slskdParts.length >= 3 ? `${slskdParts[0]}:${slskdParts[1]}:` : null;
-          if (albumPrefix && [...matchedItemIdsForGrabs].some((m) => m.startsWith(albumPrefix))) continue;
+          if ([...matchedItemIdsForGrabs].some((m) => itemKey.startsWith(`${m}/`))) continue;
         }
 
         seenItemIds.add(itemKey);

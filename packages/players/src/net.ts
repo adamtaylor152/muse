@@ -101,15 +101,29 @@ export function isBlockedSpeakerIp(ip: string, allowLoopback = false, publicOnly
       const v4 = `${(h[6]! >> 8) & 0xff}.${h[6]! & 0xff}.${(h[7]! >> 8) & 0xff}.${h[7]! & 0xff}`;
       return isBlockedSpeakerIp(v4, allowLoopback, publicOnly);
     }
-    // fe80::/10 (IPv6 link-local)
-    if ((h[0]! & 0xffc0) === 0xfe80) return true;
+    // ::/96 (deprecated IPv4-compatible IPv6)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+      const v4 = `${(h[6]! >> 8) & 0xff}.${h[6]! & 0xff}.${(h[7]! >> 8) & 0xff}.${h[7]! & 0xff}`;
+      return isBlockedSpeakerIp(v4, allowLoopback, publicOnly);
+    }
+    // 64:ff9b::/96 (NAT64 well-known prefix embedding IPv4)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+      const v4 = `${(h[6]! >> 8) & 0xff}.${h[6]! & 0xff}.${(h[7]! >> 8) & 0xff}.${h[7]! & 0xff}`;
+      return isBlockedSpeakerIp(v4, allowLoopback, publicOnly);
+    }
+    // fe80::/10 (IPv6 link-local) and fec0::/10 (deprecated site-local)
+    if ((h[0]! & 0xffc0) === 0xfe80 || (h[0]! & 0xffc0) === 0xfec0) return true;
     // ff00::/8 (IPv6 multicast)
     if ((h[0]! & 0xff00) === 0xff00) return true;
     // fd00:ec2::254 (AWS EC2 IPv6 IMDSv2)
     if (h[0] === 0xfd00 && h[1] === 0x0ec2 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 0x0254) {
       return true;
     }
-    if (publicOnly && (h[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if (publicOnly) {
+      // Allowlist global unicast 2000::/3 only, excluding 2001:db8::/32 documentation range
+      if ((h[0]! & 0xe000) !== 0x2000) return true;
+      if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
+    }
     return false;
   }
   return true;

@@ -1415,6 +1415,11 @@ function ManualImportDrawer({
                   setWorkPickerOpen(true);
                 }}
                 onKeyDown={(e) => {
+                  if (e.key === 'Escape' && workPickerOpen) {
+                    e.preventDefault();
+                    setWorkPickerOpen(false);
+                    return;
+                  }
                   if (!workPickerOpen || !workHits.length) return;
                   if (e.key === 'ArrowDown') {
                     e.preventDefault();

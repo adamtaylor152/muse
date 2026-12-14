@@ -1,6 +1,6 @@
 import './app.css';
 import { createHashHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router';
-import { lazy, StrictMode, Suspense, type ComponentType, type JSX } from 'react';
+import { Component, lazy, StrictMode, Suspense, type ComponentType, type JSX, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, Attention, Calendar } from './activity.tsx';
 import { AuthGate, canDo, useMe } from './auth.tsx';
@@ -30,11 +30,34 @@ const MusicAlbumPage = lazy(() => import('./music.tsx').then((m) => ({ default: 
 const MusicSongPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicSongPage })));
 const MusicListPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicListPage })));
 
+class RouteErrorBoundary extends Component<{ children: ReactNode }, { error?: Error }> {
+  override state: { error?: Error } = {};
+  static getDerivedStateFromError(error: Error) { return { error }; }
+  override render() {
+    if (this.state.error) {
+      return (
+        <div className="page">
+          <div className="callout callout-bad">
+            <strong>Couldn’t load this view</strong>
+            <p className="muted">{this.state.error.message || 'An unexpected error occurred while loading this screen.'}</p>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => window.location.reload()}>
+              Reload page
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function LazyRoute({ Component }: { Component: ComponentType }) {
   return (
-    <Suspense fallback={<div className="page"><p className="muted">Loading…</p></div>}>
-      <Component />
-    </Suspense>
+    <RouteErrorBoundary>
+      <Suspense fallback={<div className="page"><p className="muted">Loading…</p></div>}>
+        <Component />
+      </Suspense>
+    </RouteErrorBoundary>
   );
 }
 

@@ -496,7 +496,10 @@ export function hookRoutes(
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can test automation hooks' });
     const { rows: [cur] } = await db.query(`select * from automation_hook where id = $1`, [req.params.id]);
     if (!cur) return reply.code(404).send({ error: 'Hook not found' });
-    const hook = mapRow(cur);
+    const hook: AutomationHook = {
+      ...mapRow(cur),
+      config: openFields((cur.config ?? {}) as Record<string, unknown>) as AutomationHook['config'],
+    };
     const sampleEvent: HookEventPayload = {
       event: req.body?.event ?? hook.events[0] ?? 'import',
       title: 'Dune: Part Two',

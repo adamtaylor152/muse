@@ -1030,23 +1030,26 @@ export function importRoutes(app: FastifyInstance, { db, fetch: fetchImpl }: { d
   });
 
   /** Upload a tautulli.db SQLite file directly from the browser for dry-run preview. */
-  app.post<{ Querystring: { serverId?: string } }>('/api/import/tautulli/upload', async (req, reply) => {
-    if (!requireAdmin(req, reply)) return;
-    const body = req.body as Buffer;
-    if (!Buffer.isBuffer(body) || body.subarray(0, 15).toString() !== 'SQLite format 3') {
-      return reply.code(400).send({ error: 'That doesn’t look like a SQLite database file (tautulli.db).' });
-    }
-    const tmp = join(tmpdir(), `muse-tautulli-${randomUUID()}.db`);
-    try {
-      const serverId = await resolveTautulliServer(db, req.query.serverId);
-      await writeFile(tmp, body);
-      const plan = readTautulliDb(tmp);
-      return await buildTautulliPreview(db, plan, serverId);
-    } catch (err) {
-      return reply.code(400).send({ error: (err as Error).message });
-    } finally {
-      await rm(tmp, { force: true });
-    }
+  app.register(async (tautulliScope) => {
+    tautulliScope.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 512 * 2 ** 20 }, (_req, body, done) => done(null, body));
+    tautulliScope.post<{ Querystring: { serverId?: string } }>('/api/import/tautulli/upload', async (req, reply) => {
+      if (!requireAdmin(req, reply)) return;
+      const body = req.body as Buffer;
+      if (!Buffer.isBuffer(body) || body.subarray(0, 15).toString() !== 'SQLite format 3') {
+        return reply.code(400).send({ error: 'That doesn’t look like a SQLite database file (tautulli.db).' });
+      }
+      const tmp = join(tmpdir(), `muse-tautulli-${randomUUID()}.db`);
+      try {
+        const serverId = await resolveTautulliServer(db, req.query.serverId);
+        await writeFile(tmp, body);
+        const plan = readTautulliDb(tmp);
+        return await buildTautulliPreview(db, plan, serverId);
+      } catch (err) {
+        return reply.code(400).send({ error: (err as Error).message });
+      } finally {
+        await rm(tmp, { force: true });
+      }
+    });
   });
 
   /** Fills secrets the API masked, from rows of the old app's database (Indexers / DownloadClients tables). */
