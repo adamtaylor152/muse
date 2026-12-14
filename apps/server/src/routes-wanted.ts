@@ -1,12 +1,14 @@
 // What's missing and what could be better (the Wanted page), bulk searches you can watch and stop, the blocklist,
 // folder names between MUSE and download clients, and importing files from any folder.
-import { access } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { access } from 'node:fs/promises';
 import type { parse } from '@muse/parser';
 import { label, parseMusic, upgradesWanted, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { availableFrom, currentFileFromRow, defaultQualityTargets, mapPath, pathMappings, qualityLabel, type PathMapping, type ReleaseInfo } from './acquire.ts';
+import { availableFrom, currentFileFromRow, defaultQualityTargets, mapPath, pathMappings, qualityLabel, type ReleaseInfo } from './acquire.ts';
+import { auditIntegrations } from './integration-health.ts';
+import { deletePathMapping, retryStuckPathMismatchGrabs, upsertPathMapping } from './path-healing.ts';
 import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
 import { formatPathProbeError, probeLocalDirectory } from './storage-audit.ts';
 import { can } from './auth.ts';
@@ -193,7 +195,7 @@ const BULK_SPACING_SECONDS = 5;
 
 type Bulk = { batch: string; total: number; startedAt: string; label: string };
 
-export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+export function wantedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: typeof fetch }) {
   const tabQuery = { type: 'object', properties: { tab: { enum: ['missing', 'upgrades'] }, type: { enum: ['all', 'movie', 'tv', 'music'] }, q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 500 }, offset: { type: 'integer', minimum: 0 } } } as const;
 
   app.get<{ Querystring: { tab?: string; type?: string; q?: string; limit?: number; offset?: number } }>('/api/wanted', { schema: { querystring: tabQuery } }, async (req, reply) => {
@@ -353,14 +355,39 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return pathMappings(db);
   });
 
-  const addMapping = async (m: Omit<PathMapping, 'id'>) => {
-    const remote = normalizeRootPath(m.remote);
-    const local = normalizeRootPath(m.local);
-    const list = (await pathMappings(db)).filter((x) => !(x.clientId === m.clientId && normalizeRootPath(x.remote) === remote));
-    const row = { id: randomUUID(), clientId: m.clientId, remote, local };
-    await setSetting(db, 'pathMappings', [...list, row]);
-    return row;
-  };
+  app.post('/api/path-mappings/auto-detect', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can auto-detect path mappings' });
+    const report = await auditIntegrations(db, { fetch: f, updateAttention: true, autoHeal: true });
+    const enabledClients = report.clients.filter((c) => c.enabled);
+    const reachableClients = enabledClients.filter((c) => c.reachable);
+    const unreachableClients = enabledClients.filter((c) => !c.reachable).length;
+    const unresolvedClients = reachableClients.filter((c) =>
+      c.directories.some((d) => d.status !== 'readable' || Boolean(d.insideLibraryRoot)),
+    ).length;
+    const healed = reachableClients
+      .map((c) => c.autoHealedMapping)
+      .filter((m): m is NonNullable<typeof m> => Boolean(m));
+    const healedClientIds = new Set(healed.map((h) => h.clientId));
+    let retriedGrabs = healed.reduce((sum, h) => sum + h.retriedGrabs, 0);
+    // Also sweep eligible failed path-mismatch grabs on reachable clients whose existing mapping now works (e.g. after a restored mount).
+    for (const c of reachableClients) {
+      if (healedClientIds.has(c.id)) continue;
+      const sweep = await retryStuckPathMismatchGrabs(db, c.id).catch(() => ({ retried: 0, remainingFailed: 1 }));
+      retriedGrabs += sweep.retried;
+      if (sweep.retried > 0 && sweep.remainingFailed === 0) {
+        await resolve(db, `path-mismatch:${c.id}`).catch(() => undefined);
+      }
+    }
+    return {
+      checkedClients: reachableClients.length,
+      unreachableClients,
+      unresolvedClients,
+      healed,
+      retriedGrabs,
+      mappings: await pathMappings(db),
+    };
+  });
+
   app.post<{ Body: { clientId?: string | null; remote: string; local: string } }>('/api/path-mappings', {
     schema: {
       body: {
@@ -396,25 +423,25 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
         ...(swappedRemote ? { swapped: true } : {}),
       });
     }
-    const saved = await addMapping({ clientId: req.body.clientId ?? null, remote, local });
+    const saved = await upsertPathMapping(db, { clientId: req.body.clientId ?? null, remote, local });
     if (req.body.clientId) {
-      await resolve(db, `path-mismatch:${req.body.clientId}`).catch(() => undefined);
+      const sweep = await retryStuckPathMismatchGrabs(db, req.body.clientId).catch(() => ({ retried: 0, remainingFailed: 1 }));
+      if (sweep.remainingFailed === 0) {
+        await resolve(db, `path-mismatch:${req.body.clientId}`).catch(() => undefined);
+      }
       await resolve(db, `client-dir:${req.body.clientId}`).catch(() => undefined);
     }
     return reply.code(201).send(saved);
   });
   app.delete<{ Params: { id: string } }>('/api/path-mappings/:id', async (req, reply) => {
-    const list = await pathMappings(db);
-    await setSetting(db, 'pathMappings', list.filter((x) => x.id !== req.params.id));
+    await deletePathMapping(db, req.params.id);
     return reply.code(204).send();
   });
 
   /** From Needs attention: save the mapping MUSE found, then retry imports for grabs that tripped over it. */
   attentionActions['path-mapping-add'] = async (d, p) => {
     const clientId = (p.clientId as string | null) ?? null;
-    const saved = await addMapping({ clientId, remote: String(p.remote), local: String(p.local) });
-    await resolve(d, `path-mismatch:${clientId ?? 'none'}`);
-    if (clientId) await resolve(d, `client-dir:${clientId}`);
+    const saved = await upsertPathMapping(d, { clientId, remote: String(p.remote), local: String(p.local) });
     let retried = 0;
     if (p.grabId && p.remotePath) {
       const path = mapPath([saved], clientId ?? '', String(p.remotePath));
@@ -423,21 +450,15 @@ export function wantedRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       retried++;
     }
     // Also retry any other recently failed path-mismatch grabs for this client.
+    let remainingFailed = 0;
     if (clientId) {
-      const { rows: stuck } = await d.query<{ id: string; remote: string | null }>(
-        `select g.id,
-                (select j.payload->>'remote' from job j where j.kind = 'import-download' and j.payload->>'grabId' = g.id::text order by j.created_at desc limit 1) as remote
-         from grab g
-         where g.client_id = $1 and g.status = 'failed' and g.error like 'MUSE can’t see %' and g.updated_at > now() - interval '7 days'`,
-        [clientId],
-      );
-      for (const s of stuck) {
-        if (s.id === p.grabId || !s.remote) continue;
-        const mapped = mapPath([saved], clientId, s.remote);
-        await d.query(`update grab set status = 'importing', error = null, updated_at = now() where id = $1`, [s.id]);
-        await enqueue(d, 'import-download', { grabId: s.id, path: mapped, remote: s.remote }, { dedupeKey: `import-download:${s.id}` });
-        retried++;
-      }
+      const sweep = await retryStuckPathMismatchGrabs(d, clientId, { excludeGrabId: p.grabId ? String(p.grabId) : undefined });
+      retried += sweep.retried;
+      remainingFailed = sweep.remainingFailed;
+      await resolve(d, `client-dir:${clientId}`);
+    }
+    if (remainingFailed === 0) {
+      await resolve(d, `path-mismatch:${clientId ?? 'none'}`);
     }
     return `Saved. MUSE now reads ${saved.remote} as ${saved.local}${retried ? ` and is importing ${retried === 1 ? 'the download' : `${retried} downloads`}` : ''}.`;
   };

@@ -1,6 +1,6 @@
 import { explainFailure } from './explain.ts';
 import { createHash } from 'node:crypto';
-import { access, copyFile, link, lstat, mkdir, readdir, readFile, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
+import { access, copyFile, link, lstat, mkdir, readdir, realpath, rename, rmdir, stat, statfs, unlink, utimes } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
@@ -17,6 +17,17 @@ import { evaluateHitAndRun, recordIndexerGrab, recordIndexerOutcome, reserveInde
 import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
+import {
+  applySelfHealedPathMapping,
+  discoverClientPathMapping,
+  DOWNLOAD_FOLDER_HINT_RE,
+  findMatchingPathMapping,
+  localPath,
+  mapPath,
+  pathMappings,
+  readContainerUserMounts,
+  type PathMapping,
+} from './path-healing.ts';
 import { isPathInside, sanitizeFilenameSegment } from './paths.ts';
 import { mapFileUnits } from './scanner.ts';
 import { unpackDownloadArchives } from './unpack.ts';
@@ -1814,71 +1825,10 @@ async function failGrab(db: pg.Pool, g: { id: string; work_id: string; client_it
 }
 
 // ---------- Remote path mappings ----------
-/** "The download client says /downloads, MUSE sees /mnt/data/downloads." A null client applies to every client. */
-export type PathMapping = { id: string; clientId: string | null; remote: string; local: string };
-
-export const pathMappings = async (db: pg.Pool) => (await getSetting<PathMapping[]>(db, 'pathMappings')) ?? [];
-
-const trimSlash = (p: string) => p.replace(/[\\/]+$/, '');
-
-/** Returns the winning PathMapping rule (longest matching prefix) for a client and remote path, if any. */
-export function findMatchingPathMapping(mappings: PathMapping[], clientId: string, remote: string): PathMapping | undefined {
-  const normRemote = remote.replace(/\\/g, '/');
-  const normRemoteLower = normRemote.toLowerCase();
-  const isWinRemote = remote.includes('\\') || /^[a-zA-Z]:/.test(remote);
-  return mappings
-    .filter((x) => !x.clientId || x.clientId === clientId)
-    .filter((x) => {
-      const base = trimSlash(x.remote).replace(/\\/g, '/');
-      if (!base) return false;
-      if (isWinRemote || x.remote.includes('\\') || /^[a-zA-Z]:/.test(x.remote)) {
-        const baseLower = base.toLowerCase();
-        return normRemoteLower === baseLower || normRemoteLower.startsWith(baseLower + '/');
-      }
-      return normRemote === base || normRemote.startsWith(base + '/');
-    })
-    .sort((a, b) => b.remote.length - a.remote.length)[0];
-}
-
-/** The client's path as MUSE sees it: the longest matching mapping wins. Windows clients' backslashes become slashes. */
-export function mapPath(mappings: PathMapping[], clientId: string, remote: string) {
-  const m = findMatchingPathMapping(mappings, clientId, remote);
-  if (!m) return remote;
-  const normRemote = remote.replace(/\\/g, '/');
-  const tail = normRemote.slice(trimSlash(m.remote).replace(/\\/g, '/').length).replace(/^\/+/, '');
-  return tail ? join(m.local, tail) : m.local;
-}
-
-export const localPath = async (db: pg.Pool, clientId: string, remote: string) => mapPath(await pathMappings(db), clientId, remote);
+export { findMatchingPathMapping, localPath, mapPath, pathMappings, type PathMapping };
 
 const exists = (p: string) => access(p).then(() => true, () => false);
 const isDirPath = (p: string) => stat(p).then((s) => s.isDirectory(), () => false);
-
-const SYSTEM_MOUNT_PREFIXES = [
-  '/proc', '/sys', '/dev', '/etc', '/run', '/tmp', '/var', '/usr',
-  '/lib', '/lib64', '/bin', '/sbin', '/app', '/root', '/home', '/boot',
-];
-
-const DOWNLOAD_FOLDER_HINT_RE = /^(downloads?|dl|torrents?|usenet|nzb|sabnzbd|nzbget|qbittorrent|qbt|deluge|transmission|complete|completed|incomplete)$/i;
-
-/** Reads user-mounted volume paths from Linux `/proc/self/mountinfo` (excluding system/config/cache mounts). */
-async function readContainerUserMounts(): Promise<string[]> {
-  if (process.platform !== 'linux') return [];
-  const raw = await readFile('/proc/self/mountinfo', 'utf8').catch(() => '');
-  if (!raw) return [];
-  const seen = new Set<string>();
-  const mounts: string[] = [];
-  for (const line of raw.split('\n')) {
-    if (!line.trim()) continue;
-    const cols = line.split(' ');
-    const mp = (cols[4] ?? '').replace(/\\040/g, ' ');
-    if (!mp || mp === '/' || mp === '/config' || mp === '/cache' || seen.has(mp)) continue;
-    if (SYSTEM_MOUNT_PREFIXES.some((p) => mp === p || mp.startsWith(`${p}/`))) continue;
-    seen.add(mp);
-    mounts.push(mp);
-  }
-  return mounts;
-}
 
 /**
  * Where a download MUSE can't see probably is: scans container mounts, download-named folders, and shared parent
@@ -1906,7 +1856,16 @@ export async function guessMapping(db: pg.Pool, remote: string, extra: string[] 
     return true;
   };
 
-  const containerMounts = await readContainerUserMounts();
+  const [containerMounts, existingMappings] = await Promise.all([
+    readContainerUserMounts(),
+    pathMappings(db),
+  ]);
+  const mappedLocalBases = existingMappings
+    .flatMap((m) => [m.local, dirname(m.local)])
+    .filter((mp) => {
+      const res = resolvePath(mp);
+      return res !== '/' && res !== '/config' && res !== '/cache' && !roots.some((r) => isPathInside(r, res));
+    });
   const nonLibraryMounts = containerMounts.filter((mp) => {
     const res = resolvePath(mp);
     return !roots.some((r) => isPathInside(r, res));
@@ -1915,6 +1874,7 @@ export async function guessMapping(db: pg.Pool, remote: string, extra: string[] 
   const parentScanSeeds = [
     ...new Set([
       ...extra,
+      ...mappedLocalBases,
       ...nonLibraryMounts,
       '/downloads',
       '/media',
@@ -1950,6 +1910,7 @@ export async function guessMapping(db: pg.Pool, remote: string, extra: string[] 
   const bases = [
     ...new Set([
       ...extra,
+      ...mappedLocalBases,
       ...nonLibraryMounts,
       ...discoveredDownloadDirs,
       '/downloads',
@@ -2457,11 +2418,36 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   }
   const claimed = await db.query(`update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported'`, [grabId]);
   if (!claimed.rowCount) return;
-  if (!(await exists(path))) return cantSeeDownload(db, grabId, g, w, path, remote ?? path);
   const wantExt = isMusicKind(w.kind) ? AUDIO : VIDEO;
   let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
   let unpackMissingTool: string | null = null;
   try {
+    if (!(await exists(path))) {
+      const rawRemote = remote ?? path;
+      let healedPath: string | null = null;
+      if (g.client_id) {
+        const discovered = await discoverClientPathMapping(db, g.client_id, [{ remotePath: rawRemote, name: g.release.title }]);
+        if (discovered && !discovered.ambiguous) {
+          const candidatePath = mapPath(
+            [{ id: 'healed', clientId: g.client_id, remote: discovered.remote, local: discovered.local }],
+            g.client_id,
+            rawRemote,
+          );
+          if (await exists(candidatePath)) {
+            await applySelfHealedPathMapping(db, {
+              clientId: g.client_id,
+              clientName: g.client ?? 'Download client',
+              discovered,
+              workId: w.id,
+              excludeGrabId: grabId,
+            });
+            healedPath = candidatePath;
+          }
+        }
+      }
+      if (!healedPath) return cantSeeDownload(db, grabId, g, w, path, rawRemote);
+      path = healedPath;
+    }
     let files = await mediaFiles(path, wantExt);
     if (!files.length) {
       const dlCfg = await getConfig(db, 'downloads');

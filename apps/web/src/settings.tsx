@@ -1008,6 +1008,7 @@ function IntegrationList({
   editFields,
   healthById,
   onMapped,
+  resetCacheKey,
   emptyText,
 }: {
   base: string;
@@ -1018,11 +1019,15 @@ function IntegrationList({
   editFields?: (r: Integration) => { fields: Field[]; initial: Record<string, string>; buildPatch: (v: Record<string, string>) => Record<string, unknown> };
   healthById?: Map<string, IntegrationHealthItem>;
   onMapped?: () => void;
+  resetCacheKey?: number;
   emptyText?: string;
 }) {
   const [editing, setEditing] = useState<{ id: string; tab: 'options' | 'connection' } | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, IntegrationTestRes>>({});
+  useEffect(() => {
+    if (resetCacheKey && resetCacheKey > 0) setTestResults({});
+  }, [resetCacheKey]);
 
   const test = async (r: Integration) => {
     setTestingId(r.id);
@@ -1303,16 +1308,21 @@ function Clients() {
   const { data, reload } = useApi<Integration[]>('/download-clients');
   const { data: health, reload: reloadHealth } = useApi<IntegrationHealthRes>('/system/integrations/health');
   const [impl, setImpl] = useState<string>();
+  const [mappingRefreshKey, setMappingRefreshKey] = useState(0);
   const [recentWarnings, setRecentWarnings] = useState<{ clientId?: string; warnings: ClientDiagnostic[]; directories?: DirectoryCheck[] } | null>(null);
   const auth = CLIENTS.find((c) => c[0] === impl)?.[2];
   const healthById = new Map((health?.clients ?? []).map((c) => [c.id, c]));
+  const refreshHealthAndMappings = () => {
+    reloadHealth();
+    setMappingRefreshKey((n) => n + 1);
+  };
   return (
     <>
     <Panel
       title="Download clients"
-      lede="Where downloads happen. Muse 360 sends torrents and NZBs to the matching client, checks for auto-remove and download folder visibility issues, and imports them when they finish."
+      lede="Where downloads happen. Muse 360 sends torrents and NZBs to the matching client, checks for auto-remove and download folder visibility issues, auto-heals mismatched paths, and imports finished files."
       actions={
-        <button className="pill pill-glass" onClick={() => void api('/system/integrations/health/run', { method: 'POST' }).then(() => { reloadHealth(); toast('Checked download clients and folders.'); }).catch((e: Error) => toast(e.message))}>
+        <button className="pill pill-glass" onClick={() => void api('/system/integrations/health/run', { method: 'POST' }).then(() => { refreshHealthAndMappings(); toast('Checked download clients and folders.'); }).catch((e: Error) => toast(e.message))}>
           Check client health
         </button>
       }
@@ -1325,15 +1335,16 @@ function Clients() {
           diagnostics={recentWarnings.warnings}
           directories={recentWarnings.directories}
           clientId={recentWarnings.clientId}
-          onMapped={() => { setRecentWarnings(null); reloadHealth(); reload(); }}
+          onMapped={() => { setRecentWarnings(null); refreshHealthAndMappings(); reload(); }}
         />
       )}
       <IntegrationList
         base="/download-clients"
         rows={data}
-        reload={() => { reload(); reloadHealth(); }}
+        reload={() => { reload(); refreshHealthAndMappings(); }}
         healthById={healthById}
-        onMapped={reloadHealth}
+        onMapped={refreshHealthAndMappings}
+        resetCacheKey={mappingRefreshKey}
         options={(r) => (r.implementation === 'slskd' ? CLIENT_OPTION_FIELDS.filter((f) => f.name !== 'addPaused') : CLIENT_OPTION_FIELDS)}
         editFields={(r) => {
           const mode = CLIENTS.find((c) => c[0] === r.implementation)?.[2] ?? 'user';
@@ -1433,14 +1444,14 @@ function Clients() {
               }
               setImpl(undefined);
               reload();
-              reloadHealth();
+              refreshHealthAndMappings();
             }} />
           </div>
         )}
       </div>
     </Panel>
     <SeedingManagerPanel />
-    <PathMappings clients={data ?? []} />
+    <PathMappings clients={data ?? []} refreshKey={mappingRefreshKey} onChanged={refreshHealthAndMappings} />
     <ConfigPanel section="downloads" />
     </>
   );
@@ -1448,12 +1459,57 @@ function Clients() {
 
 // ---------- Folder names (remote path mappings) ----------
 type Mapping = { id: string; clientId: string | null; remote: string; local: string };
-function PathMappings({ clients }: { clients: { id: string; name: string }[] }) {
+type AutoDetectPathRes = {
+  checkedClients: number;
+  unreachableClients: number;
+  unresolvedClients: number;
+  retriedGrabs: number;
+  healed: { clientName: string; mapping: Mapping; matchedFiles: number }[];
+  mappings: Mapping[];
+};
+function PathMappings({ clients, refreshKey, onChanged }: { clients: { id: string; name: string }[]; refreshKey?: number; onChanged?: () => void }) {
   const { data, reload } = useApi<Mapping[]>('/path-mappings');
+  const [detecting, setDetecting] = useState(false);
+  useEffect(() => {
+    if (refreshKey && refreshKey > 0) reload();
+  }, [refreshKey, reload]);
   if (!data) return null;
   const name = (id: string | null) => (id ? clients.find((c) => c.id === id)?.name ?? 'A removed client' : 'Every client');
+  const runAutoDetect = async () => {
+    setDetecting(true);
+    try {
+      const res = await api<AutoDetectPathRes>('/path-mappings/auto-detect', { method: 'POST' });
+      reload();
+      onChanged?.();
+      const retryNote = res.retriedGrabs > 0 ? `retried ${res.retriedGrabs} ${res.retriedGrabs === 1 ? 'download' : 'downloads'}` : '';
+      if (res.healed.length > 0) {
+        const summary = res.healed.map((h) => `${h.clientName}: ${h.mapping.remote} → ${h.mapping.local}`).join(', ');
+        toast(`Auto-mapped ${summary}${retryNote ? ` and ${retryNote}` : ''}.`);
+      } else if (retryNote) {
+        toast(`Re-checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'} and ${retryNote}.`);
+      } else if (res.unreachableClients > 0) {
+        toast(`Could not reach ${res.unreachableClients} download ${res.unreachableClients === 1 ? 'client' : 'clients'} (${res.checkedClients} checked). Check connection details above.`);
+      } else if (res.unresolvedClients > 0) {
+        toast(`Checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'} — ${res.unresolvedClients} still ${res.unresolvedClients === 1 ? 'has' : 'have'} an unresolved folder mismatch. Add a mapping below.`);
+      } else {
+        toast(`Checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'} — no path mappings needed.`);
+      }
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setDetecting(false);
+    }
+  };
   return (
-    <Panel title="Folder names" lede="When a download client runs in Docker or on another computer, it may call a folder something different from what Muse 360 sees. Tell Muse 360 how to read its folder names. Muse 360 also suggests one in Needs attention when a download can’t be found.">
+    <Panel
+      title="Folder names"
+      lede="Remote path mappings for download clients in Docker or on another machine. Muse 360 automatically discovers and self-heals mismatched folders by matching files your clients report against local mounts, or you can add a mapping manually below."
+      actions={
+        <button className="pill pill-glass" disabled={detecting} onClick={() => void runAutoDetect()}>
+          {detecting ? 'Scanning…' : 'Auto-detect & repair'}
+        </button>
+      }
+    >
       {data.length > 0 && (
         <ul className="rows">
           {data.map((m) => (
@@ -1465,7 +1521,7 @@ function PathMappings({ clients }: { clients: { id: string; name: string }[] }) 
                 </span>
               </div>
               <div className="row-actions">
-                <button className="pill pill-glass pill-danger" onClick={async () => { await api(`/path-mappings/${m.id}`, { method: 'DELETE' }); reload(); }}>Remove</button>
+                <button className="pill pill-glass pill-danger" onClick={async () => { await api(`/path-mappings/${m.id}`, { method: 'DELETE' }); reload(); onChanged?.(); }}>Remove</button>
               </div>
             </li>
           ))}
@@ -1477,7 +1533,7 @@ function PathMappings({ clients }: { clients: { id: string; name: string }[] }) 
           { name: 'clientId', label: 'Download client', type: 'select', options: [['', 'Every client'], ...clients.map((c) => [c.id, c.name] as [string, string])] },
           { name: 'remote', label: 'The client calls it', placeholder: '/downloads', required: true, mono: true },
           { name: 'local', label: 'Muse 360 sees it as', placeholder: '/mnt/data/downloads', required: true, mono: true },
-        ]} onSubmit={async (v) => { await api('/path-mappings', { json: { clientId: v.clientId || null, remote: v.remote, local: v.local } }); toast('Saved.'); reload(); }} />
+        ]} onSubmit={async (v) => { await api('/path-mappings', { json: { clientId: v.clientId || null, remote: v.remote, local: v.local } }); toast('Saved.'); reload(); onChanged?.(); }} />
       </div>
     </Panel>
   );
