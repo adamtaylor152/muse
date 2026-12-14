@@ -4490,7 +4490,8 @@ span.row-poster { display: block; }
 .studio-switch-btn:hover { background: var(--glass-strong); color: var(--text); }
 .studio-switch-btn { flex-shrink: 0; white-space: nowrap; }
 .studio-rail-brand { gap: 8px; }
-.studio-rail-brand .toolbar { flex-wrap: nowrap; min-width: 0; white-space: nowrap; }
+/* Desktop app: the way back to 360 sits above the Muse Music lockup. */
+.studio-rail-brand.is-stacked { flex-direction: column; align-items: flex-start; gap: 10px; padding: 12px; }
 
 /* The library shrinks first, down to its minimum; only then does the nav scroll, so no section is hidden on a normal window. */
 .studio-rail-nav {

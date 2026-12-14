@@ -7,7 +7,7 @@ import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { img } from './data.ts';
 import { toast } from './library.ts';
-import { LogoMark } from './logo.tsx';
+import { Logo } from './logo.tsx';
 import {
   addToMusicQueue,
   formatQualityLabel,
@@ -1621,14 +1621,11 @@ export function MusicStudio({
       {/* COLUMN 1: LEFT LIBRARY RAIL */}
       <aside className="studio-rail" aria-label="Music navigation and library">
         {standaloneMode && (
-          <div className="studio-rail-brand">
-            <div className="toolbar" style={{ gap: 8 }}>
-              <LogoMark size={24} />
-              <strong>muse <span className="studio-accent-text">music</span></strong>
-            </div>
-            {desktop ? (
-              <Link to="/" className="studio-switch-btn">← Back to 360</Link>
-            ) : (
+          <div className={`studio-rail-brand${desktop ? ' is-stacked' : ''}`}>
+            {desktop && <Link to="/" className="studio-switch-btn">← Back to 360</Link>}
+            {/* Same lockup as the Muse Music mobile apps: the brand wordmark with "music" in the spectrum gradient. */}
+            <Logo height={desktop ? 22 : 18} music label="Muse Music" />
+            {!desktop && (
               <button type="button" className="studio-switch-btn" onClick={() => setStandaloneMode(false)} title="Show Muse 360 top navigation">
                 ⇄ 360
               </button>
