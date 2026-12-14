@@ -4507,13 +4507,14 @@ html.desktop .studio-rail-brand { padding: 2px 12px 6px; border: 0; border-radiu
   flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--hairline-strong) transparent;
   padding: 8px;
   border-radius: 14px;
   background: var(--surface-1);
   border: 1px solid var(--hairline);
 }
+/* The rail never shows a scroll bar. Its lists still scroll by wheel, trackpad and keyboard when the window is short. */
+.studio-rail-nav, .studio-rail-list { scrollbar-width: none; }
+.studio-rail-nav::-webkit-scrollbar, .studio-rail-list::-webkit-scrollbar { display: none; }
 .studio-rail-group { display: flex; flex-direction: column; gap: 1px; }
 .studio-rail-group h2 { margin: 14px 12px 5px; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: rgb(156 156 168 / 0.72); }
 .studio-rail-btn {
