@@ -31,12 +31,13 @@ const MORE = [
 /** Admin pages, shown as one Activity area with tabs. Everyone can open Downloads. */
 const ACTIVITY = [
   { path: '/downloads', label: 'Downloads' },
+  { path: '/seeding', label: 'Seeding' },
   { path: '/wanted', label: 'Wanted' },
-  { path: '/attention', label: 'Needs attention' },
   { path: '/blocklist', label: 'Blocklist' },
-  { path: '/library-import', label: 'Import library' },
   { path: '/import-files', label: 'Import files' },
-  { path: '/activity', label: 'Log' },
+  { path: '/library-import', label: 'Import library' },
+  { path: '/activity', label: 'History' },
+  { path: '/attention', label: 'Needs attention' },
 ];
 /** Primary tabs in the mobile app-style bottom bar. */
 const MOBILE_TABS = [
@@ -116,7 +117,10 @@ export function Shell() {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data: attentionSummary } = useApi<{ total: number; problems: number }>(admin ? '/attention/summary' : null, ['attention']);
-  const problems = attentionSummary?.total ?? 0;
+  const { data: downloadsOverview } = useApi<{ summary: { activeCount: number; processingCount: number; readyCount: number; blockedCount: number; failedCount: number } }>('/downloads/overview', ['downloads', 'queue']);
+  const problems = attentionSummary?.problems ?? 0;
+  const activeDownloads = (downloadsOverview?.summary.activeCount ?? 0) + (downloadsOverview?.summary.processingCount ?? 0);
+  const downloadIssues = (downloadsOverview?.summary.blockedCount ?? 0) + (downloadsOverview?.summary.failedCount ?? 0);
   const [open, setOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
@@ -211,11 +215,18 @@ export function Shell() {
                   })}
                 </div>
               ))}
-              <Link to={admin && problems ? '/attention' : '/downloads'} className="side-item" aria-current={inActivity ? 'page' : undefined}>
+              <Link to="/downloads" className="side-item" aria-current={inActivity && !path.startsWith('/attention') ? 'page' : undefined}>
                 <Icon.downloads />
-                <span className="side-text">{admin ? 'Activity' : 'Downloads'}</span>
-                {admin && problems > 0 && <span className="side-count" aria-label={`${problems} ${problems === 1 ? 'needs' : 'need'} attention`}>{problems}</span>}
+                <span className="side-text">Downloads</span>
+                {activeDownloads > 0 && <span className="side-count" aria-label={`${activeDownloads} active ${activeDownloads === 1 ? 'download' : 'downloads'}`}>{activeDownloads}</span>}
               </Link>
+              {admin && (
+                <Link to="/attention" className="side-item" aria-current={path.startsWith('/attention') ? 'page' : undefined}>
+                  <Icon.bell />
+                  <span className="side-text">Needs attention</span>
+                  {problems > 0 && <span className="side-count" aria-label={`${problems} ${problems === 1 ? 'needs' : 'need'} attention`}>{problems}</span>}
+                </Link>
+              )}
             </nav>
             <Link to="/settings" className="side-item side-me" aria-label={me?.username ? `Settings for ${me.username}` : 'Settings'} activeProps={{ 'aria-current': 'page' }}>
               <Face name={me?.username ?? 'Muse'} avatar={me?.avatar ?? null} size={24} />
@@ -251,9 +262,13 @@ export function Shell() {
               <summary className={MORE.some((m) => path.startsWith(m.path)) ? 'on' : undefined}>More</summary>
               <div className="more-menu" onClick={closeMore}>
                 {MORE.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
-                {!admin && <Link to="/downloads" activeProps={{ 'aria-current': 'page' }}>Downloads</Link>}
               </div>
             </details>
+            <Link to="/downloads" className="nav-downloads-link" aria-current={inActivity && !path.startsWith('/attention') ? 'page' : undefined}>
+              Downloads
+              {activeDownloads > 0 && <span className="nav-dl-count tabular">{activeDownloads}</span>}
+              {admin && downloadIssues > 0 && <span className="nav-dl-warn-dot" aria-label={`${downloadIssues} download issues`} />}
+            </Link>
           </nav>
           <div className="nav-right">
             <button className="nav-search" onClick={() => setOpen(true)} aria-label="Search (⌘K)">
@@ -262,7 +277,7 @@ export function Shell() {
               <kbd className="kbd" aria-hidden="true">⌘K</kbd>
             </button>
             {admin && (
-              <Link to={problems ? '/attention' : '/downloads'} className="icon-btn" aria-label={`Activity, ${problems} ${problems === 1 ? 'needs' : 'need'} attention`}>
+              <Link to="/attention" className="icon-btn" aria-label={`Needs attention, ${problems} ${problems === 1 ? 'problem' : 'problems'}`}>
                 <Icon.bell />
                 {problems > 0 && <span className="dot" aria-hidden="true">{problems}</span>}
               </Link>
@@ -308,16 +323,29 @@ export function Shell() {
                 );
               })}
               <Link
-                to={admin && problems ? '/attention' : '/downloads'}
-                className={`mobile-sheet-item${inActivity ? ' is-active' : ''}`}
-                aria-current={inActivity ? 'page' : undefined}
+                to="/downloads"
+                className={`mobile-sheet-item${inActivity && !path.startsWith('/attention') ? ' is-active' : ''}`}
+                aria-current={inActivity && !path.startsWith('/attention') ? 'page' : undefined}
               >
                 <span className="mobile-sheet-icon">
                   <Icon.downloads />
-                  {admin && problems > 0 && <span className="mobile-badge" aria-hidden="true">{problems}</span>}
+                  {activeDownloads > 0 && <span className="mobile-badge" aria-hidden="true">{activeDownloads}</span>}
                 </span>
-                <span>{admin ? 'Activity' : 'Downloads'}</span>
+                <span>Downloads</span>
               </Link>
+              {admin && (
+                <Link
+                  to="/attention"
+                  className={`mobile-sheet-item${path.startsWith('/attention') ? ' is-active' : ''}`}
+                  aria-current={path.startsWith('/attention') ? 'page' : undefined}
+                >
+                  <span className="mobile-sheet-icon">
+                    <Icon.bell />
+                    {problems > 0 && <span className="mobile-badge" aria-hidden="true">{problems}</span>}
+                  </span>
+                  <span>Attention</span>
+                </Link>
+              )}
               <Link to="/settings" className="mobile-sheet-item" activeProps={{ 'aria-current': 'page' }}>
                 <span className="mobile-sheet-icon"><Icon.settings /></span>
                 <span>Settings</span>

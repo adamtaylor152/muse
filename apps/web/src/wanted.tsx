@@ -275,19 +275,38 @@ function QualityAudit({ onUpgradeAll }: { onUpgradeAll: () => void }) {
 
 // ---------- Blocklist ----------
 type Blocked = { id: number; workId: string | null; workTitle: string | null; release: string; reason: string; createdAt: string };
+const BLOCKLIST_PAGE = 100;
 
 export function Blocklist() {
   const [q, setQ] = useState('');
   const [term, setTerm] = useState('');
-  useEffect(() => { const t = setTimeout(() => setTerm(q.trim()), 250); return () => clearTimeout(t); }, [q]);
-  const { data, reload } = useApi<{ total: number; rows: Blocked[] }>(`/blocklist?limit=200${term ? `&q=${encodeURIComponent(term)}` : ''}`);
+  const [offset, setOffset] = useState(0);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { const t = setTimeout(() => { setTerm(q.trim()); setOffset(0); }, 250); return () => clearTimeout(t); }, [q]);
+  const qs = `limit=${BLOCKLIST_PAGE}&offset=${offset}${term ? `&q=${encodeURIComponent(term)}` : ''}`;
+  const { data, error, reload } = useApi<{ total: number; rows: Blocked[] }>(`/blocklist?${qs}`, ['activity', 'downloads', 'queue']);
   const [picked, setPicked] = useState<ReadonlySet<number>>(new Set());
+
+  useEffect(() => { setPicked(new Set()); }, [term, offset]);
+
   const remove = async (body: { ids?: number[]; all?: boolean; search?: boolean }) => {
-    const r = await api<{ removed: number }>('/blocklist/remove', { json: body });
-    toast(`${plural(r.removed, 'release')} can be picked again.${body.search ? ' Muse 360 is looking for them.' : ''}`);
-    setPicked(new Set());
-    reload();
+    setBusy(true);
+    try {
+      const r = await api<{ removed: number }>('/blocklist/remove', { json: body });
+      toast(`${plural(r.removed, 'release')} unblocked.${body.search ? ' Searching indexers now.' : ''}`);
+      setPicked(new Set());
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
   };
+
+  const rows = data?.rows ?? [];
+  const allPicked = rows.length > 0 && rows.every((r) => picked.has(r.id));
+  const toggleAll = () => setPicked(allPicked ? new Set() : new Set(rows.map((r) => r.id)));
+
   return (
     <div className="page">
       <div className="page-head">
@@ -295,40 +314,69 @@ export function Blocklist() {
           <div className="page-title-block">
             <h1 className="page-title">Blocklist</h1>
           </div>
-          <p className="lede">Releases Muse 360 won’t download again, because they failed or you turned them down. Remove one to let Muse 360 pick it again.</p>
+          <p className="lede">Releases Muse 360 won’t download again, because they failed or you turned them down. Unblock a release to allow it again.</p>
         </div>
-        {data && data.total > 0 && <button className="pill pill-glass" onClick={() => confirm(`Let Muse 360 pick all ${plural(data.total, 'release')} again?`) && remove({ all: true })}>Clear the blocklist</button>}
+        {data && data.total > 0 && (
+          <button className="pill pill-glass" disabled={busy} onClick={() => confirm(`Clear all ${plural(data.total, 'release')} from the blocklist?`) && void remove({ all: true, search: false })}>
+            Clear blocklist ({data.total.toLocaleString()})
+          </button>
+        )}
       </div>
+      {error && <p className="s-problem">{error}</p>}
       <div className="toolbar">
         <label className="select-label grow"><span className="sr-only">Filter</span><input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter by title or release" /></label>
-        {picked.size > 0 && <>
-          <button className="pill pill-white" onClick={() => remove({ ids: [...picked], search: true })}>Remove {picked.size} and search again</button>
-          <button className="pill pill-glass" onClick={() => remove({ ids: [...picked] })}>Just remove</button>
-        </>}
+        {picked.size > 0 && (
+          <>
+            <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void remove({ ids: [...picked], search: true })}>Unblock {picked.size} &amp; search</button>
+            <button className="pill pill-glass pill-sm" disabled={busy} onClick={() => void remove({ ids: [...picked], search: false })}>Unblock {picked.size}</button>
+          </>
+        )}
       </div>
-      {!data ? <p className="empty">Loading…</p> : !data.rows.length ? (
+      {!data ? <p className="empty">Loading…</p> : !rows.length ? (
         <div className="empty-card">
           <LogoMark size={28} />
           <p className="empty">{term ? `Nothing matches “${term}”.` : 'Nothing is blocked. When a download fails, its release lands here so Muse 360 tries a different one.'}</p>
         </div>
       ) : (
-        <table className="data data-page">
-          <thead><tr><th><span className="sr-only">Pick</span></th><th>Title and release</th><th>Why</th><th className="num">Blocked</th><th><span className="sr-only">Actions</span></th></tr></thead>
-          <tbody>
-          {data.rows.map((b) => (
-            <tr key={b.id} className={picked.has(b.id) ? 'picked' : undefined}>
-              <td><input type="checkbox" aria-label={`Pick ${b.release}`} checked={picked.has(b.id)} onChange={() => setPicked((p) => { const n = new Set(p); if (n.has(b.id)) n.delete(b.id); else n.add(b.id); return n; })} /></td>
-              <td className="col-main">
-                {b.workId ? <Link to="/work/$id" params={{ id: b.workId }}>{b.workTitle}</Link> : b.workTitle ?? 'Removed title'}
-                <span className="cell-sub release-title">{b.release}</span>
-              </td>
-              <td className="reason-cell muted">{b.reason}</td>
-              <td className="col-fit num"><time dateTime={b.createdAt} title={new Date(b.createdAt).toLocaleString()}>{ago(b.createdAt)}</time></td>
-              <td className="col-actions"><button className="pill pill-glass" onClick={() => remove({ ids: [b.id], search: true })}>Remove</button></td>
-            </tr>
-          ))}
-          </tbody>
-        </table>
+        <>
+          <table className="data data-page">
+            <thead>
+              <tr>
+                <th><input type="checkbox" aria-label="Select all on this page" checked={allPicked} onChange={toggleAll} /></th>
+                <th>Title and release</th>
+                <th>Why</th>
+                <th className="num">Blocked</th>
+                <th><span className="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody>
+            {rows.map((b) => (
+              <tr key={b.id} className={picked.has(b.id) ? 'picked' : undefined}>
+                <td><input type="checkbox" aria-label={`Pick ${b.release}`} checked={picked.has(b.id)} onChange={() => setPicked((p) => { const n = new Set(p); if (n.has(b.id)) n.delete(b.id); else n.add(b.id); return n; })} /></td>
+                <td className="col-main">
+                  {b.workId ? <Link to="/work/$id" params={{ id: b.workId }}>{b.workTitle}</Link> : b.workTitle ?? 'Removed title'}
+                  <span className="cell-sub release-title">{b.release}</span>
+                </td>
+                <td className="reason-cell muted">{b.reason}</td>
+                <td className="col-fit num"><time dateTime={b.createdAt} title={new Date(b.createdAt).toLocaleString()}>{ago(b.createdAt)}</time></td>
+                <td className="col-actions">
+                  <div className="row-actions">
+                    <button className="pill pill-glass pill-sm" disabled={busy} onClick={() => void remove({ ids: [b.id], search: false })}>Unblock</button>
+                    {b.workId && <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void remove({ ids: [b.id], search: true })}>Unblock &amp; search</button>}
+                  </div>
+                </td>
+              </tr>
+            ))}
+            </tbody>
+          </table>
+          {data.total > BLOCKLIST_PAGE && (
+            <div className="toolbar pager">
+              <button className="pill pill-glass" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - BLOCKLIST_PAGE))}>Previous</button>
+              <span className="muted">{offset + 1}–{Math.min(offset + BLOCKLIST_PAGE, data.total)} of {data.total.toLocaleString()}</span>
+              <button className="pill pill-glass" disabled={offset + BLOCKLIST_PAGE >= data.total} onClick={() => setOffset(offset + BLOCKLIST_PAGE)}>Next</button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

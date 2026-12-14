@@ -339,6 +339,18 @@ type CrossSeedRes = {
 
 const seedDuration = (mins: number) => (mins >= 1440 ? `${(mins / 1440).toFixed(1)}d` : mins >= 60 ? `${(mins / 60).toFixed(1)}h` : `${mins}m`);
 
+export function SeedingPage() {
+  return (
+    <div className="page">
+      <div className="page-title-block">
+        <h1 className="page-title">Seeding</h1>
+      </div>
+      <p className="lede">Monitor active torrent seeds, hit-and-run protection, orphaned torrents, and cross-seed matches across your clients.</p>
+      <SeedingManagerPanel />
+    </div>
+  );
+}
+
 export function SeedingManagerPanel() {
   const { data: audit, error: auditErr, reload } = useApi<AuditRes>('/seeding/audit');
   const [filter, setFilter] = useState<'issues' | 'all'>('issues');
@@ -368,7 +380,16 @@ export function SeedingManagerPanel() {
   };
 
   const removeTorrent = async (t: AuditedTorrent, deleteData: boolean) => {
-    if (deleteData && !confirm(`Remove "${t.name}" AND delete its client data from ${t.clientName}?`)) return;
+    if (t.hnrProtected) {
+      const rem = t.hnrRemainingMinutes
+        ? `${seedDuration(t.hnrRemainingMinutes)} remaining`
+        : t.hnrRemainingRatio
+          ? `+${t.hnrRemainingRatio.toFixed(2)} ratio remaining`
+          : 'seed goal not yet met';
+      if (!confirm(`Hit-and-run warning: "${t.name}" is still protected (${rem}). Remove it from ${t.clientName}${deleteData ? ' AND delete its files' : ''} anyway?`)) return;
+    } else if (deleteData && !confirm(`Remove "${t.name}" AND delete its client data from ${t.clientName}?`)) {
+      return;
+    }
     setBusy(true);
     try {
       await api(`/seeding/torrents/${t.clientId}/${encodeURIComponent(t.hash)}?deleteData=${deleteData}`, { method: 'DELETE' });

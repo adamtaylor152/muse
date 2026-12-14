@@ -579,4 +579,130 @@ export function queueRescueRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     publish('queue', { retried: g.id });
     return { ok: true, grabId: g.id, workId: g.work_id, queuedSearch: true };
   });
+
+  /** Admin: inspect a tracked download (including external/untracked client items) for the Slide-Over Manual Import Inspector. */
+  app.get<{ Params: { id: string }; Querystring: { path?: string; workId?: string } }>('/api/downloads/:id/inspect', {
+    schema: {
+      params: {
+        type: 'object',
+        required: ['id'],
+        properties: { id: { type: 'string', format: 'uuid' } },
+      },
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', maxLength: 1000 },
+          workId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can inspect downloads' });
+    const { rows: [td] } = await db.query<{
+      id: string; grab_id: string | null; client_id: string; client_name: string; origin: string;
+      work_id: string | null; title: string; state: string; status: string;
+      status_messages: { code: string; level: string; message: string }[];
+      output_path: string | null; local_path: string | null;
+    }>(
+      `select td.id, td.grab_id, td.client_id, c.name as client_name, td.origin,
+              td.work_id, td.title, td.state, td.status, td.status_messages, td.output_path, td.local_path
+       from tracked_download td
+       join download_client c on c.id = td.client_id
+       where td.id = $1`,
+      [req.params.id],
+    );
+    if (!td) return reply.code(404).send({ error: 'Tracked download not found' });
+
+    const effectiveWorkId = req.query.workId ?? td.work_id;
+    let resolvedPath = req.query.path?.trim() || td.local_path || null;
+    if (!resolvedPath && td.output_path) {
+      resolvedPath = await localPath(db, td.client_id, td.output_path);
+    }
+
+    const [w, unitsRes, mappings] = await Promise.all([
+      effectiveWorkId ? workInfo(db, effectiveWorkId) : Promise.resolve(null),
+      effectiveWorkId
+        ? db.query<{ id: string; title: string | null; season: number | null; episode: number | null }>(
+          `select id, title, (numbering->'aired'->>'season')::int as season, (numbering->'aired'->>'episode')::int as episode
+           from unit where work_id = $1 and kind = 'episode' order by 3, 4`,
+          [effectiveWorkId],
+        )
+        : Promise.resolve({ rows: [] as { id: string; title: string | null; season: number | null; episode: number | null }[] }),
+      effectiveWorkId ? getSceneMappings(db, effectiveWorkId) : Promise.resolve([]),
+    ]);
+
+    const unitBySE = new Map<string, string>();
+    for (const u of unitsRes.rows) {
+      if (u.season !== null && u.episode !== null) unitBySE.set(`${u.season}:${u.episode}`, u.id);
+    }
+
+    const files: RescueFileGuess[] = [];
+    let archiveCount = 0;
+    if (resolvedPath) {
+      const [scanned, archives] = await Promise.all([
+        scanDownloadMedia(resolvedPath),
+        findArchives(resolvedPath),
+      ]);
+      archiveCount = archives.length;
+      for (const item of scanned) {
+        const parsed = parse(basename(item.path, extname(item.path)));
+        const rawSeason = parsed.season ?? null;
+        const rawEps = parsed.episodes ?? [];
+        const rawAbs = parsed.absoluteEpisodes ?? [];
+        const pairs: { season: number; episode: number }[] = [];
+        if (mappings.length && rawSeason !== null && rawEps.length > 0) {
+          for (const ep of rawEps) pairs.push(sceneToCanonical(mappings, { season: rawSeason, episode: ep }) ?? { season: rawSeason, episode: ep });
+        } else if (mappings.length && rawAbs.length > 0) {
+          for (const abs of rawAbs) {
+            const translated = sceneToCanonical(mappings, { absolute: abs });
+            if (translated) pairs.push(translated);
+          }
+        } else if (rawSeason !== null && rawEps.length > 0) {
+          for (const ep of rawEps) pairs.push({ season: rawSeason, episode: ep });
+        }
+        const distinctSeasons = [...new Set(pairs.map((p) => p.season))];
+        const mappedSeason = pairs.length > 0 ? (distinctSeasons.length === 1 ? distinctSeasons[0]! : null) : rawSeason;
+        const mappedEpisodes = pairs.length > 0 ? pairs.map((p) => p.episode) : [...rawEps];
+        const suggestedUnitIds = [...new Set(
+          pairs.map((p) => unitBySE.get(`${p.season}:${p.episode}`)).filter((id): id is string => Boolean(id)),
+        )];
+        files.push({
+          path: item.path,
+          name: basename(item.path),
+          size: item.size,
+          mediaKind: item.mediaKind,
+          parsedTitle: parsed.title || basename(item.path),
+          quality: qualityLabel(parsed),
+          season: rawSeason,
+          episodes: rawEps,
+          mappedSeason,
+          mappedEpisodes,
+          suggestedUnitIds,
+        });
+      }
+    }
+
+    return {
+      download: {
+        id: td.id,
+        grabId: td.grab_id,
+        clientId: td.client_id,
+        clientName: td.client_name,
+        origin: td.origin,
+        workId: effectiveWorkId,
+        workTitle: w?.title ?? null,
+        workKind: w?.kind ?? null,
+        title: td.title,
+        state: td.state,
+        status: td.status,
+        statusMessages: Array.isArray(td.status_messages) ? td.status_messages : [],
+        outputPath: td.output_path,
+      },
+      downloadPath: resolvedPath,
+      archiveCount,
+      units: unitsRes.rows,
+      files,
+    };
+  });
 }
