@@ -207,7 +207,7 @@ export function MobilePairingCard() {
               </span>
             </div>
             <div className="muted" style={{ fontSize: 12.5, display: 'grid', gap: 3 }}>
-              <span>Server: <strong style={{ color: 'var(--fg)' }}>{pairing.serverName}</strong></span>
+              <span>Server: <strong style={{ color: 'var(--text)' }}>{pairing.serverName}</strong></span>
               <span>LAN URL: <code>{pairing.lanUrl}</code></span>
               {pairing.publicUrl && <span>Remote URL: <code>{pairing.publicUrl}</code></span>}
             </div>

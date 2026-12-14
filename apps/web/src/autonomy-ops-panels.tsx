@@ -8,7 +8,7 @@ import { Link } from '@tanstack/react-router';
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, bytes, useApi } from './api.ts';
 import { toast } from './library.ts';
-import { Panel, StatusPill } from './settings.tsx';
+import { Panel, StatusPill } from './settings-primitives.tsx';
 
 // ---------- 1. Smart Missing & Upgrade Backlog Hunter ----------
 
@@ -550,7 +550,7 @@ export function NewsletterStudioPanel() {
                 title="Newsletter HTML preview"
                 sandbox=""
                 srcDoc={preview.html}
-                style={{ width: '100%', height: 420, border: '1px solid var(--border)', borderRadius: 10, background: '#0e1015' }}
+                style={{ width: '100%', height: 420, border: '1px solid var(--hairline)', borderRadius: 10, background: '#0e1015' }}
               />
             </div>
           )}
@@ -1211,6 +1211,7 @@ export function IndexerDiagnosticSearchPanel() {
         <input
           type="text"
           className="grow"
+          aria-label="Diagnostic search query"
           placeholder="e.g. Dune Part Two 2024 or Severance S02E01"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
@@ -1244,8 +1245,8 @@ export function IndexerDiagnosticSearchPanel() {
                     {idx.name}{' '}
                     <StatusPill tone={idx.ok ? 'ok' : 'bad'}>{idx.ok ? `${idx.latencyMs}ms · ${idx.acceptedCount}/${idx.hitCount} accepted` : idx.error ?? 'Failed'}</StatusPill>
                   </span>
-                  {idx.topResults.slice(0, 3).map((r) => (
-                    <small key={r.title} className={r.accepted ? 's-available row-sub' : 'muted row-sub'}>
+                  {idx.topResults.slice(0, 3).map((r, rIdx) => (
+                    <small key={`${r.title}-${rIdx}`} className={r.accepted ? 's-available row-sub' : 'muted row-sub'}>
                       {r.accepted ? '✓' : '✕'} {r.title}{r.seeders !== undefined ? ` (${r.seeders} seeds)` : ''} — {r.verdict}
                     </small>
                   ))}

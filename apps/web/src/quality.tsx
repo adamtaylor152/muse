@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { api, useApi } from './api.ts';
 import { toast } from './library.ts';
-import { KindTag, Panel, StatusPill } from './settings.tsx';
+import { KindTag, Panel, StatusPill } from './settings-primitives.tsx';
 
 type Rule = 'must' | 'prefer' | 'avoid' | 'never';
 type Rules = Record<string, Rule>;
@@ -78,7 +78,7 @@ export function QualityTargets() {
   const [editing, setEditing] = useState<{ id?: string; config: Config; isDefault: boolean }>();
   if (editing) return <Editor {...editing} onDone={() => { setEditing(undefined); reload(); }} />;
   return (
-    <Panel title="Quality" lede="A Quality Target says what a good release looks like in plain language — no custom format scoring spreadsheets needed. Muse 360 picks the best release that fits and upgrades until it reaches your goal.">
+    <Panel id="quality-targets" title="Quality" lede="A Quality Target says what a good release looks like in plain language — no custom format scoring spreadsheets needed. Muse 360 picks the best release that fits and upgrades until it reaches your goal.">
       {data && data.length > 0 ? (
         <ul className="rows">
           {data.map((t) => (

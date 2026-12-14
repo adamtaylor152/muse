@@ -4,7 +4,7 @@ import { ago, api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { configureImageCdn } from './data.ts';
 import { toast } from './library.ts';
-import { KindTag, Panel, StatusPill } from './settings.tsx';
+import { KindTag, Panel, StatusPill } from './settings-primitives.tsx';
 
 type DiskRow = { id: string; path: string; kind: string; works: number; exists: boolean; totalBytes: number; freeBytes: number; usedBytes: number; usedPct: number; lowSpace: boolean };
 type IndexerHealth = { id: string; name: string; implementation: string; enabled: boolean; disabledUntil: string | null; failing: boolean };

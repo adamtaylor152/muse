@@ -46,7 +46,19 @@ let source: EventSource | undefined;
 function connect() {
   if (source) return;
   source = new EventSource('api/events');
-  for (const type of ['activity', 'attention', 'attention-bulk', 'downloads', 'queue', 'library-import', 'import-queue', 'log', 'music-connect', 'music-jam']) source.addEventListener(type, (e) => listeners.forEach((l) => l(type, JSON.parse((e as MessageEvent).data))));
+  for (const type of ['activity', 'attention', 'attention-bulk', 'downloads', 'queue', 'library-import', 'import-queue', 'log', 'music-connect', 'music-jam']) {
+    source.addEventListener(type, (e) => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse((e as MessageEvent).data);
+      } catch {
+        return;
+      }
+      for (const l of [...listeners]) {
+        try { l(type, parsed); } catch { /* isolate failing listener */ }
+      }
+    });
+  }
 }
 /** Tears down and (if listeners remain) recreates the SSE EventSource when auth session changes. */
 export function resetLive() {
@@ -83,7 +95,11 @@ export function useApi<T>(path: string | null, on: string[] = []) {
     const seq = ++seqRef.current;
     abortRef.current?.abort();
     abortRef.current = null;
-    if (!path) return;
+    if (!path) {
+      setData(undefined);
+      setError(undefined);
+      return;
+    }
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     try {
@@ -109,7 +125,13 @@ export function useApi<T>(path: string | null, on: string[] = []) {
   }, [reload]);
 
   const key = on.join();
-  useLive(useCallback((type: string) => { if (key.split(',').includes(type)) void reload(); }, [key, reload]));
+  useEffect(() => {
+    if (!key) return;
+    const watched = key.split(',');
+    return onLive((type: string) => {
+      if (watched.includes(type)) void reload();
+    });
+  }, [key, reload]);
   return { data, error, reload, setData };
 }
 

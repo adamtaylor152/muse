@@ -156,8 +156,8 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
   return (
     <div className="plex-tab">
       <div className="chips" role="tablist" aria-label="Media server tools">
-        <button role="tab" aria-selected={subTab === 'streams'} aria-pressed={subTab === 'streams'} onClick={() => setSubTab('streams')}>Stream inspector & subtitles</button>
-        <button role="tab" aria-selected={subTab === 'art'} aria-pressed={subTab === 'art'} onClick={() => setSubTab('art')}>Artwork & metadata</button>
+        <button role="tab" aria-selected={subTab === 'streams'} onClick={() => setSubTab('streams')}>Stream inspector & subtitles</button>
+        <button role="tab" aria-selected={subTab === 'art'} onClick={() => setSubTab('art')}>Artwork & metadata</button>
       </div>
 
       {subTab === 'streams' && (
@@ -424,7 +424,7 @@ export function OnboardingGuide({ open, serverName, onClose }: { open: boolean; 
         </div>
         <p className="muted">Plex defaults to 720p on new devices, which lowers video quality and makes the server work overtime. Set your player to Original once and everything plays crisply.</p>
         <div className="chips" role="tablist" aria-label="Your device">
-          {CLIENTS.map((c) => <button key={c.id} type="button" role="tab" aria-selected={client === c.id} aria-pressed={client === c.id} onClick={() => setClient(c.id)}>{c.label}</button>)}
+          {CLIENTS.map((c) => <button key={c.id} type="button" role="tab" aria-selected={client === c.id} onClick={() => setClient(c.id)}>{c.label}</button>)}
         </div>
         <ol className="onboard-steps">
           {active.steps.map((s, i) => <li key={i}>{s}</li>)}

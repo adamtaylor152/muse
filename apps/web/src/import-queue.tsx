@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { api, bytes, useApi, useLive } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { reloadLibrary, toast } from './library.ts';
-import { StatusPill } from './settings.tsx';
+import { StatusPill } from './settings-primitives.tsx';
 
 export type ImportAppId = 'sonarr' | 'radarr' | 'lidarr' | 'seerr' | 'tautulli';
 

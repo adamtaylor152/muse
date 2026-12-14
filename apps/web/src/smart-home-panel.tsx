@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { absolute, ago, api, useApi } from './api.ts';
 import { toast } from './library.ts';
-import { Panel, StatusPill } from './settings.tsx';
+import { Panel, StatusPill } from './settings-primitives.tsx';
 
 type SmartHomeCfg = {
   enabled: boolean;

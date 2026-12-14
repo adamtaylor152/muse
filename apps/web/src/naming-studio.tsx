@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { absolute, api, useApi } from './api.ts';
 import { toast } from './library.ts';
-import { CopyBox, KindTag, Panel, StatusPill, useRegisterSave } from './settings.tsx';
+import { CopyBox, KindTag, Panel, StatusPill, useRegisterSave } from './settings-primitives.tsx';
 
 type NamingFormat = {
   movieFolder: string;

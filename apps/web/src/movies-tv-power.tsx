@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router';
 import { useEffect, useState, type FormEvent } from 'react';
 import { absolute, ago, api, bytes, useApi } from './api.ts';
 import { toast } from './library.ts';
-import { Panel, StatusPill } from './settings.tsx';
+import { Panel, StatusPill } from './settings-primitives.tsx';
 
 type HouseholdItem = {
   id: string;

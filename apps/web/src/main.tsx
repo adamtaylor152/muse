@@ -1,9 +1,8 @@
 import './app.css';
 import { createHashHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router';
-import { StrictMode, type JSX } from 'react';
+import { lazy, StrictMode, Suspense, type ComponentType, type JSX } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, Attention, Calendar, Queue } from './activity.tsx';
-import { SeedingPage } from './ecosystem-panels.tsx';
+import { Activity, Attention, Calendar } from './activity.tsx';
 import { AuthGate, canDo, useMe } from './auth.tsx';
 import { desktopBridge } from './desktop.ts';
 import { History } from './history.tsx';
@@ -11,19 +10,39 @@ import { StatsPage } from './stats.tsx';
 import { Home, Library, Title } from './pages.tsx';
 import { PersonPage } from './person.tsx';
 import { Requests } from './requests.tsx';
-import { Settings } from './settings.tsx';
 import { SeasonPage, WorkPage } from './work.tsx';
 import { Blocklist, ImportFiles, Wanted } from './wanted.tsx';
-import { LibraryImportPage } from './library-import.tsx';
 import { ActivityHub, Credits, Shell } from './shell.tsx';
 import { WatchlistPage } from './watchlist.tsx';
 import { ListPage, ListsPage } from './lists.tsx';
-import { MusicAlbumPage, MusicArtistPage, MusicHub, MusicListPage, MusicSongPage } from './music.tsx';
 import { setOfflineSwStatus } from './music-offline.ts';
 import { MovieNightPage } from './movie-night.tsx';
-import { SetupWizard } from './setup-wizard.tsx';
 
-document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
+// Route-level code splitting for the heaviest sub-apps (Music Studio, Settings, Setup Wizard, Downloads, Library Import).
+const Settings = lazy(() => import('./settings.tsx').then((m) => ({ default: m.Settings })));
+const SetupWizard = lazy(() => import('./setup-wizard.tsx').then((m) => ({ default: m.SetupWizard })));
+const LibraryImportPage = lazy(() => import('./library-import.tsx').then((m) => ({ default: m.LibraryImportPage })));
+const Queue = lazy(() => import('./downloads-center.tsx').then((m) => ({ default: m.DownloadsCenter })));
+const SeedingPage = lazy(() => import('./ecosystem-panels.tsx').then((m) => ({ default: m.SeedingPage })));
+const MusicHub = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicHub })));
+const MusicArtistPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicArtistPage })));
+const MusicAlbumPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicAlbumPage })));
+const MusicSongPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicSongPage })));
+const MusicListPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicListPage })));
+
+function LazyRoute({ Component }: { Component: ComponentType }) {
+  return (
+    <Suspense fallback={<div className="page"><p className="muted">Loading…</p></div>}>
+      <Component />
+    </Suspense>
+  );
+}
+
+try {
+  document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
+} catch {
+  document.documentElement.dataset.palette = '';
+}
 // Muse 360 Desktop: switch to the app layout before first paint (see `html.desktop` in app.css).
 if (desktopBridge()) document.documentElement.classList.add('desktop');
 
@@ -73,17 +92,19 @@ function AdminOnly({ children }: { children: JSX.Element }) {
   return children;
 }
 
-const adminPage = (path: string, Component: () => JSX.Element) => page(path, () => <AdminOnly><Component /></AdminOnly>);
-const adminHubPage = (path: string, Component: () => JSX.Element) => hubPage(path, () => <AdminOnly><Component /></AdminOnly>);
+const adminPage = (path: string, Component: ComponentType) => page(path, () => <AdminOnly><LazyRoute Component={Component} /></AdminOnly>);
+const adminHubPage = (path: string, Component: ComponentType) => hubPage(path, () => <AdminOnly><LazyRoute Component={Component} /></AdminOnly>);
+const lazyPage = (path: string, Component: ComponentType) => page(path, () => <LazyRoute Component={Component} />);
+const lazyHubPage = (path: string, Component: ComponentType) => hubPage(path, () => <LazyRoute Component={Component} />);
 
 const routeTree = root.addChildren([
   page('/', Home),
   page('/movies', () => <Library type="movie" />),
   page('/tv', () => <Library type="tv" />),
-  page('/music', MusicHub),
-  page('/music/artist/$mbid', MusicArtistPage),
-  page('/music/album/$mbid', MusicAlbumPage),
-  page('/music/song/$mbid', MusicSongPage),
+  lazyPage('/music', MusicHub),
+  lazyPage('/music/artist/$mbid', MusicArtistPage),
+  lazyPage('/music/album/$mbid', MusicAlbumPage),
+  lazyPage('/music/song/$mbid', MusicSongPage),
   page('/title/$id', Title),
   page('/person/$id', PersonPage),
   page('/work/$id', WorkPage),
@@ -92,16 +113,16 @@ const routeTree = root.addChildren([
   page('/movie-night', MovieNightPage),
   page('/watchlist', WatchlistPage),
   page('/lists', ListsPage),
-  page('/lists/music/$id', MusicListPage),
+  lazyPage('/lists/music/$id', MusicListPage),
   page('/lists/$id', ListPage),
   page('/calendar', Calendar),
   page('/history', History),
   page('/stats', StatsPage),
-  page('/settings', Settings),
+  lazyPage('/settings', Settings),
   adminPage('/setup', SetupWizard),
   page('/credits', Credits),
   hub.addChildren([
-    hubPage('/downloads', Queue),
+    lazyHubPage('/downloads', Queue),
     adminHubPage('/seeding', SeedingPage),
     adminHubPage('/wanted', Wanted),
     adminHubPage('/attention', Attention),

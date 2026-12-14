@@ -1,6 +1,6 @@
 // Wanted (what's missing, what could be better) with bulk search, the blocklist, and importing files from any folder.
 import { Link } from '@tanstack/react-router';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
 import { img, tmdbImg } from './data.ts';
 import { toast, type IndexEntry } from './library.ts';
@@ -16,6 +16,7 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString
 /** A bulk search's progress, with a stop button. Shown on Wanted while one runs. */
 function BulkProgress() {
   const { data, reload } = useApi<Bulk>('/search/bulk', ['activity']);
+  const [stopping, setStopping] = useState(false);
   useEffect(() => {
     if (!data?.running) return;
     const t = setInterval(reload, 4000);
@@ -23,16 +24,23 @@ function BulkProgress() {
   }, [data?.running, reload]);
   if (!data?.running) return null;
   const stop = async () => {
-    const r = await api<{ stopped: number }>('/search/bulk', { method: 'DELETE' });
-    toast(`Stopped. ${plural(r.stopped, 'title')} won’t be searched.`);
-    reload();
+    setStopping(true);
+    try {
+      const r = await api<{ stopped: number }>('/search/bulk', { method: 'DELETE' });
+      toast(`Stopped. ${plural(r.stopped, 'title')} won’t be searched.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setStopping(false);
+    }
   };
   const pct = data.total ? data.done / data.total : 0;
   return (
     <div className="callout bulk" role="status">
       <div className="toolbar">
         <strong>Searching {data.label}: {data.done.toLocaleString()} of {data.total.toLocaleString()} done</strong>
-        <button className="pill pill-glass" onClick={stop}>Stop</button>
+        <button className="pill pill-glass" disabled={stopping} onClick={() => void stop()}>{stopping ? 'Stopping…' : 'Stop'}</button>
       </div>
       <div className="meter" role="progressbar" aria-label="Bulk search progress" aria-valuenow={Math.round(pct * 100)} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${pct * 100}%` }} /></div>
       <small className="muted">A few seconds between titles, so your indexers don’t limit you. Results show up in Activity.</small>
@@ -82,9 +90,9 @@ export function Wanted() {
           </p>
         </div>
         <div className="chips" role="tablist" aria-label="Show">
-          <button role="tab" aria-selected={tab === 'missing'} aria-pressed={tab === 'missing'} onClick={() => setTab('missing')}>Missing</button>
-          <button role="tab" aria-selected={tab === 'upgrades'} aria-pressed={tab === 'upgrades'} onClick={() => setTab('upgrades')}>Could be better</button>
-          <button role="tab" aria-selected={tab === 'audit'} aria-pressed={tab === 'audit'} onClick={() => setTab('audit')}>Quality audit</button>
+          <button role="tab" aria-selected={tab === 'missing'} onClick={() => setTab('missing')}>Missing</button>
+          <button role="tab" aria-selected={tab === 'upgrades'} onClick={() => setTab('upgrades')}>Could be better</button>
+          <button role="tab" aria-selected={tab === 'audit'} onClick={() => setTab('audit')}>Quality audit</button>
         </div>
       </div>
       <BulkProgress key={bulkKey} />
@@ -397,18 +405,77 @@ function TitlePicker({ value, onPick }: { value?: string; onPick: (e: IndexEntry
   const [q, setQ] = useState(value ?? '');
   const [hits, setHits] = useState<IndexEntry[]>([]);
   const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
+  const listId = useId();
+  const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (blurTimer.current) clearTimeout(blurTimer.current); }, []);
   useEffect(() => setQ(value ?? ''), [value]);
   useEffect(() => {
-    if (!open || q.trim().length < 2) return setHits([]);
-    const t = setTimeout(() => api<IndexEntry[]>(`/library/search?q=${encodeURIComponent(q.trim())}&limit=8`).then((l) => setHits(l.filter((e) => e.kind !== 'artist')), () => setHits([])), 200);
-    return () => clearTimeout(t);
+    if (!open || q.trim().length < 2) {
+      setHits([]);
+      setActive(0);
+      return;
+    }
+    const ctrl = new AbortController();
+    const t = setTimeout(() => {
+      void api<IndexEntry[]>(`/library/search?q=${encodeURIComponent(q.trim())}&limit=8`, { signal: ctrl.signal })
+        .then((l) => {
+          if (ctrl.signal.aborted) return;
+          setHits(l.filter((e) => e.kind !== 'artist'));
+          setActive(0);
+        }, (e: Error) => {
+          if (!ctrl.signal.aborted && e.name !== 'AbortError') setHits([]);
+        });
+    }, 200);
+    return () => { clearTimeout(t); ctrl.abort(); };
   }, [q, open]);
+  const choose = (h: IndexEntry) => {
+    onPick(h);
+    setQ(`${h.title}${h.year ? ` (${h.year})` : ''}`);
+    setOpen(false);
+  };
   return (
     <div className="picker">
-      <input value={q} aria-label="Title" placeholder="Pick a title or album" onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)} onChange={(e) => setQ(e.target.value)} />
+      <input
+        value={q}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={open && hits.length > 0}
+        aria-controls={listId}
+        aria-activedescendant={open && hits[active] ? `${listId}-${active}` : undefined}
+        aria-label="Title"
+        placeholder="Pick a title or album"
+        onFocus={() => {
+          if (blurTimer.current) clearTimeout(blurTimer.current);
+          setOpen(true);
+        }}
+        onBlur={() => {
+          if (blurTimer.current) clearTimeout(blurTimer.current);
+          blurTimer.current = setTimeout(() => setOpen(false), 150);
+        }}
+        onChange={(e) => { setQ(e.target.value); setOpen(true); }}
+        onKeyDown={(e) => {
+          if (!open || !hits.length) return;
+          if (e.key === 'ArrowDown') { e.preventDefault(); setActive((i) => Math.min(i + 1, hits.length - 1)); }
+          else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((i) => Math.max(i - 1, 0)); }
+          else if (e.key === 'Enter' && hits[active]) { e.preventDefault(); choose(hits[active]!); }
+          else if (e.key === 'Escape') { e.preventDefault(); setOpen(false); }
+        }}
+      />
       {open && hits.length > 0 && (
-        <ul role="listbox">
-          {hits.map((h) => <li key={h.id} role="option" aria-selected={false} onMouseDown={() => { onPick(h); setQ(`${h.title}${h.year ? ` (${h.year})` : ''}`); setOpen(false); }}>{h.title}{h.year ? ` (${h.year})` : ''} <small className="muted">{h.type === 'tv' ? 'TV' : h.type === 'music' ? 'Album' : 'Movie'}</small></li>)}
+        <ul id={listId} role="listbox">
+          {hits.map((h, idx) => (
+            <li
+              key={h.id}
+              id={`${listId}-${idx}`}
+              role="option"
+              aria-selected={idx === active}
+              onMouseEnter={() => setActive(idx)}
+              onMouseDown={(e) => { e.preventDefault(); choose(h); }}
+            >
+              {h.title}{h.year ? ` (${h.year})` : ''} <small className="muted">{h.type === 'tv' ? 'TV' : h.type === 'music' ? 'Album' : 'Movie'}</small>
+            </li>
+          ))}
         </ul>
       )}
     </div>
@@ -417,8 +484,11 @@ function TitlePicker({ value, onPick }: { value?: string; onPick: (e: IndexEntry
 
 export function ImportFiles() {
   const { data: quickRoots } = useApi<{ path: string; label: string }[]>('/import-files/roots');
-  const [path, setPath] = useState(() => localStorage.getItem('muse.importPath') ?? '');
+  const [path, setPath] = useState(() => {
+    try { return localStorage.getItem('muse.importPath') ?? ''; } catch { return ''; }
+  });
   const [busy, setBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<{ files: Proposal[]; truncated: boolean }>();
   const [choices, setChoices] = useState<Choice[]>([]);
@@ -433,7 +503,7 @@ export function ImportFiles() {
     setError(undefined);
     try {
       const r = await api<{ files: Proposal[]; truncated: boolean }>('/import-files/scan', { json: { path: target } });
-      localStorage.setItem('muse.importPath', target);
+      try { localStorage.setItem('muse.importPath', target); } catch { /* ignore storage restrictions */ }
       setResult(r);
       setKindFilter('all');
       setChoices(r.files.map((f) => ({
@@ -454,12 +524,15 @@ export function ImportFiles() {
       const eps = (c.episodes ?? '').split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n >= 0);
       return { path: f.path, workId: c.workId!, ...(c.kind === 'series' && eps.length ? { season: c.season ?? 1, episodes: eps } : {}) };
     });
+    setImporting(true);
     try {
       await api('/import-files', { json: { mode, items } });
       toast(`${mode === 'move' ? 'Moving' : 'Importing'} ${plural(items.length, 'file')}. Progress shows in Activity.`);
       setResult(undefined);
     } catch (err) {
       toast((err as Error).message);
+    } finally {
+      setImporting(false);
     }
   };
   const allOn = choices.length > 0 && choices.every((c, i) => c.on || !c.workId || result?.files[i]?.inLibrary);
@@ -536,7 +609,7 @@ export function ImportFiles() {
               <button aria-pressed={mode === 'move'} onClick={() => setMode('move')}>Move them into the library</button>
             </div>
             <small className="muted block">{mode === 'keep' ? 'Muse 360 hardlinks each file, or copies it when the library is on another drive. The originals stay where they are, so torrents keep seeding.' : 'The files leave this folder. Use this for files you don’t need to keep seeding.'}</small>
-            <button className="pill pill-white" disabled={!ready.length} onClick={go}>{mode === 'move' ? 'Move' : 'Import'} {plural(ready.length, 'file')}</button>
+            <button className="pill pill-white" disabled={!ready.length || importing} onClick={() => void go()}>{importing ? 'Importing…' : `${mode === 'move' ? 'Move' : 'Import'} ${plural(ready.length, 'file')}`}</button>
           </>
         )
       )}

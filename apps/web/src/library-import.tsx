@@ -2031,25 +2031,25 @@ export function LibraryImportPage() {
               {/* Filter Tabs & Search */}
               <div className="libimp-toolbar">
                 <div className="chips" role="tablist" aria-label="Filter matches">
-                  <button role="tab" aria-selected={tab === 'all'} aria-pressed={tab === 'all'} onClick={() => { setTab('all'); setPage(0); }}>
+                  <button role="tab" aria-selected={tab === 'all'} onClick={() => { setTab('all'); setPage(0); }}>
                     All <span className="libimp-cnt">{stats.total.toLocaleString()}</span>
                   </button>
-                  <button role="tab" aria-selected={tab === 'ready'} aria-pressed={tab === 'ready'} onClick={() => { setTab('ready'); setPage(0); }}>
+                  <button role="tab" aria-selected={tab === 'ready'} onClick={() => { setTab('ready'); setPage(0); }}>
                     Ready <span className="libimp-cnt s-available">{stats.ready.toLocaleString()}</span>
                   </button>
-                  <button role="tab" aria-selected={tab === 'review'} aria-pressed={tab === 'review'} onClick={() => { setTab('review'); setPage(0); }}>
+                  <button role="tab" aria-selected={tab === 'review'} onClick={() => { setTab('review'); setPage(0); }}>
                     Needs confirmation <span className={`libimp-cnt ${stats.review ? 's-wanted' : ''}`}>{stats.review.toLocaleString()}</span>
                   </button>
-                  <button role="tab" aria-selected={tab === 'unmatched'} aria-pressed={tab === 'unmatched'} onClick={() => { setTab('unmatched'); setPage(0); }}>
+                  <button role="tab" aria-selected={tab === 'unmatched'} onClick={() => { setTab('unmatched'); setPage(0); }}>
                     Unmatched <span className={`libimp-cnt ${stats.unmatched ? 's-problem' : ''}`}>{stats.unmatched.toLocaleString()}</span>
                   </button>
                   {stats.duplicates > 0 && (
-                    <button role="tab" aria-selected={tab === 'duplicates'} aria-pressed={tab === 'duplicates'} onClick={() => { setTab('duplicates'); setPage(0); }}>
+                    <button role="tab" aria-selected={tab === 'duplicates'} onClick={() => { setTab('duplicates'); setPage(0); }}>
                       Duplicates <span className="libimp-cnt s-wanted">{stats.duplicates.toLocaleString()}</span>
                     </button>
                   )}
                   {stats.existing > 0 && (
-                    <button role="tab" aria-selected={tab === 'existing'} aria-pressed={tab === 'existing'} onClick={() => { setTab('existing'); setPage(0); }}>
+                    <button role="tab" aria-selected={tab === 'existing'} onClick={() => { setTab('existing'); setPage(0); }}>
                       In library <span className="libimp-cnt">{stats.existing.toLocaleString()}</span>
                     </button>
                   )}
