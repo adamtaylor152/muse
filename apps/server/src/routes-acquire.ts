@@ -160,7 +160,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
   });
 
   /** Secrets left out of the body keep their stored value. */
-  app.patch<{ Params: { id: string }; Body: { name?: string; settings?: Record<string, unknown>; options?: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string } }>(`${base}/:id`, {
+  app.patch<{ Params: { id: string }; Body: { name?: string; settings?: Record<string, unknown>; options?: Record<string, unknown>; enabled?: boolean; priority?: number; category?: string; allowOffline?: boolean } }>(`${base}/:id`, {
     schema: {
       params: uuidParam,
       body: {
@@ -173,6 +173,7 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
           enabled: { type: 'boolean' },
           priority: { type: 'integer' },
           category: { type: 'string', maxLength: 120 },
+          allowOffline: { type: 'boolean' },
         },
       },
     },
@@ -209,13 +210,17 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
       ...(table === 'download_client' ? { category: nextCategory } : {}),
     };
     let testResult: Awaited<ReturnType<typeof test>> | undefined;
+    const proxyChanged = table === 'indexer' && (
+      (incomingOpts.flaresolverrUrl !== undefined && String(incomingOpts.flaresolverrUrl ?? '') !== String(cur.options?.flaresolverrUrl ?? ''))
+      || (incomingOpts.proxyUrl !== undefined && String(incomingOpts.proxyUrl ?? '') !== String(cur.options?.proxyUrl ?? ''))
+    );
     const needsTest = Boolean(
       req.body.settings
       || req.body.enabled === true
       || (table === 'download_client' && (req.body.category !== undefined || req.body.options?.categories !== undefined) && next.enabled)
-      || (table === 'indexer' && (req.body.options?.flaresolverrUrl !== undefined || req.body.options?.proxyUrl !== undefined) && next.enabled),
+      || (proxyChanged && next.enabled),
     );
-    if (needsTest) {
+    if (needsTest && !req.body.allowOffline) {
       testResult = await test(next);
       if (!testResult.ok) return reply.code(400).send({ error: testResult.error });
     }

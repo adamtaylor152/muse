@@ -1174,8 +1174,10 @@ export function IndexerManagersPanel({
 }
 
 export function IndexerDiagnosticSearchPanel() {
+  const { data: targets } = useApi<{ id: string; name: string; isDefault: boolean }[]>('/quality/targets');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchKind, setSearchKind] = useState<'movie' | 'series' | 'music'>('movie');
+  const [targetId, setTargetId] = useState('');
   const [searching, setSearching] = useState(false);
   const [searchRes, setSearchRes] = useState<TestSearchRes | null>(null);
 
@@ -1186,7 +1188,11 @@ export function IndexerDiagnosticSearchPanel() {
     try {
       const r = await api<TestSearchRes>('/indexers/test-search', {
         method: 'POST',
-        json: { query: searchQuery.trim(), kind: searchKind },
+        json: {
+          query: searchQuery.trim(),
+          kind: searchKind,
+          ...(targetId ? { targetId } : {}),
+        },
       });
       setSearchRes(r);
     } catch (e) {
@@ -1209,11 +1215,17 @@ export function IndexerDiagnosticSearchPanel() {
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
         />
-        <select value={searchKind} onChange={(e) => setSearchKind(e.target.value as 'movie' | 'series' | 'music')}>
+        <select aria-label="Media kind" value={searchKind} onChange={(e) => setSearchKind(e.target.value as 'movie' | 'series' | 'music')}>
           <option value="movie">Movies</option>
           <option value="series">TV shows</option>
           <option value="music">Music</option>
         </select>
+        {targets && targets.length > 0 && (
+          <select aria-label="Quality Target" value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+            <option value="">Default Quality Target</option>
+            {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+          </select>
+        )}
         <button type="submit" className="pill pill-white pill-sm" disabled={searching || !searchQuery.trim()}>
           {searching ? 'Querying…' : 'Test search'}
         </button>

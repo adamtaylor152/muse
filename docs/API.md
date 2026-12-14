@@ -274,11 +274,11 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | Method | Path | What it does |
 |---|---|---|
 | GET, POST | `/api/indexers` | List; add `{ name, implementation, settings, enabled?, priority? }`. |
-| PATCH, DELETE | `/api/indexers/:id` | Change or remove. |
+| PATCH, DELETE | `/api/indexers/:id` | Change (pass `allowOffline: true` to save settings even when the indexer cannot be reached) or remove. |
 | POST | `/api/indexers/:id/test` | Check it works. |
 | POST | `/api/indexers/prowlarr` | `{ url, apiKey }`: add every enabled Prowlarr indexer. |
 | GET, POST | `/api/download-clients` | List; add `{ name, implementation, settings, options?: { priority?, addPaused?, removeCompleted?, categories?: { movie?, series?, music? } }, enabled?, category? }`. When a new client has unreadable or pending directories, a post-create audit attempts file-verified path self-healing (saving a client-specific mapping, resolving alerts, retrying stuck imports, and returning `autoHealedMapping` when healed). |
-| PATCH, DELETE | `/api/download-clients/:id` | Change (including per-media `options.categories` and fallback `category`) or remove. When changes trigger a live test on an enabled client, verified mismatched paths may self-heal and return `autoHealedMapping`. |
+| PATCH, DELETE | `/api/download-clients/:id` | Change (including per-media `options.categories`, fallback `category`, or `allowOffline: true` to save changes while the client is unreachable) or remove. When changes trigger a live test on an enabled client, verified mismatched paths may self-heal and return `autoHealedMapping`. |
 | POST | `/api/download-clients/:id/test` | Check it works, audit all configured categories & download folders, and self-heal verified mismatched paths (saving a client-specific mapping, resolving alerts, retrying eligible stuck imports, and returning `autoHealedMapping` when healed). |
 | POST | `/api/download-clients/inspect` | Admin. `{ id?, implementation?, settings? }`: probe a download client's live categories, per-category save dirs, and auto-matched Movies/TV/Music category suggestions. |
 | GET | `/api/quality/presets`, `/api/quality/group-lists` | Starting points for Quality Targets. |
