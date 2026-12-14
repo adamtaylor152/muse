@@ -1655,37 +1655,40 @@ export function registerImportQueueRoutes(app: FastifyInstance, { db, fetch: fet
   });
 
   /** Upload and stage tautulli.db on persistent storage with fast SQLite probe so large watch histories can be queued asynchronously. */
-  app.post<{ Querystring: { serverId?: string; filename?: string } }>('/api/import/tautulli/stage', async (req, reply) => {
-    if (!requireAdmin(req, reply)) return;
-    const body = req.body as Buffer;
-    if (!Buffer.isBuffer(body) || body.subarray(0, 15).toString() !== 'SQLite format 3') {
-      return reply.code(400).send({ error: 'That doesn’t look like a SQLite database file (tautulli.db).' });
-    }
-    const stageId = randomUUID();
-    const dir = uploadsDir();
-    const dest = stagedPathFor(stageId);
-    try {
-      await mkdir(dir, { recursive: true });
-      await writeFile(dest, body);
-      const res = await probeTautulliDb(db, dest, req.query.serverId);
-      return {
-        ok: true,
-        stageId,
-        app: 'tautulli' as const,
-        label: 'Tautulli',
-        from: req.query.filename?.slice(0, 120) || 'tautulli.db',
-        serverId: res.serverId,
-        counts: res.counts,
-        span: res.span,
-        unmatchedUsers: res.unmatchedUsers,
-        maskedSecrets: 0,
-        unsupported: [] as string[],
-        warnings: res.warnings,
-      };
-    } catch (err) {
-      await rm(dest, { force: true }).catch(() => undefined);
-      return reply.code(400).send({ error: sanitizeError(err) });
-    }
+  app.register(async (tautulliScope) => {
+    tautulliScope.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 512 * 2 ** 20 }, (_req, body, done) => done(null, body));
+    tautulliScope.post<{ Querystring: { serverId?: string; filename?: string } }>('/api/import/tautulli/stage', async (req, reply) => {
+      if (!requireAdmin(req, reply)) return;
+      const body = req.body as Buffer;
+      if (!Buffer.isBuffer(body) || body.subarray(0, 15).toString() !== 'SQLite format 3') {
+        return reply.code(400).send({ error: 'That doesn’t look like a SQLite database file (tautulli.db).' });
+      }
+      const stageId = randomUUID();
+      const dir = uploadsDir();
+      const dest = stagedPathFor(stageId);
+      try {
+        await mkdir(dir, { recursive: true });
+        await writeFile(dest, body);
+        const res = await probeTautulliDb(db, dest, req.query.serverId);
+        return {
+          ok: true,
+          stageId,
+          app: 'tautulli' as const,
+          label: 'Tautulli',
+          from: req.query.filename?.slice(0, 120) || 'tautulli.db',
+          serverId: res.serverId,
+          counts: res.counts,
+          span: res.span,
+          unmatchedUsers: res.unmatchedUsers,
+          maskedSecrets: 0,
+          unsupported: [] as string[],
+          warnings: res.warnings,
+        };
+      } catch (err) {
+        await rm(dest, { force: true }).catch(() => undefined);
+        return reply.code(400).send({ error: sanitizeError(err) });
+      }
+    });
   });
 
   /** Explicitly dispose an unclaimed staged Tautulli upload when the user cancels or removes it before queuing. */
