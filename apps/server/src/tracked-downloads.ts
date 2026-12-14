@@ -1038,9 +1038,10 @@ export async function importTrackedDownload(
       return { imported };
     } catch (err) {
       const msg = (err as Error).message || 'Unexpected error while importing external download';
+      const errCode = (err as { code?: string }).code === 'library-path-error' ? 'library-path-error' : 'import-error';
       await db.query(
         `update tracked_download set state = 'import_blocked', status = 'error', stage = null, importing_started_at = null, status_messages = $2::jsonb, updated_at = now() where id = $1`,
-        [trackedId, JSON.stringify([{ code: 'import-error', message: msg }])],
+        [trackedId, JSON.stringify([{ code: errCode, message: msg }])],
       ).catch(() => undefined);
       return { imported: [], blocked: msg };
     } finally {

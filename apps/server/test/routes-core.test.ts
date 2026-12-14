@@ -75,3 +75,106 @@ test('attention fixes run their handler and resolve the item', { skip }, async (
   assert.deepEqual((await app.inject({ method: 'GET', url: '/api/attention' })).json(), []);
   assert.equal((await app.inject({ method: 'POST', url: `/api/attention/${item.id}/actions/0` })).statusCode, 404);
 });
+
+test('GET /api/root-folders surfaces unmounted folder health, importFile explains EACCES, and remap unblocks downloads', { skip }, async () => {
+  const { chmod } = await import('node:fs/promises');
+  const { importFile } = await import('../src/acquire.ts');
+  const { parse } = await import('@muse/parser');
+
+  // Simulate Docker mountpoint parent owned read-only (like /media when only /media/downloads is mounted)
+  // while the real volume lives elsewhere (like /data/media/movies).
+  const fakeParent = join(dir, 'fake-media');
+  const unmountedRoot = join(fakeParent, 'media', 'movies');
+  const realRoot = join(dir, 'real-data', 'movies');
+  const srcFile = join(dir, 'download.mkv');
+  await mkdir(fakeParent, { recursive: true });
+  await mkdir(realRoot, { recursive: true });
+  await writeFile(srcFile, 'video-bytes');
+
+  const { rows: [badRoot] } = await db.query<{ id: string }>(
+    `insert into root_folder (path, kind) values ($1, 'movie') returning id`,
+    [unmountedRoot],
+  );
+  const { rows: [work] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, path, root_folder_id, added_at)
+     values ('movie', 'Glass Harbor', 2025, $1, $2, now()) returning id`,
+    [join(unmountedRoot, 'Glass Harbor (2025)'), badRoot!.id],
+  );
+  const { rows: [client] } = await db.query<{ id: string }>(
+    `insert into download_client (name, implementation, settings) values ('sab', 'sabnzbd', '{}'::jsonb) returning id`,
+  );
+  const { rows: [grab] } = await db.query<{ id: string }>(
+    `insert into grab (work_id, client_id, client_item_id, status, error, release)
+     values ($1, $2, 'nzo-1', 'failed', 'EACCES: permission denied, mkdir ''/media/media''', '{"title":"Glass.Harbor.2025.1080p.WEB-DL","protocol":"usenet"}'::jsonb)
+     returning id`,
+    [work!.id, client!.id],
+  );
+  const { rows: [tracked] } = await db.query<{ id: string }>(
+    `insert into tracked_download (client_id, client_item_id, protocol, origin, work_id, title, state, status, status_messages)
+     values ($1, 'nzo-2', 'usenet', 'external', $2, 'Glass.Harbor.2025.1080p.WEB-DL', 'import_blocked', 'error', '[{"code":"library-path-error","message":"EACCES: permission denied"}]'::jsonb)
+     returning id`,
+    [client!.id, work!.id],
+  );
+
+  // 1. GET /api/root-folders reports exists=false, readable=false, writable=false + clear error
+  const listRes = await app.inject({ method: 'GET', url: '/api/root-folders' });
+  assert.equal(listRes.statusCode, 200);
+  const badEntry = listRes.json().find((r: { id: string }) => r.id === badRoot!.id);
+  assert.equal(badEntry.exists, false);
+  assert.equal(badEntry.readable, false);
+  assert.equal(badEntry.writable, false);
+  assert.ok(typeof badEntry.error === 'string' && badEntry.error.length > 0);
+
+  // 2. importFile against an unwritable parent throws actionable library-path-error instead of raw EACCES
+  await chmod(fakeParent, 0o555);
+  try {
+    await assert.rejects(
+      importFile(
+        db,
+        {
+          id: work!.id,
+          kind: 'movie',
+          title: 'Glass Harbor',
+          year: 2025,
+          path: join(unmountedRoot, 'Glass Harbor (2025)'),
+          root_folder_id: badRoot!.id,
+          artist: null,
+          aliases: [],
+          runtime: null,
+          original_language: null,
+          alt_titles: [],
+          release: null,
+        },
+        srcFile,
+        'Glass.Harbor.2025.1080p.WEB-DL',
+        parse('Glass.Harbor.2025.1080p.WEB-DL'),
+        'keep',
+      ),
+      (err: unknown) => {
+        const e = err as Error & { code?: string };
+        return e.code === 'library-path-error' && /Settings → Folders/i.test(e.message) && e.message.includes(unmountedRoot);
+      },
+    );
+  } finally {
+    await chmod(fakeParent, 0o755);
+  }
+
+  // 3. POST /api/root-folders/:id/remap rewrites root/work paths and unblocks stuck downloads + grabs
+  const remapRes = await app.inject({
+    method: 'POST',
+    url: `/api/root-folders/${badRoot!.id}/remap`,
+    payload: { path: realRoot },
+  });
+  assert.equal(remapRes.statusCode, 200);
+  const body = remapRes.json();
+  assert.equal(body.path, realRoot);
+  assert.equal(body.writable, true);
+  assert.equal(body.worksUpdated, 1);
+  assert.ok(body.retriedDownloads >= 1);
+
+  const { rows: [tdAfter] } = await db.query<{ state: string }>(`select state from tracked_download where id = $1`, [tracked!.id]);
+  assert.equal(tdAfter!.state, 'import_pending');
+  const { rows: [grabAfter] } = await db.query<{ status: string; error: string | null }>(`select status, error from grab where id = $1`, [grab!.id]);
+  assert.equal(grabAfter!.status, 'downloading');
+  assert.equal(grabAfter!.error, null);
+});
