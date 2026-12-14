@@ -371,8 +371,8 @@ export class SabnzbdClient implements DownloadClient {
   async list(category?: string): Promise<QueueItem[]> {
     const filter: Record<string, string> = category ? { cat: category } : {};
     const [{ queue }, { history }] = await Promise.all([
-      this.api<SabQueueResponse>({ mode: 'queue', ...filter }),
-      this.api<{ history: { slots: SabHistorySlot[] } }>({ mode: 'history', limit: '100', ...filter }),
+      this.api<SabQueueResponse>({ mode: 'queue', limit: '500', ...filter }),
+      this.api<{ history: { slots: SabHistorySlot[] } }>({ mode: 'history', limit: '2000', ...filter }),
     ]);
     const queued = queue.slots.map((s): QueueItem => {
       const size = Math.round(Number(s.mb) * MB);
