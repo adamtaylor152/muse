@@ -3561,7 +3561,7 @@ function DownloadsStep({
   const [jackKey, setJackKey] = useState('');
   const prowUrlTouchedRef = useRef(false);
 
-  const [manImpl, setManImpl] = useState('torznab');
+  const [manImpl, setManImpl] = useState('newznab');
   const [manName, setManName] = useState('');
   const [manUrl, setManUrl] = useState('');
   const [manKey, setManKey] = useState('');
@@ -3813,7 +3813,7 @@ function DownloadsStep({
     setError(undefined);
     try {
       const r = await api<{ added: number; total: number }>('/indexers/prowlarr', { json: { url: prowUrl.trim(), apiKey: prowKey.trim() } });
-      toast(`Imported ${r.added} of ${r.total} indexers from Prowlarr.`);
+      toast(`Connected Prowlarr and synced ${r.total} indexer${r.total === 1 ? '' : 's'}.`);
       setProwKey('');
       setIdxMode(null);
       onChanged();
@@ -3830,7 +3830,7 @@ function DownloadsStep({
     setError(undefined);
     try {
       const r = await api<{ added: number; total: number }>('/indexers/jackett', { json: { url: jackUrl.trim(), apiKey: jackKey.trim() } });
-      toast(`Imported ${r.added} of ${r.total} Jackett trackers.`);
+      toast(`Connected Jackett and synced ${r.total} tracker${r.total === 1 ? '' : 's'}.`);
       setJackKey('');
       setIdxMode(null);
       onChanged();
@@ -4129,22 +4129,23 @@ function DownloadsStep({
             </div>
           )}
 
-          <div className="chips" role="group" aria-label="Indexer source">
+          <p className="muted" style={{ margin: '0 0 0.5rem', fontSize: 13 }}>
+            Connect Prowlarr or Jackett and Muse 360 will automatically pull in and keep synced all trackers and Usenet indexers you manage there.
+          </p>
+
+          <div className="chips" role="group" aria-label="Indexer manager">
             <button type="button" aria-pressed={idxMode === 'prowlarr'} onClick={() => { setIdxMode(idxMode === 'prowlarr' ? null : 'prowlarr'); setError(undefined); }}>
-              Import from Prowlarr{detectedIndexers.some((d) => d.kind === 'prowlarr') ? ' ●' : ''}
+              Connect Prowlarr{detectedIndexers.some((d) => d.kind === 'prowlarr') ? ' ●' : ''}
             </button>
             <button type="button" aria-pressed={idxMode === 'jackett'} onClick={() => { setIdxMode(idxMode === 'jackett' ? null : 'jackett'); setError(undefined); }}>
-              Import from Jackett{detectedIndexers.some((d) => d.kind === 'jackett') ? ' ●' : ''}
-            </button>
-            <button type="button" aria-pressed={idxMode === 'manual'} onClick={() => { setIdxMode(idxMode === 'manual' ? null : 'manual'); setError(undefined); }}>
-              Add manually
+              Connect Jackett{detectedIndexers.some((d) => d.kind === 'jackett') ? ' ●' : ''}
             </button>
           </div>
 
           {idxMode === 'prowlarr' && (
             <form className="wizard-subpanel form" onSubmit={importProwlarr}>
               <div className="subcard-head">
-                <strong>Import all indexers from Prowlarr</strong>
+                <strong>Connect Prowlarr</strong>
                 {detectedIndexers.some((d) => d.kind === 'prowlarr') && <StatusPill tone="ok">Detected on port 9696</StatusPill>}
               </div>
               <div className="field-grid">
@@ -4159,12 +4160,12 @@ function DownloadsStep({
                   />
                 </label>
                 <label className="field">
-                  <span className="field-label">API key</span>
+                  <span className="field-label">Prowlarr API key</span>
                   <input type="password" value={prowKey} onChange={(e) => setProwKey(e.target.value)} placeholder="Settings → General in Prowlarr" required />
                 </label>
               </div>
               <div className="form-actions">
-                <button className="pill pill-brand" disabled={busy === 'prowlarr'}>{busy === 'prowlarr' ? 'Importing…' : 'Bring in indexers'}</button>
+                <button className="pill pill-brand" disabled={busy === 'prowlarr'}>{busy === 'prowlarr' ? 'Connecting…' : 'Connect & sync indexers'}</button>
                 <button type="button" className="pill pill-glass" onClick={() => setIdxMode(null)}>Cancel</button>
               </div>
             </form>
@@ -4173,7 +4174,7 @@ function DownloadsStep({
           {idxMode === 'jackett' && (
             <form className="wizard-subpanel form" onSubmit={importJackett}>
               <div className="subcard-head">
-                <strong>Import individual trackers from Jackett</strong>
+                <strong>Connect Jackett</strong>
                 {detectedIndexers.some((d) => d.kind === 'jackett') && <StatusPill tone="ok">Detected on port 9117</StatusPill>}
               </div>
               <div className="field-grid">
@@ -4182,26 +4183,40 @@ function DownloadsStep({
                   <input type="url" value={jackUrl} onChange={(e) => setJackUrl(e.target.value)} placeholder="http://127.0.0.1:9117" required />
                 </label>
                 <label className="field">
-                  <span className="field-label">API key</span>
+                  <span className="field-label">Jackett API key</span>
                   <input type="password" value={jackKey} onChange={(e) => setJackKey(e.target.value)} placeholder="Top-right of Jackett dashboard" required />
                 </label>
               </div>
               <div className="form-actions">
-                <button type="submit" className="pill pill-brand" disabled={busy !== null}>{busy === 'jackett' ? 'Importing…' : 'Bring in Jackett trackers'}</button>
+                <button type="submit" className="pill pill-brand" disabled={busy !== null}>{busy === 'jackett' ? 'Connecting…' : 'Connect & sync trackers'}</button>
                 <button type="button" className="pill pill-glass" onClick={() => setIdxMode(null)}>Cancel</button>
               </div>
             </form>
           )}
 
+          <div style={{ marginTop: '0.5rem' }}>
+            <button
+              type="button"
+              className="link-btn"
+              aria-expanded={idxMode === 'manual'}
+              onClick={() => { setIdxMode(idxMode === 'manual' ? null : 'manual'); setError(undefined); }}
+            >
+              {idxMode === 'manual' ? '▾' : '▸'} Advanced: add a direct Newznab, Torznab, or Soulseek (slskd) endpoint
+            </button>
+          </div>
+
           {idxMode === 'manual' && (
             <form className="wizard-subpanel form" onSubmit={addManualIndexer}>
+              <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+                Only needed if you use a standalone Usenet (Newznab) provider or Soulseek (<code>slskd</code>) without Prowlarr or Jackett.
+              </p>
               <div className="field-grid">
                 <label className="field">
-                  <span className="field-label">Type</span>
+                  <span className="field-label">Protocol</span>
                   <select value={manImpl} onChange={(e) => setManImpl(e.target.value)}>
-                    <option value="torznab">Torznab (torrents)</option>
                     <option value="newznab">Newznab (Usenet)</option>
                     {showMusic && <option value="slskd">Soulseek (slskd — music)</option>}
+                    <option value="torznab">Torznab (custom)</option>
                   </select>
                 </label>
                 <label className="field">
@@ -4209,8 +4224,8 @@ function DownloadsStep({
                   <input value={manName} onChange={(e) => setManName(e.target.value)} required />
                 </label>
                 <label className="field">
-                  <span className="field-label">Address</span>
-                  <input type="url" value={manUrl} onChange={(e) => setManUrl(e.target.value)} placeholder="https://indexer.example/api" required />
+                  <span className="field-label">Endpoint URL</span>
+                  <input type="url" value={manUrl} onChange={(e) => setManUrl(e.target.value)} placeholder="http://127.0.0.1:9696/1/api" required />
                 </label>
                 <label className="field">
                   <span className="field-label">API key</span>

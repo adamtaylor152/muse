@@ -586,8 +586,9 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     { kind: 'page', id: 's-health', label: 'Health, disk space & tasks', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=health' },
     { kind: 'page', id: 's-quality', label: 'Quality targets', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=quality' },
     { kind: 'page', id: 's-files', label: 'Naming studio & subtitles', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=files' },
-    { kind: 'page', id: 's-indexers', label: 'Indexers & release push', sub: 'Settings → Downloads', path: '/settings', hash: '#/settings?s=indexers' },
+    { kind: 'page', id: 's-indexers', label: 'Indexers (Prowlarr & Jackett)', sub: 'Settings → Downloads', path: '/settings', hash: '#/settings?s=indexers' },
     { kind: 'page', id: 's-clients', label: 'Download clients & throttling', sub: 'Settings → Downloads', path: '/settings', hash: '#/settings?s=clients' },
+    { kind: 'page', id: 's-integrations', label: 'External apps, Smart Home & Alexa', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=integrations' },
     { kind: 'page', id: 's-cleanup', label: 'Backup, retention & recycle bin', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=cleanup' },
     { kind: 'page', id: 's-import', label: 'Move from Sonarr / Radarr / Lidarr / Seerr', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=import' },
   ] : [];

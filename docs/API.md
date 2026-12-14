@@ -633,13 +633,13 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | GET | `/api/issues/:id/remediations` | Issue manager. Contextual 1-click remediation recommendations (`fetch-subtitles`, `optimize-direct-play`, `check-integrity`, `replace-release`) and recent grab ID. |
 | POST | `/api/issues/:id/remediate` | Issue manager. `{ action, resolveNow? }`: execute the chosen auto-fix, post a summary comment, notify reporter when resolved, and auto-resolve queued replacements upon import. |
 
-### Prowlarr Live Auto-Sync, Aggregator Presets & Diagnostic Search (`indexer-ops.ts`)
+### Prowlarr & Jackett Live Auto-Sync & Diagnostic Search (`indexer-ops.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/indexers/presets` | Admin. `?protocol&privacy&category`: curated Torznab/Newznab templates from the Aggregator API (with built-in fallback) and local install status. |
-| POST | `/api/indexers/presets/:id/install` | Admin. One-click install a preset with recommended daily API/grab budgets, H&R floors, and optional FlareSolverr/proxy URLs. |
-| GET, PUT | `/api/indexers/prowlarr/sync` | Admin. Configure scheduled Prowlarr auto-sync (URL, sealed API key, interval hours, disable-removed toggle). |
+| GET, PUT, DELETE | `/api/indexers/prowlarr/sync` | Admin. Read, configure, or disconnect scheduled Prowlarr auto-sync (URL, sealed API key, interval hours, disable-removed toggle; `DELETE ?removeIndexers=true` also removes Prowlarr-managed indexers). |
 | POST | `/api/indexers/prowlarr/sync/run` | Admin. Run a live Prowlarr indexer sync immediately (add new, update changed keys/names, optionally disable removed). |
+| GET, PUT, DELETE | `/api/indexers/jackett/sync` | Admin. Read, configure, or disconnect scheduled Jackett auto-sync (URL, sealed API key, interval hours, disable-removed toggle; `DELETE ?removeIndexers=true` also removes Jackett-managed trackers). |
+| POST | `/api/indexers/jackett/sync/run` | Admin. Run a live Jackett tracker sync immediately. |
 | POST | `/api/indexers/test-search` | Admin. `{ query, kind?, targetId?, indexerIds? }`: query enabled indexers in parallel and compare latency, hit counts, and Quality Target verdicts side-by-side. |
 
 ### Music Studio Cache, Local `.lrc` Lyrics & Sonic Intelligence (`music-discover.ts`, `music-power.ts`, `music-audio.ts`, `music-intelligence.ts`)

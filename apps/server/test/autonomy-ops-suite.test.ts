@@ -3,13 +3,12 @@
 // 2. Dual-Version 4K + 1080p Companion Manager (transcode hotspots, auto-sync by tag/transcode, enable, prune)
 // 3. Rich Weekly Household Newsletter & Digest Studio (HTML escaping, multipart SMTP message, rating-cap preview, webhook send & log)
 // 4. Actionable Media Issue Auto-Fix Studio (contextual recommendations, integrity check, replace + auto-resolve on import)
-// 5. Prowlarr Live Auto-Sync, Aggregator Indexer Presets, FlareSolverr Fallback & Multi-Indexer Diagnostic Search
+// 5. Prowlarr Live Auto-Sync, FlareSolverr Fallback & Multi-Indexer Diagnostic Search
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { AGGREGATOR_HEADER } from '@muse/cache';
 import { buildMessage } from '@muse/notify';
 import pg from 'pg';
 import { buildApp } from '../src/app.ts';
@@ -137,28 +136,7 @@ test('Autonomy & Ops Suite: Hunter, 4K Companions, Newsletter, Issue Auto-Fix, P
 
   const stubFetch: typeof fetch = (async (input, init) => {
     const u = new URL(input instanceof Request ? input.url : String(input));
-    const aggJson = (body: unknown, status = 200) =>
-      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' } });
 
-    if (u.hostname === 'agg.test' && u.pathname === '/v1/indexer-presets') {
-      return aggJson({
-        version: '2026.12.1',
-        count: 1,
-        presets: [{
-          id: 'nzbgeek',
-          name: 'NZBgeek',
-          implementation: 'newznab',
-          privacy: 'private',
-          url: 'https://api.nzbgeek.info',
-          description: 'Usenet indexer',
-          categories: ['movies', 'tv'],
-          defaultCategories: [2000, 5000],
-          requiresApiKey: true,
-          needsFlareSolverr: false,
-          recommendedOptions: { apiDailyLimit: 2000, grabDailyLimit: 500 },
-        }],
-      });
-    }
     if (u.hostname === 'prowlarr.test' && u.pathname.endsWith('/api/v1/indexer')) {
       prowlarrCalls++;
       const list = prowlarrCalls === 1
@@ -332,28 +310,27 @@ test('Autonomy & Ops Suite: Hunter, 4K Companions, Newsletter, Issue Auto-Fix, P
     const { rows: [issAfter] } = await db.query<{ status: string }>(`select status from issue where id = $1`, [iss!.id]);
     assert.equal(issAfter!.status, 'resolved');
 
-    // 5. Prowlarr Live Auto-Sync, Aggregator Presets & Multi-Indexer Diagnostic Search
-    const presetsRes = await app.inject({ url: '/api/indexers/presets' });
-    assert.equal(presetsRes.statusCode, 200);
-    assert.equal(presetsRes.json().source, 'aggregator');
-    assert.equal(presetsRes.json().presets[0].id, 'nzbgeek');
-
-    const installPreset = await app.inject({
+    // 5. Unified Prowlarr Connect + Live Auto-Sync, Multi-Indexer Diagnostic Search & Disconnect
+    const connectRes = await app.inject({
       method: 'POST',
-      url: '/api/indexers/presets/nzbgeek/install',
-      payload: { apiKey: 'geek-secret-123' },
+      url: '/api/indexers/prowlarr',
+      payload: { url: 'http://prowlarr.test:9696', apiKey: 'prowlarr-key' },
     });
-    assert.equal(installPreset.statusCode, 201);
-    assert.equal(installPreset.json().options.dailyApiLimit, 2000);
+    assert.equal(connectRes.statusCode, 200);
+    assert.equal(connectRes.json().added, 2);
+
+    // Connecting Prowlarr automatically saves and enables live auto-sync
+    const syncCfgRes = await app.inject({ url: '/api/indexers/prowlarr/sync' });
+    assert.equal(syncCfgRes.statusCode, 200);
+    assert.equal(syncCfgRes.json().enabled, true);
+    assert.equal(syncCfgRes.json().url, 'http://prowlarr.test:9696');
+    assert.equal(syncCfgRes.json().hasApiKey, true);
 
     await app.inject({
       method: 'PUT',
       url: '/api/indexers/prowlarr/sync',
-      payload: { enabled: true, url: 'http://prowlarr.test:9696', apiKey: 'prowlarr-key', intervalHours: 6, removeMissing: true },
+      payload: { removeMissing: true },
     });
-    const sync1 = await app.inject({ method: 'POST', url: '/api/indexers/prowlarr/sync/run', payload: {} });
-    assert.equal(sync1.statusCode, 200);
-    assert.equal(sync1.json().added, 2);
 
     // Second Prowlarr sync renames Tracker One and disables removed Usenet One
     const sync2 = await app.inject({ method: 'POST', url: '/api/indexers/prowlarr/sync/run', payload: {} });
@@ -372,6 +349,15 @@ test('Autonomy & Ops Suite: Hunter, 4K Companions, Newsletter, Issue Auto-Fix, P
     assert.equal(diagRes.json().queriedCount, 1);
     assert.equal(diagRes.json().totalHits, 1);
     assert.equal(diagRes.json().totalAccepted, 1);
+
+    // Disconnecting Prowlarr with removeIndexers=true clears sync config and removes Prowlarr-managed rows
+    const discRes = await app.inject({ method: 'DELETE', url: '/api/indexers/prowlarr/sync?removeIndexers=true' });
+    assert.equal(discRes.statusCode, 200);
+    assert.equal(discRes.json().ok, true);
+    assert.equal(discRes.json().removedIndexers, 2);
+    const syncAfterDisc = await app.inject({ url: '/api/indexers/prowlarr/sync' });
+    assert.equal(syncAfterDisc.json().url, '');
+    assert.equal(syncAfterDisc.json().hasApiKey, false);
   } finally {
     await app.close();
   }

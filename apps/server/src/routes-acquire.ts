@@ -8,6 +8,7 @@ import type pg from 'pg';
 import { applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { can } from './auth.ts';
 import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
+import { getJackettSyncConfig, getProwlarrSyncConfig, validateHttpEndpoint } from './indexer-ops.ts';
 import { auditDownloadClient } from './integration-health.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
@@ -297,30 +298,74 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return 'MUSE will use it on the next search.';
   };
 
-  /** Adds every indexer Prowlarr manages (as Torznab/Newznab endpoints through Prowlarr), importing priority and H&R/limit rules. */
+  /** Connects Prowlarr, imports/updates all enabled indexers, and persists live auto-sync configuration. */
   app.post<{ Body: { url: string; apiKey: string } }>('/api/indexers/prowlarr', {
     schema: { body: { type: 'object', required: ['url', 'apiKey'], properties: { url: { type: 'string', pattern: '^https?://' }, apiKey: { type: 'string', minLength: 1 } } } },
   }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can connect Prowlarr' });
+    const cleanUrl = validateHttpEndpoint(req.body.url);
+    const cleanKey = req.body.apiKey.trim();
     let insp;
     try {
-      insp = await prowlarrInspect({ ...req.body, fetch: f });
+      insp = await prowlarrInspect({ url: cleanUrl, apiKey: cleanKey, fetch: f });
     } catch (err) {
       return reply.code(400).send({ error: (err as Error).message });
     }
-    const { rows: existingRows } = await db.query<{ settings: { url?: string } }>(`select settings from indexer`);
-    const existingUrls = new Set(existingRows.map((r) => String(normalizeSettingsUrlSecrets(r.settings ?? {}).url ?? '').toLowerCase()).filter(Boolean));
+    const { rows: existingRows } = await db.query<{
+      id: string; name: string; implementation: string; settings: { url?: string; apiKey?: string }; options: Record<string, unknown>; priority: number;
+    }>(`select id, name, implementation, settings, options, priority from indexer`);
+    const existingByUrl = new Map(
+      existingRows
+        .map((r) => [String(normalizeSettingsUrlSecrets(r.settings ?? {}).url ?? '').toLowerCase(), r] as const)
+        .filter(([u]) => Boolean(u)),
+    );
     let added = 0;
+    let updated = 0;
     for (const i of insp.indexers) {
       const normSettings = normalizeSettingsUrlSecrets({ url: i.url, apiKey: i.apiKey });
       const normUrl = String(normSettings.url ?? i.url).toLowerCase();
-      if (existingUrls.has(normUrl)) continue;
-      existingUrls.add(normUrl);
-      await db.query(
-        `insert into indexer (name, implementation, settings, options, priority) values ($1, $2, $3, $4, $5)`,
-        [i.name, i.kind, sealFields(normSettings), sealFields({ ...(i.options ?? {}), managedBy: 'prowlarr' }), i.priority ?? 25],
-      );
-      added++;
+      const cur = existingByUrl.get(normUrl);
+      const managedOpts: Record<string, unknown> = { ...(i.options ?? {}), managedBy: 'prowlarr' };
+      if (!cur) {
+        const { rows: [inserted] } = await db.query<{ id: string }>(
+          `insert into indexer (name, implementation, settings, options, priority) values ($1, $2, $3, $4, $5) returning id`,
+          [i.name, i.kind, sealFields(normSettings), sealFields(managedOpts), i.priority ?? 25],
+        );
+        existingByUrl.set(normUrl, { id: inserted!.id, name: i.name, implementation: i.kind, settings: normSettings as { url?: string; apiKey?: string }, options: managedOpts, priority: i.priority ?? 25 });
+        added++;
+      } else {
+        const mergedOptions = { ...(cur.options ?? {}), ...managedOpts };
+        const needsUpdate = cur.name !== i.name
+          || cur.settings?.apiKey !== (typeof normSettings.apiKey === 'string' ? normSettings.apiKey : i.apiKey)
+          || cur.implementation !== i.kind
+          || cur.options?.managedBy !== 'prowlarr';
+        if (needsUpdate) {
+          await db.query(
+            `update indexer set name = $2, implementation = $3, settings = $4, priority = coalesce($5, priority), options = $6 where id = $1`,
+            [cur.id, i.name, i.kind, sealFields(normSettings), i.priority ?? null, sealFields(mergedOptions)],
+          );
+          updated++;
+        }
+      }
     }
+    const prevSync = await getProwlarrSyncConfig(db);
+    await setSetting(db, 'prowlarr.sync', sealFields({
+      enabled: prevSync.url ? prevSync.enabled : true,
+      url: cleanUrl,
+      apiKey: cleanKey,
+      intervalHours: prevSync.intervalHours || 6,
+      removeMissing: prevSync.removeMissing,
+      lastSyncAt: new Date().toISOString(),
+      lastResult: {
+        added,
+        updated,
+        disabled: 0,
+        total: insp.indexers.length,
+        ...(insp.version ? { version: insp.version } : {}),
+        failingCount: insp.failingCount,
+        ...(insp.healthWarnings.length ? { healthWarnings: insp.healthWarnings } : {}),
+      },
+    }));
     return {
       added,
       total: insp.indexers.length,
@@ -330,30 +375,66 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     };
   });
 
-  /** Discovers and adds every configured Jackett tracker individually (avoiding Jackett's slow /all aggregate endpoint). */
+  /** Connects Jackett, imports/updates every configured tracker individually, and persists live auto-sync configuration. */
   app.post<{ Body: { url: string; apiKey: string } }>('/api/indexers/jackett', {
     schema: { body: { type: 'object', required: ['url', 'apiKey'], properties: { url: { type: 'string', pattern: '^https?://' }, apiKey: { type: 'string', minLength: 1 } } } },
   }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can connect Jackett' });
+    const cleanUrl = validateHttpEndpoint(req.body.url);
+    const cleanKey = req.body.apiKey.trim();
     let list;
     try {
-      list = await jackettIndexers({ ...req.body, fetch: f });
+      list = await jackettIndexers({ url: cleanUrl, apiKey: cleanKey, fetch: f });
     } catch (err) {
       return reply.code(400).send({ error: (err as Error).message });
     }
-    const { rows: existingRows } = await db.query<{ settings: { url?: string } }>(`select settings from indexer`);
-    const existingUrls = new Set(existingRows.map((r) => String(normalizeSettingsUrlSecrets(r.settings ?? {}).url ?? '').toLowerCase()).filter(Boolean));
+    const { rows: existingRows } = await db.query<{
+      id: string; name: string; implementation: string; settings: { url?: string; apiKey?: string }; options: Record<string, unknown>;
+    }>(`select id, name, implementation, settings, options from indexer`);
+    const existingByUrl = new Map(
+      existingRows
+        .map((r) => [String(normalizeSettingsUrlSecrets(r.settings ?? {}).url ?? '').toLowerCase(), r] as const)
+        .filter(([u]) => Boolean(u)),
+    );
     let added = 0;
+    let updated = 0;
     for (const i of list) {
       const normSettings = normalizeSettingsUrlSecrets({ url: i.url, apiKey: i.apiKey });
       const normUrl = String(normSettings.url ?? i.url).toLowerCase();
-      if (existingUrls.has(normUrl)) continue;
-      existingUrls.add(normUrl);
-      await db.query(
-        `insert into indexer (name, implementation, settings, options) values ($1, $2, $3, $4)`,
-        [i.name, i.kind, sealFields(normSettings), sealFields({ managedBy: 'jackett', minimumSeeders: i.privacy === 'private' ? 1 : 2 })],
-      );
-      added++;
+      const cur = existingByUrl.get(normUrl);
+      if (!cur) {
+        const opts = { managedBy: 'jackett', minimumSeeders: i.privacy === 'private' ? 1 : 2 };
+        const { rows: [inserted] } = await db.query<{ id: string }>(
+          `insert into indexer (name, implementation, settings, options) values ($1, $2, $3, $4) returning id`,
+          [i.name, i.kind, sealFields(normSettings), sealFields(opts)],
+        );
+        existingByUrl.set(normUrl, { id: inserted!.id, name: i.name, implementation: i.kind, settings: normSettings as { url?: string; apiKey?: string }, options: opts });
+        added++;
+      } else {
+        const mergedOptions = { ...(cur.options ?? {}), managedBy: 'jackett' };
+        const needsUpdate = cur.name !== i.name
+          || cur.settings?.apiKey !== (typeof normSettings.apiKey === 'string' ? normSettings.apiKey : i.apiKey)
+          || cur.implementation !== i.kind
+          || cur.options?.managedBy !== 'jackett';
+        if (needsUpdate) {
+          await db.query(
+            `update indexer set name = $2, implementation = $3, settings = $4, options = $5 where id = $1`,
+            [cur.id, i.name, i.kind, sealFields(normSettings), sealFields(mergedOptions)],
+          );
+          updated++;
+        }
+      }
     }
+    const prevSync = await getJackettSyncConfig(db);
+    await setSetting(db, 'jackett.sync', sealFields({
+      enabled: prevSync.url ? prevSync.enabled : true,
+      url: cleanUrl,
+      apiKey: cleanKey,
+      intervalHours: prevSync.intervalHours || 6,
+      removeMissing: prevSync.removeMissing,
+      lastSyncAt: new Date().toISOString(),
+      lastResult: { added, updated, disabled: 0, total: list.length },
+    }));
     return { added, total: list.length };
   });
 
