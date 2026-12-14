@@ -4,6 +4,7 @@ import { StrictMode, type JSX } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, Attention, Calendar, Queue } from './activity.tsx';
 import { AuthGate } from './auth.tsx';
+import { desktopBridge } from './desktop.ts';
 import { History } from './history.tsx';
 import { StatsPage } from './stats.tsx';
 import { Home, Library, Title } from './pages.tsx';
@@ -22,6 +23,8 @@ import { MovieNightPage } from './movie-night.tsx';
 import { SetupWizard } from './setup-wizard.tsx';
 
 document.documentElement.dataset.palette = localStorage.getItem('muse.palette') ?? '';
+// Muse 360 Desktop: switch to the app layout before first paint (see `html.desktop` in app.css).
+if (desktopBridge()) document.documentElement.classList.add('desktop');
 
 // Register the PWA service worker and report readiness only once the page is controlled.
 if (typeof window !== 'undefined') {

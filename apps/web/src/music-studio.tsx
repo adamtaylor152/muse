@@ -1,4 +1,5 @@
 // Muse Music Studio — Spotify-style 3-column listening workspace (Option B inside Muse 360 + Option A standalone PWA).
+import { desktopBridge } from './desktop.ts';
 import { Link } from '@tanstack/react-router';
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -6,7 +7,7 @@ import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { img } from './data.ts';
 import { toast } from './library.ts';
-import { LogoMark } from './logo.tsx';
+import { Logo } from './logo.tsx';
 import {
   addToMusicQueue,
   formatQualityLabel,
@@ -1511,9 +1512,11 @@ export function MusicStudio({
   const [showAdd, setShowAdd] = useState(false);
   const [creatingPl, setCreatingPl] = useState(false);
   const [newPlTitle, setNewPlTitle] = useState('');
+  // In Muse 360 Desktop, Music always takes the whole window (one set of navigation, not two) with a way back to 360.
+  const desktop = Boolean(desktopBridge());
   const [standaloneMode, setStandaloneMode] = useState(() => {
     if (typeof window === 'undefined') return false;
-    return window.location.hash.includes('standalone=1') || window.matchMedia('(display-mode: standalone)').matches && window.location.hash.startsWith('#/music');
+    return desktop || window.location.hash.includes('standalone=1') || window.matchMedia('(display-mode: standalone)').matches && window.location.hash.startsWith('#/music');
   });
 
   useEffect(() => {
@@ -1615,24 +1618,27 @@ export function MusicStudio({
       className={`music-studio${rightOpen ? ' has-right' : ''}${standaloneMode ? ' is-standalone' : ''}`}
       style={{ ['--player-accent' as string]: accentRgb }}
     >
+      {/* Desktop app: the way back to Muse 360 sits in the window's title strip, above the columns. */}
+      {desktop && <Link to="/" className="studio-back" aria-label="Back to Muse 360">‹ Muse 360</Link>}
       {/* COLUMN 1: LEFT LIBRARY RAIL */}
       <aside className="studio-rail" aria-label="Music navigation and library">
         {standaloneMode && (
           <div className="studio-rail-brand">
-            <div className="toolbar" style={{ gap: 8 }}>
-              <LogoMark size={24} />
-              <strong>muse <span className="studio-accent-text">music</span></strong>
-            </div>
-            <button type="button" className="studio-switch-btn" onClick={() => setStandaloneMode(false)} title="Show Muse 360 top navigation">
-              ⇄ 360
-            </button>
+            {/* Same lockup as the Muse Music mobile apps: the brand wordmark with "music" in the spectrum gradient. */}
+            <Logo height={desktop ? 26 : 18} music label="Muse Music" />
+            {!desktop && (
+              <button type="button" className="studio-switch-btn" onClick={() => setStandaloneMode(false)} title="Show Muse 360 top navigation">
+                ⇄ 360
+              </button>
+            )}
           </div>
         )}
 
         <nav className="studio-rail-nav" aria-label="Music sections">
           {(
             [
-              [null, [['home', 'Home'], ['discover', 'Discover'], ['dj', 'Radio & DJs'], ['radio', 'Live Radio']]],
+              // The desktop app's sidebar already has a Home, so Music's own is Overview there.
+              [null, [['home', desktopBridge() ? 'Overview' : 'Home'], ['discover', 'Discover'], ['dj', 'Radio & DJs'], ['radio', 'Live Radio']]],
               ['Library', [['artists', 'Artists'], ['albums', 'Albums'], ['songs', 'Songs'], ['lists', 'Lists & charts'], ['offline', 'Offline'], ['focus', 'Focus Library']]],
               ['More', [['wrapped', 'Muse Wrapped'], ['spotify', 'Import Spotify'], ['health', 'Health & Mobile']]],
             ] as const
@@ -1747,14 +1753,16 @@ export function MusicStudio({
             <button type="button" className="link-btn" onClick={() => onSelectSection('health')}>
               {homeData ? `${homeData.stats.losslessPct}% lossless` : 'Health'}
             </button>
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => setStandaloneMode((v) => !v)}
-              title={standaloneMode ? 'Show Muse 360 top navigation' : 'Hide top nav for distraction-free Focus mode'}
-            >
-              {standaloneMode ? 'Show navigation' : 'Focus mode'}
-            </button>
+            {!desktop && (
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => setStandaloneMode((v) => !v)}
+                title={standaloneMode ? 'Show Muse 360 top navigation' : 'Hide top nav for distraction-free Focus mode'}
+              >
+                {standaloneMode ? 'Show navigation' : 'Focus mode'}
+              </button>
+            )}
           </div>
         </div>
       </aside>

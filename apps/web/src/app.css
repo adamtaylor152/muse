@@ -41,6 +41,7 @@
   --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Google Sans Text', 'Segoe UI', Roboto, system-ui, sans-serif;
   --font-display: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Google Sans', 'Segoe UI', Roboto, system-ui, sans-serif;
   --gutter: clamp(1rem, 4vw, 4rem);
+  --nav-h: 64px;
   /* Scales. Type: 11 12 13 14 15 17 20 24 28. Radius: 6 controls, 10 inner blocks, 14 containers, 999 chips and avatars. */
   --radius: 14px;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -90,7 +91,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .nav {
   position: fixed; inset: 0 0 auto; z-index: 50;
   display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 1rem;
-  height: 64px; padding: 0 var(--gutter);
+  height: var(--nav-h); padding: 0 var(--gutter);
   background: linear-gradient(to bottom, rgb(5 5 9 / 0.82), transparent);
   transition: background 0.3s var(--ease), box-shadow 0.3s var(--ease);
 }
@@ -127,7 +128,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .more-menu a[aria-current='page'] { background: rgb(125 122 255 / 0.18); color: var(--text); box-shadow: inset 0 0 0 1px rgb(125 122 255 / 0.35); }
 .mobile-bar, .mobile-sheet, .mobile-sheet-backdrop { display: none; }
 /* Tabs between the Activity pages, above each page's title. */
-.subtabs-wrap { padding: 88px var(--gutter) 0; }
+.subtabs-wrap { padding: calc(var(--nav-h) + 24px) var(--gutter) 0; }
 /* Control shapes. Navigation between views is an underlined tab (.subtabs, .chips[role='tablist']);
    a filter is a squared chip (.chips button); round pills are left for status and actions. */
 .subtabs { display: flex; flex-wrap: wrap; gap: 4px 22px; max-width: 100%; border-bottom: 1px solid var(--hairline); }
@@ -368,7 +369,7 @@ img.avatar { object-fit: cover; flex: none; background: var(--surface-2); }
 .banner-icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: color-mix(in srgb, var(--problem) 18%, transparent); color: var(--problem); flex-shrink: 0; }
 
 /* ---------- Pages ---------- */
-.page { padding: 104px var(--gutter) 64px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+.page { padding: calc(var(--nav-h) + 40px) var(--gutter) 64px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
 .page-title-block { display: grid; gap: 4px; }
 .page-kicker {
   font-size: 12px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase;
@@ -1038,8 +1039,8 @@ a.row-title:hover { text-decoration: underline; }
 .settings { max-width: 1340px; }
 .settings-grid { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 36px; align-items: start; }
 .settings-nav {
-  position: sticky; top: 88px; display: grid; gap: 2px;
-  max-height: calc(100vh - 104px); overflow-y: auto; scrollbar-width: none;
+  position: sticky; top: calc(var(--nav-h) + 24px); display: grid; gap: 2px;
+  max-height: calc(100vh - var(--nav-h) - 40px); overflow-y: auto; scrollbar-width: none;
   padding-right: 22px; border-right: 1px solid var(--hairline);
 }
 .settings-nav > div { display: grid; gap: 2px; }
@@ -1087,7 +1088,7 @@ a.row-title:hover { text-decoration: underline; }
   color: var(--muted); transition: background 0.15s, color 0.15s;
 }
 .settings-jumps button:hover { background: var(--surface-2); color: var(--text); }
-.settings .panel { scroll-margin-top: 88px; }
+.settings .panel { scroll-margin-top: calc(var(--nav-h) + 24px); }
 .save-bar {
   position: sticky; bottom: 16px; z-index: 5;
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
@@ -1437,7 +1438,7 @@ a.row-title:hover { text-decoration: underline; }
 
 /* ---------- Quality editor ---------- */
 .quality-editor { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 20px; align-items: start; }
-.test-panel { position: sticky; top: 88px; }
+.test-panel { position: sticky; top: calc(var(--nav-h) + 24px); }
 .test-panel h2 { font-size: 17px; }
 .rule-group {
   border: 1px solid var(--hairline); border-radius: 10px; margin: 0; padding: 16px 18px;
@@ -1598,7 +1599,7 @@ span.row-poster { display: block; }
 .data td { padding: 9px 12px; border-bottom: 1px solid var(--hairline); vertical-align: top; }
 .data tr:last-child td { border-bottom: 0; }
 .data .num { text-align: right; }
-.data-page th { position: sticky; top: 64px; z-index: 2; background: var(--bg); border-bottom: 0; box-shadow: inset 0 -1px 0 var(--hairline-strong); }
+.data-page th { position: sticky; top: var(--nav-h); z-index: 2; background: var(--bg); border-bottom: 0; box-shadow: inset 0 -1px 0 var(--hairline-strong); }
 .data-page td { padding: 7px 12px; vertical-align: middle; }
 .data-page th:first-child, .data-page td:first-child { padding-left: 4px; }
 .data-page th:last-child, .data-page td:last-child { padding-right: 4px; }
@@ -4487,19 +4488,36 @@ span.row-poster { display: block; }
   transition: background 0.15s, color 0.15s;
 }
 .studio-switch-btn:hover { background: var(--glass-strong); color: var(--text); }
+.studio-switch-btn { flex-shrink: 0; white-space: nowrap; }
+.studio-rail-brand { gap: 8px; }
+/* Desktop app: Music leaves a title strip above its columns, holding the way back to Muse 360.
+   The desktop app moves the link clear of the macOS traffic lights. */
+html.desktop .music-studio.is-standalone { --studio-top: 44px; }
+/* With the back link gone from it, the logo stands on its own above the navigation, not in a card. */
+html.desktop .studio-rail-brand { padding: 2px 12px 6px; border: 0; border-radius: 0; background: none; }
+/* The rail runs to the bottom of the window so its navigation shows in full. The docked player sits
+   bottom-right and, at the desktop app's minimum width, never reaches this column. */
+html.desktop .studio-rail { max-height: calc(100vh - var(--studio-top) - 12px); }
+.studio-back {
+  position: fixed; top: 13px; left: 14px; z-index: 52;
+  display: inline-flex; align-items: center; height: 26px; padding: 0 8px; border-radius: 6px;
+  font-size: 13px; font-weight: 500; color: var(--muted); transition: background 0.15s, color 0.15s;
+}
+.studio-back:hover { background: var(--glass); color: var(--text); }
 
 /* The library shrinks first, down to its minimum; only then does the nav scroll, so no section is hidden on a normal window. */
 .studio-rail-nav {
   flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--hairline-strong) transparent;
   padding: 8px;
   border-radius: 14px;
   background: var(--surface-1);
   border: 1px solid var(--hairline);
 }
+/* The rail never shows a scroll bar. Its lists still scroll by wheel, trackpad and keyboard when the window is short. */
+.studio-rail-nav, .studio-rail-list { scrollbar-width: none; }
+.studio-rail-nav::-webkit-scrollbar, .studio-rail-list::-webkit-scrollbar { display: none; }
 .studio-rail-group { display: flex; flex-direction: column; gap: 1px; }
 .studio-rail-group h2 { margin: 14px 12px 5px; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: rgb(156 156 168 / 0.72); }
 .studio-rail-btn {
@@ -6025,3 +6043,53 @@ span.row-poster { display: block; }
   .mn-backdrop { -webkit-mask-image: none; mask-image: none; opacity: 0.3; }
   .mn-go { width: 100%; }
 }
+
+/* ---------- Muse 360 Desktop app layout ----------
+   main.tsx adds `desktop` to <html> when the desktop bridge is present. A fixed sidebar lists every
+   section, the top bar shrinks to a title bar, and the page takes the rest of the window.
+   The window drag areas and the room for the traffic lights or caption buttons come from the
+   desktop app itself, which knows the platform.
+   ponytail: the window still scrolls (not a pane), so scroll listeners and restoration keep working;
+   the sidebar and title bar are fixed, which looks the same. */
+/* Sign-in and the setup wizard have no sidebar, so the room for it is only made when it is there. */
+html.desktop { --side-w: 0px; }
+html.desktop:has(.side) { --side-w: 216px; --nav-h: 52px; --gutter: clamp(1rem, 2.4vw, 2.5rem); }
+html.desktop body { padding-left: var(--side-w); }
+html.desktop #main::before { left: var(--side-w); }
+html.desktop .toaster, html.desktop .libimp-dock { left: calc(50% + var(--side-w) / 2); }
+html.desktop .libimp-dock { width: min(calc(100vw - var(--side-w) - 2 * var(--gutter)), 1240px); }
+
+html.desktop .nav { left: var(--side-w); grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; padding: 0 16px 0 10px; }
+.nav-history { display: flex; gap: 2px; }
+.nav-history .icon-btn { width: 30px; height: 30px; border-radius: 6px; color: var(--muted); }
+.nav-history .icon-btn:hover { color: var(--text); }
+.nav-history svg { width: 18px; height: 18px; }
+.nav-title { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html.desktop .nav-search { width: 220px; height: 30px; padding: 0 6px 0 10px; border-radius: 6px; font-size: 13px; box-shadow: var(--rim); }
+html.desktop .nav-search-label { display: inline; flex: 1; text-align: left; }
+html.desktop .nav-search .kbd { display: inline-flex; }
+
+.side {
+  position: fixed; inset: 0 auto 0 0; z-index: 51; width: var(--side-w);
+  display: flex; flex-direction: column; padding: 0 10px 10px;
+  background: var(--surface-1); border-right: 1px solid var(--hairline);
+}
+.side .wordmark { height: var(--nav-h); padding: 0 10px; flex-shrink: 0; }
+.side-nav { flex: 1; min-height: 0; overflow-y: auto; display: grid; align-content: start; gap: 2px; scrollbar-width: none; }
+.side-nav > div { display: grid; gap: 2px; }
+.side-label { padding: 16px 10px 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.side-item {
+  display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 6px;
+  font-size: 14px; font-weight: 500; color: var(--muted); transition: color 0.15s, background 0.15s;
+}
+.side-item svg { width: 18px; height: 18px; flex-shrink: 0; }
+.side-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-item:hover { color: var(--text); background: var(--glass); }
+.side-item[aria-current='page'] { color: var(--text); background: var(--pill-active-bg); box-shadow: var(--rim); }
+.side-count { min-width: 20px; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--problem); color: #fff; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+.side-me { height: 40px; margin-top: 8px; }
+/* The sidebar replaces the phone tab bar and its More sheet at any window width. */
+html.desktop .mobile-bar, html.desktop .mobile-sheet, html.desktop .mobile-sheet-backdrop { display: none; }
+/* Music takes the whole window in the desktop app (and in Focus mode), so the sidebar and its room go. */
+html.desktop[data-music-standalone='1'] { --side-w: 0px; }
+:root[data-music-standalone='1'] .side { display: none; }
