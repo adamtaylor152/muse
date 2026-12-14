@@ -328,7 +328,7 @@ export async function libraryLookup(db: Db, keys: string[], allowed: Allowed = n
   if (mb.length) {
     const { rows } = await db.query<{ k: string; work_id: string }>(
       `select x.k, e.work_id from unnest($1::text[], $2::text[], $3::text[]) as x(k, ns, v)
-       join external_id e on e.provider = 'musicbrainz' and e.namespace = x.ns and lower(e.value) = lower(x.v) and e.work_id is not null`,
+       join external_id e on e.provider = 'musicbrainz' and e.namespace = x.ns and e.status = 'current' and lower(e.value) = lower(x.v) and e.work_id is not null`,
       [mb.map((m) => m[0]), mb.map((m) => (m[1] === 'album' ? 'release_group' : m[1] === 'track' ? 'recording' : 'artist')), mb.map((m) => m[2])],
     );
     for (const r of rows) byKey.set(r.k, r.work_id);

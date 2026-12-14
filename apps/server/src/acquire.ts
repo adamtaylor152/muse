@@ -217,18 +217,29 @@ function proxyHttpFetchOnce(proxyRaw: string, urlStr: string, init?: RequestInit
         socket,
         ...(isIP(targetHost) === 0 ? { servername: targetHost } : {}),
       });
-      tlsSocket.on('error', fail);
+      const destroyTunnel = () => {
+        if (!tlsSocket.destroyed) tlsSocket.destroy();
+        if (!socket.destroyed) socket.destroy();
+      };
+      tlsSocket.on('error', (err) => {
+        destroyTunnel();
+        fail(err);
+      });
       const innerReq = https.request({
         host: targetHost,
         port: targetPort,
         method,
         path: `${target.pathname}${target.search}`,
         headers: { ...headers, host: target.host },
+        agent: false,
         createConnection: () => tlsSocket,
         signal: signal ?? undefined,
-      }, handleIncoming);
+      }, (res) => {
+        res.once('close', destroyTunnel);
+        handleIncoming(res);
+      });
       innerReq.on('error', (err) => {
-        tlsSocket.destroy();
+        destroyTunnel();
         fail(err);
       });
       if (reqBody) innerReq.write(reqBody);
@@ -1515,7 +1526,7 @@ async function decideWant(db: pg.Pool, w: WorkInfo, want: Want, target: QualityT
     }
     return decisions.length > 0;
   }
-  await grab(db, workId, want.unitIds, best, f, version);
+  await grab(db, workId, want.unitIds, best, f, version, { skipIfActive: true });
   return true;
 }
 
@@ -1674,7 +1685,7 @@ export async function processPendingReleases(db: pg.Pool, f?: Fetch): Promise<{ 
     let grabId: string | undefined;
     let failed = false;
     try {
-      grabId = await grab(db, row.work_id, check.unitIds, { release: cleanRelease, verdict: check.verdict }, f, row.version);
+      grabId = await grab(db, row.work_id, check.unitIds, { release: cleanRelease, verdict: check.verdict }, f, row.version, { skipIfActive: true });
     } catch {
       failed = true;
     }
@@ -1717,7 +1728,7 @@ export async function grabPendingNow(db: pg.Pool, pendingId: string, f?: Fetch):
   const { _retryCount: _, ...cleanRelease } = row.release;
   let grabId: string | undefined;
   try {
-    grabId = await grab(db, row.work_id, row.unit_ids, { release: cleanRelease, verdict: row.verdict }, f, row.version);
+    grabId = await grab(db, row.work_id, row.unit_ids, { release: cleanRelease, verdict: row.verdict }, f, row.version, { skipIfActive: true });
   } catch (err) {
     if (!(await activeGrab(db, row.work_id, row.unit_ids, row.version))) {
       await db.query(`update pending_release set status = 'pending', updated_at = now() where id = $1 and status = 'grabbed'`, [row.id]);
@@ -1778,7 +1789,7 @@ export async function considerRelease(db: pg.Pool, workId: string, r: IndexerRel
     }
     if (!d?.accepted) continue;
     await logActivity(db, { kind: 'search', workId, message: `Spotted ${effectiveRelease.title} on ${effectiveRelease.indexer}’s feed: it fits ${want.label}`, data: { considered: 1, accepted: 1, top: [{ title: effectiveRelease.title, indexer: effectiveRelease.indexer, verdict: d.verdict, rejections: [], accepted: true }] } });
-    await grab(db, workId, want.unitIds, { release: effectiveRelease, verdict: d.verdict }, f, version);
+    await grab(db, workId, want.unitIds, { release: effectiveRelease, verdict: d.verdict }, f, version, { skipIfActive: true });
     return true;
   }
   return false;
@@ -1872,7 +1883,33 @@ async function fetchNzbPayload(url: string, fetchFn: Fetch): Promise<Uint8Array 
  * Sends a release to the first enabled download client for its protocol. A season pack or multi-episode release counts
  * for every episode it holds, so the other episodes don't send the same release again.
  */
-export async function grab(db: pg.Pool, workId: string, unitIds: string[], d: { release: IndexerRelease; verdict?: string }, f?: Fetch, version: Version = null) {
+export async function grab(
+  db: pg.Pool,
+  workId: string,
+  unitIds: string[],
+  d: { release: IndexerRelease; verdict?: string },
+  f?: Fetch,
+  version: Version = null,
+  opts?: { skipIfActive?: boolean },
+) {
+  const lockKey = `grab:${workId}:${version ?? ''}`;
+  const lockClient = await db.connect();
+  let locked = false;
+  let unlockErr: Error | undefined;
+  try {
+    await lockClient.query(`select pg_advisory_lock(hashtext($1))`, [lockKey]);
+    locked = true;
+    if (opts?.skipIfActive && await activeGrab(db, workId, unitIds, version)) return undefined;
+    return await grabUnlocked(db, workId, unitIds, d, f, version);
+  } finally {
+    if (locked) {
+      await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [lockKey]).catch((e: Error) => { unlockErr = e; });
+    }
+    lockClient.release(unlockErr);
+  }
+}
+
+async function grabUnlocked(db: pg.Pool, workId: string, unitIds: string[], d: { release: IndexerRelease; verdict?: string }, f?: Fetch, version: Version = null) {
   const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [workId]);
   if (version && wk && (isMusicKind(wk.kind) || wk.kind === 'artist')) {
     throw Object.assign(new Error('Extra versions are not supported for music'), { statusCode: 400 });
@@ -3558,7 +3595,7 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
         return { matched: true, workId: w.id, workTitle: w.title, decision: 'would-grab', verdict: d.verdict, rejections: [] };
       }
       await logActivity(db, { kind: 'search', workId: w.id, message: `Pushed release ${release.title} (${release.indexer}): fits ${want.label}`, data: { considered: 1, accepted: 1, top: [{ title: release.title, indexer: release.indexer, verdict: d.verdict, rejections: [], accepted: true }] } });
-      const grabId = await grab(db, w.id, want.unitIds, { release, verdict: d.verdict }, f, version);
+      const grabId = await grab(db, w.id, want.unitIds, { release, verdict: d.verdict }, f, version, { skipIfActive: true });
       return { matched: true, workId: w.id, workTitle: w.title, decision: grabId ? 'grabbed' : 'rejected', verdict: grabId ? d.verdict : 'Accepted, but no download client is configured for this protocol.', rejections: grabId ? [] : ['No download client configured'], grabId };
     }
   }

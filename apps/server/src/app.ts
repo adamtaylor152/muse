@@ -154,7 +154,14 @@ export function buildApp({
 
   const agg = typeof aggUrl === 'string' ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : aggUrl;
 
-  app.get('/api/health', async () => ({ ok: true, tmdb: Boolean(tmdb) }));
+  app.get('/api/health', async (_req, reply) => {
+    try {
+      await db.query('select 1');
+      return { ok: true, db: true, tmdb: Boolean(tmdb) };
+    } catch {
+      return reply.code(503).send({ ok: false, db: false, error: 'database_unavailable' });
+    }
+  });
 
   // Someone with a rating cap sees only the films and shows rated within it (allowedRatings), here as everywhere.
   app.get('/api/library', async (req) => listLibrary(db, allowedRatings(req.user?.ratingCap)));

@@ -30,6 +30,7 @@ interface TrTorrent {
   errorString?: string;
   peersSendingToUs?: number;
   rateDownload?: number;
+  rateUpload?: number;
   trackerStats?: {
     announce: string;
     hasAnnounced?: boolean;
@@ -54,7 +55,7 @@ interface TrSession {
   'rename-partial-files'?: boolean;
 }
 
-const FIELDS = ['hashString', 'name', 'sizeWhenDone', 'leftUntilDone', 'percentDone', 'eta', 'status', 'downloadDir', 'labels', 'uploadRatio', 'secondsSeeding', 'error', 'errorString', 'peersSendingToUs', 'rateDownload'];
+const FIELDS = ['hashString', 'name', 'sizeWhenDone', 'leftUntilDone', 'percentDone', 'eta', 'status', 'downloadDir', 'labels', 'uploadRatio', 'secondsSeeding', 'error', 'errorString', 'peersSendingToUs', 'rateDownload', 'rateUpload'];
 const LOW_SPACE_BYTES = 1024 * 1024 * 1024;
 
 function state(t: TrTorrent): QueueState {
@@ -240,8 +241,9 @@ export class TransmissionClient implements DownloadClient {
       : FIELDS;
     const { torrents } = await this.rpc<{ torrents: TrTorrent[] }>('torrent-get', { fields });
     const canFilterLabels = ver === undefined || ver >= 16;
+    const catLower = category?.toLowerCase();
     return torrents
-      .filter((t) => !category || !canFilterLabels || t.labels?.includes(category))
+      .filter((t) => !catLower || !canFilterLabels || Boolean(t.labels?.some((l) => l.toLowerCase() === catLower)))
       .map((t) => {
         const item: QueueItem = {
           id: t.hashString.toLowerCase(),
@@ -257,6 +259,8 @@ export class TransmissionClient implements DownloadClient {
         if (label) item.category = label;
         if (t.uploadRatio !== undefined && t.uploadRatio >= 0) item.ratio = t.uploadRatio;
         if (t.secondsSeeding !== undefined && t.secondsSeeding >= 0) item.seedingSeconds = t.secondsSeeding;
+        if (typeof t.rateDownload === 'number' && t.rateDownload >= 0) item.downloadSpeedBps = t.rateDownload;
+        if (typeof t.rateUpload === 'number' && t.rateUpload >= 0) item.uploadSpeedBps = t.rateUpload;
         if (t.error === 1 || t.error === 2) item.trackerError = t.errorString || 'Tracker warning/error';
         if (t.error && t.errorString) item.errorMessage = t.errorString;
         return item;

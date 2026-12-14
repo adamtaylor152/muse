@@ -111,7 +111,7 @@ test('Transmission: session-id 409 retry, basic auth, add/list/remove', async ()
   assert.deepEqual(bodies.find((b) => b.method === 'torrent-add')!.arguments, { filename: MAGNET, 'download-dir': '/dl', paused: true, labels: ['tv'] });
   const items = await tr.list('tv');
   assert.deepEqual(items.map((i) => [i.id, i.state]), [['h1', 'downloading'], ['h2', 'stalled'], ['h3', 'failed']]);
-  assert.deepEqual(items[0], { id: 'h1', name: 'one', sizeBytes: 100, downloadedBytes: 60, progress: 0.6, etaSeconds: 30, state: 'downloading', savePath: '/dl', category: 'tv', ratio: 0.1 });
+  assert.deepEqual(items[0], { id: 'h1', name: 'one', sizeBytes: 100, downloadedBytes: 60, progress: 0.6, etaSeconds: 30, state: 'downloading', savePath: '/dl', category: 'tv', ratio: 0.1, downloadSpeedBps: 10 });
   assert.equal(items[2]!.errorMessage, 'No data found');
   await tr.remove('h1', true);
   assert.deepEqual(bodies.at(-1), { method: 'torrent-remove', arguments: { ids: ['h1'], 'delete-local-data': true } });

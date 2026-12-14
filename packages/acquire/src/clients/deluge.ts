@@ -74,6 +74,7 @@ export class DelugeClient implements DownloadClient {
   private readonly settings: ClientSettings;
   private readonly fetchFn: FetchFn;
   private cookie?: string;
+  private loginPromise?: Promise<void>;
   private nextId = 1;
 
   constructor(settings: ClientSettings) {
@@ -97,24 +98,32 @@ export class DelugeClient implements DownloadClient {
   }
 
   private async login(): Promise<void> {
-    this.cookie = undefined;
-    const ok = await this.raw<boolean>('auth.login', [this.settings.password ?? '']);
-    if (!ok) throw new Error('Wrong username or password');
-    if (await this.raw<boolean>('web.connected', [])) return;
-    const hosts = await this.raw<[string, ...unknown[]][]>('web.get_hosts', []);
-    if (!hosts.length) throw new Error('Deluge web UI has no daemon configured');
-    // Prefer an Online host if multiple are configured; fall back to the first host for minimal mocks.
-    let targetHost = hosts[0]!;
-    if (hosts.length > 1) {
-      for (const h of hosts) {
-        const st = await this.raw<[string, string, ...unknown[]] | null>('web.get_host_status', [h[0]]).catch(() => null);
-        if (st && /online|connected/i.test(String(st[1] ?? ''))) {
-          targetHost = h;
-          break;
+    if (this.loginPromise) return this.loginPromise;
+    this.loginPromise = (async () => {
+      this.cookie = undefined;
+      const ok = await this.raw<boolean>('auth.login', [this.settings.password ?? '']);
+      if (!ok) throw new Error('Wrong username or password');
+      if (await this.raw<boolean>('web.connected', [])) return;
+      const hosts = await this.raw<[string, ...unknown[]][]>('web.get_hosts', []);
+      if (!hosts.length) throw new Error('Deluge web UI has no daemon configured');
+      // Prefer an Online host if multiple are configured; fall back to the first host for minimal mocks.
+      let targetHost = hosts[0]!;
+      if (hosts.length > 1) {
+        for (const h of hosts) {
+          const st = await this.raw<[string, string, ...unknown[]] | null>('web.get_host_status', [h[0]]).catch(() => null);
+          if (st && /online|connected/i.test(String(st[1] ?? ''))) {
+            targetHost = h;
+            break;
+          }
         }
       }
+      await this.raw('web.connect', [targetHost[0]]);
+    })();
+    try {
+      await this.loginPromise;
+    } finally {
+      this.loginPromise = undefined;
     }
-    await this.raw('web.connect', [targetHost[0]]);
   }
 
   private async call<T>(method: string, params: unknown[] = []): Promise<T> {

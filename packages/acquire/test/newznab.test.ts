@@ -73,6 +73,7 @@ test('search normalizes torznab items and appends /api', async () => {
     infoUrl: 'https://idx.example/details/abc#comments',
     sizeBytes: 1500000000,
     publishedAt: new Date('2026-12-01T10:00:00Z'),
+    feedPubDate: new Date('2026-12-01T10:00:00Z'),
     protocol: 'torrent',
     seeders: 42,
     peers: 50,

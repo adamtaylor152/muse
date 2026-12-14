@@ -90,6 +90,14 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       await pruneApiCache(db);
       await pruneLibraryImportSessions(db);
       await pruneOrphanStagedImports(db);
+      await db.query(`delete from session where expires_at < now()`).catch(() => undefined);
+      await db.query(
+        `delete from tracked_download where state in ('imported', 'ignored', 'failed') and updated_at < now() - interval '30 days'`,
+      ).catch(() => undefined);
+      await db.query(`delete from music_sync_tombstone where deleted_at < now() - interval '90 days'`).catch(() => undefined);
+      await db.query(
+        `update music_spotify_import set payload = '{}'::jsonb where status in ('done', 'failed') and updated_at < now() - interval '7 days' and payload <> '{}'::jsonb`,
+      ).catch(() => undefined);
     },
     // RSS: parallel, cursor-paginated feed sync across all active indexers; matches by external IDs first, then normalized title.
     'rss-sync': async (payload) => {
@@ -164,10 +172,11 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
         const collected: Awaited<ReturnType<typeof client.rss>> = [];
         let newestGuid: string | null = null;
         let newestDate: Date | null = null;
+        let incomplete = false;
 
         for (let page = 0; page < RSS_MAX_PAGES; page++) {
           const slot = await reserveIndexerSlot(db, row.id, indexerOptions(row), 'api');
-          if (!slot.allowed) break;
+          if (!slot.allowed) { incomplete = true; break; }
           const t0 = Date.now();
           let pageReleases;
           try {
@@ -188,6 +197,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
               errorKind,
               retryAfterSeconds,
             }).catch(() => undefined);
+            incomplete = true;
             break;
           }
           if (!pageReleases.length) break;
@@ -195,10 +205,11 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
           let hitCursor = false;
           for (const r of pageReleases) {
             if (!newestGuid && r.guid) newestGuid = r.guid;
-            const pub = r.publishedAt ? new Date(r.publishedAt) : null;
+            const pubRaw = r.feedPubDate ?? r.publishedAt;
+            const pub = pubRaw ? new Date(pubRaw) : null;
             if (pub && !Number.isNaN(pub.getTime()) && (!newestDate || pub > newestDate)) newestDate = pub;
             if (cursorGuid && r.guid === cursorGuid) { hitCursor = true; break; }
-            if (cursorTime !== null && pub && !Number.isNaN(pub.getTime()) && pub.getTime() <= cursorTime) {
+            if (cursorTime !== null && pub && !Number.isNaN(pub.getTime()) && pub.getTime() < cursorTime) {
               hitCursor = true;
               break;
             }
@@ -208,9 +219,16 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
           if (hitCursor || pageReleases.length < RSS_PAGE_SIZE || !cursorGuid) break;
         }
 
-        if (newestGuid || newestDate) {
+        if (!incomplete && (newestGuid || newestDate)) {
           await db.query(
-            `update indexer set rss_cursor_guid = coalesce($2, rss_cursor_guid), rss_cursor_pub_date = coalesce($3, rss_cursor_pub_date) where id = $1`,
+            `update indexer
+                set rss_cursor_guid = coalesce($2, rss_cursor_guid),
+                    rss_cursor_pub_date = case
+                      when $3::timestamptz is null then rss_cursor_pub_date
+                      when rss_cursor_pub_date is null then $3::timestamptz
+                      else greatest(rss_cursor_pub_date, $3::timestamptz)
+                    end
+              where id = $1`,
             [row.id, newestGuid, newestDate],
           ).catch(() => undefined);
         }

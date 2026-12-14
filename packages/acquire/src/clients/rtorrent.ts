@@ -226,7 +226,8 @@ export class RTorrentClient implements DownloadClient {
       }
       return item;
     });
-    return category ? items.filter((i) => i.category === category) : items;
+    const catLower = category?.toLowerCase();
+    return catLower ? items.filter((i) => i.category?.toLowerCase() === catLower) : items;
   }
 
   async trackers(id: string): Promise<{ url: string; working: boolean; message?: string }[]> {

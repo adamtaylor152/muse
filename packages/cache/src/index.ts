@@ -3,7 +3,11 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type pg from 'pg';
+
+/** Minimal structural SQL client so `@muse/cache` stays decoupled from `pg.Pool`. */
+export type SqlClient = {
+  query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
+};
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -18,7 +22,7 @@ export const ttlFor = (path: string, body?: unknown) => {
 };
 
 /** Drops list copies long past their 6 hours (run daily). Title and person pages stay: a month-old copy is re-checked on view. */
-export const pruneApiCache = (db: pg.Pool) =>
+export const pruneApiCache = (db: SqlClient) =>
   db.query(`delete from api_cache where fetched_at < now() - interval '1 day'
             and (key ~ '^tmdb:/(trending|discover|search)/' or key ~ '/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)\\?')`);
 
@@ -36,7 +40,7 @@ const once = <T>(key: string, run: () => Promise<T>): Promise<T> => {
   return p;
 };
 
-export function cachedJson<T>(db: pg.Pool, path: string, query: Record<string, string>, fetchIt: () => Promise<T>, provider = 'tmdb'): Promise<T> {
+export function cachedJson<T>(db: SqlClient, path: string, query: Record<string, string>, fetchIt: () => Promise<T>, provider = 'tmdb'): Promise<T> {
   const key = `${provider}:${path}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
   return once(`${dbId(db)}|${key}`, async () => {
     const { rows: [hit] } = await db.query<{ body: T; age: number }>(`select body, extract(epoch from now() - fetched_at)::float8 * 1000 as age from api_cache where key = $1`, [key]);

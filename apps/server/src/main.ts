@@ -161,7 +161,7 @@ async function shutdown(signal: string) {
   hardExit.unref();
   try {
     await stopImportQueue();
-    stopWorker();
+    await stopWorker();
     stopActivity();
     unwatch();
     await app.close();

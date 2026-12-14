@@ -11,6 +11,8 @@ export type SafeNetOptions = {
   sameOriginRedirects?: boolean;
   /** When true, reject RFC1918, CGNAT/Tailnet, and IPv6 ULA private LAN ranges (for internet-facing relays). */
   publicOnly?: boolean;
+  /** Optional fetch implementation override (for tests or custom transport injection). */
+  fetch?: typeof fetch;
 };
 
 const MAX_REDIRECTS = 3;
@@ -181,6 +183,7 @@ export async function safeSpeakerFetch(
   opts: SafeNetOptions = {},
 ): Promise<{ res: Response; finalUrl: string }> {
   const { timeoutMs = 4500, signal: callerSignal, ...rest } = init;
+  const fetchFn = opts.fetch ?? fetch;
   const method = (rest.method ?? 'GET').toUpperCase();
   const allowRedirect = method === 'GET' || method === 'HEAD';
   const initial = await assertSafeSpeakerUrl(rawUrl, opts);
@@ -201,7 +204,7 @@ export async function safeSpeakerFetch(
 
     let res: Response;
     try {
-      res = await fetch(current.href, {
+      res = await fetchFn(current.href, {
         ...rest,
         redirect: 'manual',
         signal: hopCtrl.signal,

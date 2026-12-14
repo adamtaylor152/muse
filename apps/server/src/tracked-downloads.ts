@@ -24,7 +24,7 @@ import {
   pathMappings,
 } from './path-healing.ts';
 import { isPathInside } from './paths.ts';
-import { unpackDownloadArchives } from './unpack.ts';
+import { findSubtitleArchives, unpackDownloadArchives } from './unpack.ts';
 import { getSceneMappings, sceneToCanonical } from './xem.ts';
 import {
   allClientCategories,
@@ -90,9 +90,10 @@ function clientProtocol(implementation: string): 'usenet' | 'torrent' | 'soulsee
   return 'torrent';
 }
 
-function itemMatchesWatchedCategories(item: QueueItem, watchedCats: string[]): boolean {
+function itemMatchesWatchedCategories(item: QueueItem, watchedCats: string[], clientImpl?: string): boolean {
   if (!watchedCats.length) return true;
-  if (watchedCats.some((c) => c === '*')) return true;
+  const isSab = clientImpl?.toLowerCase() === 'sabnzbd';
+  if (watchedCats.some((c) => c === '*' || (isSab && c.toLowerCase() === 'default'))) return true;
   const cat = item.category?.trim().toLowerCase();
   if (!cat) return false;
   return watchedCats.some((c) => c.toLowerCase() === cat);
@@ -325,7 +326,15 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
               if (nameMatches.length > 0) {
                 moved = nameMatches[0]!;
                 claimedItemIds.add(moved.id.toLowerCase());
+                const prevClientItemId = g.client_item_id;
                 await db.query(`update grab set client_item_id = $2, updated_at = now() where id = $1`, [g.id, moved.id]);
+                if (prevClientItemId && prevClientItemId.toLowerCase() !== moved.id.toLowerCase()) {
+                  await db.query(
+                    `delete from tracked_download where client_id = $1 and lower(client_item_id) = lower($2) and grab_id = $3`,
+                    [row.id, prevClientItemId, g.id],
+                  );
+                  trackedByKey.delete(`${row.id}:${prevClientItemId.toLowerCase()}`);
+                }
                 g.client_item_id = moved.id;
               }
             }
@@ -524,7 +533,13 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
 
         const itemKey = item.id.toLowerCase();
         if (matchedItemIdsForGrabs.has(itemKey)) continue;
-        if (!itemMatchesWatchedCategories(item, configuredCats)) continue;
+        if (!itemMatchesWatchedCategories(item, configuredCats, row.implementation)) continue;
+        // Deduplicate slskd child track items when a parent album grab already owns the same Soulseek user+folder.
+        if (proto === 'soulseek') {
+          const slskdParts = itemKey.split(':');
+          const albumPrefix = slskdParts.length >= 3 ? `${slskdParts[0]}:${slskdParts[1]}:` : null;
+          if (albumPrefix && [...matchedItemIdsForGrabs].some((m) => m.startsWith(albumPrefix))) continue;
+        }
 
         seenItemIds.add(itemKey);
         const prev = trackedByKey.get(`${row.id}:${itemKey}`);
@@ -830,6 +845,7 @@ export async function importTrackedDownload(
     const isUsenet = td.protocol === 'usenet' || ['sabnzbd', 'nzbget'].includes(td.client_impl.toLowerCase());
     const wantExt = isMusicKind(w.kind) ? AUDIO_EXT_RE : VIDEO_EXT_RE;
     let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
+    let unpackedSubs: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
 
     try {
       if (!(await exists(path))) {
@@ -866,19 +882,30 @@ export async function importTrackedDownload(
       });
 
       let files = await mediaFiles(path, wantExt);
-      if (!files.length) {
-        const dlCfg = await getConfig(db, 'downloads');
-        if (dlCfg.autoUnpack) {
-          await db.query(`update tracked_download set stage = 'unpacking', updated_at = now() where id = $1`, [trackedId]);
-          unpacked = await unpackDownloadArchives(path).catch(() => null);
-          if (unpacked) files = await mediaFiles(unpacked.stagingDir, wantExt);
+      let unpackErr: { code: string; message: string } | null = null;
+      const dlCfg = await getConfig(db, 'downloads');
+      if (!files.length && dlCfg.autoUnpack) {
+        await db.query(`update tracked_download set stage = 'unpacking', updated_at = now() where id = $1`, [trackedId]);
+        try {
+          unpacked = await unpackDownloadArchives(path);
+        } catch (err) {
+          const code = (err as { code?: string }).code;
+          if (code === 'ARCHIVE_ENCRYPTED' || code === 'ARCHIVE_CORRUPT' || code === 'ARCHIVE_UNSAFE' || code === 'MISSING_UNPACK_TOOL') {
+            unpackErr = { code: code.toLowerCase().replace(/_/g, '-'), message: (err as Error).message };
+          }
+        }
+        if (unpacked) files = await mediaFiles(unpacked.stagingDir, wantExt);
+      } else if (files.length && !isMusicKind(w.kind) && dlCfg.autoUnpack) {
+        const subArchives = await findSubtitleArchives(path);
+        if (subArchives.length) {
+          unpackedSubs = await unpackDownloadArchives(path, subArchives).catch(() => null);
         }
       }
       if (!files.length) {
-        const msg = `No importable ${isMusicKind(w.kind) ? 'audio' : 'video'} files found in ${path}.`;
+        const msg = unpackErr?.message ?? `No importable ${isMusicKind(w.kind) ? 'audio' : 'video'} files found in ${path}.`;
         await db.query(
           `update tracked_download set state = 'import_blocked', status = 'error', stage = null, importing_started_at = null, status_messages = $2::jsonb, updated_at = now() where id = $1`,
-          [trackedId, JSON.stringify([{ code: 'no-media-files', message: msg }])],
+          [trackedId, JSON.stringify([{ code: unpackErr?.code ?? 'no-media-files', message: msg }])],
         );
         return { imported: [], blocked: msg };
       }
@@ -961,6 +988,7 @@ export async function importTrackedDownload(
         }
         const extraSubDirs = [
           ...(unpacked ? [unpacked.stagingDir] : []),
+          ...(unpackedSubs ? [unpackedSubs.stagingDir] : []),
           ...(unpacked && path !== unpacked.stagingDir ? [path] : []),
         ];
         imported.push(await importFile(db, w, file, td.title, decision.enrichedFacts, importMode, {
@@ -1015,7 +1043,8 @@ export async function importTrackedDownload(
       ).catch(() => undefined);
       return { imported: [], blocked: msg };
     } finally {
-      await unpacked?.cleanup();
+      await unpacked?.cleanup().catch(() => undefined);
+      await unpackedSubs?.cleanup().catch(() => undefined);
     }
   } finally {
     if (locked) {
