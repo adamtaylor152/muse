@@ -717,3 +717,77 @@ test('Deletion-storm guards prevent false "TMDB removed" alerts on proxy 404s, 4
   clearMetadataCooldown(db);
   resetDeletionGuard(db);
 });
+
+test('music metadata jobs pause cleanly on 503 without blocking video jobs, and unmonitored TV shows do not auto-enqueue sync-episodes', { skip }, async () => {
+  const {
+    clearMetadataCooldown,
+    clearMusicMetadataCooldown,
+    enqueue,
+    musicMetadataCooldownRemainingMs,
+    runOne,
+  } = await import('../src/jobs.ts');
+  const { applyTitleDetails, upsertWork } = await import('../src/library.ts');
+  const { HttpError } = await import('@muse/metadata');
+
+  clearMetadataCooldown(db);
+  clearMusicMetadataCooldown(db);
+  await db.query(`delete from job`);
+
+  await enqueue(db, 'identify-artist', { workId: 'artist-1' }, { dedupeKey: 'identify-artist:1' });
+  await enqueue(db, 'identify-artist', { workId: 'artist-2' }, { dedupeKey: 'identify-artist:2' });
+  await enqueue(db, 'refresh-metadata', { workId: 'movie-1' }, { dedupeKey: 'refresh-metadata:1' });
+
+  let videoRan = 0;
+  let musicAttempts = 0;
+  const handlers = {
+    'identify-artist': async () => {
+      musicAttempts++;
+      throw new HttpError(503, 'https://musicbrainz.org/ws/2/artist?query=Ciara', '{"error":"busy"}', 60);
+    },
+    'refresh-metadata': async () => {
+      videoRan++;
+    },
+  };
+
+  // First run picks higher-priority refresh-metadata (-5) before identify-artist (-10).
+  assert.equal(await runOne(db, handlers), true);
+  assert.equal(videoRan, 1);
+
+  // Next run hits identify-artist 503 -> sets music cooldown, re-queues without burning attempts!
+  assert.equal(await runOne(db, handlers), true);
+  assert.equal(musicAttempts, 1);
+  assert.ok(musicMetadataCooldownRemainingMs(db) > 0, 'music metadata cooldown should be active after 503');
+  const { rows: artistJobs } = await db.query<{ status: string; attempts: number }>(
+    `select status, attempts from job where kind = 'identify-artist' order by dedupe_key`,
+  );
+  assert.deepEqual(artistJobs, [{ status: 'queued', attempts: 0 }, { status: 'queued', attempts: 0 }]);
+
+  // While music cooldown is active, artist-2 is paused, while a new video job still runs immediately!
+  await enqueue(db, 'refresh-metadata', { workId: 'movie-2' }, { dedupeKey: 'refresh-metadata:2' });
+  assert.equal(await runOne(db, handlers), true);
+  assert.equal(videoRan, 2, 'music cooldown must not pause video metadata jobs');
+  assert.equal(await runOne(db, handlers), false, 'remaining identify-artist jobs stay paused during music cooldown');
+
+  clearMusicMetadataCooldown(db);
+
+  // Unmonitored TV show without local files must NOT auto-enqueue sync-episodes; monitored TV show MUST.
+  const unmon = await upsertWork(db, {
+    kind: 'series',
+    title: 'Catalog Show',
+    aliases: [{ provider: 'tmdb', namespace: 'tv', value: '991001' }],
+    monitored: false,
+  });
+  const mon = await upsertWork(db, {
+    kind: 'series',
+    title: 'Tracked Show',
+    aliases: [{ provider: 'tmdb', namespace: 'tv', value: '991002' }],
+    monitored: true,
+  });
+  await applyTitleDetails(db, unmon.id, 'tv', { id: 991001, name: 'Catalog Show', poster_path: '/u.jpg' });
+  await applyTitleDetails(db, mon.id, 'tv', { id: 991002, name: 'Tracked Show', poster_path: '/m.jpg' });
+  const { rows: epJobs } = await db.query<{ dedupe_key: string }>(
+    `select dedupe_key from job where kind = 'sync-episodes' and dedupe_key in ($1, $2)`,
+    [`sync-episodes:${unmon.id}`, `sync-episodes:${mon.id}`],
+  );
+  assert.deepEqual(epJobs.map((r) => r.dedupe_key), [`sync-episodes:${mon.id}`]);
+});

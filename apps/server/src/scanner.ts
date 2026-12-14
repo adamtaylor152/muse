@@ -107,6 +107,14 @@ async function identify(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, d
   }
 
   if (tmdb) {
+    // Avoid re-querying TMDB on every 12h scan for folders already flagged (or dismissed) as unmatched.
+    // Renaming the folder, adding an NFO/embedded ID, or matching via Library import still resolves it.
+    const { rows: [knownUnmatched] } = await db.query<{ ok: boolean }>(
+      `select true as ok from attention where dedupe_key = $1 limit 1`,
+      [`unmatched:${dir}`],
+    );
+    if (knownUnmatched?.ok) return undefined;
+
     const type = root.kind === 'movie' ? 'movie' : 'tv';
     const outcome = await matchVideoItem(tmdb, {
       kind: root.kind,

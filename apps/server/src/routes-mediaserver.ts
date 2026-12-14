@@ -583,7 +583,10 @@ export async function syncMediaServers(
         if (Object.keys(metaSeed).length) {
           await db.query(`update work set metadata = $2::jsonb || metadata where id = $1`, [w.id, metaSeed]);
         }
-        await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
+        const hasTmdbId = aliases.some((a) => a.provider === 'tmdb' && /^\d+$/.test(a.value));
+        if (!hasTmdbId) {
+          await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
+        }
         workId = w.id;
         added++;
       }

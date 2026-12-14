@@ -89,7 +89,7 @@ async function mediaItemsForWork(db: pg.Pool, workId: string, kinds: ('plex' | '
   )).rows;
 }
 
-export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
+export function plexOpsRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch }) {
   const fetchImpl = f ?? fetch;
 
   // ---------- 2. Real Stream Inspector, Subtitles & Media Server Actions ----------
@@ -196,13 +196,16 @@ export function plexOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       if (cached?.body) {
         imageLists = cached.body.images ?? cached.body;
       } else {
-        const tmdbKey = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys')).tmdb || process.env.TMDB_API_KEY;
-        if (tmdbKey) {
+        const effectiveTmdb = tmdb ?? await (async () => {
+          const tmdbKey = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys')).tmdb || process.env.TMDB_API_KEY;
+          return tmdbKey ? new Tmdb({ apiKey: tmdbKey, fetch: fetchImpl }) : undefined;
+        })();
+        if (effectiveTmdb) {
           imageLists = await cachedJson<{ posters?: { file_path?: string }[]; backdrops?: { file_path?: string }[] }>(
             db,
             `/${kind}/${src.tmdbId}/images`,
             { include_image_language: 'en,null' },
-            () => new Tmdb({ apiKey: tmdbKey, fetch: fetchImpl }).get(`/${kind}/${src.tmdbId}/images`, { include_image_language: 'en,null' }),
+            () => effectiveTmdb.get(`/${kind}/${src.tmdbId}/images`, { include_image_language: 'en,null' }),
           ).catch(() => undefined);
         }
       }

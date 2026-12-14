@@ -1457,6 +1457,7 @@ async function cachedTmdbAltTitles(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 
 export type MatchVideoOptions = {
   cache?: CacheBag;
   tvdb?: Tvdb;
+  fetch?: typeof fetch;
   tagRunner?: TagRunner;
   durationRunner?: DurationRunner;
   primaryFile?: string | null;
@@ -1639,7 +1640,7 @@ export async function matchVideoItem(
 
   // Stage 3: TVDB fallback for anime romaji / international series when TMDB didn't find a confident match.
   let usedTvdbFallback = false;
-  const tvdb = opts.tvdb ?? (process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY }) : undefined);
+  const tvdb = opts.tvdb ?? (process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: opts.fetch }) : undefined);
   if (item.kind === 'series' && tvdb && (!ranked.length || ranked[0]!.score < 76)) {
     const tvdbHits = await tvdb.search(item.parsedTitle, { type: 'series', year: primaryYear ?? undefined, limit: 5 }).catch(() => []);
     for (const hit of tvdbHits.slice(0, 3)) {

@@ -13,11 +13,13 @@ let db: pg.Pool;
 let drop: () => Promise<void>;
 let dir: string;
 
+let tmdbSearchCalls = 0;
 const tmdb = new Tmdb({
   apiKey: 'test',
   fetch: async (input) => {
     const u = new URL(String(input));
     if (u.pathname.endsWith('/search/movie')) {
+      tmdbSearchCalls++;
       const q = u.searchParams.get('query');
       return Response.json({ results: q === 'Arrival' ? [{ id: 329865, title: 'Arrival', release_date: '2016-11-10' }] : [{ id: 1, title: 'Something Else', release_date: '2001-01-01' }] });
     }
@@ -93,9 +95,12 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   assert.match(att[0].title, /Unknowable Film/);
   assert.equal(att[0].actions[0].action, 'match-folder');
 
-  // A renamed file seen again (no mtime stamped) keeps the facts recorded from its release name.
+  // A renamed file seen again (no mtime stamped) keeps the facts recorded from its release name,
+  // and an already-flagged unmatched folder does not re-query TMDB on subsequent scans.
+  const searchesBeforeRescan = tmdbSearchCalls;
   await db.query(`update file set mtime = null, facts = facts || '{"videoCodec":"h265","releaseGroup":"GRP"}' where path like '%Arrival%'`);
   await scanRoot(db, tmdb, m!);
+  assert.equal(tmdbSearchCalls, searchesBeforeRescan, 'already-flagged unmatched folder must not re-query TMDB on rescan');
   const { rows: kept } = await db.query(`select facts from file where path like '%Arrival%'`);
   assert.equal(kept[0].facts.releaseGroup, 'GRP');
 

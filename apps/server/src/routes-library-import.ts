@@ -92,8 +92,9 @@ const ITEM_SCHEMA = {
 
 export function libraryImportRoutes(
   app: FastifyInstance,
-  { db, tmdb, fetch: fetchImpl }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch },
+  { db, tmdb, fetch: fetchImpl, musicFetch }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; musicFetch?: typeof fetch },
 ) {
+  const mf = musicFetch ?? fetchImpl;
   /** Safe server-side directory browser so admins can pick media folders without guessing container paths. */
   app.get<{ Querystring: { path?: string } }>('/api/library-import/browse', {
     schema: { querystring: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', maxLength: 1000 } } } },
@@ -140,7 +141,7 @@ export function libraryImportRoutes(
     },
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    return searchCandidates(tmdb, req.query.kind, req.query.q, fetchImpl, db);
+    return searchCandidates(tmdb, req.query.kind, req.query.q, req.query.kind === 'music' ? mf : fetchImpl, db);
   });
 
   /** Lists recent persisted scan sessions so admins can resume a large review after refreshing. */
@@ -245,7 +246,7 @@ export function libraryImportRoutes(
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     try {
-      const session = await startLibraryScan(db, tmdb, { path: req.body.path, kind: req.body.kind, fetch: fetchImpl });
+      const session = await startLibraryScan(db, tmdb, { path: req.body.path, kind: req.body.kind, fetch: req.body.kind === 'music' ? mf : fetchImpl });
       return reply.code(202).send(sessionSummary(session));
     } catch (err) {
       return reply.code((err as { statusCode?: number }).statusCode ?? 400).send({ error: (err as Error).message });
@@ -324,10 +325,10 @@ export function libraryImportRoutes(
       items: built.items,
     };
     if (runAsync) {
-      void applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: fetchImpl });
+      void applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: payload.kind === 'music' ? mf : fetchImpl });
       return reply.code(202).send({ started: true, sessionId: built.session.id, total: built.items.length });
     }
-    const result = await applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: fetchImpl });
+    const result = await applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: payload.kind === 'music' ? mf : fetchImpl });
     return reply.code(200).send(result);
   });
 
@@ -459,10 +460,10 @@ export function libraryImportRoutes(
     if (!requireAdmin(req, reply)) return;
     const { async: runAsync, ...body } = req.body;
     if (runAsync && body.sessionId && (await getLibraryScan(db, body.sessionId))) {
-      void applyLibraryImport(db, body, { watchRoots: app.watchRoots, fetch: fetchImpl });
+      void applyLibraryImport(db, body, { watchRoots: app.watchRoots, fetch: body.kind === 'music' ? mf : fetchImpl });
       return reply.code(202).send({ started: true, sessionId: body.sessionId });
     }
-    const result = await applyLibraryImport(db, body, { watchRoots: app.watchRoots, fetch: fetchImpl });
+    const result = await applyLibraryImport(db, body, { watchRoots: app.watchRoots, fetch: body.kind === 'music' ? mf : fetchImpl });
     return reply.code(200).send(result);
   });
 }
