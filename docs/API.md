@@ -282,8 +282,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/download-clients/:id/test` | Check it works, audit all configured categories & download folders, and self-heal verified mismatched paths (saving a client-specific mapping, resolving alerts, retrying eligible stuck imports, and returning `autoHealedMapping` when healed). |
 | POST | `/api/download-clients/inspect` | Admin. `{ id?, implementation?, settings? }`: probe a download client's live categories, per-category save dirs, and auto-matched Movies/TV/Music category suggestions. |
 | GET | `/api/quality/presets`, `/api/quality/group-lists` | Starting points for Quality Targets. |
-| GET, POST | `/api/quality/targets` | List; add `{ name, config, isDefault? }`. |
-| PUT, DELETE | `/api/quality/targets/:id` | Change or remove. |
+| GET, POST | `/api/quality/targets` | List (each entry includes `isDefault` for Movies & TV and `isMusicDefault` for Music); add `{ name, config, isDefault? }` (returns `409` on duplicate name; setting `isDefault` on a music target updates `quality.defaultMusicTargetId` without changing the video default). |
+| PUT, DELETE | `/api/quality/targets/:id` | Change (returns `409` on duplicate name) or remove (blocks deleting the active default video target, or the active default music target while another music target exists). |
+| POST | `/api/quality/targets/:id/make-default` | Admin. Set an existing target as the default for its media kind (`video` or `music`) independently without overwriting its saved config. |
 | POST | `/api/quality/test` | `{ config, sampleTitles? }`: try a target against default or custom pasted release names. |
 | GET | `/api/works/:id/releases` | `?season&episode&scope=all&version&q&fresh`: interactive release search across connected indexers, ranked against the work's Quality Target with acceptance/rejection reasons (returns both matches and non-matching releases; `scope=all` searches across all seasons of a TV show; plus parsed `music` metadata for audio releases). |
 | GET | `/api/releases/search` | Admin. `?type=movie\|tv&tmdbId&title?&year?&imdbId?&tvdbId?&season?&episode?&q?&fresh?`: interactive release search for any TMDB movie or TV show (including titles not yet added to the library, without mutating the library until a release is grabbed). |

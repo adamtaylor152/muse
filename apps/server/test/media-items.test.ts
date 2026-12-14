@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
-import { syncMediaServers } from '../src/routes-mediaserver.ts';
+import { retryOnDeadlock, syncMediaServers } from '../src/routes-mediaserver.ts';
 import { skip, testDb, url } from './db.ts';
 
 // A fake Plex: Movies (one matchable, one not) and TV (one matchable show with three episodes, one unknown show).
@@ -136,4 +136,52 @@ test('titles added from the server are not wanted; the server says how many are 
   await app.inject({ method: 'POST', url: '/api/media-servers/sync', payload: {} });
   await app.inject({ method: 'POST', url: '/api/media-servers/sync', payload: { importMissing: true } });
   assert.deepEqual((await db.query(`select payload->>'importMissing' as add from job where kind = 'media-sync' order by id`)).rows.map((r) => r.add), ['false', 'true']);
+});
+
+test('concurrent syncMediaServers calls for the same server serialize cleanly without deadlocking', { skip }, async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const slowPlex = (async (input: string | URL | Request, init?: RequestInit) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/library/sections') {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 35));
+      inFlight--;
+    }
+    return fakePlex(input, init);
+  }) as typeof fetch;
+
+  sectionUpdated['1'] = 102;
+  sectionUpdated['2'] = 202;
+  await Promise.all([
+    syncMediaServers(db, { fetch: slowPlex }),
+    syncMediaServers(db, { quick: true, serverId, fetch: slowPlex }),
+    syncMediaServers(db, { quick: true, fetch: slowPlex }),
+  ]);
+  assert.equal(maxInFlight, 1, 'per-server sync lock prevents overlapping syncs on the same server');
+});
+
+test('retryOnDeadlock retries PostgreSQL 40P01 errors and rethrows other errors', async () => {
+  let attempts = 0;
+  const ok = await retryOnDeadlock(async () => {
+    attempts++;
+    if (attempts < 3) {
+      const err = Object.assign(new Error('deadlock detected'), { code: '40P01' });
+      throw err;
+    }
+    return 'recovered';
+  });
+  assert.equal(ok, 'recovered');
+  assert.equal(attempts, 3);
+
+  let nonDeadlockAttempts = 0;
+  await assert.rejects(
+    retryOnDeadlock(async () => {
+      nonDeadlockAttempts++;
+      throw Object.assign(new Error('unique violation'), { code: '23505' });
+    }),
+    /unique violation/,
+  );
+  assert.equal(nonDeadlockAttempts, 1);
 });
