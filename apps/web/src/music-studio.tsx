@@ -1,4 +1,5 @@
 // Muse Music Studio — Spotify-style 3-column listening workspace (Option B inside Muse 360 + Option A standalone PWA).
+import { desktopBridge } from './desktop.ts';
 import { Link } from '@tanstack/react-router';
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -1632,7 +1633,8 @@ export function MusicStudio({
         <nav className="studio-rail-nav" aria-label="Music sections">
           {(
             [
-              [null, [['home', 'Home'], ['discover', 'Discover'], ['dj', 'Radio & DJs'], ['radio', 'Live Radio']]],
+              // The desktop app's sidebar already has a Home, so Music's own is Overview there.
+              [null, [['home', desktopBridge() ? 'Overview' : 'Home'], ['discover', 'Discover'], ['dj', 'Radio & DJs'], ['radio', 'Live Radio']]],
               ['Library', [['artists', 'Artists'], ['albums', 'Albums'], ['songs', 'Songs'], ['lists', 'Lists & charts'], ['offline', 'Offline'], ['focus', 'Focus Library']]],
               ['More', [['wrapped', 'Muse Wrapped'], ['spotify', 'Import Spotify'], ['health', 'Health & Mobile']]],
             ] as const
