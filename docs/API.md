@@ -277,9 +277,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | PATCH, DELETE | `/api/indexers/:id` | Change or remove. |
 | POST | `/api/indexers/:id/test` | Check it works. |
 | POST | `/api/indexers/prowlarr` | `{ url, apiKey }`: add every enabled Prowlarr indexer. |
-| GET, POST | `/api/download-clients` | List; add `{ name, implementation, settings, options?: { priority?, addPaused?, removeCompleted?, categories?: { movie?, series?, music? } }, enabled?, category? }`. |
-| PATCH, DELETE | `/api/download-clients/:id` | Change (including per-media `options.categories` and fallback `category`) or remove. |
-| POST | `/api/download-clients/:id/test` | Check it works and audit all configured categories & download folders. |
+| GET, POST | `/api/download-clients` | List; add `{ name, implementation, settings, options?: { priority?, addPaused?, removeCompleted?, categories?: { movie?, series?, music? } }, enabled?, category? }`. When a new client has unreadable or pending directories, a post-create audit attempts file-verified path self-healing (saving a client-specific mapping, resolving alerts, retrying stuck imports, and returning `autoHealedMapping` when healed). |
+| PATCH, DELETE | `/api/download-clients/:id` | Change (including per-media `options.categories` and fallback `category`) or remove. When changes trigger a live test on an enabled client, verified mismatched paths may self-heal and return `autoHealedMapping`. |
+| POST | `/api/download-clients/:id/test` | Check it works, audit all configured categories & download folders, and self-heal verified mismatched paths (saving a client-specific mapping, resolving alerts, retrying eligible stuck imports, and returning `autoHealedMapping` when healed). |
 | POST | `/api/download-clients/inspect` | Admin. `{ id?, implementation?, settings? }`: probe a download client's live categories, per-category save dirs, and auto-matched Movies/TV/Music category suggestions. |
 | GET | `/api/quality/presets`, `/api/quality/group-lists` | Starting points for Quality Targets. |
 | GET, POST | `/api/quality/targets` | List; add `{ name, config, isDefault? }`. |
@@ -311,8 +311,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, POST, DELETE | `/api/search/bulk` | Admin. Status / start `{ workIds? \| tab+type+q }` / stop a bulk search. |
 | GET | `/api/blocklist` | `?limit&offset&q`. |
 | POST | `/api/blocklist/remove` | `{ ids? \| all?, search? }`. |
-| GET, POST | `/api/path-mappings` | Download client path → local path `{ clientId?, remote, local }` (trims whitespace, normalizes trailing slashes, detects swapped client/local fields, case mismatches, broken symlinks, and permission errors; client-specific rules override global rules of equal prefix length and retry stuck path-mismatch downloads). |
-| POST | `/api/path-mappings/auto-detect` | Admin. Scans enabled download clients' reported files against Muse's visible non-library mounts/folders to automatically discover, verify, and save client-specific path mappings, resolve `path-mismatch` alerts, and retry stuck imports (`{ checkedClients, healed, retriedGrabs, mappings }`). |
+| GET, POST | `/api/path-mappings` | Download client path → local path `{ clientId?, remote, local }` (trims whitespace, normalizes trailing slashes, detects swapped client/local fields, case mismatches, broken symlinks, and permission errors; client-specific rules override global rules of equal prefix length, and saving a client-specific mapping retries eligible stuck path-mismatch downloads). |
+| POST | `/api/path-mappings/auto-detect` | Admin. Scans enabled reachable download clients' reported files against Muse's visible non-library mounts/folders to automatically discover, verify, and save client-specific path mappings, resolve eligible `path-mismatch` alerts, and retry stuck imports across reachable clients (`{ checkedClients, unreachableClients, unresolvedClients, healed, retriedGrabs, mappings }`). |
 | DELETE | `/api/path-mappings/:id` | Remove one. |
 | GET | `/api/import-files/roots` | Suggested quick-pick folders (root folders and local path-mapping targets) for manual folder import. |
 | POST | `/api/import-files/scan` | `{ path }`: what's in a folder (video and audio files) and what it matches, including `downgradeWarning` if a video file is lower resolution than the existing library file. |

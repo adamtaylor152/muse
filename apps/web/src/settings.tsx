@@ -1008,6 +1008,7 @@ function IntegrationList({
   editFields,
   healthById,
   onMapped,
+  resetCacheKey,
   emptyText,
 }: {
   base: string;
@@ -1018,11 +1019,15 @@ function IntegrationList({
   editFields?: (r: Integration) => { fields: Field[]; initial: Record<string, string>; buildPatch: (v: Record<string, string>) => Record<string, unknown> };
   healthById?: Map<string, IntegrationHealthItem>;
   onMapped?: () => void;
+  resetCacheKey?: number;
   emptyText?: string;
 }) {
   const [editing, setEditing] = useState<{ id: string; tab: 'options' | 'connection' } | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, IntegrationTestRes>>({});
+  useEffect(() => {
+    if (resetCacheKey && resetCacheKey > 0) setTestResults({});
+  }, [resetCacheKey]);
 
   const test = async (r: Integration) => {
     setTestingId(r.id);
@@ -1339,6 +1344,7 @@ function Clients() {
         reload={() => { reload(); refreshHealthAndMappings(); }}
         healthById={healthById}
         onMapped={refreshHealthAndMappings}
+        resetCacheKey={mappingRefreshKey}
         options={(r) => (r.implementation === 'slskd' ? CLIENT_OPTION_FIELDS.filter((f) => f.name !== 'addPaused') : CLIENT_OPTION_FIELDS)}
         editFields={(r) => {
           const mode = CLIENTS.find((c) => c[0] === r.implementation)?.[2] ?? 'user';
@@ -1445,7 +1451,7 @@ function Clients() {
       </div>
     </Panel>
     <SeedingManagerPanel />
-    <PathMappings clients={data ?? []} refreshKey={mappingRefreshKey} onChanged={reloadHealth} />
+    <PathMappings clients={data ?? []} refreshKey={mappingRefreshKey} onChanged={refreshHealthAndMappings} />
     <ConfigPanel section="downloads" />
     </>
   );
@@ -1455,6 +1461,8 @@ function Clients() {
 type Mapping = { id: string; clientId: string | null; remote: string; local: string };
 type AutoDetectPathRes = {
   checkedClients: number;
+  unreachableClients: number;
+  unresolvedClients: number;
   retriedGrabs: number;
   healed: { clientName: string; mapping: Mapping; matchedFiles: number }[];
   mappings: Mapping[];
@@ -1473,10 +1481,16 @@ function PathMappings({ clients, refreshKey, onChanged }: { clients: { id: strin
       const res = await api<AutoDetectPathRes>('/path-mappings/auto-detect', { method: 'POST' });
       reload();
       onChanged?.();
+      const retryNote = res.retriedGrabs > 0 ? `retried ${res.retriedGrabs} ${res.retriedGrabs === 1 ? 'download' : 'downloads'}` : '';
       if (res.healed.length > 0) {
         const summary = res.healed.map((h) => `${h.clientName}: ${h.mapping.remote} → ${h.mapping.local}`).join(', ');
-        const retryNote = res.retriedGrabs > 0 ? ` and retried ${res.retriedGrabs} ${res.retriedGrabs === 1 ? 'download' : 'downloads'}` : '';
-        toast(`Auto-mapped ${summary}${retryNote}.`);
+        toast(`Auto-mapped ${summary}${retryNote ? ` and ${retryNote}` : ''}.`);
+      } else if (retryNote) {
+        toast(`Re-checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'} and ${retryNote}.`);
+      } else if (res.unreachableClients > 0) {
+        toast(`Could not reach ${res.unreachableClients} download ${res.unreachableClients === 1 ? 'client' : 'clients'} (${res.checkedClients} checked). Check connection details above.`);
+      } else if (res.unresolvedClients > 0) {
+        toast(`Checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'} — ${res.unresolvedClients} still ${res.unresolvedClients === 1 ? 'has' : 'have'} an unresolved folder mismatch. Add a mapping below.`);
       } else {
         toast(`Checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'} — no path mappings needed.`);
       }

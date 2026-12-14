@@ -2418,36 +2418,36 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
   }
   const claimed = await db.query(`update grab set status = 'importing', updated_at = now() where id = $1 and status <> 'imported'`, [grabId]);
   if (!claimed.rowCount) return;
-  if (!(await exists(path))) {
-    const rawRemote = remote ?? path;
-    let healedPath: string | null = null;
-    if (g.client_id) {
-      const discovered = await discoverClientPathMapping(db, g.client_id, [{ remotePath: rawRemote, name: g.release.title }]);
-      if (discovered && !discovered.ambiguous) {
-        const candidatePath = mapPath(
-          [{ id: 'healed', clientId: g.client_id, remote: discovered.remote, local: discovered.local }],
-          g.client_id,
-          rawRemote,
-        );
-        if (await exists(candidatePath)) {
-          await applySelfHealedPathMapping(db, {
-            clientId: g.client_id,
-            clientName: g.client ?? 'Download client',
-            discovered,
-            workId: w.id,
-            excludeGrabId: grabId,
-          });
-          healedPath = candidatePath;
-        }
-      }
-    }
-    if (!healedPath) return cantSeeDownload(db, grabId, g, w, path, rawRemote);
-    path = healedPath;
-  }
   const wantExt = isMusicKind(w.kind) ? AUDIO : VIDEO;
   let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
   let unpackMissingTool: string | null = null;
   try {
+    if (!(await exists(path))) {
+      const rawRemote = remote ?? path;
+      let healedPath: string | null = null;
+      if (g.client_id) {
+        const discovered = await discoverClientPathMapping(db, g.client_id, [{ remotePath: rawRemote, name: g.release.title }]);
+        if (discovered && !discovered.ambiguous) {
+          const candidatePath = mapPath(
+            [{ id: 'healed', clientId: g.client_id, remote: discovered.remote, local: discovered.local }],
+            g.client_id,
+            rawRemote,
+          );
+          if (await exists(candidatePath)) {
+            await applySelfHealedPathMapping(db, {
+              clientId: g.client_id,
+              clientName: g.client ?? 'Download client',
+              discovered,
+              workId: w.id,
+              excludeGrabId: grabId,
+            });
+            healedPath = candidatePath;
+          }
+        }
+      }
+      if (!healedPath) return cantSeeDownload(db, grabId, g, w, path, rawRemote);
+      path = healedPath;
+    }
     let files = await mediaFiles(path, wantExt);
     if (!files.length) {
       const dlCfg = await getConfig(db, 'downloads');

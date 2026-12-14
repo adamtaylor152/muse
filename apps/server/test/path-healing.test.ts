@@ -7,10 +7,12 @@ import { buildApp } from '../src/app.ts';
 import { importDownload } from '../src/acquire.ts';
 import { auditDownloadClient, auditIntegrations } from '../src/integration-health.ts';
 import {
+  deletePathMapping,
   derivePathMapping,
   discoverClientPathMapping,
   findMatchingPathMapping,
   mapPath,
+  pathMappings,
   upsertPathMapping,
 } from '../src/path-healing.ts';
 import { skip, testDb } from './db.ts';
@@ -39,6 +41,11 @@ test('derivePathMapping: computes minimal safe prefixes for Linux, nested, Windo
     derivePathMapping('D:\\Downloads\\complete\\Dune.2024', '/downloads/complete/Dune.2024', ['/media/movies']),
     { remote: 'D:\\Downloads', local: '/downloads', isIdentity: false, wrapsLibrary: false },
   );
+  // Preserves leading backslashes for Windows UNC paths so round-trip matching works.
+  assert.deepEqual(
+    derivePathMapping('\\\\nas\\share\\complete\\Dune.2024', '/downloads/complete/Dune.2024', ['/media/movies']),
+    { remote: '\\\\nas\\share', local: '/downloads', isIdentity: false, wrapsLibrary: false },
+  );
   // Steps down to avoid wrapping a library root when a tighter download subfolder exists.
   assert.deepEqual(
     derivePathMapping('/usenet/complete/Dune.2024', '/data/complete/Dune.2024', ['/data/movies']),
@@ -65,8 +72,10 @@ test('unmapped pending SABnzbd subfolder under an existing downloads folder is i
   await mkdir(moviesRoot, { recursive: true });
   await db.query(`insert into root_folder (path, kind) values ($1, 'movie')`, [moviesRoot]);
 
-  // Notice: downloadsRoot exists, while complete/ and complete/movies have NOT been created yet, and there is NO path mapping.
+  // Create completeDir (the client's reported default folder) while leaving complete/movies absent —
+  // works identically inside Docker containers and native hosts without any path mapping.
   const completeDir = join(downloadsRoot, 'complete');
+  await mkdir(completeDir, { recursive: true });
   const fakeFetch: typeof fetch = async (input) => {
     const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
     const mode = u.searchParams.get('mode');
@@ -302,4 +311,122 @@ test('importDownload self-heals mismatched path on the fly and imports immediate
   assert.equal(savedMaps[0].clientId, c!.id);
   assert.equal(savedMaps[0].remote, '/sab-remote');
   assert.equal(savedMaps[0].local, localDownloads);
+});
+
+test('serialized path mapping writes: concurrent delete of A and upsert of B preserves B and removes A', { skip }, async (t) => {
+  const { db, drop } = await testDb('path_heal_tx_serial');
+  t.after(async () => { await drop(); });
+
+  const a = await upsertPathMapping(db, { clientId: null, remote: '/dl-a', local: '/mnt/a' });
+  await Promise.all([
+    deletePathMapping(db, a.id),
+    upsertPathMapping(db, { clientId: null, remote: '/dl-b', local: '/mnt/b' }),
+  ]);
+  const finalList = await pathMappings(db);
+  assert.deepEqual(finalList.map((m) => m.remote), ['/dl-b']);
+});
+
+test('safety regressions: rejects candidate overlapping library, preserves working sibling dir on global override, and steps past shadowed longer rule', { skip }, async (t) => {
+  const { db, drop } = await testDb('path_heal_safety');
+  const dir = await mkdtemp(join(tmpdir(), 'muse-path-safety-'));
+  t.after(async () => {
+    await drop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. Candidate that would map client's /remote/movies into library root <dir>/data/movies must be rejected.
+  const dataDir = join(dir, 'data');
+  const libraryMovies = join(dataDir, 'movies');
+  const rel = 'Overlap.Guard.2024.1080p-GRP';
+  await mkdir(libraryMovies, { recursive: true });
+  await writeFile(join(dataDir, `${rel}.mkv`), Buffer.alloc(2048));
+  await db.query(`insert into root_folder (path, kind) values ($1, 'movie')`, [libraryMovies]);
+
+  const overlapCand = await discoverClientPathMapping(
+    db,
+    'client-overlap',
+    [{ remotePath: `/remote/${rel}.mkv`, name: `${rel}.mkv`, sizeBytes: 2048 }],
+    { remoteDirs: ['/remote/movies'], extraBases: [dataDir] },
+  );
+  assert.equal(overlapCand, null, 'must reject mapping that routes a reported download dir into a library root');
+
+  // 2. Narrow identity override: global rule serves TV at /mnt/shared/tv, while raw movies dir is readable.
+  const globalRoot = join(dir, 'global-dl');
+  const rawMovies = join(globalRoot, 'movies');
+  const rawTv = join(globalRoot, 'tv'); // intentionally NOT created
+  const sharedTarget = join(dir, 'shared-target');
+  await mkdir(rawMovies, { recursive: true });
+  await mkdir(join(sharedTarget, 'tv'), { recursive: true });
+  await upsertPathMapping(db, { clientId: null, remote: globalRoot, local: sharedTarget });
+
+  const narrowOverride = await discoverClientPathMapping(db, 'client-narrow', [], { remoteDirs: [rawMovies, rawTv] });
+  assert.ok(narrowOverride);
+  assert.equal(narrowOverride.confidence, 'direct-path-override');
+  assert.equal(narrowOverride.remote, rawMovies, 'must narrow override to verified movies dir so TV keeps using global rule');
+  assert.equal(narrowOverride.local, rawMovies);
+
+  // 3. Shadowed longer existing rule: stale /client/complete rule exists, so discovery must produce tighter winning /client/complete rule.
+  const realDl = join(dir, 'real-dl');
+  const rel2 = 'Shadowed.Rule.2024.1080p-GRP';
+  await mkdir(join(realDl, 'complete', rel2), { recursive: true });
+  await upsertPathMapping(db, { clientId: 'client-shadow', remote: '/client/complete', local: join(dir, 'missing-old') });
+
+  const shadowWin = await discoverClientPathMapping(
+    db,
+    'client-shadow',
+    [{ remotePath: `/client/complete/${rel2}`, name: rel2 }],
+    { extraBases: [realDl] },
+  );
+  assert.ok(shadowWin);
+  assert.equal(shadowWin.remote, '/client/complete', 'must pick tighter rule that wins against existing longer mapping');
+  assert.equal(shadowWin.local, join(realDl, 'complete'));
+});
+
+test('ENOTDIR guard: file blocking parent path is reported unreadable, not pending', { skip }, async (t) => {
+  const { db, drop } = await testDb('path_heal_enotdir');
+  const dir = await mkdtemp(join(tmpdir(), 'muse-path-enotdir-'));
+  t.after(async () => {
+    await drop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const downloadsRoot = join(dir, 'downloads');
+  await mkdir(downloadsRoot, { recursive: true });
+  // Create a regular FILE where "complete" folder is expected!
+  const blockingFile = join(downloadsRoot, 'complete');
+  await writeFile(blockingFile, 'not a dir');
+
+  const fakeFetch: typeof fetch = async (input) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    const mode = u.searchParams.get('mode');
+    if (mode === 'version') return Response.json({ version: '4.3.2' });
+    if (mode === 'queue') return Response.json({ queue: { slots: [], paused: false, diskspace2: '100' } });
+    if (mode === 'history') return Response.json({ history: { slots: [] } });
+    if (mode === 'warnings') return Response.json({ warnings: [] });
+    if (mode === 'get_config') {
+      return Response.json({
+        config: {
+          misc: { complete_dir: blockingFile },
+          categories: [{ name: '*', dir: '' }, { name: 'movies', dir: 'movies' }],
+          servers: [{ name: 'news', host: 'news.example', enable: 1 }],
+        },
+      });
+    }
+    return new Response('', { status: 404 });
+  };
+
+  const report = await auditDownloadClient(db, {
+    id: '00000000-0000-0000-0000-000000000099',
+    name: 'SABnzbd',
+    implementation: 'sabnzbd',
+    settings: { url: 'http://sab.local:8080', apiKey: 'testkey' },
+    options: { categories: { movie: 'movies' } },
+    enabled: true,
+    category: '',
+  }, fakeFetch, { autoHeal: false });
+
+  const moviesDir = report.directories.find((d) => d.remotePath === join(blockingFile, 'movies'));
+  assert.ok(moviesDir);
+  assert.equal(moviesDir.status, 'unreadable', 'child under a regular file must never be reported as readable/pending');
+  assert.equal(report.diagnostics.some((d) => d.code === 'download-dir-subdir-pending'), false);
 });

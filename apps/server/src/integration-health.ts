@@ -196,7 +196,10 @@ export async function checkClientDirectories(
   const preReadableDirs: string[] = [];
   for (const rp of uniqueDirs) {
     const lp = mapPath(mappings, clientRow.id, rp);
-    const ok = await access(lp, fsConstants.R_OK).then(() => stat(lp).then((s) => s.isDirectory()), () => false);
+    const ok = await access(lp, fsConstants.R_OK)
+      .then(() => stat(lp))
+      .then((s) => s.isDirectory())
+      .catch(() => false);
     if (ok) preReadableDirs.push(resolvePath(lp));
   }
 
@@ -263,12 +266,15 @@ export async function checkClientDirectories(
         const parentOverlap = rootStats.find((r) => isPathInside(r.path, resolvePath(localPath)) || isPathInside(resolvePath(localPath), r.path));
         let validParentDir: string | null = null;
         let validParentStat: Awaited<ReturnType<typeof stat>> | null = null;
-        if (!parentOverlap) {
+        if (!parentOverlap && errorCode !== 'ENOTDIR') {
           let cursor = dirname(localPath);
           for (let depth = 0; depth < 2; depth++) {
             if (!cursor || cursor === '/' || cursor === localPath) break;
             const resCursor = resolvePath(cursor);
-            const st = await access(cursor, fsConstants.R_OK).then(() => stat(cursor), () => null);
+            const rawStat = await stat(cursor).catch(() => null);
+            // If an intervening path component exists as a non-directory file, the child folder cannot be created.
+            if (rawStat && !rawStat.isDirectory()) break;
+            const st = rawStat && (await access(cursor, fsConstants.R_OK).then(() => true, () => false)) ? rawStat : null;
             if (st?.isDirectory()) {
               const insideMapped = Boolean(mapped && matchedMapping && isPathInside(resolvePath(matchedMapping.local), resCursor));
               const insideMount = resolvedMounts.some((m) => isPathInside(m, resCursor));
@@ -545,9 +551,13 @@ export async function auditDownloadClient(
             clientId: row.id,
             clientName: row.name,
             discovered,
+            resolveClientDir: false,
           });
           base.autoHealedMapping = healed;
           dirCheck = await checkClientDirectories(db, row, info.downloadDirs);
+          if (!dirCheck.directories.some((d) => d.status !== 'readable' || Boolean(d.insideLibraryRoot))) {
+            await resolveAttention(db, `client-dir:${row.id}`).catch(() => undefined);
+          }
           dirCheck.diagnostics.unshift({
             code: 'download-dir-auto-mapped',
             severity: 'info',
@@ -558,18 +568,30 @@ export async function auditDownloadClient(
             suggestion: 'Review or remove this mapping anytime in Settings → Download clients → Folder names.',
           });
         } else if (hasUnreadable) {
-          for (const d of dirCheck.directories) {
-            if (d.status === 'unreadable') {
-              d.suggestedMapping = { remote: discovered.remote, local: discovered.local };
+          if (discovered.ambiguous) {
+            for (const d of dirCheck.directories) {
+              if (d.status === 'unreadable') delete d.suggestedMapping;
             }
-          }
-          for (const diag of dirCheck.diagnostics) {
-            if (diag.code === 'download-dir-unreadable') {
-              const proof = discovered.confidence === 'direct-path-override'
-                ? `Muse can read ${discovered.local} directly (a global path mapping is rewriting it).`
-                : `Muse matched ${discovered.matchedFiles} ${discovered.matchedFiles === 1 ? 'download' : 'downloads'} from ${row.name} under ${discovered.local}.`;
-              diag.detail = `${diag.detail} ${proof}`;
-              diag.suggestion = `Map ${discovered.remote} → ${discovered.local} for ${row.name}.`;
+            for (const diag of dirCheck.diagnostics) {
+              if (diag.code === 'download-dir-unreadable') {
+                diag.detail = `${diag.detail} Muse found matching downloads in multiple local folders (including ${discovered.local}), so it did not auto-map a folder automatically.`;
+                diag.suggestion = `Choose the exact folder for ${row.name} manually in Settings → Download clients → Folder names.`;
+              }
+            }
+          } else {
+            for (const d of dirCheck.directories) {
+              if (d.status === 'unreadable') {
+                d.suggestedMapping = { remote: discovered.remote, local: discovered.local };
+              }
+            }
+            for (const diag of dirCheck.diagnostics) {
+              if (diag.code === 'download-dir-unreadable') {
+                const proof = discovered.confidence === 'direct-path-override'
+                  ? `Muse can read ${discovered.local} directly (a global path mapping is rewriting it).`
+                  : `Muse matched ${discovered.matchedFiles} ${discovered.matchedFiles === 1 ? 'download' : 'downloads'} from ${row.name} under ${discovered.local}.`;
+                diag.detail = `${diag.detail} ${proof}`;
+                diag.suggestion = `Map ${discovered.remote} → ${discovered.local} for ${row.name}.`;
+              }
             }
           }
         }

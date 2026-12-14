@@ -102,23 +102,59 @@ export function mapPath(mappings: PathMapping[], clientId: string, remote: strin
 
 export const localPath = async (db: pg.Pool, clientId: string, remote: string) => mapPath(await pathMappings(db), clientId, remote);
 
-let mappingWriteChain: Promise<unknown> = Promise.resolve();
+const PATH_MAPPINGS_LOCK_KEY = 72841901;
 
-/** Saves or replaces a path mapping for `(clientId, remote)` in settings (serialized to prevent concurrent lost updates). */
+/** Runs a serialized read-modify-write on the `pathMappings` setting inside a Postgres advisory-locked transaction. */
+async function mutatePathMappings<T>(db: pg.Pool, mutate: (current: PathMapping[]) => { next: PathMapping[]; result: T }): Promise<T> {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`select pg_advisory_xact_lock($1)`, [PATH_MAPPINGS_LOCK_KEY]);
+    const current = (await getSetting<PathMapping[]>(client, 'pathMappings')) ?? [];
+    const { next, result } = mutate(current);
+    await setSetting(client, 'pathMappings', next);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** Saves or replaces a path mapping for `(clientId, remote)` in settings using a serialized DB transaction. */
 export function upsertPathMapping(db: pg.Pool, input: Omit<PathMapping, 'id'>): Promise<PathMapping> {
-  const run = async (): Promise<PathMapping> => {
+  return mutatePathMappings(db, (current) => {
     const remote = normalizeRootPath(input.remote);
     const local = normalizeRootPath(input.local);
-    const list = (await pathMappings(db)).filter(
+    const list = current.filter(
       (x) => !(x.clientId === input.clientId && normalizeRootPath(x.remote) === remote),
     );
     const row: PathMapping = { id: randomUUID(), clientId: input.clientId, remote, local };
-    await setSetting(db, 'pathMappings', [...list, row]);
-    return row;
-  };
-  const next = mappingWriteChain.then(run, run);
-  mappingWriteChain = next.catch(() => undefined);
-  return next;
+    return { next: [...list, row], result: row };
+  });
+}
+
+/** Removes a path mapping by ID using the same serialized DB transaction as saves. */
+export function deletePathMapping(db: pg.Pool, id: string): Promise<boolean> {
+  return mutatePathMappings(db, (current) => {
+    const next = current.filter((x) => x.id !== id);
+    return { next, result: next.length !== current.length };
+  });
+}
+
+/** Computes the effective mapping list that would exist after saving `(clientId, remote, local)`. */
+function withCandidateMapping(
+  existing: PathMapping[],
+  clientId: string,
+  candidate: { remote: string; local: string },
+): PathMapping[] {
+  const normRemote = normalizeRootPath(candidate.remote);
+  return [
+    ...existing.filter((x) => !(x.clientId === clientId && normalizeRootPath(x.remote) === normRemote)),
+    { id: 'cand', clientId, remote: normRemote, local: normalizeRootPath(candidate.local) },
+  ];
 }
 
 /** Reads user-mounted volume paths from Linux `/proc/self/mountinfo` (excluding system, `/config`, and `/cache`). */
@@ -172,6 +208,80 @@ export function isSafeDownloadMappingTarget(
   return true;
 }
 
+export type DerivedPathPair = { remote: string; local: string; isIdentity: boolean; wrapsLibrary: boolean };
+
+/**
+ * Returns all safe `{ remote, local }` prefix candidates (broadest non-wrapping first, then wrapping fallback)
+ * given a client-reported `remotePath` and verified `foundLocalPath`. Preserves Windows drive letters and UNC roots.
+ */
+export function derivePathMappingCandidates(
+  remotePath: string,
+  foundLocalPath: string,
+  libraryRoots: string[],
+): DerivedPathPair[] {
+  const trimmedRemote = remotePath.trim();
+  const isUnc = trimmedRemote.startsWith('\\\\') || trimmedRemote.startsWith('//');
+  const win = isUnc || isWinPath(trimmedRemote);
+  const normRemote = trimSlash(trimmedRemote).replace(/\\/g, '/');
+  const normLocal = trimSlash(resolvePath(foundLocalPath)).replace(/\\/g, '/');
+  const remoteParts = normRemote.split('/').filter(Boolean);
+  const localParts = normLocal.split('/').filter(Boolean);
+  const minRemotePrefixParts = isUnc ? 2 : 1; // UNC roots require \\server\share
+  if (remoteParts.length < minRemotePrefixParts + 1 || localParts.length < 2) return [];
+
+  // Count longest matching trailing segments while preserving the required prefix segments on both sides.
+  let maxCommon = 0;
+  while (
+    remoteParts.length - maxCommon > minRemotePrefixParts
+    && localParts.length - maxCommon > 1
+  ) {
+    const rSeg = remoteParts[remoteParts.length - 1 - maxCommon]!;
+    const lSeg = localParts[localParts.length - 1 - maxCommon]!;
+    if (win ? rSeg.toLowerCase() !== lSeg.toLowerCase() : rSeg !== lSeg) break;
+    maxCommon++;
+  }
+  if (maxCommon === 0) return [];
+
+  const buildPair = (common: number): DerivedPathPair => {
+    const rPrefixParts = remoteParts.slice(0, remoteParts.length - common);
+    const lPrefixParts = localParts.slice(0, localParts.length - common);
+    const remote = isUnc
+      ? `\\\\${rPrefixParts.join('\\')}`
+      : win
+        ? rPrefixParts.join('\\')
+        : `/${rPrefixParts.join('/')}`;
+    const local = `/${lPrefixParts.join('/')}`;
+    const isIdentity = !win && remote === local;
+    const wrapsLibrary = libraryRoots.some((r) => isPathInside(resolvePath(local), r));
+    return { remote, local, isIdentity, wrapsLibrary };
+  };
+
+  const out: DerivedPathPair[] = [];
+  const seen = new Set<string>();
+  const pushIfUnique = (pair: DerivedPathPair) => {
+    const key = `${pair.remote}=>${pair.local}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(pair);
+  };
+
+  // Pass 1 (preferred): broadest valid mappings whose local base does NOT wrap any library root.
+  for (let c = maxCommon; c >= 1; c--) {
+    const pair = buildPair(c);
+    if (isSafeDownloadMappingTarget(pair.local, normLocal, libraryRoots, { allowWrappingLibrary: false })) {
+      pushIfUnique(pair);
+    }
+  }
+  // Pass 2 (fallback): allow a shared parent like /data when the mapped target itself stays outside library roots.
+  for (let c = maxCommon; c >= 1; c--) {
+    const pair = buildPair(c);
+    if (isSafeDownloadMappingTarget(pair.local, normLocal, libraryRoots, { allowWrappingLibrary: true })) {
+      pushIfUnique(pair);
+    }
+  }
+  return out;
+}
+
 /**
  * Computes the cleanest `{ remote, local }` prefix mapping given a client-reported `remotePath`
  * and the verified `foundLocalPath` where Muse located that exact file or folder on disk.
@@ -180,52 +290,8 @@ export function derivePathMapping(
   remotePath: string,
   foundLocalPath: string,
   libraryRoots: string[],
-): { remote: string; local: string; isIdentity: boolean; wrapsLibrary: boolean } | null {
-  const win = isWinPath(remotePath);
-  const normRemote = trimSlash(remotePath).replace(/\\/g, '/');
-  const normLocal = trimSlash(resolvePath(foundLocalPath)).replace(/\\/g, '/');
-  const remoteParts = normRemote.split('/').filter(Boolean);
-  const localParts = normLocal.split('/').filter(Boolean);
-  if (remoteParts.length < 2 || localParts.length < 2) return null;
-
-  // Count longest matching trailing segments while preserving at least 1 prefix segment on both sides.
-  let maxCommon = 0;
-  while (
-    remoteParts.length - maxCommon > 1
-    && localParts.length - maxCommon > 1
-  ) {
-    const rSeg = remoteParts[remoteParts.length - 1 - maxCommon]!;
-    const lSeg = localParts[localParts.length - 1 - maxCommon]!;
-    if (win ? rSeg.toLowerCase() !== lSeg.toLowerCase() : rSeg !== lSeg) break;
-    maxCommon++;
-  }
-  if (maxCommon === 0) return null;
-
-  const buildPair = (common: number) => {
-    const rPrefixParts = remoteParts.slice(0, remoteParts.length - common);
-    const lPrefixParts = localParts.slice(0, localParts.length - common);
-    const remote = win ? rPrefixParts.join('\\') : `/${rPrefixParts.join('/')}`;
-    const local = `/${lPrefixParts.join('/')}`;
-    const isIdentity = !win && remote === local;
-    const wrapsLibrary = libraryRoots.some((r) => isPathInside(resolvePath(local), r));
-    return { remote, local, isIdentity, wrapsLibrary };
-  };
-
-  // Pass 1 (preferred): broadest valid mapping whose local base does NOT wrap any library root.
-  for (let c = maxCommon; c >= 1; c--) {
-    const pair = buildPair(c);
-    if (isSafeDownloadMappingTarget(pair.local, normLocal, libraryRoots, { allowWrappingLibrary: false })) {
-      return pair;
-    }
-  }
-  // Pass 2 (fallback): allow a shared parent like /data when the mapped target itself stays outside library roots.
-  for (let c = maxCommon; c >= 1; c--) {
-    const pair = buildPair(c);
-    if (isSafeDownloadMappingTarget(pair.local, normLocal, libraryRoots, { allowWrappingLibrary: true })) {
-      return pair;
-    }
-  }
-  return null;
+): DerivedPathPair | null {
+  return derivePathMappingCandidates(remotePath, foundLocalPath, libraryRoots)[0] ?? null;
 }
 
 type IndexedEntry = { parentDir: string; actualName: string; isDir: boolean };
@@ -359,21 +425,51 @@ function isSpecificEnoughName(name: string): boolean {
 
 /**
  * Checks whether a single remote directory becomes readable (or has a readable parent inside `localBase`)
- * under a candidate path mapping.
+ * under a proposed mapping list, while strictly rejecting any directory that would overlap a library root.
  */
-async function mappingFixesRemoteDir(
-  candidate: { remote: string; local: string },
+async function evalRemoteDirUnderMappings(
+  proposedMappings: PathMapping[],
+  candidateLocal: string,
   clientId: string,
   remoteDir: string,
-): Promise<boolean> {
-  const mapped = mapPath([{ id: 'cand', clientId, ...candidate }], clientId, remoteDir);
-  if (await isReadableDir(mapped)) return true;
-  // Also accept when the mapped category subfolder hasn't been created yet, if its parent under `candidate.local` exists.
-  const parent = dirname(mapped);
-  if (parent && parent !== '/' && parent !== mapped && isPathInside(resolvePath(candidate.local), resolvePath(parent))) {
-    if (await isReadableDir(parent)) return true;
+  libraryRoots: string[],
+): Promise<{ readable: boolean; directReadable: boolean; overlapsLibrary: boolean }> {
+  const mapped = mapPath(proposedMappings, clientId, remoteDir);
+  const resMapped = resolvePath(mapped);
+  if (libraryRoots.some((r) => isPathInside(r, resMapped) || isPathInside(resMapped, r))) {
+    return { readable: false, directReadable: false, overlapsLibrary: true };
   }
-  return false;
+  if (await isReadableDir(mapped)) return { readable: true, directReadable: true, overlapsLibrary: false };
+  // Also accept when the mapped category subfolder hasn't been created yet, if its parent under `candidateLocal` exists.
+  const parent = dirname(mapped);
+  if (parent && parent !== '/' && parent !== mapped && isPathInside(resolvePath(candidateLocal), resolvePath(parent))) {
+    if (await isReadableDir(parent)) return { readable: true, directReadable: false, overlapsLibrary: false };
+  }
+  return { readable: false, directReadable: false, overlapsLibrary: false };
+}
+
+/**
+ * Verifies that applying `proposedMappings` does not break any `remoteDirs` that were already readable
+ * under `existingMappings` and does not map any `remoteDir` into or over a library root.
+ */
+async function evaluateProposedRuleSet(
+  existingMappings: PathMapping[],
+  proposedMappings: PathMapping[],
+  candidateLocal: string,
+  clientId: string,
+  remoteDirs: string[],
+  libraryRoots: string[],
+  existingReadableDirs: Set<string>,
+): Promise<{ safe: boolean; fixedDirs: number }> {
+  let fixedDirs = 0;
+  for (const rd of remoteDirs) {
+    const res = await evalRemoteDirUnderMappings(proposedMappings, candidateLocal, clientId, rd, libraryRoots);
+    if (res.overlapsLibrary) return { safe: false, fixedDirs: 0 };
+    // Already-existing readable directories must remain directly readable (never downgraded to a missing subfolder).
+    if (existingReadableDirs.has(rd) && !res.directReadable) return { safe: false, fixedDirs: 0 };
+    if (res.readable) fixedDirs++;
+  }
+  return { safe: true, fixedDirs };
 }
 
 /**
@@ -393,6 +489,44 @@ export async function discoverClientPathMapping(
   ]);
   const roots = rootsRes.rows.map((r) => resolvePath(r.path));
   const remoteDirs = [...new Set((opts.remoteDirs ?? []).map((d) => d.trim()).filter(Boolean))];
+  const existingReadableDirs = new Set<string>();
+  for (const rd of remoteDirs) {
+    const mapped = mapPath(mappings, clientId, rd);
+    if (await isReadableDir(mapped)) existingReadableDirs.add(rd);
+  }
+
+  /** Evaluates an identity override (broad global prefix only if it preserves working dirs, otherwise narrow verified prefix). */
+  const tryIdentityOverride = async (
+    globalRule: PathMapping,
+    verifiedDir: string,
+    verifiedTarget: string,
+    matchedFiles: number,
+    matchedNames: string[],
+  ): Promise<DiscoveredMapping | null> => {
+    const broadRemote = normalizeRootPath(globalRule.remote);
+    const narrowRemote = normalizeRootPath(verifiedDir);
+    // Prefer broad override only when all working dirs for this client remain readable under it; otherwise use narrow verified dir.
+    const candidatesToTry = broadRemote === narrowRemote ? [narrowRemote] : [broadRemote, narrowRemote];
+    for (const prefix of candidatesToTry) {
+      if (!prefix || prefix === '/' || isWinPath(prefix)) continue;
+      if (!(await isReadableDir(prefix))) continue;
+      if (!isSafeDownloadMappingTarget(prefix, verifiedTarget, roots)) continue;
+      const proposed = withCandidateMapping(mappings, clientId, { remote: prefix, local: prefix });
+      if (resolvePath(mapPath(proposed, clientId, verifiedTarget)) !== resolvePath(verifiedTarget)) continue;
+      const evalRes = await evaluateProposedRuleSet(mappings, proposed, prefix, clientId, remoteDirs, roots, existingReadableDirs);
+      if (!evalRes.safe) continue;
+      return {
+        remote: prefix,
+        local: prefix,
+        confidence: 'direct-path-override',
+        matchedFiles,
+        matchedNames,
+        fixedDirs: evalRes.fixedDirs,
+        ambiguous: false,
+      };
+    }
+    return null;
+  };
 
   // 1. Check for a global ("Every client") mapping hijacking a path that already exists directly in Muse.
   for (const dir of remoteDirs) {
@@ -400,26 +534,10 @@ export async function discoverClientPathMapping(
     if (!matched || matched.clientId) continue; // Only override global mappings here.
     const mappedLocal = mapPath(mappings, clientId, dir);
     if (mappedLocal === dir || await isReadableDir(mappedLocal)) continue;
-    // Raw unmapped remote path is directly readable and safe -> client-specific identity override heals it!
     const normRemote = normalizeRootPath(dir);
     if (!isWinPath(normRemote) && await isReadableDir(normRemote) && isSafeDownloadMappingTarget(normRemote, normRemote, roots)) {
-      const overrideRemote = normalizeRootPath(matched.remote);
-      const overrideLocal = overrideRemote;
-      if (await isReadableDir(overrideLocal) && isSafeDownloadMappingTarget(overrideLocal, normRemote, roots)) {
-        let fixedDirs = 0;
-        for (const rd of remoteDirs) {
-          if (await mappingFixesRemoteDir({ remote: overrideRemote, local: overrideLocal }, clientId, rd)) fixedDirs++;
-        }
-        return {
-          remote: overrideRemote,
-          local: overrideLocal,
-          confidence: 'direct-path-override',
-          matchedFiles: 0,
-          matchedNames: [],
-          fixedDirs,
-          ambiguous: false,
-        };
-      }
+      const override = await tryIdentityOverride(matched, normRemote, normRemote, 0, []);
+      if (override) return override;
     }
   }
 
@@ -432,22 +550,9 @@ export async function discoverClientPathMapping(
     const mappedLocal = mapPath(mappings, clientId, normRemote);
     if (mappedLocal === normRemote || await isReadableEntry(mappedLocal)) continue;
     if (await isReadableEntry(normRemote)) {
-      const overrideRemote = normalizeRootPath(matched.remote);
-      if (await isReadableDir(overrideRemote) && isSafeDownloadMappingTarget(overrideRemote, normRemote, roots)) {
-        let fixedDirs = 0;
-        for (const rd of remoteDirs) {
-          if (await mappingFixesRemoteDir({ remote: overrideRemote, local: overrideRemote }, clientId, rd)) fixedDirs++;
-        }
-        return {
-          remote: overrideRemote,
-          local: overrideRemote,
-          confidence: 'direct-path-override',
-          matchedFiles: 1,
-          matchedNames: [sample.name?.trim() || basename(normRemote)],
-          fixedDirs,
-          ambiguous: false,
-        };
-      }
+      const verifiedDir = dirname(normRemote);
+      const override = await tryIdentityOverride(matched, verifiedDir, normRemote, 1, [sample.name?.trim() || basename(normRemote)]);
+      if (override) return override;
     }
   }
 
@@ -510,31 +615,35 @@ export async function discoverClientPathMapping(
           if (!st || st.size === 0) continue;
         }
 
-        const derived = derivePathMapping(probe.remoteForDerive, foundPath, index.roots);
-        if (!derived) continue;
-
-        // Skip identity mapping unless a global mapping is actively rewriting this remote path.
-        if (derived.isIdentity) {
-          const existing = findMatchingPathMapping(index.mappings, clientId, probe.remoteForDerive);
-          if (!existing || existing.clientId || mapPath(index.mappings, clientId, probe.remoteForDerive) === normalizeRootPath(probe.remoteForDerive)) {
-            continue;
+        // Pick the broadest safe candidate that actually wins under the effective rule set (accounting for longer existing rules).
+        const derivedCandidates = derivePathMappingCandidates(probe.remoteForDerive, foundPath, index.roots);
+        let winning: DerivedPathPair | null = null;
+        for (const derived of derivedCandidates) {
+          // Skip identity mapping unless a global mapping is actively rewriting this remote path.
+          if (derived.isIdentity) {
+            const existing = findMatchingPathMapping(index.mappings, clientId, probe.remoteForDerive);
+            if (!existing || existing.clientId || mapPath(index.mappings, clientId, probe.remoteForDerive) === normalizeRootPath(probe.remoteForDerive)) {
+              continue;
+            }
           }
+          if (!(await isReadableDir(derived.local))) continue;
+          const proposedMappings = withCandidateMapping(index.mappings, clientId, derived);
+          const roundTrip = resolvePath(mapPath(proposedMappings, clientId, probe.remoteForDerive));
+          if (roundTrip !== resolvePath(foundPath)) continue;
+          winning = derived;
+          break;
         }
+        if (!winning) continue;
 
-        if (!(await isReadableDir(derived.local))) continue;
-        // Confirm the derived rule round-trips back to the exact verified file/folder on disk.
-        const roundTrip = resolvePath(mapPath([{ id: 'cand', clientId, remote: derived.remote, local: derived.local }], clientId, probe.remoteForDerive));
-        if (roundTrip !== resolvePath(foundPath)) continue;
-
-        const key = `${derived.remote}=>${derived.local}`;
+        const key = `${winning.remote}=>${winning.local}`;
         const cur = tally.get(key);
         if (cur) {
           cur.matchedNames.add(probe.label);
         } else {
           tally.set(key, {
-            remote: derived.remote,
-            local: derived.local,
-            wrapsLibrary: derived.wrapsLibrary,
+            remote: winning.remote,
+            local: winning.local,
+            wrapsLibrary: winning.wrapsLibrary,
             matchedNames: new Set([probe.label]),
             fixedDirs: 0,
           });
@@ -545,18 +654,18 @@ export async function discoverClientPathMapping(
 
   if (tally.size === 0) return null;
 
-  const candidates = [...tally.values()];
-  if (remoteDirs.length > 0) {
-    await Promise.all(
-      candidates.map(async (c) => {
-        let fixed = 0;
-        for (const rd of remoteDirs) {
-          if (await mappingFixesRemoteDir(c, clientId, rd)) fixed++;
-        }
-        c.fixedDirs = fixed;
-      }),
-    );
+  const rawCandidates = [...tally.values()];
+  const candidates: CandidateTally[] = [];
+  for (const c of rawCandidates) {
+    if (remoteDirs.length > 0) {
+      const proposed = withCandidateMapping(mappings, clientId, c);
+      const evalRes = await evaluateProposedRuleSet(mappings, proposed, c.local, clientId, remoteDirs, roots, existingReadableDirs);
+      if (!evalRes.safe) continue;
+      c.fixedDirs = evalRes.fixedDirs;
+    }
+    candidates.push(c);
   }
+  if (candidates.length === 0) return null;
 
   candidates.sort((a, b) => {
     if (b.fixedDirs !== a.fixedDirs) return b.fixedDirs - a.fixedDirs;
@@ -588,12 +697,12 @@ export async function discoverClientPathMapping(
   };
 }
 
-/** Retries recently failed path-mismatch grabs for a client now that its path mapping is healed. */
+/** Retries recently failed path-mismatch grabs for a client atomically (status update + job enqueue in one transaction). */
 export async function retryStuckPathMismatchGrabs(
   db: pg.Pool,
   clientId: string,
   opts: { excludeGrabId?: string } = {},
-): Promise<number> {
+): Promise<{ retried: number; remainingFailed: number }> {
   const allMappings = await pathMappings(db);
   const { rows: stuck } = await db.query<{ id: string; remote: string | null }>(
     `select g.id,
@@ -603,20 +712,45 @@ export async function retryStuckPathMismatchGrabs(
     [clientId],
   );
   let retried = 0;
+  let remainingFailed = 0;
   for (const s of stuck) {
-    if (s.id === opts.excludeGrabId || !s.remote) continue;
+    if (s.id === opts.excludeGrabId) continue;
+    if (!s.remote) {
+      remainingFailed++;
+      continue;
+    }
     const mapped = mapPath(allMappings, clientId, s.remote);
-    if (!(await isReadableEntry(mapped))) continue;
-    await db.query(`update grab set status = 'importing', error = null, updated_at = now() where id = $1`, [s.id]);
-    await enqueue(db, 'import-download', { grabId: s.id, path: mapped, remote: s.remote }, { dedupeKey: `import-download:${s.id}` });
-    retried++;
+    if (!(await isReadableEntry(mapped))) {
+      remainingFailed++;
+      continue;
+    }
+    const tx = await db.connect();
+    try {
+      await tx.query('BEGIN');
+      const upd = await tx.query(
+        `update grab set status = 'importing', error = null, updated_at = now() where id = $1 and status = 'failed'`,
+        [s.id],
+      );
+      if (upd.rowCount) {
+        await enqueue(tx, 'import-download', { grabId: s.id, path: mapped, remote: s.remote }, { dedupeKey: `import-download:${s.id}` });
+        await tx.query('COMMIT');
+        retried++;
+      } else {
+        await tx.query('ROLLBACK');
+      }
+    } catch (err) {
+      await tx.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      tx.release();
+    }
   }
-  return retried;
+  return { retried, remainingFailed };
 }
 
 /**
- * Persists a verified self-healed path mapping for a download client, resolves open path-mismatch alerts,
- * retries stuck downloads for that client, and records a clear Activity log entry.
+ * Persists a verified self-healed path mapping for a download client, retries stuck downloads,
+ * resolves open path-mismatch alerts only when no unresolved path failures remain, and logs Activity.
  */
 export async function applySelfHealedPathMapping(
   db: pg.Pool,
@@ -626,6 +760,7 @@ export async function applySelfHealedPathMapping(
     discovered: DiscoveredMapping;
     workId?: string;
     excludeGrabId?: string;
+    resolveClientDir?: boolean;
   },
 ): Promise<AutoHealedMapping> {
   const mapping = await upsertPathMapping(db, {
@@ -633,11 +768,18 @@ export async function applySelfHealedPathMapping(
     remote: opts.discovered.remote,
     local: opts.discovered.local,
   });
-  await Promise.all([
-    resolveAttention(db, `path-mismatch:${opts.clientId}`).catch(() => undefined),
-    resolveAttention(db, `client-dir:${opts.clientId}`).catch(() => undefined),
-  ]);
-  const retriedGrabs = await retryStuckPathMismatchGrabs(db, opts.clientId, { excludeGrabId: opts.excludeGrabId });
+  const { retried: retriedGrabs, remainingFailed } = await retryStuckPathMismatchGrabs(db, opts.clientId, {
+    excludeGrabId: opts.excludeGrabId,
+  });
+  const resolves: Promise<unknown>[] = [];
+  if (remainingFailed === 0) {
+    resolves.push(resolveAttention(db, `path-mismatch:${opts.clientId}`).catch(() => undefined));
+  }
+  if (opts.resolveClientDir !== false) {
+    resolves.push(resolveAttention(db, `client-dir:${opts.clientId}`).catch(() => undefined));
+  }
+  await Promise.all(resolves);
+
   const proof = opts.discovered.confidence === 'direct-path-override'
     ? 'verified directly on disk (overriding a conflicting global mapping)'
     : `matched ${opts.discovered.matchedFiles} ${opts.discovered.matchedFiles === 1 ? 'download' : 'downloads'} on disk${opts.discovered.matchedNames.length ? ` (${opts.discovered.matchedNames.slice(0, 2).join(', ')})` : ''}`;

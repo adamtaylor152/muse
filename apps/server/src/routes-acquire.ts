@@ -141,14 +141,17 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     const { rows: [row] } = table === 'indexer'
       ? await db.query(`insert into indexer (name, implementation, settings, options, enabled, priority) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), sealedOptions, r.enabled, req.body.priority ?? 25])
       : await db.query(`insert into download_client (name, implementation, settings, options, enabled, category) values ($1, $2, $3, $4, $5, $6) returning id`, [r.name, r.implementation.toLowerCase(), sealFields(cleanSettings), sealedOptions, r.enabled, category]);
-    if (
-      table === 'download_client'
-      && 'info' in result
-      && result.info
-      && 'directories' in result.info
-      && Array.isArray(result.info.directories)
-      && result.info.directories.some((d) => d.status === 'unreadable')
-    ) {
+    const needsPostCreateHeal = table === 'download_client' && (
+      ('info' in result
+        && result.info
+        && 'directories' in result.info
+        && Array.isArray(result.info.directories)
+        && result.info.directories.some((d) => d.status === 'unreadable'))
+      || ('warnings' in result
+        && Array.isArray(result.warnings)
+        && result.warnings.some((w) => w.code === 'download-dir-subdir-pending'))
+    );
+    if (needsPostCreateHeal) {
       const healed = await test({ ...r, id: row.id }).catch(() => null);
       if (healed?.ok) result = healed;
     }
