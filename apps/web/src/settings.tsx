@@ -11,7 +11,7 @@ import { OnboardingGuide } from './plex-panel.tsx';
 import { QualityTargets } from './quality.tsx';
 import { MODES, type Subscription } from './lists.tsx';
 import { SystemHealthPanel } from './system-panel.tsx';
-import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, IndexerHealthPanel, MediaOptimizerPanel, PosterOverlaysPanel, SeedingManagerPanel } from './ecosystem-panels.tsx';
+import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, MediaOptimizerPanel, PosterOverlaysPanel } from './ecosystem-panels.tsx';
 import { NamingStudio, ReleasePushPanel } from './naming-studio.tsx';
 import { QualityPacksAndDebuggerPanel, StorageIntelPanel } from './power-intelligence-panels.tsx';
 import { BacklogHunterPanel, Companion4kPanel, IndexerDiagnosticSearchPanel, IndexerManagersPanel, NewsletterStudioPanel } from './autonomy-ops-panels.tsx';
@@ -71,7 +71,7 @@ const PANELS: Partial<Record<SectionId, string[]>> = {
   servers: ['Plex, Jellyfin & Navidrome', 'Poster overlays'],
   files: ['Naming', 'Automatic subtitles', 'Importing files'],
   indexers: ['Indexer managers', 'Synced indexers', 'Multi-indexer diagnostic search', 'Smart Backlog Hunter', 'Release searching'],
-  clients: ['Download clients', 'Seeding and cross-seed manager', 'Folder names', 'Download handling'],
+  clients: ['Download clients', 'Folder names', 'Download handling'],
   people: ['People', 'Invites', 'Request routing rules', 'Automated request rules & season-pack upgrades', 'Household request voting'],
   notifications: ['Notifications', 'Household newsletter & digest studio', 'Automated stream policies'],
   integrations: ['External app bridge (*arr v3)', 'Release push', 'Home Assistant, MQTT & Room Presets'],
@@ -113,34 +113,51 @@ function reveal(selector: string) {
   }, 100);
 }
 
-type Status = { text: string; tone?: 'available' | 'wanted' | 'problem' };
-/** The word beside each section in the list: how many, and whether anything needs you. */
+type Status = { text?: string; tone?: 'available' | 'wanted' | 'problem'; dot?: 'warn' | 'bad' };
+/** The quiet status beside each section in the rail: tabular count, or a calm dot only when attention is needed. */
 function useNavStatus(refresh: unknown): Partial<Record<SectionId, Status>> {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const folders = useApi<unknown[]>(admin ? '/root-folders' : null);
   const servers = useApi<ServerCounts[]>(admin ? '/media-servers' : null);
-  const indexers = useApi<Integration[]>(admin ? '/indexers' : null);
-  const clients = useApi<Integration[]>(admin ? '/download-clients' : null);
+  const indexersOverview = useApi<{ summary: { total: number; enabled: number; cooldown: number; budgetExceeded: number } }>(admin ? '/indexers/overview' : null);
+  const downloadsOverview = useApi<{ clients: { reachable: boolean; hasPathIssue: boolean; paused: boolean }[] }>(admin ? '/downloads/overview' : null);
   const users = useApi<unknown[]>(admin ? '/users' : null);
   const channels = useApi<unknown[]>('/notifications');
   const subs = useApi<unknown[]>(me ? '/lists/subscriptions' : null);
-  const reloads = [folders, servers, indexers, clients, users, channels, subs].map((a) => a.reload);
+  const reloads = [folders, servers, indexersOverview, downloadsOverview, users, channels, subs].map((a) => a.reload);
   const first = useRef(true);
   // ponytail: counts refresh when you change section, not the moment you add something. Share the sections' own fetches if that lag matters.
   useEffect(() => { if (first.current) first.current = false; else reloads.forEach((r) => r()); }, [refresh]); // eslint-disable-line react-hooks/exhaustive-deps
   const count = (rows?: unknown[]): Status | undefined => (rows?.length ? { text: String(rows.length) } : undefined);
-  const needed = (rows?: unknown[]): Status | undefined => (rows && !rows.length ? { text: 'Not set up', tone: 'wanted' } : count(rows));
-  const working = (rows?: Integration[]): Status | undefined => {
-    if (!rows?.length) return needed(rows);
-    const failing = rows.filter((r) => r.enabled && r.disabledUntil && new Date(r.disabledUntil) > new Date()).length;
-    return failing ? { text: `${failing} failing`, tone: 'problem' } : { text: `${rows.filter((r) => r.enabled).length} ok`, tone: 'available' };
+  const needed = (rows?: unknown[]): Status | undefined => (rows && !rows.length ? { dot: 'warn' } : count(rows));
+  const indexerStatus = (): Status | undefined => {
+    const s = indexersOverview.data?.summary;
+    if (!s) return undefined;
+    if (!s.total) return { dot: 'warn' };
+    if (s.cooldown > 0) return { text: String(s.cooldown), tone: 'problem', dot: 'bad' };
+    if (s.budgetExceeded > 0) return { text: String(s.budgetExceeded), tone: 'wanted', dot: 'warn' };
+    return { text: String(s.enabled) };
+  };
+  const clientStatus = (): Status | undefined => {
+    const list = downloadsOverview.data?.clients;
+    if (!list) return undefined;
+    if (!list.length) return { dot: 'warn' };
+    const offline = list.filter((c) => !c.reachable).length;
+    if (offline > 0) return { text: String(offline), tone: 'problem', dot: 'bad' };
+    const pathIssues = list.filter((c) => c.hasPathIssue).length;
+    if (pathIssues > 0) return { text: String(pathIssues), tone: 'wanted', dot: 'warn' };
+    return { text: String(list.length) };
   };
   const toAdd = (servers.data ?? []).reduce((n, s) => n + (s.unmatched?.movie ?? 0) + (s.unmatched?.show ?? 0), 0);
   return {
-    folders: needed(folders.data), servers: toAdd ? { text: `${toAdd.toLocaleString()} to add`, tone: 'wanted' } : count(servers.data),
-    indexers: working(indexers.data), clients: working(clients.data), lists: count(subs.data), people: count(users.data),
-    notifications: channels.data && !channels.data.length ? { text: 'None yet' } : count(channels.data),
+    folders: needed(folders.data),
+    servers: toAdd ? { text: toAdd.toLocaleString(), tone: 'wanted', dot: 'warn' } : count(servers.data),
+    indexers: indexerStatus(),
+    clients: clientStatus(),
+    lists: count(subs.data),
+    people: count(users.data),
+    notifications: count(channels.data),
   };
 }
 
@@ -177,6 +194,10 @@ export function Settings() {
     setSaveError(errors[0]);
     setSaving(false);
   };
+  const [activeJump, setActiveJump] = useState<string>('');
+  useEffect(() => {
+    setActiveJump(PANELS[section]?.[0] ?? '');
+  }, [section]);
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hits = words.length ? searchIndex().filter((e) => words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12) : undefined;
   const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualitySection, files: Files, notifications: Notifications, people: People, signin: SignInSettings, integrations: ExternalIntegrations, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
@@ -188,7 +209,7 @@ export function Settings() {
       <div className="settings-grid">
         <nav aria-label="Settings sections" className="settings-nav">
           <div className="settings-search-wrap">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
             <input type="search" className="settings-search" placeholder="Search settings" aria-label="Search settings" value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
           {hits ? (
@@ -203,11 +224,20 @@ export function Settings() {
           ) : GROUPS.map(([group, items]) => (
             <div key={group} role="group" aria-label={group}>
               <h2>{group}</h2>
-              {items.map(([id, label]) => (
-                <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => go(id)}>
-                  <span className="settings-nav-label"><NavIcon id={id} />{label}</span>{status[id] && <small className={status[id]!.tone && `s-${status[id]!.tone}`}>{status[id]!.text}</small>}
-                </button>
-              ))}
+              {items.map(([id, label]) => {
+                const st = status[id];
+                return (
+                  <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => go(id)}>
+                    <span className="settings-nav-label"><NavIcon id={id} />{label}</span>
+                    {st && (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        {st.dot && <span className={`settings-nav-dot is-${st.dot}`} aria-hidden="true" />}
+                        {st.text && <small className={st.tone ? `s-${st.tone}` : undefined}>{st.text}</small>}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           ))}
         </nav>
@@ -215,7 +245,15 @@ export function Settings() {
           <button className="link-btn settings-back" onClick={() => go()}>‹ All settings</button>
           {PANELS[section] && (section !== 'account' || me) && (
             <div className="settings-jumps" role="group" aria-label="Jump to">
-              {PANELS[section].map((p) => <button key={p} onClick={() => reveal(`#${slug(p)}`)}>{p}</button>)}
+              {PANELS[section].map((p) => (
+                <button
+                  key={p}
+                  className={activeJump === p ? 'is-active' : undefined}
+                  onClick={() => { setActiveJump(p); reveal(`#${slug(p)}`); }}
+                >
+                  {p}
+                </button>
+              ))}
             </div>
           )}
           <SaveContext.Provider value={register}><Body /></SaveContext.Provider>
@@ -298,7 +336,23 @@ function SizeInput({ mb, zero, onChange }: { mb: string; zero?: string; onChange
  * A form from a field list. Values are strings (checkbox: 'true'/''), shaped by onSubmit.
  * With `submit` it is an action with its own button. Without, it is a settings form: it saves from the page's "Unsaved changes" bar.
  */
-export function Form({ fields, submit, onCancel, onSubmit, initial = {}, patch }: { fields: Field[]; submit?: string; onCancel?: () => void; onSubmit: (v: Record<string, string>) => Promise<unknown>; initial?: Record<string, string>; patch?: { seq: number; values: Record<string, string> } }) {
+export function Form({
+  fields,
+  submit,
+  onCancel,
+  onSubmit,
+  initial = {},
+  patch,
+  extraAction,
+}: {
+  fields: Field[];
+  submit?: string;
+  onCancel?: () => void;
+  onSubmit: (v: Record<string, string>) => Promise<unknown>;
+  initial?: Record<string, string>;
+  patch?: { seq: number; values: Record<string, string> };
+  extraAction?: (v: Record<string, string>, applyPatch: (values: Record<string, string>) => void) => ReactNode;
+}) {
   const fill = () => Object.fromEntries(fields.map((f) => [f.name, initial[f.name] ?? (f.type === 'select' ? f.options![0]![0] : '')]));
   const [v, setV] = useState<Record<string, string>>(fill);
   const [saved, setSaved] = useState(v);
@@ -371,9 +425,10 @@ export function Form({ fields, submit, onCancel, onSubmit, initial = {}, patch }
         );
       })}
       {error && <p className="form-error" role="alert">{error}</p>}
-      {(submit || onCancel) && (
+      {(submit || onCancel || extraAction) && (
         <div className="form-actions">
           {submit && <button className="pill pill-white" disabled={busy}>{busy ? 'Checking…' : submit}</button>}
+          {extraAction?.(v, (values) => setV((old) => ({ ...old, ...values })))}
           {onCancel && <button type="button" className="pill pill-glass" disabled={busy} onClick={onCancel}>Cancel</button>}
         </div>
       )}
@@ -399,20 +454,64 @@ const clean = (v: Record<string, string | undefined>) => Object.fromEntries(Obje
 // ---------- Library folders ----------
 function Folders() {
   const { data, reload } = useApi<{ id: string; path: string; kind: string; works: number }[]>('/root-folders', ['activity']);
+  const { data: storage } = useApi<{
+    summary: { totalBytes: number; freeBytes: number; usedBytes: number; usedPct: number };
+    roots: { id: string; kind: string; trackedBytes: number; totalBytes: number; freeBytes: number; accessible: boolean }[];
+  }>('/storage/overview', ['activity']);
   const [adding, setAdding] = useState(false);
   const [pathPatch, setPathPatch] = useState<{ seq: number; values: Record<string, string> }>();
   const desktop = desktopBridge();
+
+  const lensStats = (() => {
+    const roots = storage?.roots ?? [];
+    if (!roots.length) return null;
+    const movieBytes = roots.filter((r) => r.kind === 'movie').reduce((s, r) => s + r.trackedBytes, 0);
+    const tvBytes = roots.filter((r) => r.kind === 'series').reduce((s, r) => s + r.trackedBytes, 0);
+    const musicBytes = roots.filter((r) => r.kind === 'music').reduce((s, r) => s + r.trackedBytes, 0);
+    const totalTracked = movieBytes + tvBytes + musicBytes;
+    const totalVol = storage?.summary.totalBytes ?? 0;
+    const denom = Math.max(totalVol, totalTracked, 1);
+    return {
+      movieBytes,
+      tvBytes,
+      musicBytes,
+      freeBytes: storage?.summary.freeBytes ?? 0,
+      totalVol,
+      moviePct: (movieBytes / denom) * 100,
+      tvPct: (tvBytes / denom) * 100,
+      musicPct: (musicBytes / denom) * 100,
+    };
+  })();
+
   return (
     <Panel
       title="Library folders"
       lede="Where your movies, shows and music live. Muse 360 reads what’s there, watches for changes and never deletes your files."
       actions={
         <>
-          <a className="pill pill-brand" href="#/library-import">Import existing library</a>
+          <a className="pill pill-white" href="#/library-import">Import existing library</a>
           {!adding && <button className="pill pill-glass" onClick={() => { setPathPatch(undefined); setAdding(true); }}>Add a folder</button>}
         </>
       }
     >
+      {lensStats && lensStats.totalVol > 0 && (
+        <div className="st-lens-wrap" aria-label="Library storage breakdown">
+          <div className="st-lens-top">
+            <strong>Storage across library volumes</strong>
+            <span className="muted tabular">{bytes(lensStats.freeBytes)} free of {bytes(lensStats.totalVol)}</span>
+          </div>
+          <div className="st-lens-bar" role="presentation">
+            {lensStats.moviePct > 0 && <div className="st-lens-seg-movie" style={{ width: `${Math.max(1.5, lensStats.moviePct)}%` }} />}
+            {lensStats.tvPct > 0 && <div className="st-lens-seg-tv" style={{ width: `${Math.max(1.5, lensStats.tvPct)}%` }} />}
+            {lensStats.musicPct > 0 && <div className="st-lens-seg-music" style={{ width: `${Math.max(1.5, lensStats.musicPct)}%` }} />}
+          </div>
+          <div className="st-lens-legend tabular">
+            <span><i style={{ background: 'var(--brand-cyan)' }} />Movies · {bytes(lensStats.movieBytes)}</span>
+            <span><i style={{ background: 'var(--brand-indigo)' }} />TV · {bytes(lensStats.tvBytes)}</span>
+            <span><i style={{ background: 'var(--brand-violet)' }} />Music · {bytes(lensStats.musicBytes)}</span>
+          </div>
+        </div>
+      )}
       {data && data.length > 0 ? (
         <ul className="rows">
           {data.map((r) => (
@@ -1005,8 +1104,12 @@ function IntegrationList({
   reload,
   label,
   options,
+  optionsToForm,
+  optionsFromForm,
   editFields,
   healthById,
+  renderRowMeta,
+  renderExtraActions,
   onMapped,
   resetCacheKey,
   emptyText,
@@ -1016,8 +1119,12 @@ function IntegrationList({
   reload: () => void;
   label: (r: Integration) => string;
   options?: Field[] | ((r: Integration) => Field[]);
+  optionsToForm?: (fields: Field[], values: Record<string, unknown>) => Record<string, string>;
+  optionsFromForm?: (fields: Field[], v: Record<string, string>) => Record<string, unknown>;
   editFields?: (r: Integration) => { fields: Field[]; initial: Record<string, string>; buildPatch: (v: Record<string, string>) => Record<string, unknown> };
   healthById?: Map<string, IntegrationHealthItem>;
+  renderRowMeta?: (r: Integration) => ReactNode;
+  renderExtraActions?: (r: Integration) => ReactNode;
   onMapped?: () => void;
   resetCacheKey?: number;
   emptyText?: string;
@@ -1085,6 +1192,7 @@ function IntegrationList({
                 })()}
                 {liveHealth?.freeSpaceBytes != null ? ` · ${bytes(liveHealth.freeSpaceBytes)} free` : ''}
               </small>
+              {renderRowMeta?.(r)}
               {failing && (
                 <small className="s-problem">
                   Not responding, retrying {new Date(r.disabledUntil!).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}{r.lastError ? `: ${r.lastError}` : ''}
@@ -1123,6 +1231,7 @@ function IntegrationList({
                   Options
                 </button>
               )}
+              {renderExtraActions?.(r)}
               <button className="pill pill-glass" disabled={testingId === r.id} onClick={() => void test(r)}>
                 {testingId === r.id ? 'Testing…' : 'Test'}
               </button>
@@ -1149,8 +1258,18 @@ function IntegrationList({
             )}
             {rowOptions && rowOptions.length > 0 && editing?.id === r.id && editing.tab === 'options' && (
               <div className="row-detail">
-                <Form submit="Save options" onCancel={() => setEditing(null)} fields={rowOptions} initial={toForm(rowOptions, r.options ?? {})}
-                  onSubmit={async (v) => { await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: fromForm(rowOptions, v) } }); toast(`Saved ${r.name}.`); setEditing(null); reload(); }} />
+                <Form
+                  submit="Save options"
+                  onCancel={() => setEditing(null)}
+                  fields={rowOptions}
+                  initial={(optionsToForm ?? toForm)(rowOptions, r.options ?? {})}
+                  onSubmit={async (v) => {
+                    await api(`${base}/${r.id}`, { method: 'PATCH', json: { options: (optionsFromForm ?? fromForm)(rowOptions, v) } });
+                    toast(`Saved ${r.name}.`);
+                    setEditing(null);
+                    reload();
+                  }}
+                />
               </div>
             )}
           </li>
@@ -1160,33 +1279,100 @@ function IntegrationList({
   );
 }
 
+type IndexerOverviewRow = {
+  id: string;
+  health: {
+    requestsToday: number;
+    dailyApiLimit: number;
+    grabsToday: number;
+    dailyGrabLimit: number;
+    avgLatencyMs: number;
+    consecutiveFailures: number;
+    cooldownUntil: string | null;
+    status: 'healthy' | 'cooldown' | 'budget-exceeded' | 'disabled';
+  } | null;
+  caps: { modes: string[]; categoryCount: number; fetchedAt: string | null } | null;
+  rssCursorPubDate: string | null;
+};
+
 function Indexers() {
   const { data, reload } = useApi<Integration[]>('/indexers');
+  const { data: overview, reload: reloadOverview } = useApi<{ indexers: IndexerOverviewRow[] }>('/indexers/overview');
   const { data: clients } = useApi<Integration[]>('/download-clients');
   const { data: health, reload: reloadHealth } = useApi<IntegrationHealthRes>('/system/integrations/health');
   const [recentWarnings, setRecentWarnings] = useState<ClientDiagnostic[]>([]);
   const [showAdvancedDirect, setShowAdvancedDirect] = useState(false);
+  const [testingAll, setTestingAll] = useState(false);
+  const [capsBusyId, setCapsBusyId] = useState<string | null>(null);
+
   const options: Field[] = [
     { name: 'enableRss', label: 'Watch its feed for new releases', type: 'checkbox' },
     { name: 'enableAutomaticSearch', label: 'Use it in automatic searches', type: 'checkbox' },
     { name: 'enableInteractiveSearch', label: 'Use it when you search by hand', type: 'checkbox' },
+    { name: 'categories', label: 'Categories (comma-separated IDs)', placeholder: 'Auto by media type (e.g. 2000, 5000, 3000)', mono: true, hint: 'Leave blank to use default Movie/TV/Music category ranges.' },
     { name: 'minimumSeeders', label: 'Minimum seeders', type: 'number', zero: 'Any', hint: 'Torrents with fewer are skipped.' },
-    { name: 'seedRatioLimit', label: 'Seed ratio goal', type: 'number', zero: 'Keep seeding', hint: 'Remove imported torrents from the client once upload ratio reaches this (e.g. 2).' },
+    { group: 'Seeding & Hit-and-Run', name: 'seedRatioLimit', label: 'Seed ratio goal', type: 'number', zero: 'Keep seeding', hint: 'Remove imported torrents from the client once upload ratio reaches this (e.g. 2).' },
     { name: 'seedTimeMinutes', label: 'Seed time goal', type: 'number', unit: 'minutes', zero: 'Keep seeding', hint: 'Remove imported torrents once seeded this many minutes (e.g. 10080 for 7 days).' },
     { name: 'minSeedRatio', label: 'Hit-and-Run min ratio', type: 'number', zero: 'Off', hint: 'Protect active torrents from auto-removal or retention until upload ratio reaches this floor.' },
     { name: 'minSeedTimeMinutes', label: 'Hit-and-Run min seed time', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Protect active torrents from removal/retention until seeded at least this many minutes.' },
-    { name: 'dailyApiLimit', label: 'Daily API search budget', type: 'number', zero: 'Unlimited', hint: 'Pause automatic searches on this indexer after this many UTC daily requests.' },
+    { group: 'Budgets & Routing', name: 'dailyApiLimit', label: 'Daily API search budget', type: 'number', zero: 'Unlimited', hint: 'Pause automatic searches on this indexer after this many UTC daily requests.' },
     { name: 'dailyGrabLimit', label: 'Daily grab limit', type: 'number', zero: 'Unlimited', hint: 'Maximum downloads grabbed per UTC day from this indexer.' },
     { name: 'downloadClientId', label: 'Send its downloads to', type: 'select', options: [['', 'Any suitable client'], ...(clients ?? []).map((c): [string, string] => [c.id, c.name])] },
+    { group: 'Proxy & Cloudflare bypass', name: 'proxyUrl', label: 'HTTP/HTTPS proxy URL', type: 'url', placeholder: 'http://proxy:8080', mono: true, hint: 'Optional outbound proxy for this indexer.' },
+    { name: 'flaresolverrUrl', label: 'FlareSolverr URL', type: 'url', placeholder: 'http://flaresolverr:8191/v1', mono: true, hint: 'Optional FlareSolverr v1 endpoint used on Cloudflare challenges.' },
   ];
+
+  const overviewById = new Map((overview?.indexers ?? []).map((i) => [i.id, i]));
   const healthById = new Map((health?.indexers ?? []).map((i) => [i.id, i]));
-  const refreshAll = () => { reload(); reloadHealth(); };
+  const refreshAll = () => { reload(); reloadOverview(); reloadHealth(); };
+
+  const testAllIndexers = async () => {
+    setTestingAll(true);
+    try {
+      const r = await api<{ tested: number; passed: number; failed: number }>('/indexers/test-all', { method: 'POST' });
+      toast(`Tested ${r.tested} indexers: ${r.passed} passed${r.failed ? `, ${r.failed} failed` : ''}.`);
+      refreshAll();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setTestingAll(false);
+    }
+  };
+
+  const refreshCaps = async (id: string, name: string) => {
+    setCapsBusyId(id);
+    try {
+      await api(`/indexers/${id}/refresh-caps`, { method: 'POST' });
+      toast(`Refreshed capabilities for ${name}.`);
+      reloadOverview();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setCapsBusyId(null);
+    }
+  };
+
+  const resetCooldown = async (id: string, name: string) => {
+    try {
+      await api(`/indexers/${id}/reset-health`, { method: 'POST' });
+      toast(`Cleared cooldown for ${name}.`);
+      refreshAll();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
   return (
     <>
     <IndexerManagersPanel indexers={data} onIndexersChanged={refreshAll} />
     <Panel
       title="Synced indexers"
-      lede="Search sources synced from Prowlarr or Jackett. One list for movies, TV and music; slow or failing ones are backed off automatically."
+      lede="Search sources synced from Prowlarr or Jackett, with live daily API budgets, cached capabilities, and automatic backoff."
+      actions={data && data.length > 0 ? (
+        <button type="button" className="pill pill-glass" disabled={testingAll} onClick={() => void testAllIndexers()}>
+          {testingAll ? 'Testing all…' : 'Test all'}
+        </button>
+      ) : undefined}
     >
       {recentWarnings.length > 0 && <DiagnosticCallouts diagnostics={recentWarnings} />}
       <IntegrationList
@@ -1194,8 +1380,60 @@ function Indexers() {
         rows={data}
         reload={refreshAll}
         options={options}
+        optionsToForm={(fields, values) => ({
+          ...toForm(fields, values),
+          categories: Array.isArray(values.categories) ? values.categories.join(', ') : '',
+        })}
+        optionsFromForm={(fields, v) => {
+          const baseObj = fromForm(fields, v);
+          const cats = (v.categories ?? '')
+            .split(/[\s,]+/)
+            .map((s) => Number(s.trim()))
+            .filter((n) => Number.isInteger(n) && n > 0);
+          return {
+            ...baseObj,
+            categories: cats,
+            proxyUrl: (v.proxyUrl ?? '').trim(),
+            flaresolverrUrl: (v.flaresolverrUrl ?? '').trim(),
+          };
+        }}
         healthById={healthById}
-        onMapped={reloadHealth}
+        onMapped={refreshAll}
+        renderRowMeta={(r) => {
+          const ov = overviewById.get(r.id);
+          if (!ov) return null;
+          const h = ov.health;
+          const pct = h && h.dailyApiLimit > 0 ? Math.min(100, Math.round((h.requestsToday / h.dailyApiLimit) * 100)) : 0;
+          const barCls = pct >= 95 ? 'is-bad' : pct >= 75 ? 'is-warn' : '';
+          return (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', marginTop: 4 }}>
+              {h && h.dailyApiLimit > 0 && (
+                <span className="st-budget-wrap">
+                  <span>API {h.requestsToday}/{h.dailyApiLimit}</span>
+                  <span className={`st-budget-bar ${barCls}`}><span style={{ width: `${pct}%` }} /></span>
+                </span>
+              )}
+              {h && h.dailyGrabLimit > 0 && (
+                <span className="st-budget-wrap">Grabs {h.grabsToday}/{h.dailyGrabLimit}</span>
+              )}
+              {ov.caps && (
+                <small className="muted">
+                  Caps: {ov.caps.modes.join(', ') || 'search'} · {ov.caps.categoryCount} categories
+                </small>
+              )}
+              {(h?.status === 'cooldown' || (r.disabledUntil && new Date(r.disabledUntil) > new Date())) && (
+                <button type="button" className="link-btn" onClick={() => void resetCooldown(r.id, r.name)}>
+                  Clear cooldown
+                </button>
+              )}
+            </div>
+          );
+        }}
+        renderExtraActions={(r) => r.implementation !== 'slskd' ? (
+          <button type="button" className="pill pill-glass" disabled={capsBusyId === r.id} onClick={() => void refreshCaps(r.id, r.name)}>
+            {capsBusyId === r.id ? 'Caps…' : 'Refresh caps'}
+          </button>
+        ) : null}
         editFields={(r) => {
           const manager = r.options?.managedBy === 'prowlarr'
             ? 'Prowlarr'
@@ -1216,18 +1454,20 @@ function Indexers() {
               }),
             };
           }
-          const initial: Record<string, string> = { name: r.name, url: r.settings.url ?? '', apiKey: '', priority: String(r.priority ?? 25) };
+          const initial: Record<string, string> = { name: r.name, url: r.settings.url ?? '', apiKey: '', priority: String(r.priority ?? 25), allowOffline: '' };
           return {
             fields: [
               { name: 'name', label: 'Name', required: true },
               { name: 'url', label: 'Endpoint URL', type: 'url', required: true },
               { name: 'apiKey', label: 'API key', type: 'password', placeholder: 'Leave blank to keep saved key' },
               { name: 'priority', label: 'Priority', type: 'number', hint: 'Lower numbers are preferred (default 25).' },
+              { name: 'allowOffline', label: 'Save without testing connection (for offline indexers)', type: 'checkbox' },
             ],
             initial,
             buildPatch: (v) => ({
               name: v.name,
               priority: Number(v.priority || 25),
+              ...(v.allowOffline === 'true' ? { allowOffline: true } : {}),
               settings: clean({ url: v.url, ...(v.apiKey ? { apiKey: v.apiKey } : {}) }),
             }),
           };
@@ -1275,7 +1515,6 @@ function Indexers() {
         )}
       </div>
     </Panel>
-    <IndexerHealthPanel />
     <IndexerDiagnosticSearchPanel />
     <BacklogHunterPanel />
     <ConfigPanel section="indexing" />
@@ -1300,17 +1539,34 @@ const CLIENT_OPTION_FIELDS: Field[] = [
   { name: 'removeCompleted', label: 'Remove downloads once imported and done seeding', type: 'checkbox', hint: 'Also deletes the downloaded files; the library copy stays.' },
 ];
 
-const CLIENTS: [string, string, 'user' | 'key' | 'password'][] = [
-  ['qbittorrent', 'qBittorrent', 'user'], ['transmission', 'Transmission', 'user'], ['deluge', 'Deluge', 'password'], ['rtorrent', 'rTorrent', 'user'],
-  ['sabnzbd', 'SABnzbd', 'key'], ['nzbget', 'NZBGet', 'user'], ['slskd', 'Soulseek (slskd)', 'key'],
+const CLIENTS: [string, string, 'user' | 'key' | 'password', string][] = [
+  ['qbittorrent', 'qBittorrent', 'user', 'http://192.168.1.10:8080'],
+  ['transmission', 'Transmission', 'user', 'http://192.168.1.10:9091'],
+  ['deluge', 'Deluge', 'password', 'http://192.168.1.10:8112'],
+  ['rtorrent', 'rTorrent', 'user', 'http://192.168.1.10:8080/RPC2'],
+  ['sabnzbd', 'SABnzbd', 'key', 'http://192.168.1.10:8080'],
+  ['nzbget', 'NZBGet', 'user', 'http://192.168.1.10:6789'],
+  ['slskd', 'Soulseek (slskd)', 'key', 'http://192.168.1.10:5030'],
 ];
+type InspectPreviewRes = {
+  ok: boolean;
+  version: string | null;
+  categories: string[];
+  suggested: { movie?: string; series?: string; music?: string };
+  defaultDownloadDir: string | null;
+  diagnostics: ClientDiagnostic[];
+};
 function Clients() {
   const { data, reload } = useApi<Integration[]>('/download-clients');
   const { data: health, reload: reloadHealth } = useApi<IntegrationHealthRes>('/system/integrations/health');
   const [impl, setImpl] = useState<string>();
+  const [inspectBusy, setInspectBusy] = useState(false);
+  const [inspectPreview, setInspectPreview] = useState<InspectPreviewRes | null>(null);
   const [mappingRefreshKey, setMappingRefreshKey] = useState(0);
   const [recentWarnings, setRecentWarnings] = useState<{ clientId?: string; warnings: ClientDiagnostic[]; directories?: DirectoryCheck[] } | null>(null);
-  const auth = CLIENTS.find((c) => c[0] === impl)?.[2];
+  const clientSpec = CLIENTS.find((c) => c[0] === impl);
+  const auth = clientSpec?.[2];
+  const defaultPlaceholder = clientSpec?.[3] ?? 'http://192.168.1.10:8080';
   const healthById = new Map((health?.clients ?? []).map((c) => [c.id, c]));
   const refreshHealthAndMappings = () => {
     reloadHealth();
@@ -1367,6 +1623,7 @@ function Clients() {
               { name: 'catSeries', label: 'TV shows category', placeholder: 'e.g. tv or sonarr', datalist: availCats },
               { name: 'catMusic', label: 'Music category', placeholder: 'e.g. music or lidarr', datalist: availCats },
               { name: 'category', label: 'Default fallback category', placeholder: 'Optional fallback (e.g. muse)', datalist: availCats, hint: 'Used only for media types left blank above.' },
+              { name: 'allowOffline', label: 'Save without testing connection (for offline clients)', type: 'checkbox' },
             ],
             initial: {
               name: r.name,
@@ -1378,6 +1635,7 @@ function Clients() {
               catSeries: curCats.series ?? '',
               catMusic: curCats.music ?? '',
               category: r.category ?? '',
+              allowOffline: '',
             },
             buildPatch: (v) => {
               const categories: { movie?: string; series?: string; music?: string } = {};
@@ -1387,6 +1645,7 @@ function Clients() {
               return {
                 name: v.name,
                 category: (v.category ?? '').trim(),
+                ...(v.allowOffline === 'true' ? { allowOffline: true } : {}),
                 options: { categories },
                 settings: clean({
                   url: v.url,
@@ -1404,53 +1663,121 @@ function Clients() {
       <div className="panel-sub">
         <h3 className="sub-label">Add a download client</h3>
         <div className="chips" role="group" aria-label="Add a download client">
-          {CLIENTS.map(([id, name]) => <button key={id} aria-pressed={impl === id} onClick={() => setImpl(impl === id ? undefined : id)}>{name}</button>)}
+          {CLIENTS.map(([id, name]) => (
+            <button
+              key={id}
+              aria-pressed={impl === id}
+              onClick={() => { setImpl(impl === id ? undefined : id); setInspectPreview(null); }}
+            >
+              {name}
+            </button>
+          ))}
         </div>
         {impl && (
           <div className="settings-subcard">
             <div className="subcard-head">
               <strong>Connect {CLIENTS.find((c) => c[0] === impl)![1]}</strong>
             </div>
-            <Form key={impl} submit="Test and add" onCancel={() => setImpl(undefined)} initial={{ name: CLIENTS.find((c) => c[0] === impl)![1] }} fields={[
-              { name: 'name', label: 'Name', required: true },
-              { name: 'url', label: 'Address', type: 'url', required: true, placeholder: 'http://192.168.1.10:8080' },
-              ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
-              ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
-              { group: 'Categories by media type', name: 'catMovie', label: 'Movies category', placeholder: 'e.g. movies or radarr' },
-              { name: 'catSeries', label: 'TV shows category', placeholder: 'e.g. tv or sonarr' },
-              { name: 'catMusic', label: 'Music category', placeholder: 'e.g. music or lidarr' },
-              { name: 'category', label: 'Default fallback category', placeholder: 'Optional fallback (e.g. muse)', hint: 'Leave blank if you set categories by media type above.' },
-            ]} onSubmit={async (v) => {
-              const categories: { movie?: string; series?: string; music?: string } = {};
-              if (v.catMovie?.trim()) categories.movie = v.catMovie.trim();
-              if (v.catSeries?.trim()) categories.series = v.catSeries.trim();
-              if (v.catMusic?.trim()) categories.music = v.catMusic.trim();
-              const hasPerMedia = Object.keys(categories).length > 0;
-              const res = await api<IntegrationTestRes & { id?: string }>('/download-clients', {
-                json: {
-                  name: v.name,
-                  implementation: impl,
-                  category: v.category?.trim() || (hasPerMedia ? '' : undefined),
-                  ...(hasPerMedia ? { options: { categories } } : {}),
-                  settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '' }),
-                },
-              });
-              if (res.warnings?.length) {
-                setRecentWarnings({ clientId: res.id, warnings: res.warnings, directories: res.info?.directories });
-                toast(`Connected ${v.name} with ${res.warnings.length} configuration note${res.warnings.length === 1 ? '' : 's'}.`);
-              } else {
-                setRecentWarnings(null);
-                toast(`Connected ${v.name}${res.version ? ` (${res.version})` : ''}.`);
-              }
-              setImpl(undefined);
-              reload();
-              refreshHealthAndMappings();
-            }} />
+            <Form
+              key={impl}
+              submit="Test and add"
+              onCancel={() => { setImpl(undefined); setInspectPreview(null); }}
+              initial={{ name: CLIENTS.find((c) => c[0] === impl)![1] }}
+              extraAction={(v, applyPatch) => (
+                <button
+                  type="button"
+                  className="pill pill-glass"
+                  disabled={inspectBusy || !v.url?.trim()}
+                  onClick={async () => {
+                    setInspectBusy(true);
+                    try {
+                      const res = await api<InspectPreviewRes>('/download-clients/inspect', {
+                        method: 'POST',
+                        json: {
+                          implementation: impl,
+                          settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '' }),
+                        },
+                      });
+                      setInspectPreview(res);
+                      const patchVals: Record<string, string> = {};
+                      if (res.suggested.movie && !v.catMovie) patchVals.catMovie = res.suggested.movie;
+                      if (res.suggested.series && !v.catSeries) patchVals.catSeries = res.suggested.series;
+                      if (res.suggested.music && !v.catMusic) patchVals.catMusic = res.suggested.music;
+                      if (Object.keys(patchVals).length) applyPatch(patchVals);
+                      toast(res.version ? `Inspected ${clientSpec?.[1]} ${res.version}.` : 'Inspected client configuration.');
+                    } catch (e) {
+                      toast((e as Error).message);
+                    } finally {
+                      setInspectBusy(false);
+                    }
+                  }}
+                >
+                  {inspectBusy ? 'Inspecting…' : 'Auto-inspect categories'}
+                </button>
+              )}
+              fields={[
+                { name: 'name', label: 'Name', required: true },
+                { name: 'url', label: 'Address', type: 'url', required: true, placeholder: defaultPlaceholder },
+                ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
+                ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
+                { group: 'Categories by media type', name: 'catMovie', label: 'Movies category', placeholder: 'e.g. movies or radarr', datalist: inspectPreview?.categories },
+                { name: 'catSeries', label: 'TV shows category', placeholder: 'e.g. tv or sonarr', datalist: inspectPreview?.categories },
+                { name: 'catMusic', label: 'Music category', placeholder: 'e.g. music or lidarr', datalist: inspectPreview?.categories },
+                { name: 'category', label: 'Default fallback category', placeholder: 'Optional fallback (e.g. muse)', datalist: inspectPreview?.categories, hint: 'Leave blank if you set categories by media type above.' },
+              ]}
+              onSubmit={async (v) => {
+                const categories: { movie?: string; series?: string; music?: string } = {};
+                if (v.catMovie?.trim()) categories.movie = v.catMovie.trim();
+                if (v.catSeries?.trim()) categories.series = v.catSeries.trim();
+                if (v.catMusic?.trim()) categories.music = v.catMusic.trim();
+                const hasPerMedia = Object.keys(categories).length > 0;
+                const res = await api<IntegrationTestRes & { id?: string }>('/download-clients', {
+                  json: {
+                    name: v.name,
+                    implementation: impl,
+                    category: v.category?.trim() || (hasPerMedia ? '' : undefined),
+                    ...(hasPerMedia ? { options: { categories } } : {}),
+                    settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '' }),
+                  },
+                });
+                if (res.warnings?.length) {
+                  setRecentWarnings({ clientId: res.id, warnings: res.warnings, directories: res.info?.directories });
+                  toast(`Connected ${v.name} with ${res.warnings.length} configuration note${res.warnings.length === 1 ? '' : 's'}.`);
+                } else {
+                  setRecentWarnings(null);
+                  toast(`Connected ${v.name}${res.version ? ` (${res.version})` : ''}.`);
+                }
+                setImpl(undefined);
+                setInspectPreview(null);
+                reload();
+                refreshHealthAndMappings();
+              }}
+            />
+            {inspectPreview && (
+              <div className="st-inspect-box">
+                <div>
+                  <strong>Live inspection{inspectPreview.version ? ` · ${inspectPreview.version}` : ''}</strong>
+                  {inspectPreview.defaultDownloadDir && <span className="muted"> · Default folder: <code>{inspectPreview.defaultDownloadDir}</code></span>}
+                </div>
+                {inspectPreview.categories.length > 0 && (
+                  <span className="muted">Detected categories: {inspectPreview.categories.join(', ')}</span>
+                )}
+                {inspectPreview.diagnostics.length > 0 && (
+                  <DiagnosticCallouts diagnostics={inspectPreview.diagnostics} />
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
     </Panel>
-    <SeedingManagerPanel />
+    <div className="st-seeding-link-row">
+      <div>
+        <strong style={{ display: 'block', fontSize: 14.5 }}>Seeding &amp; cross-seed manager</strong>
+        <small className="muted">Audit active torrent seeds, hit-and-run protection, orphaned torrents, and cross-seed matches in Activity.</small>
+      </div>
+      <Link to="/seeding" className="pill pill-glass">Open Seeding</Link>
+    </div>
     <PathMappings clients={data ?? []} refreshKey={mappingRefreshKey} onChanged={refreshHealthAndMappings} />
     <ConfigPanel section="downloads" />
     </>
