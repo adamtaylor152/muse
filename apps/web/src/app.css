@@ -4495,6 +4495,9 @@ span.row-poster { display: block; }
 html.desktop .music-studio.is-standalone { --studio-top: 44px; }
 /* With the back link gone from it, the logo stands on its own above the navigation, not in a card. */
 html.desktop .studio-rail-brand { padding: 2px 12px 6px; border: 0; border-radius: 0; background: none; }
+/* The rail runs to the bottom of the window so its navigation shows in full. The docked player sits
+   bottom-right and, at the desktop app's minimum width, never reaches this column. */
+html.desktop .studio-rail { max-height: calc(100vh - var(--studio-top) - 12px); }
 .studio-back {
   position: fixed; top: 13px; left: 14px; z-index: 52;
   display: inline-flex; align-items: center; height: 26px; padding: 0 8px; border-radius: 6px;
