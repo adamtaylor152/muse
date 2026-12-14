@@ -772,7 +772,23 @@ export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb | undefined, workI
   if (!tmdbId) return;
   let details: TmdbDetails | undefined;
   if (tmdb) {
-    details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
+    try {
+      details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
+    } catch (err) {
+      // If TMDB upstream is rate-limited / cooling down, fall back to the aggregator's zero-quota cacheOnly batch
+      // before propagating the cooldown error so cached titles still hydrate immediately.
+      if (agg && transientRateLimitDelaySec(err, 'refresh-metadata') !== null) {
+        const cached = await agg.titlesBatch<TmdbDetails>([{ kind: type, id: tmdbId }], { cacheOnly: true }).catch(() => undefined);
+        const hit = cached?.items?.[`${type}:${tmdbId}`];
+        if (hit && typeof hit.id === 'number') {
+          details = hit;
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
   } else if (agg) {
     const batch = await agg.titlesBatch<TmdbDetails>([{ kind: type, id: tmdbId }], { throwOnRateLimit: true });
     const hit = batch?.items?.[`${type}:${tmdbId}`];
@@ -887,7 +903,7 @@ async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb | undefined, workId: strin
       setMetadataCooldown(db, rateDelay * 1000);
       return 'rate-limited';
     }
-    if (isTmdbNotFoundError(err, /^\/3\/(?:movie|tv)\/\d+$/) && tmdb) {
+    if (isTmdbNotFoundError(err, /^(?:\/3|\/v1\/tmdb)\/(?:movie|tv)\/\d+$/) && tmdb) {
       // Stale TMDB ID (confirmed TMDB 404 on /movie/:id or /tv/:id): verify no deletion storm before recovering,
       // and never mark the existing ID deleted until rematch succeeds without transient errors.
       const { rows } = await db.query<{ kind: string; namespace: string; value: string }>(
@@ -1209,7 +1225,7 @@ export async function reverifyDeletedWorks(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
   agg?: Aggregator,
-  opts: { workIds?: string[]; maxBatches?: number; pauseMs?: number; isCancelled?: () => boolean } = {},
+  opts: { workIds?: string[]; maxBatches?: number; pauseMs?: number; cacheOnly?: boolean; isCancelled?: () => boolean } = {},
 ): Promise<ReverifyResult> {
   if (!tmdb && !agg) return { checked: 0, restored: 0, restoredWorkIds: [], rateLimited: false };
   const tracker = trackerFor(db);
@@ -1220,6 +1236,7 @@ export async function reverifyDeletedWorks(
 
   const maxBatches = opts.maxBatches ?? 10; // up to 500 works per automatic backfill cycle
   const pauseMs = opts.pauseMs ?? 150;
+  const cacheOnlyMode = opts.cacheOnly === true;
   const sleep = (ms: number) => (ms > 0 ? new Promise<void>((r) => setTimeout(r, ms).unref()) : Promise.resolve());
   const excludeIds = opts.workIds ? [] : [...tracker.reverifyMissAt.keys()];
 
@@ -1265,20 +1282,39 @@ export async function reverifyDeletedWorks(
 
     if (agg && batchSupported) {
       try {
-        const res = await agg.titlesBatch<TmdbDetails>(
+        // Always check the aggregator cache first (zero upstream TMDB quota cost), then only fall back
+        // to live verification for misses when cacheOnly is not requested and TMDB is not cooling down.
+        const cachedRes = await agg.titlesBatch<TmdbDetails>(
           candidates.map((c) => ({ kind: c.type, id: c.tmdbId })),
-          { cacheOnly: false, throwOnRateLimit: true },
+          { cacheOnly: true, throwOnRateLimit: true },
         );
-        if (!res || !res.items || typeof res.items !== 'object') {
+        if (!cachedRes || !cachedRes.items || typeof cachedRes.items !== 'object') {
           batchSupported = false;
         } else {
+          const cacheMisses: typeof candidates = [];
           for (const c of candidates) {
-            const details = res.items[`${c.type}:${c.tmdbId}`];
+            const details = cachedRes.items[`${c.type}:${c.tmdbId}`];
             if (details && typeof details === 'object' && typeof details.id === 'number' && details.id > 0) {
               restoredInBatch.push({ ...c, details });
             } else {
-              missedInBatch.push(c);
+              cacheMisses.push(c);
             }
+          }
+          if (cacheMisses.length > 0 && !cacheOnlyMode && metadataCooldownRemainingMs(db) === 0) {
+            const liveRes = await agg.titlesBatch<TmdbDetails>(
+              cacheMisses.map((c) => ({ kind: c.type, id: c.tmdbId })),
+              { cacheOnly: false, throwOnRateLimit: true },
+            );
+            for (const c of cacheMisses) {
+              const details = liveRes?.items?.[`${c.type}:${c.tmdbId}`];
+              if (details && typeof details === 'object' && typeof details.id === 'number' && details.id > 0) {
+                restoredInBatch.push({ ...c, details });
+              } else {
+                missedInBatch.push(c);
+              }
+            }
+          } else {
+            missedInBatch.push(...cacheMisses);
           }
         }
       } catch (err) {
@@ -1292,7 +1328,7 @@ export async function reverifyDeletedWorks(
       }
     }
 
-    if (!batchSupported && tmdb) {
+    if (!batchSupported && tmdb && !cacheOnlyMode) {
       for (const c of candidates) {
         if (opts.isCancelled?.()) break;
         try {
@@ -1382,7 +1418,8 @@ export async function backfillMetadata(
   } = {},
 ): Promise<BackfillResult> {
   if (!tmdb && !agg) return { reverified: 0, cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: false };
-  if (metadataCooldownRemainingMs(db) > 0) {
+  const initialCooldownMs = metadataCooldownRemainingMs(db);
+  if (initialCooldownMs > 0 && !agg) {
     return { reverified: 0, cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: true };
   }
 
@@ -1404,21 +1441,23 @@ export async function backfillMetadata(
   let cacheHydrated = 0;
   let liveHydrated = 0;
   let directHydrated = 0;
-  let rateLimited = false;
+  let rateLimited = initialCooldownMs > 0;
   let batchSupported = Boolean(agg);
 
-  // Pass 0: Re-verify and restore any works whose TMDB alias was falsely marked deleted.
-  if (maxReverifyBatches > 0) {
+  // Pass 0a: Zero-quota cacheOnly re-verification for falsely deleted works (never burns upstream TMDB quota).
+  if (agg && maxReverifyBatches > 0) {
     const rev = await reverifyDeletedWorks(db, tmdb, agg, {
       maxBatches: maxReverifyBatches,
       pauseMs: cachePauseMs,
+      cacheOnly: true,
     });
-    reverified = rev.restored;
+    reverified += rev.restored;
     if (rev.rateLimited) rateLimited = true;
   }
 
   // Pass 1: Fast cacheOnly batch sweep over works that have a current TMDB ID and no source_record yet.
-  if (agg && batchSupported && !rateLimited) {
+  // Runs even while TMDB upstream is cooling down because aggregator cacheOnly reads cost zero TMDB quota!
+  if (agg && batchSupported) {
     const excludeIds = [...tracker.cacheMissAt.keys()];
     for (let b = 0; b < maxCacheBatches; b++) {
       const { rows } = await db.query<{ work_id: string; kind: string; tmdb_id: string }>(
@@ -1463,6 +1502,29 @@ export async function backfillMetadata(
       }
       if (cachePauseMs > 0) await sleep(cachePauseMs);
     }
+  }
+
+  // Before touching live upstream TMDB quota (Pass 0b / Pass 2 / Pass 3), check aggregator quota telemetry so we
+  // honor an active daily TMDB cooldown immediately instead of firing doomed live requests.
+  if (agg && !rateLimited && (maxLiveBatches > 0 || maxDirect > 0)) {
+    const q = await agg.quotas<{ buckets?: { bucket?: string; exhausted?: boolean; cooldownUntil?: string | null }[] }>().catch(() => undefined);
+    const tmdbBucket = q?.buckets?.find((b) => b.bucket === 'tmdb');
+    if (tmdbBucket?.exhausted || tmdbBucket?.cooldownUntil) {
+      const until = tmdbBucket.cooldownUntil ? Date.parse(tmdbBucket.cooldownUntil) : NaN;
+      const waitMs = Number.isFinite(until) && until > Date.now() ? until - Date.now() : 15 * 60_000;
+      setMetadataCooldown(db, waitMs);
+      rateLimited = true;
+    }
+  }
+
+  // Pass 0b: Live re-verification for remaining falsely deleted works when TMDB upstream is healthy (direct mode or cache misses).
+  if (!agg && tmdb && !rateLimited && maxReverifyBatches > 0) {
+    const rev = await reverifyDeletedWorks(db, tmdb, undefined, {
+      maxBatches: maxReverifyBatches,
+      pauseMs: livePauseMs,
+    });
+    reverified += rev.restored;
+    if (rev.rateLimited) rateLimited = true;
   }
 
   // Pass 2: Paced live batch hydration for works still missing source_record (cold misses not yet on aggregator).

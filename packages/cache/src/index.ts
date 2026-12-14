@@ -453,6 +453,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       tripOn403?: boolean;
       return429?: boolean;
       return403?: boolean;
+      return5xx?: boolean;
       allow501?: boolean;
       headers?: Record<string, string>;
       signal?: AbortSignal;
@@ -492,6 +493,10 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
           return askOpts.return403 ? res : undefined;
         }
         if (res.status < 500 || (askOpts.allow501 && res.status === 501)) return res;
+        if (askOpts.return5xx && res.status >= 500) {
+          if (tripBreaker) downUntil = Date.now() + 60_000;
+          return res;
+        }
       }
     } catch (err) {
       if (askOpts.signal?.aborted) throw askOpts.signal.reason ?? err;
@@ -695,10 +700,25 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (res.status === 429 || res.status === 403) {
         if (throwOnRateLimit) {
           const after = Number(res.headers.get('retry-after'));
-          const retryAfterSec = Number.isFinite(after) && after > 0 ? after : undefined;
+          const bodyText = await res.text().catch(() => '');
+          const coolMatch = /cooling down until\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))/i.exec(bodyText)
+            ?? /"cooldownUntil"\s*:\s*"(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))"/i.exec(bodyText);
+          const parsedUntil = coolMatch ? Date.parse(coolMatch[1]!) : NaN;
+          const cooldownUntilMs = Number.isFinite(parsedUntil) && parsedUntil > Date.now()
+            ? Math.min(parsedUntil, Date.now() + 24 * 60 * 60_000)
+            : undefined;
+          const headerRetryAfter = Number.isFinite(after) && after > 0 ? after : undefined;
+          const retryAfterSec = cooldownUntilMs !== undefined
+            ? Math.max(headerRetryAfter ?? 0, Math.ceil((cooldownUntilMs - Date.now()) / 1000))
+            : headerRetryAfter;
+          const detail = bodyText.trim() ? `: ${bodyText.slice(0, 200)}` : '';
           throw Object.assign(
-            new Error(res.status === 429 ? 'Metadata batch hydration is temporarily rate limited.' : 'Metadata batch hydration is temporarily blocked.'),
-            { statusCode: res.status, ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) },
+            new Error(`${res.status === 429 ? 'Metadata batch hydration is temporarily rate limited' : 'Metadata batch hydration is temporarily blocked'} (${root}${key})${detail}`),
+            {
+              statusCode: res.status,
+              ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+              ...(cooldownUntilMs !== undefined ? { cooldownUntilMs } : {}),
+            },
           );
         }
         return undefined;
@@ -1042,7 +1062,14 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         const signal = reqInit?.signal ?? (input instanceof Request ? input.signal : undefined);
         const reqHeaders = reqInit?.headers ?? (input instanceof Request ? input.headers : undefined);
         const purpose = getHeaderValue(reqHeaders, 'x-muse-purpose');
-        const res = await ask(`${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`, undefined, {
+        const aggUrl = `${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`;
+        const annotate = async (r: Response, noRetry: boolean) => {
+          const h = new Headers(r.headers);
+          if (!h.has('x-muse-routed-url')) h.set('x-muse-routed-url', aggUrl);
+          if (noRetry) h.set('x-muse-no-retry', '1');
+          return new Response(await r.arrayBuffer(), { status: r.status, statusText: r.statusText, headers: h });
+        };
+        const res = await ask(aggUrl, undefined, {
           signal: signal ?? undefined,
           headers: purpose ? { 'x-muse-purpose': purpose } : undefined,
           timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000),
@@ -1050,18 +1077,21 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
           tripOn403: hasDirectKey,
           return429: !hasDirectKey,
           return403: !hasDirectKey,
+          return5xx: !hasDirectKey,
         });
         if (res && res.ok) return res;
         if (res && res.status === 404) {
           // Only pass through genuine JSON TMDB/aggregator not-found responses; ignore Fastify missing-route 404s or HTML/proxy 404s.
           const ct = res.headers.get('content-type') ?? '';
-          if (ct.includes('application/json') && !(await isRouteMissing(res))) return res;
+          if (ct.includes('application/json') && !(await isRouteMissing(res))) return annotate(res, false);
         }
-        if (res && !hasDirectKey && (res.status === 429 || res.status === 403)) return res;
+        if (res && !hasDirectKey && (res.status === 429 || res.status === 403 || res.status >= 500)) {
+          return annotate(res, res.status >= 500);
+        }
         if (!hasDirectKey) {
           return new Response(
-            JSON.stringify({ status_message: 'Metadata service is temporarily unavailable. Try again shortly or add your own TMDB API key in Settings → Media.' }),
-            { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1' } },
+            JSON.stringify({ status_message: 'Metadata service is temporarily unavailable via the aggregator. Try again shortly or add your own TMDB API key in Settings → Media.' }),
+            { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1', 'x-muse-routed-url': aggUrl } },
           );
         }
       }
@@ -1082,15 +1112,16 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         const aggPath = musicAggregatorPath(u);
         if (aggPath) {
           const allowDirectFallback = musicOpts?.allowDirectFallback ?? false;
+          const aggUrl = `${root}${aggPath}`;
           const key = endpointKey(aggPath);
           if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) {
             if (allowDirectFallback) return direct(input, reqInit);
             return new Response(
               JSON.stringify({ error: 'Music metadata endpoint is temporarily unavailable via the aggregator. Try again shortly.' }),
-              { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1' } },
+              { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1', 'x-muse-routed-url': aggUrl } },
             );
           }
-          const res = await ask(`${root}${aggPath}`, undefined, {
+          const res = await ask(aggUrl, undefined, {
             allow501: true,
             timeoutMs: Math.max(opts.timeoutMs ?? 8000, 20_000),
             tripBreaker: false,
@@ -1099,6 +1130,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
             tripOn403: false,
             return429: true,
             return403: true,
+            return5xx: !allowDirectFallback,
             signal: signal ?? undefined,
           });
           if (res) {
@@ -1107,17 +1139,21 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
               if (allowDirectFallback) return direct(input, reqInit);
               return new Response(
                 JSON.stringify({ error: 'Music metadata endpoint is temporarily unavailable via the aggregator. Try again shortly.' }),
-                { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1' } },
+                { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1', 'x-muse-routed-url': aggUrl } },
               );
             }
-            if (res.ok || res.status === 404 || res.status === 429 || res.status === 403) {
-              return res;
+            if (res.ok) return res;
+            if (res.status === 404 || res.status === 429 || res.status === 403 || (!allowDirectFallback && res.status >= 500)) {
+              const h = new Headers(res.headers);
+              if (!h.has('x-muse-routed-url')) h.set('x-muse-routed-url', aggUrl);
+              if (res.status >= 500) h.set('x-muse-no-retry', '1');
+              return new Response(await res.arrayBuffer(), { status: res.status, statusText: res.statusText, headers: h });
             }
           }
           if (allowDirectFallback) return direct(input, reqInit);
           return new Response(
             JSON.stringify({ error: 'Music metadata service is temporarily unavailable via the aggregator. Try again shortly.' }),
-            { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1' } },
+            { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1', 'x-muse-routed-url': aggUrl } },
           );
         }
       }

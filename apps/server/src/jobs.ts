@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { parseCooldownUntilMs } from '@muse/metadata';
 import type pg from 'pg';
 import { sanitizeErrorMessage } from './secrets.ts';
 
@@ -30,9 +31,13 @@ const MUSIC_METADATA_JOB_SET = new Set<string>(MUSIC_METADATA_JOB_KINDS);
 const ALL_METADATA_JOB_SET = new Set<string>([...METADATA_JOB_KINDS, ...MUSIC_METADATA_JOB_KINDS]);
 const metadataCooldownByDb = new WeakMap<pg.Pool, number>();
 const musicCooldownByDb = new WeakMap<pg.Pool, number>();
+const metadataStreakByDb = new WeakMap<pg.Pool, number>();
+const musicStreakByDb = new WeakMap<pg.Pool, number>();
+const MAX_EXPLICIT_COOLDOWN_MS = 24 * 60 * 60_000;
+const MAX_TRANSIENT_BACKOFF_SEC = 900;
 
 export function setMetadataCooldown(db: pg.Pool, waitMs: number) {
-  const until = Date.now() + Math.max(1000, Math.min(waitMs, 15 * 60_000));
+  const until = Date.now() + Math.max(1000, Math.min(waitMs, MAX_EXPLICIT_COOLDOWN_MS));
   const cur = metadataCooldownByDb.get(db) ?? 0;
   if (until > cur) metadataCooldownByDb.set(db, until);
 }
@@ -44,10 +49,11 @@ export function metadataCooldownRemainingMs(db: pg.Pool): number {
 
 export function clearMetadataCooldown(db: pg.Pool) {
   metadataCooldownByDb.delete(db);
+  metadataStreakByDb.delete(db);
 }
 
 export function setMusicMetadataCooldown(db: pg.Pool, waitMs: number) {
-  const until = Date.now() + Math.max(1000, Math.min(waitMs, 15 * 60_000));
+  const until = Date.now() + Math.max(1000, Math.min(waitMs, MAX_EXPLICIT_COOLDOWN_MS));
   const cur = musicCooldownByDb.get(db) ?? 0;
   if (until > cur) musicCooldownByDb.set(db, until);
 }
@@ -59,26 +65,37 @@ export function musicMetadataCooldownRemainingMs(db: pg.Pool): number {
 
 export function clearMusicMetadataCooldown(db: pg.Pool) {
   musicCooldownByDb.delete(db);
+  musicStreakByDb.delete(db);
 }
 
 /** Recognizes transient upstream rate-limit / unavailable errors that should pause & re-queue rather than permanently failing metadata jobs. */
 export function transientRateLimitDelaySec(err: unknown, kind: string): number | null {
   if (!err || typeof err !== 'object') return null;
-  const e = err as { status?: unknown; statusCode?: unknown; retryAfterSec?: unknown; message?: unknown };
+  const e = err as { status?: unknown; statusCode?: unknown; retryAfterSec?: unknown; cooldownUntilMs?: unknown; body?: unknown; message?: unknown };
   const status = typeof e.status === 'number' ? e.status : typeof e.statusCode === 'number' ? e.statusCode : undefined;
   const msg = typeof e.message === 'string' ? e.message : '';
+  const body = typeof e.body === 'string' ? e.body : '';
   const isMeta = ALL_METADATA_JOB_SET.has(kind);
   const isRateLimited = status === 429
-    || (isMeta && (status === 503 || status === 502))
+    || (isMeta && (status === 503 || status === 502 || status === 504))
     || (isMeta && status === 403 && /temporarily blocked|rate limit|aggregator|metadata/i.test(msg))
-    || (isMeta && /\bHTTP (?:429|502|503)\b|temporarily rate limited|temporarily unavailable|currently busy/i.test(msg));
+    || (isMeta && /\bHTTP (?:429|502|503|504)\b|temporarily rate limited|temporarily unavailable|currently busy|cooling down until/i.test(msg));
   if (!isRateLimited) return null;
+  // Honor explicit provider cooldownUntil timestamps (e.g. daily TMDB quota exhausted until 00:00:05Z) up to 24 hours
+  // instead of waking up every 60s for 18+ hours.
+  const explicitUntil = typeof e.cooldownUntilMs === 'number' && Number.isFinite(e.cooldownUntilMs) && e.cooldownUntilMs > Date.now()
+    ? e.cooldownUntilMs
+    : parseCooldownUntilMs(body) ?? parseCooldownUntilMs(msg);
+  if (explicitUntil !== undefined) {
+    const secs = Math.ceil((explicitUntil - Date.now()) / 1000);
+    return Math.max(15, Math.min(24 * 60 * 60, secs));
+  }
   const retryAfter = typeof e.retryAfterSec === 'number' && Number.isFinite(e.retryAfterSec) && e.retryAfterSec > 0
     ? e.retryAfterSec
     : status === 403
       ? 180
       : 60;
-  return Math.max(15, Math.min(900, Math.ceil(retryAfter)));
+  return Math.max(15, Math.min(MAX_TRANSIENT_BACKOFF_SEC, Math.ceil(retryAfter)));
 }
 
 export async function enqueue(db: Db, kind: string, payload: Record<string, unknown> = {}, opts: { runAfter?: Date; dedupeKey?: string; priority?: number } = {}) {
@@ -110,11 +127,12 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
        where status = 'queued' and run_after <= now()
          and not (kind = any ($1::text[]))
          and not (kind = any ($2::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($2::text[])))
+         and not (kind = any ($3::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($3::text[])))
          and not (kind = 'refresh-metadata' and exists (select 1 from job r where r.kind = 'backfill-metadata' and (r.status = 'running' or (r.status = 'queued' and r.run_after <= now() + interval '10 seconds'))))
        order by priority desc, run_after, id for update skip locked limit 1
      )
      returning id, kind, payload, attempts`,
-    [pausedKinds, [...MUSIC_METADATA_JOB_KINDS]],
+    [pausedKinds, [...MUSIC_METADATA_JOB_KINDS], [...METADATA_JOB_KINDS]],
   );
   if (!job) return false;
   try {
@@ -122,15 +140,29 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
     if (!handler) throw new Error(`No handler for job ${job.kind}`);
     await handler(job.payload, { attempts: job.attempts, maxAttempts: MAX_ATTEMPTS });
     await db.query(`update job set status = 'done', finished_at = now(), error = null where id = $1`, [job.id]);
+    if (METADATA_JOB_SET.has(job.kind)) metadataStreakByDb.delete(db);
+    else if (MUSIC_METADATA_JOB_SET.has(job.kind)) musicStreakByDb.delete(db);
   } catch (err) {
     const msg = (err as Error).message;
-    const rateDelaySec = transientRateLimitDelaySec(err, job.kind);
-    if (rateDelaySec !== null) {
-      // Transient 429/502/503/rate-limit: do not burn attempts or kill queued metadata jobs; pause matching metadata workers together.
+    const baseDelaySec = transientRateLimitDelaySec(err, job.kind);
+    if (baseDelaySec !== null) {
+      // Transient 429/502/503/504/rate-limit: do not burn attempts or kill queued metadata jobs; pause matching metadata workers together.
+      // When the upstream gave an explicit long cooldownUntil (> 15 min), honor it directly; otherwise apply exponential backoff across consecutive failures.
       const isMusicMeta = MUSIC_METADATA_JOB_SET.has(job.kind);
-      logHook.record?.('warn', `job:${job.kind}`, `${msg} (pausing ${isMusicMeta ? 'music metadata' : 'metadata'} retries for ${rateDelaySec}s)`);
+      const isVideoMeta = METADATA_JOB_SET.has(job.kind);
+      let rateDelaySec = baseDelaySec;
+      if (baseDelaySec <= MAX_TRANSIENT_BACKOFF_SEC && (isMusicMeta || isVideoMeta)) {
+        const streaks = isMusicMeta ? musicStreakByDb : metadataStreakByDb;
+        const streak = (streaks.get(db) ?? 0) + 1;
+        streaks.set(db, streak);
+        rateDelaySec = Math.min(MAX_TRANSIENT_BACKOFF_SEC, baseDelaySec * (2 ** Math.min(streak - 1, 4)));
+      }
+      const untilLabel = rateDelaySec >= 3600
+        ? `until ${new Date(Date.now() + rateDelaySec * 1000).toISOString()} (${rateDelaySec}s)`
+        : `for ${rateDelaySec}s`;
+      logHook.record?.('warn', `job:${job.kind}`, `${msg} (pausing ${isMusicMeta ? 'music metadata' : 'metadata'} retries ${untilLabel})`);
       if (isMusicMeta) setMusicMetadataCooldown(db, rateDelaySec * 1000);
-      else if (METADATA_JOB_SET.has(job.kind)) setMetadataCooldown(db, rateDelaySec * 1000);
+      else if (isVideoMeta) setMetadataCooldown(db, rateDelaySec * 1000);
       await db.query(
         `update job set status = 'queued', attempts = greatest(0, attempts - 1), error = $2, run_after = now() + make_interval(secs => $3) where id = $1`,
         [job.id, msg, rateDelaySec],
