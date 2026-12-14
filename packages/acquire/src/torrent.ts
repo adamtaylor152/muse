@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { send, type FetchFn } from './http.ts';
+import { isLiveFetch, send, type FetchFn } from './http.ts';
 import type { AddRequest } from './types.ts';
 
 export type TorrentSource = { kind: 'magnet'; uri: string; hash: string } | { kind: 'file'; data: Uint8Array; hash: string };
@@ -192,7 +192,7 @@ export async function resolveTorrent(req: AddRequest, fetchFn: FetchFn): Promise
       return { kind: 'magnet', uri: url, hash };
     }
     const safeUrl = assertSafeTorrentUrl(url);
-    if (fetchFn === fetch) await assertResolvedHostSafe(safeUrl);
+    if (isLiveFetch(fetchFn)) await assertResolvedHostSafe(safeUrl);
     const res = await send(fetchFn, safeUrl.toString(), { redirect: 'manual' });
     const location = res.headers.get('location');
     if (res.status >= 300 && res.status < 400 && location) {

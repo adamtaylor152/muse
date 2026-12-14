@@ -4,6 +4,7 @@
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
+import { movieAvailable, workInfo } from './acquire.ts';
 import { listIndexerHealth } from './indexer-health.ts';
 import { enqueue, getSetting, logActivity, publish, setSetting } from './jobs.ts';
 import { ALL_EPISODES, ALL_FILES } from './library.ts';
@@ -79,13 +80,22 @@ async function checkGuards(db: pg.Pool, cfg: HunterConfig, now = new Date()): Pr
 
   let maxBudgetPct = 0;
   let worstIndexer: string | null = null;
+  let enabledWithBudget = 0;
+  let enabledUnlimited = 0;
+  let atOrOverCap = 0;
   for (const h of health) {
-    if (!h.enabled || h.dailyApiLimit <= 0) continue;
+    if (!h.enabled) continue;
+    if (h.dailyApiLimit <= 0) {
+      enabledUnlimited++;
+      continue;
+    }
+    enabledWithBudget++;
     const pct = Math.round((h.requestsToday / h.dailyApiLimit) * 100);
     if (pct > maxBudgetPct) {
       maxBudgetPct = pct;
       worstIndexer = h.name;
     }
+    if (cfg.maxIndexerBudgetPct > 0 && pct >= cfg.maxIndexerBudgetPct) atOrOverCap++;
   }
 
   if (isWithinQuietHours(hour, cfg.quietHoursStart, cfg.quietHoursEnd)) {
@@ -104,10 +114,12 @@ async function checkGuards(db: pg.Pool, cfg: HunterConfig, now = new Date()): Pr
       maxBudgetPct,
     };
   }
-  if (cfg.maxIndexerBudgetPct > 0 && maxBudgetPct >= cfg.maxIndexerBudgetPct) {
+  // Per-indexer budget isolation: only block the hunter cycle when ALL enabled indexers are at/above the budget cap
+  // (individual over-cap indexers are already skipped by reserveIndexerSlot during search).
+  if (cfg.maxIndexerBudgetPct > 0 && enabledUnlimited === 0 && enabledWithBudget > 0 && atOrOverCap >= enabledWithBudget) {
     return {
       blocked: true,
-      reason: `Indexer API budget at ${maxBudgetPct}%${worstIndexer ? ` (${worstIndexer})` : ''} — cap ${cfg.maxIndexerBudgetPct}%`,
+      reason: `All enabled indexers reached ${cfg.maxIndexerBudgetPct}% API budget cap (${maxBudgetPct}%${worstIndexer ? ` on ${worstIndexer}` : ''})`,
       remoteStreams,
       maxBudgetPct,
     };
@@ -157,19 +169,28 @@ async function selectMissingCandidates(db: pg.Pool, cfg: HunterConfig, limit: nu
        and not exists (select 1 from grab g where g.work_id = w.id and g.status in ('grabbed', 'downloading', 'importing'))
      order by hs.last_hunted_at nulls first, ${orderSql}
      limit $3`,
-    [cfg.kinds, cfg.recheckDays, limit],
+    [cfg.kinds, cfg.recheckDays, Math.max(limit * 3, 15)],
   );
 
-  return rows.map((r) => ({
-    workId: r.id,
-    title: r.title,
-    year: r.year,
-    kind: r.kind,
-    huntKind: 'missing',
-    reason: r.kind === 'series'
-      ? `Missing ${r.totalEps - r.haveEps} of ${r.totalEps} aired episode(s)`
-      : `Missing ${r.kind} file`,
-  }));
+  const out: HunterCandidate[] = [];
+  for (const r of rows) {
+    if (out.length >= limit) break;
+    if (r.kind === 'movie') {
+      const w = await workInfo(db, r.id).catch(() => null);
+      if (w && !(await movieAvailable(db, w).catch(() => true))) continue;
+    }
+    out.push({
+      workId: r.id,
+      title: r.title,
+      year: r.year,
+      kind: r.kind,
+      huntKind: 'missing',
+      reason: r.kind === 'series'
+        ? `Missing ${r.totalEps - r.haveEps} of ${r.totalEps} aired episode(s)`
+        : `Missing ${r.kind} file`,
+    });
+  }
+  return out;
 }
 
 async function selectUpgradeCandidates(db: pg.Pool, cfg: HunterConfig, limit: number, excludeIds: string[]): Promise<HunterCandidate[]> {

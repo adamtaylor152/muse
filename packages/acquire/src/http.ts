@@ -102,3 +102,17 @@ export function expectOk(res: Response, what: string): void {
 export function toBase64(data: Uint8Array): string {
   return Buffer.from(data).toString('base64');
 }
+
+const LIVE_FETCH_SYM = Symbol.for('muse.liveFetch');
+
+/** Marks a wrapped network fetch (such as the production paced/proxy fetch) as a real network transport. */
+export function markLiveFetch<T extends FetchFn>(fn: T): T {
+  (fn as unknown as Record<symbol, boolean>)[LIVE_FETCH_SYM] = true;
+  return fn;
+}
+
+/** True for `globalThis.fetch` and any production wrapper marked via `markLiveFetch`. */
+export function isLiveFetch(fn: FetchFn | undefined): boolean {
+  if (!fn) return true;
+  return fn === fetch || Boolean((fn as unknown as Record<symbol, boolean>)[LIVE_FETCH_SYM]);
+}
