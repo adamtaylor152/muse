@@ -32,6 +32,7 @@ const FIELDS = [
   'd.timestamp.finished=',
   'd.base_path=',
   'd.is_multi_file=',
+  'd.up.rate=',
 ];
 
 function safeDecode(s: string): string {
@@ -185,10 +186,11 @@ export class RTorrentClient implements DownloadClient {
   async list(category?: string): Promise<QueueItem[]> {
     const rows = (await this.call('d.multicall2', '', 'main', ...FIELDS)) as XmlRpcValue[][];
     const nowSec = Math.floor(Date.now() / 1000);
-    const items = rows.map(([hash, name, size, done, rate, open, active, complete, dir, label, ratio, message, peers, hashing, finishedAt, basePath, isMultiFile]) => {
+    const items = rows.map(([hash, name, size, done, rate, open, active, complete, dir, label, ratio, message, peers, hashing, finishedAt, basePath, isMultiFile, upRate]) => {
       const sizeBytes = Number(size);
       const downloaded = Number(done);
       const downRate = Number(rate);
+      const uploadRate = upRate !== undefined ? Number(upRate) : 0;
       let state: QueueState;
       if (Number(hashing) > 0) state = 'queued';
       else if (Number(complete) === 1) state = Number(active) === 1 ? 'seeding' : 'completed';
@@ -203,6 +205,9 @@ export class RTorrentClient implements DownloadClient {
         state,
         ratio: Number(ratio) / 1000,
       };
+      if (downRate > 0) item.downloadSpeedBps = Math.round(downRate);
+      if (uploadRate > 0) item.uploadSpeedBps = Math.round(uploadRate);
+      if (Number.isFinite(Number(peers)) && Number(peers) >= 0) item.seeders = Number(peers);
       if (downRate > 0 && sizeBytes > downloaded) item.etaSeconds = Math.round((sizeBytes - downloaded) / downRate);
       if (dir) item.savePath = String(dir);
       // Safe path resolution: d.base_path is exact when open; for closed multi-file torrents d.directory already includes the root folder.

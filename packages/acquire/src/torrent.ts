@@ -10,20 +10,27 @@ const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 const MAX_TORRENT_BYTES = 10 * 1024 * 1024;
 
-/** Lowercase hex info hash from a magnet URI (hex or base32 btih, raw or percent-encoded), or undefined. */
+/** Lowercase hex info hash from a magnet URI (v1 btih hex/base32 or v2 btmh sha256 truncated to 40-char BEP 52 ID), or undefined. */
 export function magnetInfoHash(uri: string): string | undefined {
   const m = /xt=urn(?::|%3a)btih(?::|%3a)([a-z0-9]+)/i.exec(uri);
   const v = m?.[1];
-  if (!v) return undefined;
-  if (/^[0-9a-f]{40}$/i.test(v)) return v.toLowerCase();
-  if (v.length !== 32) return undefined;
-  let bits = '';
-  for (const c of v.toUpperCase()) {
-    const idx = B32.indexOf(c);
-    if (idx < 0) return undefined;
-    bits += idx.toString(2).padStart(5, '0');
+  if (v) {
+    if (/^[0-9a-f]{40}$/i.test(v)) return v.toLowerCase();
+    if (v.length === 32) {
+      let bits = '';
+      let ok = true;
+      for (const c of v.toUpperCase()) {
+        const idx = B32.indexOf(c);
+        if (idx < 0) { ok = false; break; }
+        bits += idx.toString(2).padStart(5, '0');
+      }
+      if (ok) return bits.match(/.{4}/g)!.map((b) => parseInt(b, 2).toString(16)).join('');
+    }
   }
-  return bits.match(/.{4}/g)!.map((b) => parseInt(b, 2).toString(16)).join('');
+  // BitTorrent v2 multihash (BEP 52): urn:btmh:1220<64-hex-sha256> — clients index by the 40-char truncated SHA-256 ID.
+  const v2 = /xt=urn(?::|%3a)btmh(?::|%3a)1220([0-9a-f]{64})/i.exec(uri);
+  if (v2?.[1]) return v2[1].slice(0, 40).toLowerCase();
+  return undefined;
 }
 
 function isBlockedMetadataIp(rawIp: string): boolean {
@@ -128,7 +135,7 @@ async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8A
   return out;
 }
 
-/** SHA-1 of the bencoded `info` dictionary, as lowercase hex. */
+/** Info hash of the bencoded `info` dictionary as lowercase hex (SHA-1 for v1/hybrid; truncated SHA-256 for v2-only). */
 export function torrentInfoHash(buf: Uint8Array): string {
   let i = 0;
   const bad = (): never => {
@@ -166,13 +173,77 @@ export function torrentInfoHash(buf: Uint8Array): string {
       i++;
     } else readString();
   };
+  const isV2OnlyInfo = (infoSlice: Uint8Array): boolean => {
+    // Quick top-level scan of the `info` dict: v2-only has `meta version` = 2 and NO `pieces` key.
+    let j = 0;
+    if (infoSlice[j] !== 0x64) return false;
+    j++;
+    let hasMetaV2 = false;
+    let hasPieces = false;
+    const peekInt = (stop: number): number => {
+      let n = 0;
+      while (j < infoSlice.length && infoSlice[j] !== stop) {
+        const c = infoSlice[j]!;
+        if (c < 48 || c > 57) return -1;
+        n = n * 10 + (c - 48);
+        j++;
+      }
+      if (j >= infoSlice.length) return -1;
+      j++;
+      return n;
+    };
+    const skipInner = (depth = 0): boolean => {
+      if (depth > 64 || j >= infoSlice.length) return false;
+      const c = infoSlice[j]!;
+      if (c === 0x64 || c === 0x6c) {
+        j++;
+        while (j < infoSlice.length && infoSlice[j] !== 0x65) {
+          if (!skipInner(depth + 1)) return false;
+        }
+        if (j >= infoSlice.length) return false;
+        j++;
+        return true;
+      }
+      if (c === 0x69) {
+        const end = infoSlice.indexOf(0x65, j);
+        if (end < 0) return false;
+        j = end + 1;
+        return true;
+      }
+      const len = peekInt(0x3a);
+      if (len < 0 || j + len > infoSlice.length) return false;
+      j += len;
+      return true;
+    };
+    while (j < infoSlice.length && infoSlice[j] !== 0x65) {
+      const kLen = peekInt(0x3a);
+      if (kLen < 0 || j + kLen > infoSlice.length) return false;
+      const key = Buffer.from(infoSlice.subarray(j, j + kLen)).toString('latin1');
+      j += kLen;
+      if (key === 'pieces') hasPieces = true;
+      if (key === 'meta version' && infoSlice[j] === 0x69) {
+        j++;
+        const mv = peekInt(0x65);
+        if (mv === 2) hasMetaV2 = true;
+        continue;
+      }
+      if (!skipInner(0)) return false;
+    }
+    return hasMetaV2 && !hasPieces;
+  };
   if (at() !== 0x64) bad();
   i++;
   while (at() !== 0x65) {
     const key = readString();
     const start = i;
     skip();
-    if (key === 'info') return createHash('sha1').update(buf.subarray(start, i)).digest('hex');
+    if (key === 'info') {
+      const slice = buf.subarray(start, i);
+      if (isV2OnlyInfo(slice)) {
+        return createHash('sha256').update(slice).digest('hex').slice(0, 40);
+      }
+      return createHash('sha1').update(slice).digest('hex');
+    }
   }
   return bad();
 }

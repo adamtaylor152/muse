@@ -64,7 +64,8 @@ function groupState(g: NgGroup): QueueState {
   return 'downloading'; // DOWNLOADING, FETCHING and post-processing (PP_*, UNPACKING, MOVING, ...)
 }
 
-const FATAL_WARNINGS = new Set(['WARNING/PASSWORD', 'WARNING/DAMAGED', 'WARNING/SPACE', 'WARNING/HEALTH', 'WARNING/REPAIRABLE']);
+const FATAL_WARNINGS = new Set(['WARNING/PASSWORD', 'WARNING/DAMAGED', 'WARNING/HEALTH', 'WARNING/REPAIRABLE', 'WARNING/URL']);
+const PAUSED_WARNINGS = new Set(['WARNING/SPACE']);
 
 function historyErrorMessage(status: string): string | undefined {
   if (status.startsWith('SUCCESS')) return undefined;
@@ -74,6 +75,7 @@ function historyErrorMessage(status: string): string | undefined {
     case 'WARNING/DAMAGED': return 'NZBGet: download is damaged and PAR check is set to manual';
     case 'WARNING/REPAIRABLE': return 'NZBGet: download needs PAR repair but ParRepair is disabled';
     case 'WARNING/HEALTH': return 'NZBGet: download health dropped below critical threshold';
+    case 'WARNING/URL': return 'NZBGet failed to fetch the NZB URL';
     case 'FAILURE/FETCH': return 'NZBGet failed to fetch the NZB URL';
     default: return `NZBGet reported ${status}`;
   }
@@ -328,13 +330,15 @@ export class NzbgetClient implements DownloadClient {
       .map((h): QueueItem => {
         const size = big(h.FileSizeLo, h.FileSizeHi);
         const failed = h.Status.startsWith('FAILURE') || h.Status.startsWith('DELETED') || FATAL_WARNINGS.has(h.Status);
+        // WARNING/SPACE is an operator disk-full pause, NOT a bad release (don't auto-blocklist it!).
+        const pausedWarn = PAUSED_WARNINGS.has(h.Status);
         const item: QueueItem = {
           id: String(h.NZBID),
           name: h.Name,
           sizeBytes: size,
           downloadedBytes: size,
-          progress: 1,
-          state: failed ? 'failed' : 'completed',
+          progress: pausedWarn ? 0.99 : 1,
+          state: failed ? 'failed' : pausedWarn ? 'paused' : 'completed',
         };
         if (h.Category) item.category = h.Category;
         const dir = h.FinalDir?.trim() || h.DestDir?.trim();

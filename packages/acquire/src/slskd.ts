@@ -569,11 +569,14 @@ export class SlskdClient implements DownloadClient {
         if (files.length > 1 && normDir) {
           const sizeBytes = files.reduce((s, f) => s + (f.size || 0), 0);
           const downloadedBytes = files.reduce((s, f) => s + (f.bytesTransferred || 0), 0);
-          const states = files.map((f) => mapSlskdState(f.state));
-          const state: QueueState = states.every((x) => x === 'completed') ? 'completed'
-            : states.some((x) => x === 'failed') ? 'failed'
-            : states.some((x) => x === 'downloading') ? 'downloading'
-            : 'queued';
+          // Judge album completion on audio tracks when present so a failed cover.jpg/.nfo/.log never poisons an album.
+          const audioFiles = files.filter((f) => /\.(flac|mp3|m4a|aac|ogg|opus|wav|aiff|alac|wma|ape|wv|dsf|dff)$/i.test(f.filename));
+          const judged = audioFiles.length > 0 ? audioFiles : files;
+          const states = judged.map((f) => mapSlskdState(f.state));
+          const state: QueueState = states.some((x) => x === 'downloading') ? 'downloading'
+            : states.some((x) => x === 'queued') ? 'queued'
+            : states.every((x) => x === 'completed') ? 'completed'
+            : 'failed';
           const name = baseName(normDir) || normDir;
           const contentPath = deriveSlskdLocalPaths(downloadsDir, subdirTpl, u.username, normDir);
           items.push({
@@ -585,7 +588,7 @@ export class SlskdClient implements DownloadClient {
             state,
             savePath: downloadsDir ?? (dirName(normDir) || '.'),
             ...(contentPath ? { contentPath } : {}),
-            errorMessage: files.find((f) => f.exception)?.exception ?? undefined,
+            errorMessage: state === 'failed' ? (judged.find((f) => f.exception)?.exception ?? files.find((f) => f.exception)?.exception ?? undefined) : undefined,
           });
         }
         for (const f of files) {

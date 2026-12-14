@@ -170,7 +170,7 @@ test('Deluge: auth.login cookie, connects daemon, add with label, update_ui list
   assert.deepEqual(methods.slice(0, 5), ['auth.login', 'web.connected', 'web.get_hosts', 'web.connect', 'daemon.info']);
   assert.deepEqual(await de.add({ torrentFile: TORRENT, savePath: '/dl', category: 'TV' }), { id: TORRENT_HASH });
   const items = await de.list('tv');
-  assert.deepEqual(items[0], { id: 'hash1', name: 'x', sizeBytes: 200, downloadedBytes: 50, progress: 0.25, etaSeconds: 99, state: 'stalled', savePath: '/dl', category: 'tv', ratio: 0 });
+  assert.deepEqual(items[0], { id: 'hash1', name: 'x', sizeBytes: 200, downloadedBytes: 50, progress: 0.25, etaSeconds: 99, state: 'stalled', savePath: '/dl', category: 'tv', ratio: 0, seeders: 0 });
   assert.deepEqual(items.map((i) => i.state), ['stalled', 'completed', 'failed']);
   assert.equal(items[2]!.errorMessage, 'Permission denied');
   await de.remove('hash1', false);
@@ -249,7 +249,7 @@ test('rTorrent: XML-RPC requests, safe typed add calls, multicall list', async (
   assert.deepEqual(await rt.add({ torrentFile: TORRENT, category: 'tv shows', savePath: '/dl/tv' }), { id: TORRENT_HASH });
   assert.deepEqual(seenCalls.slice(1, 5).map((c) => c.method), ['load.raw', 'd.custom1.set', 'd.directory.set', 'd.start']);
   const items = await rt.list('tv shows');
-  assert.deepEqual(items[0], { id: 'ab12', name: 'dl', sizeBytes: 1000, downloadedBytes: 250, progress: 0.25, state: 'downloading', ratio: 0, etaSeconds: 15, savePath: '/dl/tv', category: 'tv shows' });
+  assert.deepEqual(items[0], { id: 'ab12', name: 'dl', sizeBytes: 1000, downloadedBytes: 250, progress: 0.25, state: 'downloading', ratio: 0, downloadSpeedBps: 50, seeders: 4, etaSeconds: 15, savePath: '/dl/tv', category: 'tv shows' });
   assert.deepEqual(items.map((i) => i.state), ['downloading', 'stalled', 'seeding']);
   assert.equal(items[2]!.ratio, 1.5);
   await rt.remove('ab12', false);

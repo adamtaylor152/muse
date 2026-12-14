@@ -370,7 +370,9 @@ export class SabnzbdClient implements DownloadClient {
   }
 
   async list(category?: string): Promise<QueueItem[]> {
-    const filter: Record<string, string> = category ? { cat: category } : {};
+    const trimmedCat = category?.trim();
+    const isWildcardCat = trimmedCat === '*' || trimmedCat?.toLowerCase() === 'default';
+    const filter: Record<string, string> = trimmedCat && !isWildcardCat ? { cat: trimmedCat } : {};
     const [{ queue }, { history }] = await Promise.all([
       this.api<SabQueueResponse>({ mode: 'queue', limit: '500', ...filter }),
       this.api<{ history: { slots: SabHistorySlot[] } }>({ mode: 'history', limit: '2000', ...filter }),
@@ -420,7 +422,12 @@ export class SabnzbdClient implements DownloadClient {
       if (s.fail_message) item.errorMessage = s.fail_message;
       return item;
     });
-    return [...queued, ...done];
+    const all = [...queued, ...done];
+    if (isWildcardCat) {
+      // Wildcard/Default category matches uncategorized jobs (where SABnzbd normalized cat to '*').
+      return all.filter((i) => !i.category || i.category === '*' || i.category.toLowerCase() === 'default');
+    }
+    return all;
   }
 
   async remove(id: string, deleteData: boolean): Promise<void> {
