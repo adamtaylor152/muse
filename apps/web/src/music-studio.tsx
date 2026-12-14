@@ -1512,9 +1512,11 @@ export function MusicStudio({
   const [showAdd, setShowAdd] = useState(false);
   const [creatingPl, setCreatingPl] = useState(false);
   const [newPlTitle, setNewPlTitle] = useState('');
+  // In Muse 360 Desktop, Music always takes the whole window (one set of navigation, not two) with a way back to 360.
+  const desktop = Boolean(desktopBridge());
   const [standaloneMode, setStandaloneMode] = useState(() => {
     if (typeof window === 'undefined') return false;
-    return window.location.hash.includes('standalone=1') || window.matchMedia('(display-mode: standalone)').matches && window.location.hash.startsWith('#/music');
+    return desktop || window.location.hash.includes('standalone=1') || window.matchMedia('(display-mode: standalone)').matches && window.location.hash.startsWith('#/music');
   });
 
   useEffect(() => {
@@ -1624,9 +1626,13 @@ export function MusicStudio({
               <LogoMark size={24} />
               <strong>muse <span className="studio-accent-text">music</span></strong>
             </div>
-            <button type="button" className="studio-switch-btn" onClick={() => setStandaloneMode(false)} title="Show Muse 360 top navigation">
-              ⇄ 360
-            </button>
+            {desktop ? (
+              <Link to="/" className="studio-switch-btn">← Back to 360</Link>
+            ) : (
+              <button type="button" className="studio-switch-btn" onClick={() => setStandaloneMode(false)} title="Show Muse 360 top navigation">
+                ⇄ 360
+              </button>
+            )}
           </div>
         )}
 
@@ -1749,14 +1755,16 @@ export function MusicStudio({
             <button type="button" className="link-btn" onClick={() => onSelectSection('health')}>
               {homeData ? `${homeData.stats.losslessPct}% lossless` : 'Health'}
             </button>
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => setStandaloneMode((v) => !v)}
-              title={standaloneMode ? 'Show Muse 360 top navigation' : 'Hide top nav for distraction-free Focus mode'}
-            >
-              {standaloneMode ? 'Show navigation' : 'Focus mode'}
-            </button>
+            {!desktop && (
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => setStandaloneMode((v) => !v)}
+                title={standaloneMode ? 'Show Muse 360 top navigation' : 'Hide top nav for distraction-free Focus mode'}
+              >
+                {standaloneMode ? 'Show navigation' : 'Focus mode'}
+              </button>
+            )}
           </div>
         </div>
       </aside>
