@@ -6071,6 +6071,11 @@ html.desktop .nav-search .kbd { display: inline-flex; }
 .side-item[aria-current='page'] { color: var(--text); background: var(--pill-active-bg); box-shadow: var(--rim); }
 .side-count { min-width: 20px; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--problem); color: #fff; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
 .side-me { height: 40px; margin-top: 8px; }
+/* The sidebar replaces the phone tab bar and its More sheet at any window width. */
+html.desktop .mobile-bar, html.desktop .mobile-sheet, html.desktop .mobile-sheet-backdrop { display: none; }
+/* Music Focus mode hides the app chrome, so the sidebar and its room go too. */
+html.desktop[data-music-standalone='1'] { --side-w: 0px; }
+:root[data-music-standalone='1'] .side { display: none; }
 
 /* Music in the desktop app: the studio's own navigation becomes a flat second column beside the
    sidebar (as in Mail or Finder) instead of a floating card with a second set of chrome. */

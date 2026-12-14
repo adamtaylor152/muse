@@ -184,7 +184,9 @@ export function Shell() {
   const desktop = Boolean(desktopBridge());
   const desktopTitle = inActivity ? (admin ? 'Activity' : 'Downloads')
     : path.startsWith('/settings') ? 'Settings'
-      : SIDE_GROUPS.flatMap((g) => g.items).find((i) => isPrimaryMobile(i.path))?.label ?? '';
+      : SIDE_GROUPS.flatMap((g) => g.items).find((i) => isPrimaryMobile(i.path))?.label
+        // Pages reached from inside another page, with no sidebar entry of their own.
+        ?? (path.startsWith('/person') ? 'Cast and crew' : path.startsWith('/work') ? 'Library' : path === '/credits' ? 'Credits' : 'Muse 360');
   const mobileMoreActive = sheetOpen || !MOBILE_TABS.some((t) => isPrimaryMobile(t.path));
 
   return (
@@ -215,7 +217,7 @@ export function Shell() {
                 {admin && problems > 0 && <span className="side-count" aria-label={`${problems} ${problems === 1 ? 'needs' : 'need'} attention`}>{problems}</span>}
               </Link>
             </nav>
-            <Link to="/settings" className="side-item side-me" activeProps={{ 'aria-current': 'page' }}>
+            <Link to="/settings" className="side-item side-me" aria-label={me?.username ? `Settings for ${me.username}` : 'Settings'} activeProps={{ 'aria-current': 'page' }}>
               <Face name={me?.username ?? 'Muse'} avatar={me?.avatar ?? null} size={24} />
               <span className="side-text">{me?.username ?? 'Settings'}</span>
               <Icon.settings />
