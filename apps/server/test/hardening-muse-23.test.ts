@@ -250,8 +250,10 @@ test('unpackDownloadArchives uses built-in ZIP guard first, skips "." / zip-slip
         { name: 'f.bin', data: Buffer.from('x'), declaredSize: 200 * 1024 * 1024 },
       ]);
       await writeFile(join(bombDir, 'bomb.zip'), bombZip);
-      const bombRes = await unpackDownloadArchives(bombDir);
-      assert.equal(bombRes, null);
+      await assert.rejects(
+        () => unpackDownloadArchives(bombDir),
+        (err: Error & { code?: string }) => err.code === 'ARCHIVE_CORRUPT',
+      );
     } finally {
       await rm(bombDir, { recursive: true, force: true });
     }
