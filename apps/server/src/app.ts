@@ -209,7 +209,7 @@ export function buildApp({
   playsRoutes(app, { db, fetch: fetchImpl });
   statsRoutes(app, { db });
   importRoutes(app, { db, fetch: fetchImpl });
-  libraryImportRoutes(app, { db, tmdb, fetch: fetchImpl, musicFetch });
+  libraryImportRoutes(app, { db, tmdb, agg, fetch: fetchImpl, musicFetch });
   acquireRoutes(app, { db, fetch: fetchImpl });
   wantedRoutes(app, { db });
   peopleRoutes(app, { db, tmdb, fetch: fetchImpl, musicFetch });

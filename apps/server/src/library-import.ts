@@ -14,7 +14,7 @@ import { copyFile, mkdir, readdir, readFile, rename, stat, unlink } from 'node:f
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path';
 import { promisify } from 'node:util';
-import { cachedJson } from '@muse/cache';
+import { cachedJson, type Aggregator } from '@muse/cache';
 import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type pg from 'pg';
@@ -49,6 +49,13 @@ export type MatchCandidate = {
   aliases: Alias[];
 };
 
+export type SeriesDiskStats = {
+  maxSeason: number;
+  seasonCount: number;
+  episodeCount: number;
+  maxEpisodeBySeason: Record<number, number>;
+};
+
 export type EpisodeAnalysis = {
   numberingStyle: 'aired' | 'absolute' | 'daily' | 'mixed' | 'unknown';
   suggestedOrdering: 'aired' | 'absolute';
@@ -56,6 +63,7 @@ export type EpisodeAnalysis = {
   unparsedCount: number;
   parsedSamples: { file: string; label: string }[];
   unparsedSamples: string[];
+  diskStats?: SeriesDiskStats;
 };
 
 export type KindHint = {
@@ -1130,6 +1138,9 @@ export type TmdbSearchRow = {
   vote_average?: number;
   runtime?: number | null;
   origin_country?: string[];
+  number_of_seasons?: number | null;
+  number_of_episodes?: number | null;
+  seasons?: { season_number?: number; episode_count?: number }[];
 };
 
 export function scoreTmdbCandidate(
@@ -1456,12 +1467,14 @@ async function cachedTmdbAltTitles(tmdb: Tmdb, cache: CacheBag, type: 'movie' | 
 
 export type MatchVideoOptions = {
   cache?: CacheBag;
-  tvdb?: Tvdb;
+  tvdb?: Pick<Tvdb, 'search'>;
+  agg?: Aggregator;
   fetch?: typeof fetch;
   tagRunner?: TagRunner;
   durationRunner?: DurationRunner;
   primaryFile?: string | null;
   mediaServerHint?: MediaServerHint;
+  seriesDiskStats?: SeriesDiskStats | null;
 };
 
 /**
@@ -1638,12 +1651,21 @@ export async function matchVideoItem(
     ranked = rankAll();
   }
 
-  // Stage 3: TVDB fallback for anime romaji / international series when TMDB didn't find a confident match.
+  // Stage 3: TVDB fallback (via aggregator zero-config or local TVDB_API_KEY) for anime romaji, international series,
+  // or closely tied yearless TV series.
   let usedTvdbFallback = false;
-  const tvdb = opts.tvdb ?? (process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: opts.fetch }) : undefined);
-  if (item.kind === 'series' && tvdb && (!ranked.length || ranked[0]!.score < 76)) {
+  const tvdb: Pick<Tvdb, 'search'> | undefined = opts.tvdb
+    ?? (opts.agg
+      ? { search: async (query, searchOpts) => (await opts.agg!.tvdbSearch(query, searchOpts)) ?? [] }
+      : process.env.TVDB_API_KEY
+        ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: opts.fetch })
+        : undefined);
+  const isCloseSeriesTie = item.kind === 'series' && primaryYear === null && ranked.length >= 2 && ranked[0]!.score - ranked[1]!.score < 8;
+  let tvdbPrimaryTmdbId: number | null = null;
+  if (item.kind === 'series' && tvdb && (!ranked.length || ranked[0]!.score < 76 || isCloseSeriesTie)) {
     const tvdbHits = await tvdb.search(item.parsedTitle, { type: 'series', year: primaryYear ?? undefined, limit: 5 }).catch(() => []);
-    for (const hit of tvdbHits.slice(0, 3)) {
+    for (let hitIdx = 0; hitIdx < Math.min(3, tvdbHits.length); hitIdx++) {
+      const hit = tvdbHits[hitIdx]!;
       const names = [hit.name, ...Object.values(hit.translations ?? {}), ...(hit.aliases ?? [])].filter((s): s is string => Boolean(s));
       const bestTvdbSim = Math.max(0, ...names.map((n) => titleSimilarity(item.parsedTitle, n)));
       if (bestTvdbSim < 0.72) continue;
@@ -1663,6 +1685,7 @@ export async function matchVideoItem(
         if (tvdbId) extraAliases.push({ provider: 'tvdb', namespace: 'series', value: tvdbId });
         if (imdbRemote) extraAliases.push({ provider: 'imdb', namespace: 'series', value: imdbRemote });
         tvdbAliasMap.set(foundRow.id, extraAliases);
+        if (hitIdx === 0 && tvdbPrimaryTmdbId === null) tvdbPrimaryTmdbId = foundRow.id;
         usedTvdbFallback = true;
         break;
       }
@@ -1720,6 +1743,85 @@ export async function matchVideoItem(
       }
       if (adjusted) ranked.sort((a, b) => b.score - a.score || (b.row.vote_count ?? 0) - (a.row.vote_count ?? 0));
     }
+  }
+
+  // Stage 4c: On-disk season & episode count disambiguation for closely tied TV series (e.g. "Yellowstone" 2018 vs 2009).
+  const diskStats = opts.seriesDiskStats;
+  const hasDiskSeriesSignals = Boolean(diskStats && (diskStats.maxSeason > 0 || diskStats.episodeCount >= 2));
+  const hasSeriesTie = ranked.length >= 2 && ranked[0]!.score >= 55 && (
+    ranked[0]!.score - ranked[1]!.score < 12
+    || (primaryYear === null && ranked[0]!.titleSim >= 0.94 && ranked[1]!.titleSim >= 0.94)
+  );
+  if (item.kind === 'series' && hasSeriesTie && (hasDiskSeriesSignals || tvdbPrimaryTmdbId !== null)) {
+    let adjusted = false;
+    const topSlice = ranked.slice(0, 3);
+    if (hasDiskSeriesSignals) {
+      const details = await Promise.all(topSlice.map((r) => cachedTmdbDetail(tmdb, cache, 'tv', String(r.row.id))));
+      const fitFlags: boolean[] = [];
+      for (let i = 0; i < topSlice.length; i++) {
+        const r = topSlice[i]!;
+        const d = details[i];
+        const candSeasons = d?.number_of_seasons ?? null;
+        const candEpisodes = d?.number_of_episodes ?? null;
+        if (!d || (candSeasons == null && candEpisodes == null)) {
+          fitFlags.push(false);
+          continue;
+        }
+        const regularSeasonMap = new Map<number, number>();
+        for (const s of d.seasons ?? []) {
+          if (typeof s.season_number === 'number' && s.season_number > 0 && typeof s.episode_count === 'number') {
+            regularSeasonMap.set(s.season_number, s.episode_count);
+          }
+        }
+        const seasonTooHigh = diskStats!.maxSeason > 0 && candSeasons !== null && diskStats!.maxSeason > candSeasons;
+        const episodesTooHigh = diskStats!.episodeCount >= 2 && candEpisodes !== null && diskStats!.episodeCount > Math.ceil(candEpisodes * 1.15) + 2;
+        let seasonEpOverflow = false;
+        for (const [sStr, maxEp] of Object.entries(diskStats!.maxEpisodeBySeason)) {
+          const expected = regularSeasonMap.get(Number(sStr));
+          if (expected !== undefined && expected > 0 && maxEp > expected + 2) {
+            seasonEpOverflow = true;
+            break;
+          }
+        }
+        if (seasonTooHigh || episodesTooHigh || seasonEpOverflow) {
+          r.score = Math.max(0, r.score - 20);
+          r.signals = [...r.signals, `Season/episode mismatch (TMDB ${candSeasons ?? '?'}s/${candEpisodes ?? '?'}e)`];
+          fitFlags.push(false);
+          adjusted = true;
+        } else {
+          const fits = (diskStats!.maxSeason <= 0 || candSeasons === null || candSeasons >= diskStats!.maxSeason)
+            && (diskStats!.episodeCount < 2 || candEpisodes === null || candEpisodes >= diskStats!.episodeCount);
+          fitFlags.push(fits);
+          if (fits && (diskStats!.maxSeason >= 2 || diskStats!.episodeCount >= 6)) {
+            r.score = Math.min(100, r.score + 14);
+            r.signals = [...r.signals, `Fits ${diskStats!.maxSeason > 0 ? `${diskStats!.maxSeason}s/` : ''}${diskStats!.episodeCount}e on disk`];
+            adjusted = true;
+          }
+        }
+      }
+      // When multiple candidates fit on-disk counts (e.g. 1-season folder vs an obscure/unreleased remake),
+      // give a decisive edge to a vastly more established show.
+      const fitting = topSlice.filter((_, i) => fitFlags[i]);
+      if (fitting.length >= 2) {
+        const byVotes = [...fitting].sort((a, b) => (b.row.vote_count ?? 0) - (a.row.vote_count ?? 0));
+        const topV = byVotes[0]!.row.vote_count ?? 0;
+        const secondV = byVotes[1]!.row.vote_count ?? 0;
+        if (topV >= 100 && topV >= Math.max(10, secondV) * 5) {
+          byVotes[0]!.score = Math.min(100, byVotes[0]!.score + 8);
+          byVotes[0]!.signals = [...byVotes[0]!.signals, 'Clear popularity match'];
+          adjusted = true;
+        }
+      }
+    }
+    if (tvdbPrimaryTmdbId !== null) {
+      const hit = topSlice.find((r) => r.row.id === tvdbPrimaryTmdbId && !r.signals.some((s) => s.startsWith('Season/episode mismatch')));
+      if (hit) {
+        hit.score = Math.min(100, hit.score + 6);
+        hit.signals = [...hit.signals, 'TVDB primary match'];
+        adjusted = true;
+      }
+    }
+    if (adjusted) ranked.sort((a, b) => b.score - a.score || (b.row.vote_count ?? 0) - (a.row.vote_count ?? 0));
   }
 
   if (!ranked.length) {
@@ -2140,10 +2242,39 @@ export function parseEpisodeInContext(filePath: string) {
 }
 
 /** Analyzes TV episode files for numbering style (aired SxxEyy, anime absolute, daily) and unparseable files. */
+/** Summarizes on-disk season and episode counts from a TV folder's video files for disambiguating yearless remakes. */
+export function summarizeSeriesFiles(filePaths: string[]): SeriesDiskStats {
+  const seasons = new Set<number>();
+  const maxEpisodeBySeason: Record<number, number> = {};
+  let maxSeason = 0;
+  let episodeCount = 0;
+  for (const p of filePaths) {
+    const f = parseEpisodeInContext(p);
+    if (f.season !== undefined && f.episodes?.length) {
+      if (f.season > 0 && f.season < 1000) {
+        seasons.add(f.season);
+        if (f.season > maxSeason) maxSeason = f.season;
+        const maxEp = Math.max(...f.episodes);
+        maxEpisodeBySeason[f.season] = Math.max(maxEpisodeBySeason[f.season] ?? 0, maxEp);
+      }
+      episodeCount += f.episodes.length;
+    } else if (f.absoluteEpisodes?.length) {
+      episodeCount += f.absoluteEpisodes.length;
+    } else if (f.airDate) {
+      episodeCount += 1;
+    }
+  }
+  return { maxSeason, seasonCount: seasons.size, episodeCount, maxEpisodeBySeason };
+}
+
 export function analyzeEpisodeFiles(filePaths: string[]): EpisodeAnalysis {
   let aired = 0;
   let absolute = 0;
   let daily = 0;
+  const seasons = new Set<number>();
+  const maxEpisodeBySeason: Record<number, number> = {};
+  let maxSeason = 0;
+  let episodeCount = 0;
   const parsedSamples: { file: string; label: string }[] = [];
   const unparsedSamples: string[] = [];
 
@@ -2152,6 +2283,13 @@ export function analyzeEpisodeFiles(filePaths: string[]): EpisodeAnalysis {
     const f = parseEpisodeInContext(p);
     if (f.season !== undefined && f.episodes?.length) {
       aired++;
+      if (f.season > 0 && f.season < 1000) {
+        seasons.add(f.season);
+        if (f.season > maxSeason) maxSeason = f.season;
+        const maxEp = Math.max(...f.episodes);
+        maxEpisodeBySeason[f.season] = Math.max(maxEpisodeBySeason[f.season] ?? 0, maxEp);
+      }
+      episodeCount += f.episodes.length;
       if (parsedSamples.length < 20) {
         const sStr = f.season >= 1000 ? String(f.season) : String(f.season).padStart(2, '0');
         const eps = f.episodes.map((e) => `E${String(e).padStart(2, '0')}`).join('');
@@ -2159,11 +2297,13 @@ export function analyzeEpisodeFiles(filePaths: string[]): EpisodeAnalysis {
       }
     } else if (f.absoluteEpisodes?.length) {
       absolute++;
+      episodeCount += f.absoluteEpisodes.length;
       if (parsedSamples.length < 20) {
         parsedSamples.push({ file: name, label: `Ep ${String(f.absoluteEpisodes[0]).padStart(2, '0')}` });
       }
     } else if (f.airDate) {
       daily++;
+      episodeCount += 1;
       if (parsedSamples.length < 20) parsedSamples.push({ file: name, label: f.airDate });
     } else if (unparsedSamples.length < 15) {
       unparsedSamples.push(name);
@@ -2176,7 +2316,15 @@ export function analyzeEpisodeFiles(filePaths: string[]): EpisodeAnalysis {
   const numberingStyle: EpisodeAnalysis['numberingStyle'] =
     styles.length === 0 ? 'unknown' : styles.length > 1 ? 'mixed' : styles[0]!;
   const suggestedOrdering: 'aired' | 'absolute' = absolute > aired && absolute >= 2 ? 'absolute' : 'aired';
-  return { numberingStyle, suggestedOrdering, parsedCount, unparsedCount, parsedSamples, unparsedSamples };
+  return {
+    numberingStyle,
+    suggestedOrdering,
+    parsedCount,
+    unparsedCount,
+    parsedSamples,
+    unparsedSamples,
+    diskStats: { maxSeason, seasonCount: seasons.size, episodeCount, maxEpisodeBySeason },
+  };
 }
 
 /** Detects if the user accidentally scanned a folder with the wrong media type selected. */
@@ -3409,7 +3557,7 @@ export async function cancelLibraryScan(db: pg.Pool, id: string): Promise<boolea
 export async function startLibraryScan(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
-  opts: { path: string; kind: ImportKind; fetch?: typeof fetch; tvdb?: Tvdb; tagRunner?: TagRunner; durationRunner?: DurationRunner },
+  opts: { path: string; kind: ImportKind; agg?: Aggregator; fetch?: typeof fetch; tvdb?: Pick<Tvdb, 'search'>; tagRunner?: TagRunner; durationRunner?: DurationRunner },
 ): Promise<ScanSession> {
   const cleanPath = opts.path.replace(/\/+$/, '') || '/';
   if (!isAbsolute(cleanPath)) throw Object.assign(new Error('Use a full path starting with /, like /media/movies.'), { statusCode: 400 });
@@ -3442,7 +3590,7 @@ async function runScanSession(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
   session: ScanSession,
-  opts: { fetch?: typeof fetch; tvdb?: Tvdb; tagRunner?: TagRunner; durationRunner?: DurationRunner },
+  opts: { agg?: Aggregator; fetch?: typeof fetch; tvdb?: Pick<Tvdb, 'search'>; tagRunner?: TagRunner; durationRunner?: DurationRunner },
 ) {
   let lastEmit = 0;
   const emit = (force = false) => {
@@ -3501,7 +3649,17 @@ async function runScanSession(
           const mediaServerHint = lookupMediaServerHint(msIndex, item);
           outcome = session.kind === 'music'
             ? await matchMusicItem(item, { fetch: opts.fetch, tagRunner: opts.tagRunner, mediaServerHint })
-            : await matchVideoItem(tmdb, { ...item, kind: session.kind }, { cache, tvdb: opts.tvdb, tagRunner: opts.tagRunner, durationRunner: opts.durationRunner, primaryFile: item.primaryFile, mediaServerHint });
+            : await matchVideoItem(tmdb, { ...item, kind: session.kind }, {
+                cache,
+                tvdb: opts.tvdb,
+                agg: opts.agg,
+                fetch: opts.fetch,
+                tagRunner: opts.tagRunner,
+                durationRunner: opts.durationRunner,
+                primaryFile: item.primaryFile,
+                mediaServerHint,
+                seriesDiskStats: item.episodeAnalysis?.diskStats ?? null,
+              });
           if (outcome.confidence === 'exact') session.counts.exact++;
           else if (outcome.confidence === 'high') session.counts.high++;
           else if (outcome.confidence === 'review') session.counts.review++;

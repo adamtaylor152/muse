@@ -2,6 +2,7 @@
 // multi-folder auto-detect, async discover+match scan sessions persisted in Postgres with
 // server-side pagination, delta edit saves, inline TMDB/MusicBrainz search, ignored-folder
 // management, Naming Studio organize preview, server-side session apply, and live enrichment status.
+import type { Aggregator } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
@@ -92,7 +93,7 @@ const ITEM_SCHEMA = {
 
 export function libraryImportRoutes(
   app: FastifyInstance,
-  { db, tmdb, fetch: fetchImpl, musicFetch }: { db: pg.Pool; tmdb?: Tmdb; fetch?: typeof fetch; musicFetch?: typeof fetch },
+  { db, tmdb, agg, fetch: fetchImpl, musicFetch }: { db: pg.Pool; tmdb?: Tmdb; agg?: Aggregator; fetch?: typeof fetch; musicFetch?: typeof fetch },
 ) {
   const mf = musicFetch ?? fetchImpl;
   /** Safe server-side directory browser so admins can pick media folders without guessing container paths. */
@@ -246,7 +247,7 @@ export function libraryImportRoutes(
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
     try {
-      const session = await startLibraryScan(db, tmdb, { path: req.body.path, kind: req.body.kind, fetch: req.body.kind === 'music' ? mf : fetchImpl });
+      const session = await startLibraryScan(db, tmdb, { path: req.body.path, kind: req.body.kind, agg, fetch: req.body.kind === 'music' ? mf : fetchImpl });
       return reply.code(202).send(sessionSummary(session));
     } catch (err) {
       return reply.code((err as { statusCode?: number }).statusCode ?? 400).send({ error: (err as Error).message });
