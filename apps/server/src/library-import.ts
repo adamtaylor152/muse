@@ -184,6 +184,7 @@ export type ApplyItemInput = {
     year?: number | null;
     posterPath?: string | null;
     overview?: string | null;
+    rating?: number | null;
     aliases?: Alias[];
   };
   monitored?: boolean;
@@ -3174,6 +3175,7 @@ export async function selectedItemsFromSession(db: pg.Pool, id: string): Promise
         year: it.match.year,
         posterPath: it.match.posterPath ?? null,
         overview: it.match.overview ?? null,
+        rating: it.match.rating ?? null,
         aliases: it.match.aliases,
       },
     });
@@ -4179,6 +4181,9 @@ export async function applyLibraryImport(
       const metaPatch: Record<string, unknown> = {};
       if (it.match.posterPath) metaPatch.poster_path = it.match.posterPath;
       if (it.match.overview) metaPatch.overview = it.match.overview;
+      if (typeof it.match.rating === 'number' && Number.isFinite(it.match.rating) && it.match.rating > 0) {
+        metaPatch.vote_average = Math.round(it.match.rating * 10) / 10;
+      }
       if (preset) metaPatch.importedMonitorPreset = preset;
       if (input.kind === 'series' && it.ordering) metaPatch.ordering = it.ordering;
       if (it.discRip) metaPatch.discRip = it.discRip;
@@ -4250,6 +4255,9 @@ export async function applyLibraryImport(
   }
 
   if (rootFolderId) await resolveAttention(db, `loose-files:${rootFolderId}`);
+  if ((input.kind === 'movie' || input.kind === 'series') && workIds.length > 0) {
+    await enqueue(db, 'backfill-metadata', {}, { dedupeKey: 'schedule:backfill-metadata' });
+  }
 
   const result = { imported, skipped, files: totalFiles, moved, failed, rootFolderId, workIds, probeQueued };
   await logActivity(db, {

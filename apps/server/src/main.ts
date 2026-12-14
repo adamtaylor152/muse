@@ -114,6 +114,7 @@ const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, a
   { kind: 'sync-artists', everyMs: 24 * HOUR },
   { kind: 'backup', everyMs: 24 * HOUR },
   { kind: 'sync-imports', everyMs: HOUR / 2 },
+  { kind: 'backfill-metadata', everyMs: HOUR / 2 },
   { kind: 'feed-sync', everyMs: process.env.FEED_URL ? HOUR / 4 : 24 * HOUR },
 ]) : () => {};
 

@@ -413,6 +413,10 @@ export async function applyWorkBatch(
       ...(w.posterPath ? { poster_path: w.posterPath } : {}),
       ...(w.backdropPath ? { backdrop_path: w.backdropPath } : {}),
       ...(w.overview ? { overview: w.overview } : {}),
+      ...(w.rating !== undefined ? { vote_average: w.rating } : {}),
+      ...(w.certification ? { certification: w.certification } : {}),
+      ...(w.scores ? { scores: w.scores } : {}),
+      ...(w.genres?.length ? { genres: w.genres } : {}),
     };
     try {
       await db.query(
@@ -454,6 +458,10 @@ export async function applyWorkBatch(
     if (w.kind === 'movie' || w.kind === 'series') {
       await enqueue(db, 'refresh-metadata', { workId: upserted.id }, { dedupeKey: `refresh-metadata:${upserted.id}` });
     }
+  }
+
+  if (works.some((w) => w.kind === 'movie' || w.kind === 'series')) {
+    await enqueue(db, 'backfill-metadata', {}, { dedupeKey: 'schedule:backfill-metadata' });
   }
 
   return { created, matched, files: totalFiles };

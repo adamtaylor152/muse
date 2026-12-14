@@ -124,6 +124,7 @@ type SyncItem = {
   key: string; section: string; type: 'movie' | 'show' | 'episode' | 'artist' | 'album' | 'track'; parentKey?: string; parentTitle?: string;
   title: string; year?: number; season?: number; episode?: number;
   durationMs?: number; aliases: MsAlias[]; files: string[]; viewCount: number; lastViewedAt?: number; addedAt?: number;
+  rating?: number; contentRating?: string; overview?: string;
 };
 const JF_TYPE: Record<string, SyncItem['type']> = {
   Movie: 'movie',
@@ -419,7 +420,13 @@ export async function syncMediaServers(
           };
           const base = (i: PlexItem) => {
             trackTs(i);
-            return { key: i.ratingKey, section: section.key, title: i.title, year: i.year, durationMs: i.duration, aliases: i.aliases, files: i.files, viewCount: i.viewCount, lastViewedAt: i.lastViewedAt, addedAt: i.addedAt };
+            return {
+              key: i.ratingKey, section: section.key, title: i.title, year: i.year, durationMs: i.duration, aliases: i.aliases, files: i.files,
+              viewCount: i.viewCount, lastViewedAt: i.lastViewedAt, addedAt: i.addedAt,
+              ...(i.rating !== undefined ? { rating: i.rating } : {}),
+              ...(i.contentRating ? { contentRating: i.contentRating } : {}),
+              ...(i.summary ? { overview: i.summary } : {}),
+            };
           };
           for await (const i of plex.allItems(section.key, { type: section.type, ...delta })) got.push({ ...base(i), type: section.type });
           if (section.type === 'show') {
@@ -531,6 +538,9 @@ export async function syncMediaServers(
           viewCount: i.playCount ?? 0,
           lastViewedAt: Number.isFinite(parsedPlayed) ? Math.floor(parsedPlayed / 1000) : undefined,
           addedAt: Number.isFinite(parsedAdded) ? Math.floor(parsedAdded / 1000) : undefined,
+          ...(i.rating !== undefined ? { rating: i.rating } : {}),
+          ...(i.contentRating ? { contentRating: i.contentRating } : {}),
+          ...(i.overview ? { overview: i.overview } : {}),
         });
       }
       fullServerCleanup = true;
@@ -566,6 +576,13 @@ export async function syncMediaServers(
         // A folder holds one title in MUSE: films sharing a folder (a flat Movies folder) come in without one, like imports do.
         const path = dir && !(await db.query(`select 1 from work where path = $1`, [dir])).rowCount ? dir : null;
         const w = await upsertWork(db, { kind, title: i.title, year: i.year, aliases, path, monitored: false }); // in the library, but nothing to download until someone asks
+        const metaSeed: Record<string, unknown> = {};
+        if (i.rating !== undefined) metaSeed.vote_average = i.rating;
+        if (i.contentRating) metaSeed.certification = i.contentRating;
+        if (i.overview) metaSeed.overview = i.overview;
+        if (Object.keys(metaSeed).length) {
+          await db.query(`update work set metadata = $2::jsonb || metadata where id = $1`, [w.id, metaSeed]);
+        }
         await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
         workId = w.id;
         added++;
@@ -574,8 +591,25 @@ export async function syncMediaServers(
       if (!workId) continue;
       matched++;
       await linkServerItem(db, row, i.key, workId);
-      await db.query(`update work set metadata = metadata || jsonb_build_object('watch', $2::jsonb) where id = $1`, [workId, { viewCount: i.viewCount, lastViewedAt: i.lastViewedAt ?? null }]);
+      const syncPatch: Record<string, unknown> = { watch: { viewCount: i.viewCount, lastViewedAt: i.lastViewedAt ?? null } };
+      await db.query(
+        `update work set metadata = (
+           case when $3::jsonb <> '{}'::jsonb then $3::jsonb || metadata else metadata end
+         ) || $2::jsonb where id = $1`,
+        [
+          workId,
+          syncPatch,
+          {
+            ...(i.rating !== undefined ? { vote_average: i.rating } : {}),
+            ...(i.contentRating ? { certification: i.contentRating } : {}),
+            ...(i.overview ? { overview: i.overview } : {}),
+          },
+        ],
+      );
       if (!isMusic) await confirmAvailableRequests(db, row, i.key, workId, machineId);
+    }
+    if (added > 0) {
+      await enqueue(db, 'backfill-metadata', {}, { dedupeKey: 'schedule:backfill-metadata' });
     }
     await matchEpisodes(db, row.id);
     await matchTracks(db, row.id);

@@ -3,6 +3,7 @@ import {
   arrClient,
   buildArrProbe,
   extractArrArtwork,
+  extractArrRatings,
   labels,
   mapFile,
   mapLimit,
@@ -11,6 +12,7 @@ import {
   type ArrImage,
   type ArrOptions,
   type ArrProbeResult,
+  type ArrRatings,
   type StreamCallbacks,
   type StreamResult,
 } from './arr.ts';
@@ -32,6 +34,9 @@ type RadarrMovie = {
   movieFile?: ArrFile;
   overview?: string;
   images?: ArrImage[];
+  certification?: string;
+  ratings?: ArrRatings;
+  genres?: string[];
 };
 type RadarrCollection = {
   title: string;
@@ -45,6 +50,7 @@ type RadarrExclusion = { tmdbId: number; movieTitle?: string; movieYear?: number
 
 function mapMovieWork(m: RadarrMovie, files: ArrFile[], tagLabels: Map<number, string>): PlanWork {
   const art = extractArrArtwork(m.images);
+  const meta = extractArrRatings(m);
   return {
     kind: 'movie',
     title: m.title,
@@ -58,6 +64,7 @@ function mapMovieWork(m: RadarrMovie, files: ArrFile[], tagLabels: Map<number, s
     tags: labels(m.tags, tagLabels),
     addedAt: m.added,
     ...art,
+    ...meta,
     ...(m.overview ? { overview: m.overview } : {}),
   };
 }

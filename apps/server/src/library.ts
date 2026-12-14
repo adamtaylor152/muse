@@ -1,10 +1,12 @@
+import type { Aggregator } from '@muse/cache';
 import { detectRedirect, episodeOrderings, HttpError, type Tmdb, type Tvdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
-import { enqueue, logActivity, publish } from './jobs.ts';
+import { enqueue, logActivity, metadataCooldownRemainingMs, publish, setMetadataCooldown, transientRateLimitDelaySec } from './jobs.ts';
 
 export type TmdbType = 'movie' | 'tv';
 type Db = pg.Pool | pg.ClientBase;
 export type Alias = { provider: string; namespace: string; value: string; status?: 'current' | 'redirected'; redirectTo?: string };
+export type LibraryScores = { imdb?: number; rottenTomatoes?: number; metacritic?: number };
 
 export type LibraryEntry = {
   id: string;
@@ -25,6 +27,9 @@ export type LibraryEntry = {
   overview: string | null;
   posterPath: string | null;
   backdropPath: string | null;
+  rating?: number | null;
+  contentRating?: string | null;
+  scores?: LibraryScores | null;
   path: string | null;
   targetId: string | null;
   ordering: 'aired' | 'dvd' | 'absolute';
@@ -137,6 +142,9 @@ const SELECT = `
            case when w.kind = 'album' and mb.value is not null then 'https://coverartarchive.org/release-group/' || mb.value || '/front-500' end
          ) as poster_path,
          coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
+         coalesce(nullif(s.payload->>'vote_average', '')::float8, nullif(w.metadata->>'vote_average', '')::float8) as rating,
+         coalesce(tmdb_certification(s.payload), nullif(w.metadata->>'certification', '')) as content_rating,
+         coalesce(s.payload->'muse'->'scores', w.metadata->'scores') as scores,
          (coalesce(fs.size_on_disk, 0) + coalesce(aa.size, 0))::float8 as size,
          (coalesce(fs.file_count, 0) + coalesce(aa.files, 0))::int as files,
          ep.total, ep.have,
@@ -158,52 +166,71 @@ const SELECT = `
 type Row = {
   id: string; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; target_id: string | null; ordering: string; versions: string[]; tags: string[]; tmdb_id: string | null; mbid: string | null;
   artist_name: string | null; album_title: string | null; album_mbid: string | null; length_ms: number | null; parent_work_id: string | null;
-  overview: string | null; poster_path: string | null; backdrop_path: string | null; size: number; files: number; total: number | null; have: number | null;
+  overview: string | null; poster_path: string | null; backdrop_path: string | null; rating: number | null; content_rating: string | null; scores: LibraryScores | null; size: number; files: number; total: number | null; have: number | null;
   track_total: number | null; track_have: number | null; album_total: number | null; album_have: number | null;
   resolution: string | null; audio_format: string | null;
 };
 
-const toEntry = (r: Row): LibraryEntry => ({
-  id: r.id,
-  type: TYPE[r.kind] ?? 'movie',
-  kind: r.kind,
-  tmdbId: r.tmdb_id ? Number(r.tmdb_id) : null,
-  title: r.title,
-  year: r.year,
-  monitored: r.monitored,
-  addedAt: r.added_at.toISOString(),
-  // A series is available once every aired, monitored episode has a file; artists, albums, and tracks are available when files exist.
-  status: r.files > 0 && (r.total ?? 0) === (r.have ?? 0) ? 'available' : r.monitored ? 'wanted' : 'skipped',
-  overview: r.overview,
-  posterPath: r.poster_path,
-  backdropPath: r.backdrop_path,
-  path: r.path,
-  targetId: r.target_id,
-  ordering: r.ordering as LibraryEntry['ordering'],
-  versions: r.versions,
-  sizeOnDisk: r.size,
-  episodes: r.kind === 'series' ? { have: r.have ?? 0, total: r.total ?? 0 } : null,
-  resolution: r.resolution,
-  tags: r.tags ?? [],
-  ...(r.kind === 'artist' || r.kind === 'album' || r.kind === 'track' ? {
-    mbid: r.mbid ?? null,
-    artistName: r.artist_name ?? null,
-    ...(r.kind === 'track' ? { albumTitle: r.album_title ?? null, albumMbid: r.album_mbid ?? null, lengthMs: r.length_ms ?? null } : {}),
-    parentWorkId: r.parent_work_id ?? null,
-    tracks: r.kind === 'album' ? { have: r.track_have ?? 0, total: r.track_total ?? 0 } : null,
-    albums: r.kind === 'artist' ? { have: r.album_have ?? 0, total: r.album_total ?? 0 } : null,
-    audioFormat: r.audio_format ? (FORMAT_LABELS[r.audio_format.toLowerCase()] ?? r.audio_format.toUpperCase()) : null,
-  } : {}),
-});
+const normalizeScores = (raw: unknown): LibraryScores | null => {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const out: LibraryScores = {};
+  if (typeof o.imdb === 'number' && Number.isFinite(o.imdb) && o.imdb > 0) out.imdb = Math.round(o.imdb * 10) / 10;
+  if (typeof o.rottenTomatoes === 'number' && Number.isFinite(o.rottenTomatoes)) out.rottenTomatoes = Math.round(o.rottenTomatoes);
+  if (typeof o.metacritic === 'number' && Number.isFinite(o.metacritic)) out.metacritic = Math.round(o.metacritic);
+  return Object.keys(out).length ? out : null;
+};
+
+const toEntry = (r: Row): LibraryEntry => {
+  const rating = r.rating != null && Number.isFinite(r.rating) && r.rating > 0 ? Math.round(r.rating * 10) / 10 : null;
+  const contentRating = r.content_rating?.trim() || null;
+  const scores = normalizeScores(r.scores);
+  return {
+    id: r.id,
+    type: TYPE[r.kind] ?? 'movie',
+    kind: r.kind,
+    tmdbId: r.tmdb_id ? Number(r.tmdb_id) : null,
+    title: r.title,
+    year: r.year,
+    monitored: r.monitored,
+    addedAt: r.added_at.toISOString(),
+    // A series is available once every aired, monitored episode has a file; artists, albums, and tracks are available when files exist.
+    status: r.files > 0 && (r.total ?? 0) === (r.have ?? 0) ? 'available' : r.monitored ? 'wanted' : 'skipped',
+    overview: r.overview,
+    posterPath: r.poster_path,
+    backdropPath: r.backdrop_path,
+    ...(rating != null ? { rating } : {}),
+    ...(contentRating ? { contentRating } : {}),
+    ...(scores ? { scores } : {}),
+    path: r.path,
+    targetId: r.target_id,
+    ordering: r.ordering as LibraryEntry['ordering'],
+    versions: r.versions,
+    sizeOnDisk: r.size,
+    episodes: r.kind === 'series' ? { have: r.have ?? 0, total: r.total ?? 0 } : null,
+    resolution: r.resolution,
+    tags: r.tags ?? [],
+    ...(r.kind === 'artist' || r.kind === 'album' || r.kind === 'track' ? {
+      mbid: r.mbid ?? null,
+      artistName: r.artist_name ?? null,
+      ...(r.kind === 'track' ? { albumTitle: r.album_title ?? null, albumMbid: r.album_mbid ?? null, lengthMs: r.length_ms ?? null } : {}),
+      parentWorkId: r.parent_work_id ?? null,
+      tracks: r.kind === 'album' ? { have: r.track_have ?? 0, total: r.track_total ?? 0 } : null,
+      albums: r.kind === 'artist' ? { have: r.album_have ?? 0, total: r.album_total ?? 0 } : null,
+      audioFormat: r.audio_format ? (FORMAT_LABELS[r.audio_format.toLowerCase()] ?? r.audio_format.toUpperCase()) : null,
+    } : {}),
+  };
+};
 
 /**
  * Ratings someone may see (from `allowedRatings`), or null for everything. With a list, a film or show is kept only
  * if its US rating is on it: unrated ones go too. Music has no ratings and always stays. `p` is the SQL parameter.
  */
 export type Allowed = string[] | null;
-export const withinAllowed = (p: string) => `(${p}::text[] is null or w.kind not in ('movie', 'series') or (
-  select tmdb_certification(s.payload) from external_id e join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-  where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1) = any (${p}::text[]))`;
+export const withinAllowed = (p: string) => `(${p}::text[] is null or w.kind not in ('movie', 'series') or coalesce(
+  (select tmdb_certification(s.payload) from external_id e join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+   where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1),
+  nullif(w.metadata->>'certification', '')) = any (${p}::text[]))`;
 
 /** Which of these works someone with these allowed ratings may see. */
 export async function visibleWorks(db: Db, ids: string[], allowed: Allowed): Promise<Set<string>> {
@@ -408,14 +435,27 @@ type TmdbDetails = {
   backdrop_path?: string | null;
   release_date?: string;
   first_air_date?: string;
+  vote_average?: number | null;
+  vote_count?: number | null;
+  release_dates?: { results?: { iso_3166_1?: string; release_dates?: { certification?: string }[] }[] };
+  content_ratings?: { results?: { iso_3166_1?: string; rating?: string }[] };
   external_ids?: { imdb_id?: string | null; tvdb_id?: number | null };
+  muse?: { ids?: { imdb?: string | null; tvdb?: number | null }; scores?: LibraryScores };
+};
+
+const extractCertification = (d: TmdbDetails): string | null => {
+  const movie = d.release_dates?.results?.find((r) => r.iso_3166_1 === 'US')?.release_dates?.find((x) => x.certification)?.certification;
+  const tv = d.content_ratings?.results?.find((r) => r.iso_3166_1 === 'US' && r.rating)?.rating;
+  return (movie || tv || '').trim() || null;
 };
 
 const tmdbAliases = (type: TmdbType, d: TmdbDetails): Alias[] => {
   const ns = type === 'movie' ? 'movie' : 'series';
   const out: Alias[] = [{ provider: 'tmdb', namespace: type, value: String(d.id) }];
-  if (d.external_ids?.imdb_id) out.push({ provider: 'imdb', namespace: ns, value: d.external_ids.imdb_id });
-  if (d.external_ids?.tvdb_id) out.push({ provider: 'tvdb', namespace: ns, value: String(d.external_ids.tvdb_id) });
+  const imdb = d.external_ids?.imdb_id ?? d.muse?.ids?.imdb;
+  const tvdb = d.external_ids?.tvdb_id ?? d.muse?.ids?.tvdb;
+  if (imdb) out.push({ provider: 'imdb', namespace: ns, value: imdb });
+  if (tvdb) out.push({ provider: 'tvdb', namespace: ns, value: String(tvdb) });
   return out;
 };
 
@@ -425,6 +465,38 @@ export async function saveTmdbRecord(db: Db, type: TmdbType, details: TmdbDetail
      on conflict (provider, namespace, value) do update set payload = excluded.payload, fetched_at = now()`,
     [type, String(details.id), details],
   );
+}
+
+/** Persists a fetched/assembled TMDB title record onto a work (source_record, aliases, poster, ratings, certification, genres). */
+export async function applyTitleDetails(
+  db: Db,
+  workId: string,
+  type: TmdbType,
+  details: TmdbDetails,
+  opts: { enqueueEpisodes?: boolean } = {},
+) {
+  await attachAliases(db, workId, tmdbAliases(type, details));
+  await saveTmdbRecord(db, type, details);
+  const date = details.release_date || details.first_air_date;
+  const metaPatch: Record<string, unknown> = {};
+  if (details.poster_path) metaPatch.poster_path = details.poster_path;
+  if (details.backdrop_path) metaPatch.backdrop_path = details.backdrop_path;
+  if (details.overview) metaPatch.overview = details.overview;
+  if (typeof details.vote_average === 'number' && Number.isFinite(details.vote_average) && details.vote_average > 0) {
+    metaPatch.vote_average = Math.round(details.vote_average * 10) / 10;
+  }
+  const cert = extractCertification(details);
+  if (cert) metaPatch.certification = cert;
+  const sc = normalizeScores(details.muse?.scores);
+  if (sc) metaPatch.scores = sc;
+  const nextTitle = details.title ?? details.name;
+  await db.query(
+    `update work set title = coalesce($2, title), year = coalesce($3, year), metadata = metadata || $4::jsonb, updated_at = now() where id = $1`,
+    [workId, nextTitle ?? null, date && /^\d{4}/.test(date) ? Number(date.slice(0, 4)) : null, metaPatch],
+  );
+  if (type === 'tv' && opts.enqueueEpisodes !== false) {
+    await enqueue(db, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
+  }
 }
 
 /** Adds a TMDB title to the library. Idempotent: an existing alias (current or redirected) resolves to the same work. */
@@ -555,8 +627,8 @@ export async function removeFromLibrary(db: pg.Pool, id: string): Promise<boolea
   return true;
 }
 
-/** Fills in TMDB metadata for works created from imports or folders (resolving TMDB via IMDb/TVDB when needed). */
-export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb, workId: string) {
+/** Fills in TMDB + assembled aggregator metadata for works created from imports or folders (resolving TMDB via IMDb/TVDB when needed). */
+export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb | undefined, workId: string, agg?: Aggregator) {
   const { rows } = await db.query<{ kind: string; provider: string; value: string }>(
     `select w.kind, e.provider, e.value from work w join external_id e on e.work_id = w.id and e.status = 'current' where w.id = $1`,
     [workId],
@@ -565,7 +637,7 @@ export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb, workId: string) {
   if (kind !== 'movie' && kind !== 'series') return;
   const type: TmdbType = kind === 'movie' ? 'movie' : 'tv';
   let tmdbId = Number(rows.find((r) => r.provider === 'tmdb')?.value) || undefined;
-  if (!tmdbId) {
+  if (!tmdbId && tmdb) {
     for (const [provider, source] of [['imdb', 'imdb_id'], ['tvdb', 'tvdb_id']] as const) {
       const v = rows.find((r) => r.provider === provider)?.value;
       if (!v) continue;
@@ -575,63 +647,120 @@ export async function refreshMetadata(db: pg.Pool, tmdb: Tmdb, workId: string) {
     }
   }
   if (!tmdbId) return;
-  const details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
-  await attachAliases(db, workId, tmdbAliases(type, details));
-  await saveTmdbRecord(db, type, details);
-  const date = details.release_date || details.first_air_date;
-  const metaPatch: Record<string, unknown> = {};
-  if (details.poster_path) metaPatch.poster_path = details.poster_path;
-  if (details.backdrop_path) metaPatch.backdrop_path = details.backdrop_path;
-  if (details.overview) metaPatch.overview = details.overview;
-  await db.query(
-    `update work set title = $2, year = coalesce($3, year), metadata = metadata || $4::jsonb, updated_at = now() where id = $1`,
-    [workId, details.title ?? details.name, date ? Number(date.slice(0, 4)) : null, metaPatch],
-  );
-  if (type === 'tv') await enqueue(db, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
+  let details: TmdbDetails | undefined;
+  if (agg) {
+    const batch = await agg.titlesBatch<TmdbDetails>([{ kind: type, id: tmdbId }], { throwOnRateLimit: true });
+    const hit = batch?.items?.[`${type}:${tmdbId}`];
+    if (hit && typeof hit.id === 'number') details = hit;
+  }
+  if (!details) {
+    if (!tmdb) return;
+    details = (type === 'movie' ? await tmdb.movie(tmdbId) : await tmdb.tv(tmdbId)) as TmdbDetails;
+  }
+  await applyTitleDetails(db, workId, type, details, { enqueueEpisodes: type === 'tv' });
 }
 
-type HydrationTracker = { inFlight: Set<string>; failedAt: Map<string, number> };
+type HydrationTracker = {
+  inFlight: Set<string>;
+  failedAt: Map<string, number>;
+  rateLimitedUntil: number;
+  cacheMissAt: Map<string, number>;
+};
 const hydrationTrackers = new WeakMap<pg.Pool, HydrationTracker>();
 const HYDRATE_COOLDOWN_MS = 10 * 60_000;
+const CACHE_MISS_TTL_MS = 60 * 60_000;
 
 function trackerFor(db: pg.Pool): HydrationTracker {
   let t = hydrationTrackers.get(db);
   if (!t) {
-    t = { inFlight: new Set(), failedAt: new Map() };
+    t = { inFlight: new Set(), failedAt: new Map(), rateLimitedUntil: 0, cacheMissAt: new Map() };
     hydrationTrackers.set(db, t);
   }
   return t;
 }
 
-async function hasPoster(db: pg.Pool, workId: string): Promise<boolean> {
+async function markRefreshJobsDone(db: pg.Pool, workIds: string[]) {
+  if (!workIds.length) return;
+  const keys = workIds.map((id) => `refresh-metadata:${id}`);
+  await db.query(
+    `update job set status = 'done', finished_at = now(), error = null where dedupe_key = any ($1::text[]) and status in ('queued', 'failed')`,
+    [keys],
+  ).catch(() => undefined);
+}
+
+async function hasMetadataRecord(db: pg.Pool, workId: string): Promise<boolean> {
   const { rows: [r] } = await db.query<{ ok: boolean }>(
-    `select coalesce(
-       (select s.payload->>'poster_path' from external_id e join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1),
-       w.metadata->>'poster_path'
-     ) is not null as ok from work w where w.id = $1`,
+    `select exists (
+       select 1 from external_id e
+       join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+       where e.work_id = $1 and e.provider = 'tmdb' and e.status = 'current'
+     ) as ok`,
     [workId],
   );
   return Boolean(r?.ok);
 }
 
-async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb, workId: string): Promise<boolean> {
-  try {
-    await refreshMetadata(db, tmdb, workId);
-    if (await hasPoster(db, workId)) {
-      await db.query(`update job set status = 'done', finished_at = now() where dedupe_key = $1 and status = 'queued'`, [`refresh-metadata:${workId}`]).catch(() => undefined);
-      return true;
+type BatchCandidate = { workId: string; type: TmdbType; tmdbId: number };
+
+async function hydrateBatchViaAggregator(
+  db: pg.Pool,
+  agg: Aggregator,
+  items: BatchCandidate[],
+  opts: { cacheOnly: boolean; headers?: Record<string, string> },
+): Promise<{ supported: boolean; hydrated: string[]; misses: BatchCandidate[] }> {
+  if (!items.length) return { supported: true, hydrated: [], misses: [] };
+  const res = await agg.titlesBatch<TmdbDetails>(
+    items.map((it) => ({ kind: it.type, id: it.tmdbId })),
+    { cacheOnly: opts.cacheOnly, throwOnRateLimit: true, headers: opts.headers },
+  );
+  if (!res || !res.items || typeof res.items !== 'object') {
+    return { supported: false, hydrated: [], misses: items };
+  }
+  const hydrated: string[] = [];
+  const misses: BatchCandidate[] = [];
+  for (const it of items) {
+    const details = res.items[`${it.type}:${it.tmdbId}`];
+    if (details && typeof details === 'object' && typeof details.id === 'number') {
+      await applyTitleDetails(db, it.workId, it.type, details, { enqueueEpisodes: it.type === 'tv' });
+      hydrated.push(it.workId);
+    } else {
+      misses.push(it);
     }
+  }
+  if (hydrated.length) await markRefreshJobsDone(db, hydrated);
+  return { supported: true, hydrated, misses };
+}
+
+async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb | undefined, workId: string, agg?: Aggregator): Promise<'ok' | 'miss' | 'rate-limited'> {
+  if (!tmdb && !agg) return 'miss';
+  try {
+    await refreshMetadata(db, tmdb, workId, agg);
+    if (await hasMetadataRecord(db, workId)) {
+      await markRefreshJobsDone(db, [workId]);
+      return 'ok';
+    }
+    if (!tmdb) return 'miss';
     // No TMDB/IMDb/TVDB hit yet (e.g. missing/unlinked IDs): try high-confidence rematch.
     const { rematchWork } = await import('./changes.ts');
-    const rec = await rematchWork(db, workId, tmdb, undefined, { enqueueRefresh: false }).catch(() => ({ status: 'unmatched' as const }));
+    const rec = await rematchWork(db, workId, tmdb, undefined, { enqueueRefresh: false }).catch((e) => {
+      if (transientRateLimitDelaySec(e, 'refresh-metadata') !== null) throw e;
+      return { status: 'unmatched' as const };
+    });
     if (rec.status === 'matched') {
-      await refreshMetadata(db, tmdb, workId);
-      await db.query(`update job set status = 'done', finished_at = now() where dedupe_key = $1 and status = 'queued'`, [`refresh-metadata:${workId}`]).catch(() => undefined);
-      return await hasPoster(db, workId);
+      await refreshMetadata(db, tmdb, workId, agg);
+      await markRefreshJobsDone(db, [workId]);
+      return (await hasMetadataRecord(db, workId)) ? 'ok' : 'miss';
     }
-    return false;
+    return 'miss';
   } catch (err) {
-    if (err instanceof HttpError && err.status === 404) {
+    const rateDelay = transientRateLimitDelaySec(err, 'refresh-metadata');
+    if (rateDelay !== null) {
+      const tracker = trackerFor(db);
+      tracker.rateLimitedUntil = Math.max(tracker.rateLimitedUntil, Date.now() + Math.min(rateDelay, 60) * 1000);
+      setMetadataCooldown(db, rateDelay * 1000);
+      return 'rate-limited';
+    }
+    if (err instanceof HttpError && err.status === 404 && tmdb) {
       // Stale TMDB ID (common in Radarr/Sonarr imports): try automatic recovery right away.
       const { rows } = await db.query<{ namespace: string; value: string }>(
         `select namespace, value from external_id where work_id = $1 and provider = 'tmdb' and status = 'current'`,
@@ -644,50 +773,168 @@ async function hydrateOneWork(db: pg.Pool, tmdb: Tmdb, workId: string): Promise<
         );
       }
       const { rematchWork } = await import('./changes.ts');
-      const rec = await rematchWork(db, workId, tmdb, undefined, { enqueueRefresh: false }).catch(() => ({ status: 'unmatched' as const }));
+      const rec = await rematchWork(db, workId, tmdb, undefined, { enqueueRefresh: false }).catch((e) => {
+        if (transientRateLimitDelaySec(e, 'refresh-metadata') !== null) throw e;
+        return { status: 'unmatched' as const };
+      });
       if (rec.status === 'matched') {
-        await refreshMetadata(db, tmdb, workId);
-        await db.query(`update job set status = 'done', finished_at = now() where dedupe_key = $1 and status = 'queued'`, [`refresh-metadata:${workId}`]).catch(() => undefined);
-        return await hasPoster(db, workId);
+        try {
+          await refreshMetadata(db, tmdb, workId, agg);
+          await markRefreshJobsDone(db, [workId]);
+          return (await hasMetadataRecord(db, workId)) ? 'ok' : 'miss';
+        } catch (inner) {
+          const innerDelay = transientRateLimitDelaySec(inner, 'refresh-metadata');
+          if (innerDelay !== null) {
+            const tracker = trackerFor(db);
+            tracker.rateLimitedUntil = Math.max(tracker.rateLimitedUntil, Date.now() + Math.min(innerDelay, 60) * 1000);
+            setMetadataCooldown(db, innerDelay * 1000);
+            return 'rate-limited';
+          }
+        }
       }
     }
-    return false;
+    return 'miss';
   }
 }
 
 /**
- * On-demand artwork hydration for visible library pages: immediately hydrates missing posters/backdrops
- * for the items the user is viewing (bounded inline wait so first paint already has cover art, with the
- * rest of the page finishing in parallel and triggering an SSE reload) instead of waiting behind 100k+ queued jobs.
+ * On-demand cover art + ratings hydration for visible library pages:
+ * 1. Uses aggregator `POST /v1/titles/batch` (`cacheOnly: true` first, up to 50 titles in 1 call) so an entire
+ *    visible page gets posters, TMDB ratings, IMDb/RT/Metacritic scores, age ratings, and genres in ~100ms.
+ * 2. Hydrates cold cache misses in bounded batches of 20 (or per-item for TVDB/IMDb-only works & 404 recovery).
+ * 3. Bails out cleanly on transient 429/403/503 without burning rate limits or locking items into 10-minute cooldowns.
  */
 export async function hydratePageArtwork(
   db: pg.Pool,
   tmdb: Tmdb | undefined,
   entries: LibraryEntry[],
-  opts: { inlineBudgetMs?: number; inlineMax?: number; concurrency?: number } = {},
+  opts: { agg?: Aggregator; inlineBudgetMs?: number; inlineMax?: number; concurrency?: number } = {},
 ): Promise<LibraryEntry[]> {
-  if (!tmdb || !entries.length) return entries;
+  const agg = opts.agg;
+  if ((!tmdb && !agg) || !entries.length) return entries;
   const tracker = trackerFor(db);
   const now = Date.now();
-  const missingIds: string[] = [];
-  for (const e of entries) {
-    if (e.posterPath || (e.kind !== 'movie' && e.kind !== 'series')) continue;
-    if (tracker.inFlight.has(e.id)) continue;
-    const failed = tracker.failedAt.get(e.id);
-    if (failed && now - failed < HYDRATE_COOLDOWN_MS) continue;
-    missingIds.push(e.id);
-  }
-  if (!missingIds.length) return entries;
+  if (now < tracker.rateLimitedUntil) return entries;
 
-  for (const id of missingIds) tracker.inFlight.add(id);
+  const eligible = entries.filter((e) => {
+    if (e.kind !== 'movie' && e.kind !== 'series') return false;
+    if (tracker.inFlight.has(e.id)) return false;
+    const failed = tracker.failedAt.get(e.id);
+    if (failed && now - failed < HYDRATE_COOLDOWN_MS) return false;
+    return true;
+  });
+  if (!eligible.length) return entries;
+
+  // Hydrate anything missing a source_record (no ratings/certification/genres) OR missing cover art.
+  const { rows: needRows } = await db.query<{ id: string }>(
+    `select w.id from work w
+     left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+     left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+     where w.id = any ($1::uuid[])
+       and (s.value is null or coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') is null)`,
+    [eligible.map((e) => e.id)],
+  );
+  const needSet = new Set(needRows.map((r) => r.id));
+  const missingEntries = eligible.filter((e) => needSet.has(e.id));
+  if (!missingEntries.length) return entries;
+
+  for (const e of missingEntries) tracker.inFlight.add(e.id);
 
   const inlineBudgetMs = opts.inlineBudgetMs ?? 1500;
   const inlineMax = Math.max(1, opts.inlineMax ?? 18);
   const concurrency = Math.max(1, Math.min(opts.concurrency ?? 6, 8));
+  const hydratedInlineSet = new Set<string>();
+  const batchCandidates: BatchCandidate[] = [];
+  const fallbackIds: string[] = [];
 
-  const inlineIds = missingIds.slice(0, inlineMax);
-  const bgIds = missingIds.slice(inlineMax);
-  const hydratedInline: string[] = [];
+  for (const e of missingEntries) {
+    if (agg && e.tmdbId && e.tmdbId > 0) {
+      batchCandidates.push({ workId: e.id, type: e.kind === 'movie' ? 'movie' : 'tv', tmdbId: e.tmdbId });
+    } else {
+      fallbackIds.push(e.id);
+    }
+  }
+
+  let rateLimited = false;
+  const liveMisses: BatchCandidate[] = [];
+
+  // Phase 1 (inline): 1-call cacheOnly batch lookup for up to 50 titles on the page (~50-150ms, zero upstream cost).
+  if (agg && batchCandidates.length) {
+    const firstChunk = batchCandidates.slice(0, 50);
+    const overflow = batchCandidates.slice(50);
+    try {
+      const cacheReq = hydrateBatchViaAggregator(db, agg, firstChunk, { cacheOnly: true, headers: { 'x-muse-purpose': 'interactive' } });
+      cacheReq.catch(() => undefined); // avoid unhandled rejection if inline race times out before settling
+      const cacheRes = await Promise.race([
+        cacheReq,
+        new Promise<null>((r) => setTimeout(() => r(null), Math.max(400, inlineBudgetMs)).unref()),
+      ]);
+      if (cacheRes === null) {
+        // Timed out inline; defer all to background live batch.
+        liveMisses.push(...batchCandidates);
+      } else if (!cacheRes.supported) {
+        fallbackIds.push(...batchCandidates.map((c) => c.workId));
+      } else {
+        for (const id of cacheRes.hydrated) {
+          hydratedInlineSet.add(id);
+          tracker.inFlight.delete(id);
+          tracker.failedAt.delete(id);
+        }
+        liveMisses.push(...cacheRes.misses, ...overflow);
+      }
+    } catch (err) {
+      const rateDelay = transientRateLimitDelaySec(err, 'refresh-metadata');
+      if (rateDelay !== null) {
+        rateLimited = true;
+        tracker.rateLimitedUntil = Math.max(tracker.rateLimitedUntil, Date.now() + Math.min(rateDelay, 60) * 1000);
+        setMetadataCooldown(db, rateDelay * 1000);
+        for (const c of batchCandidates) tracker.inFlight.delete(c.workId);
+      } else {
+        fallbackIds.push(...batchCandidates.map((c) => c.workId));
+      }
+    }
+  }
+
+  // Phase 2 (inline bounded + background): live batch hydration for cold misses, plus per-item pool for TVDB/IMDb-only works.
+  let inlineFinished = false;
+  let lateHydrated = 0;
+
+  const runLiveBatches = async (items: BatchCandidate[]): Promise<string[]> => {
+    const stillUnresolved: string[] = [];
+    for (let i = 0; i < items.length; i += 20) {
+      const slice = items.slice(i, i + 20);
+      if (rateLimited || Date.now() < tracker.rateLimitedUntil) {
+        for (const c of slice) tracker.inFlight.delete(c.workId);
+        continue;
+      }
+      try {
+        const res = await hydrateBatchViaAggregator(db, agg!, slice, { cacheOnly: false, headers: { 'x-muse-purpose': 'interactive' } });
+        if (!res.supported) {
+          stillUnresolved.push(...slice.map((c) => c.workId));
+          continue;
+        }
+        for (const id of res.hydrated) {
+          tracker.inFlight.delete(id);
+          tracker.failedAt.delete(id);
+          if (!inlineFinished) hydratedInlineSet.add(id);
+          else lateHydrated++;
+        }
+        // Items that came back null even on live batch may have stale 404 TMDB IDs: hand to 404 recovery.
+        for (const miss of res.misses) stillUnresolved.push(miss.workId);
+      } catch (err) {
+        const rateDelay = transientRateLimitDelaySec(err, 'refresh-metadata');
+        if (rateDelay !== null) {
+          rateLimited = true;
+          tracker.rateLimitedUntil = Math.max(tracker.rateLimitedUntil, Date.now() + Math.min(rateDelay, 60) * 1000);
+          setMetadataCooldown(db, rateDelay * 1000);
+          for (const c of slice) tracker.inFlight.delete(c.workId);
+        } else {
+          stillUnresolved.push(...slice.map((c) => c.workId));
+        }
+      }
+    }
+    return stillUnresolved;
+  };
 
   const runPool = async (ids: string[], onDone: (id: string, ok: boolean) => void) => {
     let idx = 0;
@@ -695,56 +942,85 @@ export async function hydratePageArtwork(
       Array.from({ length: Math.min(concurrency, ids.length) }, async () => {
         while (idx < ids.length) {
           const id = ids[idx++]!;
-          let ok = false;
+          if (rateLimited || Date.now() < tracker.rateLimitedUntil) {
+            tracker.inFlight.delete(id);
+            continue;
+          }
+          let res: 'ok' | 'miss' | 'rate-limited' = 'miss';
           try {
-            ok = await hydrateOneWork(db, tmdb, id);
+            res = await hydrateOneWork(db, tmdb, id, agg);
+            if (res === 'rate-limited') rateLimited = true;
           } finally {
             tracker.inFlight.delete(id);
-            if (!ok) tracker.failedAt.set(id, Date.now());
-            else tracker.failedAt.delete(id);
-            onDone(id, ok);
+            if (res === 'miss') tracker.failedAt.set(id, Date.now());
+            else if (res === 'ok') tracker.failedAt.delete(id);
+            onDone(id, res === 'ok');
           }
         }
       }),
     );
   };
 
-  let inlineFinished = false;
-  let lateHydrated = 0;
-  const inlinePromise = runPool(inlineIds, (id, ok) => {
-    if (ok) {
-      if (!inlineFinished) hydratedInline.push(id);
-      else lateHydrated++;
-    }
-  });
+  const inlineLiveBatch = liveMisses.slice(0, 20);
+  const bgLiveBatch = liveMisses.slice(20);
+  const inlineFallback = fallbackIds.slice(0, inlineMax);
+  const bgFallback = fallbackIds.slice(inlineMax);
 
-  if (inlineBudgetMs > 0) {
+  const inlineWorkPromise = (async () => {
+    const unresolvedFromBatch = (!rateLimited && agg && inlineLiveBatch.length) ? await runLiveBatches(inlineLiveBatch) : [];
+    const poolIds = [...inlineFallback, ...unresolvedFromBatch];
+    if (poolIds.length && !rateLimited) {
+      await runPool(poolIds, (id, ok) => {
+        if (ok) {
+          if (!inlineFinished) hydratedInlineSet.add(id);
+          else lateHydrated++;
+        }
+      });
+    } else if (poolIds.length) {
+      for (const id of poolIds) tracker.inFlight.delete(id);
+    }
+  })();
+
+  if (inlineBudgetMs > 0 && !rateLimited && (inlineLiveBatch.length || inlineFallback.length)) {
     await Promise.race([
-      inlinePromise,
+      inlineWorkPromise,
       new Promise<void>((r) => setTimeout(r, inlineBudgetMs).unref()),
     ]);
   }
   inlineFinished = true;
 
-  // Continue any in-flight inline work + remaining items on the visible page in the background,
-  // then notify open library views via SSE so the remaining posters pop in smoothly.
+  // Continue any remaining visible page items in the background, then notify open library views via SSE.
   void (async () => {
-    await inlinePromise;
+    await inlineWorkPromise;
     let bgHydrated = lateHydrated;
-    if (bgIds.length) {
-      await runPool(bgIds, (_id, ok) => { if (ok) bgHydrated++; });
+    const unresolvedBg = (!rateLimited && agg && bgLiveBatch.length) ? await runLiveBatches(bgLiveBatch) : [];
+    if (rateLimited) {
+      for (const c of bgLiveBatch) tracker.inFlight.delete(c.workId);
+      for (const id of bgFallback) tracker.inFlight.delete(id);
+    } else {
+      const rest = [...bgFallback, ...unresolvedBg];
+      if (rest.length) {
+        await runPool(rest, (_id, ok) => { if (ok) bgHydrated++; });
+      }
     }
     if (bgHydrated > 0) publish('activity', { kind: 'artwork-hydrated', count: bgHydrated });
   })().catch(() => undefined);
 
+  const hydratedInline = [...hydratedInlineSet];
   if (!hydratedInline.length) return entries;
 
-  const refreshed = (await db.query<{ id: string; poster_path: string | null; backdrop_path: string | null; overview: string | null; tmdb_id: string | null }>(
+  const refreshed = (await db.query<{
+    id: string; poster_path: string | null; backdrop_path: string | null; overview: string | null; tmdb_id: string | null;
+    rating: number | null; content_rating: string | null; scores: LibraryScores | null;
+  }>(
     `select w.id,
             coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
             coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
             coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
-            e.value as tmdb_id
+            e.value as tmdb_id,
+            coalesce(nullif(s.payload->>'vote_average', '')::float8, nullif(w.metadata->>'vote_average', '')::float8) as rating,
+            coalesce(tmdb_certification(s.payload), nullif(w.metadata->>'certification', '')) as content_rating,
+            coalesce(s.payload->'muse'->'scores', w.metadata->'scores') as scores
      from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
@@ -755,14 +1031,236 @@ export async function hydratePageArtwork(
   return entries.map((e) => {
     const p = patchById.get(e.id);
     if (!p) return e;
+    const rating = p.rating != null && Number.isFinite(p.rating) && p.rating > 0 ? Math.round(p.rating * 10) / 10 : e.rating;
+    const contentRating = p.content_rating?.trim() || e.contentRating;
+    const scores = normalizeScores(p.scores) ?? e.scores;
     return {
       ...e,
       posterPath: p.poster_path ?? e.posterPath,
       backdropPath: p.backdrop_path ?? e.backdropPath,
       overview: p.overview ?? e.overview,
       tmdbId: p.tmdb_id ? Number(p.tmdb_id) : e.tmdbId,
+      ...(rating != null ? { rating } : {}),
+      ...(contentRating ? { contentRating } : {}),
+      ...(scores ? { scores } : {}),
     };
   });
+}
+
+export type BackfillResult = {
+  cacheHydrated: number;
+  liveHydrated: number;
+  directHydrated: number;
+  remaining: number;
+  rateLimited: boolean;
+};
+
+/**
+ * High-throughput, rate-limit-safe batch metadata backfill for large libraries (30k+ movies / 30k+ episodes):
+ * - Pass 1: Fast `cacheOnly` sweep via `agg.titlesBatch` (50 titles per call, zero upstream TMDB cost) — fills
+ *   most of a 30k library in minutes.
+ * - Pass 2: Paced live batch hydration via `agg.titlesBatch` (20 titles per call) for cold misses.
+ * - Pass 3: Resolves TVDB/IMDb-only works (e.g. Sonarr shows without a TMDB ID yet) & stale 404 TMDB IDs.
+ * - Automatically re-enqueues itself with a short breather until the library is 100% hydrated, and yields
+ *   gracefully to rate limits without failing jobs.
+ */
+export async function backfillMetadata(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  agg?: Aggregator,
+  opts: {
+    maxCacheBatches?: number;
+    maxLiveBatches?: number;
+    maxDirect?: number;
+    cachePauseMs?: number;
+    livePauseMs?: number;
+    reschedule?: boolean;
+  } = {},
+): Promise<BackfillResult> {
+  if (!tmdb && !agg) return { cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: false };
+  if (metadataCooldownRemainingMs(db) > 0) {
+    return { cacheHydrated: 0, liveHydrated: 0, directHydrated: 0, remaining: 0, rateLimited: true };
+  }
+
+  const tracker = trackerFor(db);
+  const now = Date.now();
+  for (const [id, at] of tracker.cacheMissAt) {
+    if (now - at > CACHE_MISS_TTL_MS) tracker.cacheMissAt.delete(id);
+  }
+
+  const maxCacheBatches = opts.maxCacheBatches ?? 40; // up to 2,000 cache hits per cycle
+  const maxLiveBatches = opts.maxLiveBatches ?? 10;   // up to 200 live misses per cycle
+  const maxDirect = opts.maxDirect ?? (agg ? 40 : 200);
+  const cachePauseMs = opts.cachePauseMs ?? 150;
+  const livePauseMs = opts.livePauseMs ?? 600;
+  const sleep = (ms: number) => (ms > 0 ? new Promise<void>((r) => setTimeout(r, ms).unref()) : Promise.resolve());
+
+  let cacheHydrated = 0;
+  let liveHydrated = 0;
+  let directHydrated = 0;
+  let rateLimited = false;
+  let batchSupported = Boolean(agg);
+
+  // Pass 1: Fast cacheOnly batch sweep over works that have a current TMDB ID and no source_record yet.
+  if (agg && batchSupported) {
+    const excludeIds = [...tracker.cacheMissAt.keys()];
+    for (let b = 0; b < maxCacheBatches; b++) {
+      const { rows } = await db.query<{ work_id: string; kind: string; tmdb_id: string }>(
+        `select w.id as work_id, w.kind, e.value as tmdb_id
+         from work w
+         join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+         left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+         where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
+           and s.value is null and e.value ~ '^[0-9]+$'
+           and not (w.id = any ($1::uuid[]))
+         order by w.added_at desc, w.id
+         limit 50`,
+        [excludeIds],
+      );
+      if (!rows.length) break;
+      const candidates: BatchCandidate[] = rows.map((r) => ({
+        workId: r.work_id,
+        type: r.kind === 'movie' ? 'movie' : 'tv',
+        tmdbId: Number(r.tmdb_id),
+      }));
+      try {
+        const res = await hydrateBatchViaAggregator(db, agg, candidates, { cacheOnly: true });
+        if (!res.supported) {
+          batchSupported = false;
+          break;
+        }
+        cacheHydrated += res.hydrated.length;
+        const missAt = Date.now();
+        for (const m of res.misses) {
+          tracker.cacheMissAt.set(m.workId, missAt);
+          excludeIds.push(m.workId);
+        }
+      } catch (err) {
+        const delay = transientRateLimitDelaySec(err, 'backfill-metadata');
+        if (delay !== null) {
+          rateLimited = true;
+          setMetadataCooldown(db, delay * 1000);
+          throw err;
+        }
+        batchSupported = false;
+        break;
+      }
+      if (cachePauseMs > 0) await sleep(cachePauseMs);
+    }
+  }
+
+  // Pass 2: Paced live batch hydration for works still missing source_record (cold misses not yet on aggregator).
+  if (agg && batchSupported && !rateLimited) {
+    const failedLiveIds = [...tracker.failedAt.entries()]
+      .filter(([, at]) => Date.now() - at < HYDRATE_COOLDOWN_MS)
+      .map(([id]) => id);
+    for (let b = 0; b < maxLiveBatches; b++) {
+      const { rows } = await db.query<{ work_id: string; kind: string; tmdb_id: string }>(
+        `select w.id as work_id, w.kind, e.value as tmdb_id
+         from work w
+         join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+         left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+         where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
+           and s.value is null and e.value ~ '^[0-9]+$'
+           and not (w.id = any ($1::uuid[]))
+         order by w.added_at desc, w.id
+         limit 20`,
+        [failedLiveIds],
+      );
+      if (!rows.length) break;
+      const candidates: BatchCandidate[] = rows.map((r) => ({
+        workId: r.work_id,
+        type: r.kind === 'movie' ? 'movie' : 'tv',
+        tmdbId: Number(r.tmdb_id),
+      }));
+      try {
+        const res = await hydrateBatchViaAggregator(db, agg, candidates, { cacheOnly: false });
+        if (!res.supported) {
+          batchSupported = false;
+          break;
+        }
+        liveHydrated += res.hydrated.length;
+        for (const id of res.hydrated) tracker.cacheMissAt.delete(id);
+        for (const m of res.misses) {
+          // Stale 404 TMDB ID or unresolvable: attempt one recovery via hydrateOneWork.
+          const r = await hydrateOneWork(db, tmdb, m.workId, agg);
+          if (r === 'ok') {
+            directHydrated++;
+            tracker.cacheMissAt.delete(m.workId);
+          } else if (r === 'rate-limited') {
+            rateLimited = true;
+            break;
+          } else {
+            tracker.failedAt.set(m.workId, Date.now());
+            failedLiveIds.push(m.workId);
+          }
+        }
+        if (rateLimited) break;
+      } catch (err) {
+        const delay = transientRateLimitDelaySec(err, 'backfill-metadata');
+        if (delay !== null) {
+          rateLimited = true;
+          setMetadataCooldown(db, delay * 1000);
+          throw err;
+        }
+        batchSupported = false;
+        break;
+      }
+      if (livePauseMs > 0) await sleep(livePauseMs);
+    }
+  }
+
+  // Pass 3: Works without a current TMDB ID yet (e.g. TVDB-only Sonarr imports or IMDb-only), or direct TMDB mode (!agg).
+  if (tmdb && !rateLimited && maxDirect > 0) {
+    const skipFailed = [...tracker.failedAt.entries()]
+      .filter(([, at]) => Date.now() - at < HYDRATE_COOLDOWN_MS)
+      .map(([id]) => id);
+    const { rows } = await db.query<{ id: string }>(
+      `select w.id from work w
+       left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+       left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+       where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
+         and s.value is null
+         ${batchSupported ? 'and e.value is null' : ''}
+         and not (w.id = any ($1::uuid[]))
+       order by w.added_at desc, w.id
+       limit $2`,
+      [skipFailed, maxDirect],
+    );
+    for (const r of rows) {
+      const outcome = await hydrateOneWork(db, tmdb, r.id, agg);
+      if (outcome === 'ok') {
+        directHydrated++;
+      } else if (outcome === 'rate-limited') {
+        rateLimited = true;
+        break;
+      } else {
+        tracker.failedAt.set(r.id, Date.now());
+      }
+    }
+  }
+
+  const totalHydrated = cacheHydrated + liveHydrated + directHydrated;
+  if (totalHydrated > 0) {
+    publish('activity', { kind: 'artwork-hydrated', count: totalHydrated });
+  }
+
+  const { rows: [rem] } = await db.query<{ n: number }>(
+    `select count(*)::int as n from work w
+     left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
+     left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
+     where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series') and s.value is null`,
+  );
+  const remaining = rem?.n ?? 0;
+
+  if (opts.reschedule !== false && remaining > 0 && !rateLimited && totalHydrated > 0) {
+    await enqueue(db, 'backfill-metadata', {}, {
+      dedupeKey: 'schedule:backfill-metadata',
+      runAfter: new Date(Date.now() + 3000),
+    });
+  }
+
+  return { cacheHydrated, liveHydrated, directHydrated, remaining, rateLimited };
 }
 
 type TmdbSeason = { season_number: number; name: string; air_date: string | null; poster_path?: string | null; overview?: string; episodes?: { id: number; episode_number: number; season_number: number; name: string; air_date: string | null; overview: string; runtime?: number | null; still_path?: string | null }[] };

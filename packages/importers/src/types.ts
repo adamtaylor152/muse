@@ -33,6 +33,10 @@ export type PlanWork = {
   posterPath?: string;
   backdropPath?: string;
   overview?: string;
+  rating?: number;
+  certification?: string;
+  scores?: { imdb?: number; rottenTomatoes?: number; metacritic?: number };
+  genres?: string[];
 };
 
 /** A setting the source app refused to reveal. */

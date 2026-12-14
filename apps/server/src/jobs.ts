@@ -17,9 +17,49 @@ export const logHook: { record?: (level: 'info' | 'warn' | 'error', source: stri
 /** Higher runs first. Urgent: what a person is waiting on (downloads, imports). Bulk: work that can take hours after a big import. */
 const PRIORITY: Record<string, number> = {
   'check-queue': 10, 'import-download': 10, 'apply-import': 10, 'scan-folder': 10,
-  'refresh-metadata': -5, 'identify-artist': -10, 'sync-episodes': -11, 'sync-album-tracks': -11,
+  'backfill-metadata': -4, 'refresh-metadata': -5, 'identify-artist': -10, 'sync-episodes': -11, 'sync-album-tracks': -11,
   'probe-work': -15, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
 };
+
+/** Metadata job kinds that share an upstream rate-limit cooldown so concurrent workers don't stampede through 30k+ jobs into failed status. */
+const METADATA_JOB_KINDS = ['backfill-metadata', 'refresh-metadata', 'sync-episodes'] as const;
+const METADATA_JOB_SET = new Set<string>(METADATA_JOB_KINDS);
+const metadataCooldownByDb = new WeakMap<pg.Pool, number>();
+
+export function setMetadataCooldown(db: pg.Pool, waitMs: number) {
+  const until = Date.now() + Math.max(1000, Math.min(waitMs, 15 * 60_000));
+  const cur = metadataCooldownByDb.get(db) ?? 0;
+  if (until > cur) metadataCooldownByDb.set(db, until);
+}
+
+export function metadataCooldownRemainingMs(db: pg.Pool): number {
+  const until = metadataCooldownByDb.get(db) ?? 0;
+  return Math.max(0, until - Date.now());
+}
+
+export function clearMetadataCooldown(db: pg.Pool) {
+  metadataCooldownByDb.delete(db);
+}
+
+/** Recognizes transient upstream rate-limit / unavailable errors that should pause & re-queue rather than permanently failing metadata jobs. */
+export function transientRateLimitDelaySec(err: unknown, kind: string): number | null {
+  if (!err || typeof err !== 'object') return null;
+  const e = err as { status?: unknown; statusCode?: unknown; retryAfterSec?: unknown; message?: unknown };
+  const status = typeof e.status === 'number' ? e.status : typeof e.statusCode === 'number' ? e.statusCode : undefined;
+  const msg = typeof e.message === 'string' ? e.message : '';
+  const isMeta = METADATA_JOB_SET.has(kind);
+  const isRateLimited = status === 429
+    || (isMeta && status === 503)
+    || (isMeta && status === 403 && /temporarily blocked|rate limit|aggregator|metadata/i.test(msg))
+    || (isMeta && /\bHTTP (?:429|503)\b|temporarily rate limited|temporarily unavailable/i.test(msg));
+  if (!isRateLimited) return null;
+  const retryAfter = typeof e.retryAfterSec === 'number' && Number.isFinite(e.retryAfterSec) && e.retryAfterSec > 0
+    ? e.retryAfterSec
+    : status === 403
+      ? 180
+      : 60;
+  return Math.max(15, Math.min(900, Math.ceil(retryAfter)));
+}
 
 export async function enqueue(db: Db, kind: string, payload: Record<string, unknown> = {}, opts: { runAfter?: Date; dedupeKey?: string; priority?: number } = {}) {
   // Already queued: keep existing payload keys, move up priority, and merge in new flags (e.g. searchAfter, manual).
@@ -40,11 +80,19 @@ const MAX_ATTEMPTS = 5;
 
 /** Runs one due job if any. Returns false when the queue is empty. */
 export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Promise<boolean> {
-  const { rows: [job] } = await db.query<{ id: string; kind: string; payload: Record<string, unknown>; attempts: number }>(
-    `update job set status = 'running', attempts = attempts + 1
-     where id = (select id from job where status = 'queued' and run_after <= now() order by priority desc, run_after, id for update skip locked limit 1)
-     returning id, kind, payload, attempts`,
-  );
+  const pauseMetadata = metadataCooldownRemainingMs(db) > 0;
+  const { rows: [job] } = pauseMetadata
+    ? await db.query<{ id: string; kind: string; payload: Record<string, unknown>; attempts: number }>(
+        `update job set status = 'running', attempts = attempts + 1
+         where id = (select id from job where status = 'queued' and run_after <= now() and kind <> all ($1::text[]) order by priority desc, run_after, id for update skip locked limit 1)
+         returning id, kind, payload, attempts`,
+        [[...METADATA_JOB_KINDS]],
+      )
+    : await db.query<{ id: string; kind: string; payload: Record<string, unknown>; attempts: number }>(
+        `update job set status = 'running', attempts = attempts + 1
+         where id = (select id from job where status = 'queued' and run_after <= now() order by priority desc, run_after, id for update skip locked limit 1)
+         returning id, kind, payload, attempts`,
+      );
   if (!job) return false;
   try {
     const handler = handlers[job.kind];
@@ -53,6 +101,17 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
     await db.query(`update job set status = 'done', finished_at = now(), error = null where id = $1`, [job.id]);
   } catch (err) {
     const msg = (err as Error).message;
+    const rateDelaySec = transientRateLimitDelaySec(err, job.kind);
+    if (rateDelaySec !== null) {
+      // Transient 429/503/rate-limit: do not burn attempts or kill 30k queued metadata jobs; pause all metadata workers together.
+      logHook.record?.('warn', `job:${job.kind}`, `${msg} (pausing metadata retries for ${rateDelaySec}s)`);
+      if (METADATA_JOB_SET.has(job.kind)) setMetadataCooldown(db, rateDelaySec * 1000);
+      await db.query(
+        `update job set status = 'queued', attempts = greatest(0, attempts - 1), error = $2, run_after = now() + make_interval(secs => $3) where id = $1`,
+        [job.id, msg, rateDelaySec],
+      );
+      return true;
+    }
     logHook.record?.('error', `job:${job.kind}`, msg);
     const retry = job.attempts < MAX_ATTEMPTS;
     await db.query(
@@ -79,9 +138,24 @@ export function startWorker(
     return setInterval(tick, s.everyMs);
   });
   void (async () => {
-    // Jobs left running by a crash go back to the queue, and queued refresh-metadata jobs jump ahead of heavy episode syncs.
+    // Jobs left running by a crash go back to the queue, queued refresh-metadata jobs jump ahead of heavy episode syncs,
+    // and previously rate-limited refresh-metadata failures recover automatically on startup.
     await db.query(`update job set status = 'queued' where status = 'running'`).catch(() => undefined);
     await db.query(`update job set priority = -5 where status = 'queued' and kind = 'refresh-metadata' and priority < -5`).catch(() => undefined);
+    await db.query(
+      `update job j set status = 'queued', attempts = 0, run_after = now(), finished_at = null
+       from (
+         select distinct on (coalesce(dedupe_key, id::text)) id
+         from job f
+         where f.status = 'failed' and f.kind = 'refresh-metadata'
+           and (f.error ~* '429|503|403|rate limit|unavailable|timeout|timed out|fetch failed|ECONNRESET|ETIMEDOUT')
+           and (f.dedupe_key is null or not exists (
+             select 1 from job q where q.dedupe_key = f.dedupe_key and q.status in ('queued', 'running')
+           ))
+         order by coalesce(dedupe_key, id::text), f.finished_at desc nulls last, f.id desc
+       ) latest
+       where j.id = latest.id`,
+    ).catch(() => undefined);
     await Promise.all(
       Array.from({ length: concurrency }, async () => {
         while (!stopped) {

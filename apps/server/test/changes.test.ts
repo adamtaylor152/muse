@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
-import { Tmdb } from '@muse/metadata';
+import { HttpError, Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import { waitForBulkAttention } from '../src/attention-bulk.ts';
 import { applyChanges, feedSync, rematchWork, reportRuleTags } from '../src/changes.ts';
@@ -355,6 +355,149 @@ test('Imported library cover art: viewport hydration on /api/library/page (TMDB,
     const artistPage = (await app.inject({ url: '/api/library/page?type=music&kind=artist' })).json();
     assert.equal(artistPage.items[0]?.posterPath, 'https://coverartarchive.org/release-group/b1392450-e666-3926-a536-22c65f834433/front-500');
   } finally {
+    await app.close();
+  }
+});
+
+test('Large-library batch hydration & backfill: 1-call titlesBatch covers posters+ratings, hydrates poster-only works, pauses on 429, and /api/title falls back to local source_record', { skip }, async () => {
+  await db.query(`delete from file; delete from unit; delete from external_id; delete from source_record; delete from api_cache; delete from job; delete from work`);
+
+  // 1. Movie with ONLY an imported poster_path in work.metadata (no source_record yet -> missing ratings & certification!)
+  const { rows: [m1] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at, metadata) values ('movie', 'Arrival', 2016, now(), '{"poster_path":"/imported-arrival.jpg"}') returning id`,
+  );
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '329865', $1)`, [m1!.id]);
+
+  // 2. Movie missing both poster_path and source_record, with a failed rate-limited refresh-metadata job
+  const { rows: [m2] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at) values ('movie', 'Interstellar', 2014, now() - interval '1 minute') returning id`,
+  );
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'movie', '157336', $1)`, [m2!.id]);
+  await db.query(`insert into job (kind, payload, dedupe_key, status, attempts, error) values ('refresh-metadata', $1, $2, 'failed', 5, 'HTTP 429')`, [{ workId: m2!.id }, `refresh-metadata:${m2!.id}`]);
+
+  // 3. TV show missing everything (cold miss on cacheOnly, hydrated on live batch)
+  const { rows: [s1] } = await db.query<{ id: string }>(
+    `insert into work (kind, title, year, added_at) values ('series', 'Severance', 2022, now() - interval '2 minutes') returning id`,
+  );
+  await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', 'tv', '95396', $1)`, [s1!.id]);
+
+  const batchCalls: { cacheOnly?: boolean; count: number }[] = [];
+  let titleFail = false;
+  const aggFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/v1/titles/batch') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { items: { kind: string; id: number }[]; cacheOnly?: boolean };
+      batchCalls.push({ cacheOnly: body.cacheOnly, count: body.items.length });
+      const items: Record<string, unknown> = {};
+      for (const it of body.items) {
+        const k = `${it.kind}:${it.id}`;
+        if (k === 'movie:329865') {
+          items[k] = {
+            id: 329865, title: 'Arrival', release_date: '2016-11-10', poster_path: '/arrival.jpg', backdrop_path: '/arrival-bg.jpg',
+            vote_average: 7.9, vote_count: 17000, genres: [{ id: 878, name: 'Science Fiction' }],
+            release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'PG-13' }] }] },
+            muse: { scores: { imdb: 7.9, rottenTomatoes: 94, metacritic: 81 } },
+          };
+        } else if (k === 'movie:157336') {
+          items[k] = {
+            id: 157336, title: 'Interstellar', release_date: '2014-11-05', poster_path: '/interstellar.jpg', backdrop_path: '/inter-bg.jpg',
+            vote_average: 8.4, vote_count: 35000, genres: [{ id: 878, name: 'Science Fiction' }],
+            release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: 'PG-13' }] }] },
+            muse: { scores: { imdb: 8.7, rottenTomatoes: 73, metacritic: 74 } },
+          };
+        } else if (k === 'tv:95396' && !body.cacheOnly) {
+          items[k] = {
+            id: 95396, name: 'Severance', first_air_date: '2022-02-18', poster_path: '/severance.jpg', backdrop_path: '/sev-bg.jpg',
+            vote_average: 8.4, vote_count: 1500, genres: [{ id: 18, name: 'Drama' }],
+            content_ratings: { results: [{ iso_3166_1: 'US', rating: 'TV-MA' }] },
+            muse: { scores: { imdb: 8.7, rottenTomatoes: 97 } },
+          };
+        } else {
+          items[k] = null;
+        }
+      }
+      return new Response(JSON.stringify({ requested: body.items.length, hydrated: Object.values(items).filter(Boolean).length, cacheHits: Object.values(items).filter(Boolean).length, items }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'x-muse-aggregator': '1' },
+      });
+    }
+    if (u.pathname.startsWith('/v1/title/') && titleFail) {
+      return new Response('rate limited', { status: 429, headers: { 'x-muse-aggregator': '1', 'retry-after': '30' } });
+    }
+    return new Response(JSON.stringify({ message: 'Not found' }), { status: 404, headers: { 'content-type': 'application/json', 'x-muse-aggregator': '1' } });
+  }) as typeof fetch;
+
+  const { aggregator } = await import('@muse/cache');
+  const { backfillMetadata } = await import('../src/library.ts');
+  const { clearMetadataCooldown, runOne } = await import('../src/jobs.ts');
+  const agg = aggregator('https://agg.test', { token: 'tok', fetch: aggFetch });
+  const tmdb = new Tmdb({ apiKey: 'none', fetch: agg.tmdbFetch(aggFetch, { hasDirectKey: false }) });
+
+  const app = buildApp({ db, tmdb, hasDirectTmdbKey: false, aggregator: agg, fetch: aggFetch });
+  try {
+    // 1. Opening /api/library/page?type=movie hydrates BOTH Arrival (which already had a poster_path but no ratings!) and Interstellar in 1 cacheOnly batch call!
+    const page = (await app.inject({ url: '/api/library/page?type=movie' })).json();
+    assert.equal(batchCalls[0]?.cacheOnly, true);
+    assert.equal(batchCalls[0]?.count, 2);
+    const arrival = page.items.find((i: { id: string }) => i.id === m1!.id);
+    const inter = page.items.find((i: { id: string }) => i.id === m2!.id);
+    assert.equal(arrival?.posterPath, '/arrival.jpg');
+    assert.equal(arrival?.rating, 7.9);
+    assert.equal(arrival?.contentRating, 'PG-13');
+    assert.deepEqual(arrival?.scores, { imdb: 7.9, rottenTomatoes: 94, metacritic: 81 });
+    assert.equal(inter?.posterPath, '/interstellar.jpg');
+    assert.equal(inter?.rating, 8.4);
+    assert.equal(inter?.contentRating, 'PG-13');
+    // Previously failed refresh-metadata job for Interstellar was marked done!
+    const m2Job = (await db.query(`select status from job where dedupe_key = $1`, [`refresh-metadata:${m2!.id}`])).rows[0]?.status;
+    assert.equal(m2Job, 'done');
+
+    // 2. backfillMetadata sweeps remaining TV show (cacheOnly miss -> live batch hit) with poster, rating, TV-MA certification & IMDb/RT scores!
+    const bf = await backfillMetadata(db, tmdb, agg, { cachePauseMs: 0, livePauseMs: 0, reschedule: false });
+    assert.equal(bf.liveHydrated, 1);
+    assert.equal(bf.remaining, 0);
+    const tvPage = (await app.inject({ url: '/api/library/page?type=tv' })).json();
+    assert.equal(tvPage.items[0]?.posterPath, '/severance.jpg');
+    assert.equal(tvPage.items[0]?.rating, 8.4);
+    assert.equal(tvPage.items[0]?.contentRating, 'TV-MA');
+    assert.deepEqual(tvPage.items[0]?.scores, { imdb: 8.7, rottenTomatoes: 97 });
+
+    // 3. Even when the aggregator returns 429 on /v1/title/movie/329865, /api/title/movie/329865 falls back to local source_record!
+    titleFail = true;
+    const titleRes = await app.inject({ url: '/api/title/movie/329865' });
+    assert.equal(titleRes.statusCode, 200);
+    assert.equal(titleRes.json().poster_path, '/arrival.jpg');
+    assert.equal(titleRes.json().muse.scores.imdb, 7.9);
+
+    // 4. Rate-limit-safe job queue: HTTP 429 on refresh-metadata does NOT burn attempts and pauses competing metadata jobs while urgent jobs still run.
+    await db.query(`delete from job`);
+    await db.query(`insert into job (kind, payload, dedupe_key, priority) values ('refresh-metadata', $1, 'rl-meta-1', -5)`, [{ workId: m1!.id }]);
+    await db.query(`insert into job (kind, payload, dedupe_key, priority) values ('refresh-metadata', $1, 'rl-meta-2', -5)`, [{ workId: m2!.id }]);
+    await db.query(`insert into job (kind, payload, dedupe_key, priority) values ('check-queue', '{}', 'rl-urgent', 10)`);
+    let metaCalls = 0;
+    let urgentRan = 0;
+    const handlers = {
+      'refresh-metadata': async () => {
+        metaCalls++;
+        throw new HttpError(429, 'https://api.themoviedb.org/3/movie/329865', 'rate limited', 30);
+      },
+      'check-queue': async () => { urgentRan++; },
+    };
+    // First run picks check-queue (higher priority), then hits 429 on rl-meta-1
+    await runOne(db, handlers);
+    assert.equal(urgentRan, 1);
+    await runOne(db, handlers);
+    assert.equal(metaCalls, 1);
+    const meta1 = (await db.query(`select status, attempts from job where dedupe_key = 'rl-meta-1'`)).rows[0];
+    assert.equal(meta1?.status, 'queued', 'rate-limited metadata job stays queued');
+    assert.equal(meta1?.attempts, 0, 'rate-limited metadata job does not burn attempts');
+    // Competing metadata job rl-meta-2 is paused during cooldown, while a new urgent job still runs immediately!
+    assert.equal(await runOne(db, handlers), false, 'second metadata job paused during cooldown');
+    await db.query(`insert into job (kind, payload, dedupe_key, priority) values ('check-queue', '{}', 'rl-urgent-2', 10)`);
+    assert.equal(await runOne(db, handlers), true, 'urgent job still runs during metadata cooldown');
+    assert.equal(urgentRan, 2);
+  } finally {
+    clearMetadataCooldown(db);
     await app.close();
   }
 });

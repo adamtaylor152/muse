@@ -152,6 +152,8 @@ export function buildApp({
     return tmdb;
   };
 
+  const agg = typeof aggUrl === 'string' ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : aggUrl;
+
   app.get('/api/health', async () => ({ ok: true, tmdb: Boolean(tmdb) }));
 
   // Someone with a rating cap sees only the films and shows rated within it (allowedRatings), here as everywhere.
@@ -164,7 +166,7 @@ export function buildApp({
     schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } } },
   }, async (req) => {
     const items = await librarySearch(db, req.query.q, req.query.limit ?? 8, allowedRatings(req.user?.ratingCap));
-    return hydratePageArtwork(db, tmdb, items, { inlineBudgetMs: 1200, inlineMax: 12 });
+    return hydratePageArtwork(db, tmdb, items, { agg, inlineBudgetMs: 1200, inlineMax: 12 });
   });
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
     schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
@@ -175,7 +177,7 @@ export function buildApp({
     } } },
   }, async (req) => {
     const page = await libraryPage(db, req.query, allowedRatings(req.user?.ratingCap));
-    return { ...page, items: await hydratePageArtwork(db, tmdb, page.items) };
+    return { ...page, items: await hydratePageArtwork(db, tmdb, page.items, { agg }) };
   });
 
   app.post<{ Body: { type: TmdbType; tmdbId: number } }>(
@@ -199,10 +201,9 @@ export function buildApp({
     async (req, reply) => ((await removeFromLibrary(db, req.params.id)) ? reply.code(204).send() : reply.code(404).send({ error: 'Not in library' })),
   );
 
-  const agg = typeof aggUrl === 'string' ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : aggUrl;
   releaseDatesHook.lookup = agg ? (tmdbId) => agg.releaseDates(tmdbId, 'US') : undefined;
   authRoutes(app, { db, fetch: fetchImpl, aggregatorUrl: agg?.url ?? null });
-  coreRoutes(app, { db, tmdb });
+  coreRoutes(app, { db, tmdb, agg });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });
   statsRoutes(app, { db });
@@ -266,13 +267,36 @@ export function buildApp({
   attentionActions['media-import'] = async (d) => { await enqueue(d, 'media-sync', { importMissing: true }, { dedupeKey: 'media-import' }); return 'Adding them to the library as not wanted. They show up as MUSE reads each one.'; };
 
   // A title page's whole record: assembled by the aggregator from every provider, or here from the keys this install has.
-  const titleRecord = (kind: 'movie' | 'tv', id: number, query: Record<string, string> = {}) => {
+  const titleRecord = async (kind: 'movie' | 'tv', id: number, query: Record<string, string> = {}) => {
     const qs = new URLSearchParams(query).toString();
-    return cachedJson<Record<string, unknown>>(db, `/${kind}/${id}`, query, () => viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
-      const omdbKey = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys')).omdb ?? process.env.OMDB_API_KEY;
-      const tvdb = process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: fetchImpl }) : undefined;
-      return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
-    }), 'title');
+    try {
+      const record = await cachedJson<Record<string, unknown>>(db, `/${kind}/${id}`, query, () => viaAggregator(`/v1/title/${kind}/${id}${qs ? `?${qs}` : ''}`, async () => {
+        const omdbKey = unsealRecord(await getSetting<MetadataKeys>(db, 'metadataKeys')).omdb ?? process.env.OMDB_API_KEY;
+        const tvdb = process.env.TVDB_API_KEY ? new Tvdb({ apiKey: process.env.TVDB_API_KEY, fetch: fetchImpl }) : undefined;
+        return assembleTitle(db, kind, id, query, { tmdb: needTmdb(), tvdb, omdbKey, fetch: fetchImpl });
+      }), 'title');
+      if (record && typeof record.id === 'number') {
+        void db.query(
+          `insert into source_record (provider, namespace, value, payload)
+           select 'tmdb', $1, $2, $3::jsonb
+           where exists (select 1 from external_id where provider = 'tmdb' and namespace = $1 and value = $2 and work_id is not null)
+           on conflict (provider, namespace, value) do update set payload = excluded.payload, fetched_at = now()
+           where source_record.payload->'muse' is null or excluded.payload->'muse' is not null`,
+          [kind, String(record.id), JSON.stringify(record)],
+        ).catch(() => undefined);
+      }
+      return record;
+    } catch (err) {
+      const status = (err as { statusCode?: number; status?: number }).statusCode ?? (err as { status?: number }).status;
+      if (status !== 404) {
+        const { rows: [saved] } = await db.query<{ payload: Record<string, unknown> }>(
+          `select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2`,
+          [kind, String(id)],
+        ).catch(() => ({ rows: [] as { payload: Record<string, unknown> }[] }));
+        if (saved?.payload) return saved.payload;
+      }
+      throw err;
+    }
   };
 
   // Someone with a rating cap (a kid's Plex Home profile, or set by an admin) sees only titles rated within it; one
