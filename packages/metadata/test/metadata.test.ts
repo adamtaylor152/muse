@@ -107,3 +107,34 @@ test('isTmdbNotFoundError only accepts confirmed JSON TMDB/aggregator resource 4
   assert.equal(isTmdbNotFoundError(new HttpError(404, 'https://api.themoviedb.org/3/movie/123', ''), pathRe), false);
   assert.equal(isTmdbNotFoundError(new HttpError(500, 'https://api.themoviedb.org/3/movie/123', JSON.stringify({ status_code: 34 })), pathRe), false);
 });
+
+test('requestJson fails fast on x-muse-no-retry or long Retry-After instead of amplifying rate limits 3x', async () => {
+  const { requestJson } = await import('../src/http.ts');
+  let hits = 0;
+  const f1 = (async () => {
+    hits++;
+    return new Response(JSON.stringify({ error: 'unavailable' }), {
+      status: 503,
+      headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1' },
+    });
+  }) as typeof fetch;
+  await assert.rejects(
+    () => requestJson(f1, 'https://example.test/v1/item'),
+    (err: unknown) => err instanceof HttpError && err.status === 503 && err.retryAfterSec === 60,
+  );
+  assert.equal(hits, 1, 'must not retry synthetic aggregator 503');
+
+  let hits2 = 0;
+  const f2 = (async () => {
+    hits2++;
+    return new Response(JSON.stringify({ error: 'rate limited' }), {
+      status: 429,
+      headers: { 'content-type': 'application/json', 'retry-after': '45' },
+    });
+  }) as typeof fetch;
+  await assert.rejects(
+    () => requestJson(f2, 'https://example.test/v1/item'),
+    (err: unknown) => err instanceof HttpError && err.status === 429 && err.retryAfterSec === 45,
+  );
+  assert.equal(hits2, 1, 'must not retry long Retry-After >= 30s inside requestJson');
+});

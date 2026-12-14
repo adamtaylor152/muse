@@ -528,7 +528,14 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     async musicJson<T>(path: string): Promise<T | undefined> {
       const key = endpointKey(path);
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${path}`, undefined, { allow501: true });
+      const res = await ask(`${root}${path}`, undefined, {
+        allow501: true,
+        timeoutMs: Math.max(opts.timeoutMs ?? 8000, 20_000),
+        tripBreaker: false,
+        tripOnTimeout: false,
+        tripOn429: false,
+        tripOn403: false,
+      });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -542,7 +549,14 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     async musicPost<T>(path: string, body: object): Promise<T | undefined> {
       const key = endpointKey(path);
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${path}`, body, { allow501: true });
+      const res = await ask(`${root}${path}`, body, {
+        allow501: true,
+        timeoutMs: Math.max(opts.timeoutMs ?? 8000, 20_000),
+        tripBreaker: false,
+        tripOnTimeout: false,
+        tripOn429: false,
+        tripOn403: false,
+      });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -607,7 +621,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     async artistEvents(mbid: string): Promise<ArtistEvents | undefined> {
       const key = '/v1/music/artist/events';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}/v1/music/artist/${encodeURIComponent(mbid)}/events`, undefined, { allow501: true, tripOn429: false, tripOn403: false });
+      const res = await ask(`${root}/v1/music/artist/${encodeURIComponent(mbid)}/events`, undefined, { allow501: true, tripBreaker: false, tripOnTimeout: false, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -686,7 +700,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     ): Promise<{ requested: number; items: Record<string, T | null> } | undefined> {
       const key = '/v1/music/batch';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${key}`, { items: items.slice(0, 50) }, { allow501: true, timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000), tripOn429: false, tripOn403: false });
+      const res = await ask(`${root}${key}`, { items: items.slice(0, 50) }, { allow501: true, timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000), tripBreaker: false, tripOnTimeout: false, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -702,7 +716,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     ): Promise<{ artistMbid: string; similar: { mbid: string; name: string; score: number; comment?: string | null }[] } | undefined> {
       const key = '/v1/music/similar/artists';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}?limit=${Math.max(1, Math.min(50, limit))}`, undefined, { allow501: true });
+      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}?limit=${Math.max(1, Math.min(50, limit))}`, undefined, { allow501: true, tripBreaker: false, tripOnTimeout: false, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -724,7 +738,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     ): Promise<{ recordingMbid: string; similar: { mbid: string; title: string; artist: string; artistMbid?: string | null; score: number }[] } | undefined> {
       const key = '/v1/music/similar/recordings';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}?limit=${Math.max(1, Math.min(50, limit))}`, undefined, { allow501: true });
+      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}?limit=${Math.max(1, Math.min(50, limit))}`, undefined, { allow501: true, tripBreaker: false, tripOnTimeout: false, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -753,7 +767,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (params.tag) qs.set('tag', params.tag);
       if (params.country) qs.set('country', params.country);
       if (params.limit) qs.set('limit', String(params.limit));
-      const res = await ask(`${root}${key}${qs.toString() ? `?${qs.toString()}` : ''}`, undefined, { allow501: true });
+      const res = await ask(`${root}${key}${qs.toString() ? `?${qs.toString()}` : ''}`, undefined, { allow501: true, tripBreaker: false, tripOnTimeout: false, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -780,7 +794,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       const qs = new URLSearchParams({ artist: params.artist, track: params.title, title: params.title });
       if (params.album) qs.set('album', params.album);
       if (params.duration) qs.set('duration', String(Math.round(params.duration)));
-      const res = await ask(`${root}${key}?${qs.toString()}`, undefined, { allow501: true });
+      const res = await ask(`${root}${key}?${qs.toString()}`, undefined, { allow501: true, tripBreaker: false, tripOnTimeout: false, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -799,7 +813,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     async musicFeatures(mbid: string): Promise<{ mbid: string; found: boolean; bpm: number | null; key: string | null; scale: string | null; replayGainDb: number | null; loudnessDb: number | null } | undefined> {
       const key = '/v1/music/features';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}`, undefined, { allow501: true });
+      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}`, undefined, { allow501: true, tripBreaker: false, tripOnTimeout: false, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -816,7 +830,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     async musicBanners(mbid: string): Promise<{ mbid: string; banner: string | null; background: string | null; logo: string | null; thumb: string | null; backgrounds: string[] } | undefined> {
       const key = '/v1/music/banners';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}`, undefined, { allow501: true });
+      const res = await ask(`${root}${key}/${encodeURIComponent(mbid)}`, undefined, { allow501: true, tripBreaker: false, tripOnTimeout: false, tripOn429: false, tripOn403: false });
       if (!res) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
@@ -987,6 +1001,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         const res = await ask(`${root}/v1/tmdb${u.pathname.slice(2)}${u.search}`, undefined, {
           signal: signal ?? undefined,
           headers: purpose ? { 'x-muse-purpose': purpose } : undefined,
+          timeoutMs: Math.max(opts.timeoutMs ?? 8000, 15_000),
           tripOn429: hasDirectKey,
           tripOn403: hasDirectKey,
           return429: !hasDirectKey,
@@ -1002,18 +1017,19 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         if (!hasDirectKey) {
           return new Response(
             JSON.stringify({ status_message: 'Metadata service is temporarily unavailable. Try again shortly or add your own TMDB API key in Settings → Media.' }),
-            { status: 503, headers: { 'content-type': 'application/json' } },
+            { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1' } },
           );
         }
       }
       return direct(input, reqInit);
     }) as typeof fetch,
     /**
-     * A fetch for music metadata providers (MusicBrainz, ListenBrainz, LRCLIB, Wikipedia/Wikidata, iTunes previews):
-     * public GET reads go through the aggregator's `/v1/music/*` cache first, falling back to `direct` (paced) only
-     * when the aggregator is away, hasn't deployed `/v1/music/*` yet, or the request carries private user credentials.
+     * A fetch for music metadata providers (MusicBrainz, ListenBrainz, LRCLIB, Wikipedia/Wikidata, iTunes previews,
+     * Radio Browser): public GET reads always go through the aggregator's `/v1/music/*` cache. By default
+     * (`allowDirectFallback: false`), outages, 429/403 rate limits, or upstream 5xx responses never silently bypass
+     * the aggregator to hammer upstream providers directly, and never trip the shared TMDB circuit breaker.
      */
-    musicFetch: (direct: typeof fetch): typeof fetch => (async (input: string | URL | Request, reqInit?: RequestInit) => {
+    musicFetch: (direct: typeof fetch, musicOpts?: { allowDirectFallback?: boolean }): typeof fetch => (async (input: string | URL | Request, reqInit?: RequestInit) => {
       const method = (reqInit?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
       const headers = reqInit?.headers ?? (input instanceof Request ? input.headers : undefined);
       const signal = reqInit?.signal ?? (input instanceof Request ? input.signal : undefined);
@@ -1021,17 +1037,44 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         const u = new URL(input instanceof Request ? input.url : String(input));
         const aggPath = musicAggregatorPath(u);
         if (aggPath) {
+          const allowDirectFallback = musicOpts?.allowDirectFallback ?? false;
           const key = endpointKey(aggPath);
-          if (Date.now() >= (endpointUnsupportedUntil.get(key) ?? 0)) {
-            const res = await ask(`${root}${aggPath}`, undefined, { allow501: true, signal: signal ?? undefined });
-            if (res) {
-              if (await isRouteMissing(res)) {
-                endpointUnsupportedUntil.set(key, Date.now() + 300_000);
-              } else if (res.ok || res.status === 404) {
-                return res;
-              }
+          if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) {
+            if (allowDirectFallback) return direct(input, reqInit);
+            return new Response(
+              JSON.stringify({ error: 'Music metadata endpoint is temporarily unavailable via the aggregator. Try again shortly.' }),
+              { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1' } },
+            );
+          }
+          const res = await ask(`${root}${aggPath}`, undefined, {
+            allow501: true,
+            timeoutMs: Math.max(opts.timeoutMs ?? 8000, 20_000),
+            tripBreaker: false,
+            tripOnTimeout: false,
+            tripOn429: false,
+            tripOn403: false,
+            return429: true,
+            return403: true,
+            signal: signal ?? undefined,
+          });
+          if (res) {
+            if (await isRouteMissing(res)) {
+              endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+              if (allowDirectFallback) return direct(input, reqInit);
+              return new Response(
+                JSON.stringify({ error: 'Music metadata endpoint is temporarily unavailable via the aggregator. Try again shortly.' }),
+                { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1' } },
+              );
+            }
+            if (res.ok || res.status === 404 || res.status === 429 || res.status === 403) {
+              return res;
             }
           }
+          if (allowDirectFallback) return direct(input, reqInit);
+          return new Response(
+            JSON.stringify({ error: 'Music metadata service is temporarily unavailable via the aggregator. Try again shortly.' }),
+            { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '60', 'x-muse-no-retry': '1' } },
+          );
         }
       }
       return direct(input, reqInit);

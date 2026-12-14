@@ -479,7 +479,8 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
   return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
 
-export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch }) {
+export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f, musicFetch }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch; musicFetch?: Fetch }) {
+  const mf = musicFetch ?? f;
   notifyHook.send = (d, e) => sendNotification(d, e, f);
 
   /** Whether what this user puts on their watchlist turns into requests; `plex`: their watchlist is synced with Plex. */
@@ -545,9 +546,9 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
         const rule = await matchRequestRule(db, { mediaType: 'music', userId: r.user_id });
         const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
         const rootId = rule?.rootFolderId ?? root?.id ?? null;
-        const mb = musicBrainz(f);
+        const mb = musicBrainz(mf);
         const approvedId = r.kind === 'artist'
-          ? await addArtist(db, mb, r.mbid, 'all', rootId, f)
+          ? await addArtist(db, mb, r.mbid, 'all', rootId, mf)
           : r.kind === 'track'
             ? await addTrack(db, mb, r.mbid, rootId, {
               title: r.title,
@@ -848,7 +849,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f }: { db:
       },
     },
   }, async (req, reply) => {
-    const r = await createMusicRequest(db, f, req.user, req.body);
+    const r = await createMusicRequest(db, mf, req.user, req.body);
     return reply.code(r.code).send(r.body);
   });
 

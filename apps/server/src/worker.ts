@@ -279,7 +279,7 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
         await applyChanges(db, matchingRows.map((r) => ({ kind: 'deleted' as const, provider: 'tmdb', namespace: r.namespace, value: r.value, at: 0 })));
       }
     },
-    // Artist folders found by the scanner: exact-name match on MusicBrainz, then the discography.
+    // Artist folders found by the scanner: exact-name match via aggregator/MusicBrainz, then the discography.
     'identify-artist': async ({ workId }) => {
       const mb = musicBrainz(musicF);
       const { rows: [w] } = await db.query<{ title: string }>(`select title from work where id = $1 and kind = 'artist' and not exists (select 1 from external_id where work_id = $1 and provider = 'musicbrainz')`, [workId]);
@@ -287,13 +287,21 @@ export function coreHandlers(db: pg.Pool, tmdb: Tmdb | undefined, f?: typeof fet
       const hit = (await mb.searchArtists(w.title, { limit: 5 })).find((a) => a.name.toLowerCase() === w.title.toLowerCase());
       if (!hit) return;
       await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', 'artist', $1, $2) on conflict do nothing`, [hit.mbid, workId]);
-      await syncAlbums(db, mb, String(workId));
+      await syncAlbums(db, mb, String(workId), agg);
       await mapMusicFiles(db, String(workId));
     },
     'sync-album-tracks': async ({ workId }) => syncAlbumTracks(db, musicBrainz(musicF), String(workId)),
     'sync-artists': async () => {
       const mb = musicBrainz(musicF);
-      for (const r of (await db.query<{ id: string }>(`select id from work where kind = 'artist' and added_at is not null`)).rows) await syncAlbums(db, mb, r.id);
+      // Only refresh monitored artists stale for 7+ days (capped per daily run) so huge libraries never flood MusicBrainz.
+      const { rows } = await db.query<{ id: string }>(
+        `select id from work
+         where kind = 'artist' and added_at is not null and monitored
+           and coalesce(updated_at, added_at) < now() - interval '7 days'
+         order by coalesce(updated_at, added_at) asc
+         limit 50`,
+      );
+      for (const r of rows) await syncAlbums(db, mb, r.id, agg);
     },
     'feed-sync': async () => {
       if (process.env.FEED_URL) await feedSync(db, process.env.FEED_URL, f);

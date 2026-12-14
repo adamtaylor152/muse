@@ -2,14 +2,39 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AGGREGATOR_HEADER, aggregator } from '../src/index.ts';
 
-test('aggregator handles music 501 without tripping global breaker for TMDB/JSON', async () => {
+test('aggregator musicFetch never bypasses aggregator on 501/429/403/502/timeout by default, supports opt-in fallback, and never trips global TMDB breaker', async () => {
   const calls: string[] = [];
+  let mode: '501' | '429' | '403' | '502' | 'ok' = '501';
   const aggFetch = (async (input: string | URL) => {
     const u = String(input);
     calls.push(u);
     if (u.includes('/v1/music/')) {
-      return new Response(JSON.stringify({ message: 'Not Implemented' }), {
-        status: 501,
+      if (mode === '501') {
+        return new Response(JSON.stringify({ message: 'Not Implemented' }), {
+          status: 501,
+          headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      if (mode === '429') {
+        return new Response(JSON.stringify({ error: 'Too many requests' }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '45', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      if (mode === '403') {
+        return new Response(JSON.stringify({ error: 'Blocked' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      if (mode === '502') {
+        return new Response(JSON.stringify({ error: 'Upstream busy' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
+        });
+      }
+      return new Response(JSON.stringify({ fromAgg: true }), {
+        status: 200,
         headers: { 'content-type': 'application/json', [AGGREGATOR_HEADER]: '1' },
       });
     }
@@ -26,23 +51,55 @@ test('aggregator handles music 501 without tripping global breaker for TMDB/JSON
   }) as typeof fetch;
 
   const agg = aggregator('https://agg.test', { token: 'tok', fetch: aggFetch });
-  const mf = agg.musicFetch(directFetch);
+  const mfStrict = agg.musicFetch(directFetch);
 
-  // First music call gets 501 from aggregator -> falls back to direct and sets music-only backoff
-  const r1 = await mf('https://musicbrainz.org/ws/2/artist/a1?fmt=json');
-  assert.equal(((await r1.json()) as { direct: boolean }).direct, true);
-  assert.equal(calls.length, 1);
+  // 1. Default strict mode: 501 returns synthetic 503 (with x-muse-no-retry) without hitting direct musicbrainz.org.
+  const r501 = await mfStrict('https://musicbrainz.org/ws/2/artist/a1?fmt=json');
+  assert.equal(r501.status, 503);
+  assert.equal(r501.headers.get('x-muse-no-retry'), '1');
+  assert.equal(directCalls.length, 0, 'strict musicFetch must never fall back to direct upstream on 501');
+
+  // Second call to same unsupported family skips aggregator due to 5-minute music-only backoff and still stays off direct.
+  const r501Again = await mfStrict('https://musicbrainz.org/ws/2/artist/a2?fmt=json');
+  assert.equal(r501Again.status, 503);
+  assert.equal(calls.length, 1, 'music-only backoff should skip aggregator for subsequent unsupported calls');
+  assert.equal(directCalls.length, 0);
+
+  // Opt-in fallback mode falls back cleanly to direct on unsupported endpoint family.
+  const mfFallback = agg.musicFetch(directFetch, { allowDirectFallback: true });
+  const rDirect = await mfFallback('https://musicbrainz.org/ws/2/artist/a3?fmt=json');
+  assert.equal(((await rDirect.json()) as { direct: boolean }).direct, true);
   assert.equal(directCalls.length, 1);
 
-  // Second music call skips aggregator due to 5-minute music-only backoff
-  await mf('https://musicbrainz.org/ws/2/artist/a2?fmt=json');
-  assert.equal(calls.length, 1, 'music-only backoff should skip aggregator for subsequent music calls');
-  assert.equal(directCalls.length, 2);
+  // 2. On a fresh aggregator instance, 429 / 403 / 502 on musicFetch NEVER call direct and NEVER trip global TMDB breaker.
+  const agg2 = aggregator('https://agg.test', { token: 'tok', fetch: aggFetch });
+  const mf2 = agg2.musicFetch(directFetch);
+  const directBefore = directCalls.length;
 
-  // TMDB/JSON reads MUST STILL use the aggregator (global downUntil was NOT tripped!)
-  const tmdb = await agg.json<{ id: number }>('/v1/tmdb/movie/42');
+  mode = '429';
+  const r429 = await mf2('https://musicbrainz.org/ws/2/artist?query=Ciara&fmt=json');
+  assert.equal(r429.status, 429);
+  assert.equal(r429.headers.get('retry-after'), '45');
+  assert.equal(directCalls.length, directBefore, '429 must never fall back to direct MusicBrainz');
+
+  mode = '403';
+  const r403 = await mf2('https://musicbrainz.org/ws/2/artist?query=Ciara&fmt=json');
+  assert.equal(r403.status, 403);
+  assert.equal(directCalls.length, directBefore, '403 must never fall back to direct MusicBrainz');
+
+  mode = '502';
+  const r502 = await mf2('https://musicbrainz.org/ws/2/artist?query=Ciara&fmt=json');
+  assert.equal(r502.status, 503);
+  assert.equal(r502.headers.get('x-muse-no-retry'), '1');
+  assert.equal(directCalls.length, directBefore, '502 must never fall back to direct MusicBrainz');
+
+  // TMDB/JSON reads MUST STILL use the aggregator (global downUntil was NOT tripped by any music failure!)
+  const tmdb = await agg2.json<{ id: number }>('/v1/tmdb/movie/42');
   assert.equal(tmdb.id, 42);
-  assert.equal(calls.length, 2);
+  mode = 'ok';
+  const rOk = await mf2('https://musicbrainz.org/ws/2/artist?query=Ciara&fmt=json');
+  assert.equal(rOk.status, 200);
+  assert.equal(((await rOk.json()) as { fromAgg: boolean }).fromAgg, true);
 });
 
 test('aggregator musicFetch preserves caller AbortSignal without tripping breaker or falling back to direct', async () => {

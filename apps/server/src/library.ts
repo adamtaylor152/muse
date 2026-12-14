@@ -505,7 +505,15 @@ export async function applyTitleDetails(
     [workId],
   ).catch(() => undefined);
   if (type === 'tv' && opts.enqueueEpisodes !== false) {
-    await enqueue(db, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
+    // Only eagerly sync all seasons/episodes in the background for monitored shows or shows with local files
+    // needing episode mapping; unmonitored catalog shows hydrate seasons on demand when opened.
+    const { rows: [shouldSync] } = await db.query<{ ok: boolean }>(
+      `select (w.monitored or exists (select 1 from file f where f.work_id = w.id)) as ok from work w where w.id = $1`,
+      [workId],
+    );
+    if (shouldSync?.ok) {
+      await enqueue(db, 'sync-episodes', { workId }, { dedupeKey: `sync-episodes:${workId}` });
+    }
   }
 }
 
@@ -1553,17 +1561,19 @@ export async function backfillMetadata(
     publish('activity', { kind: 'artwork-hydrated', count: totalHydrated });
   }
 
-  // Also queue sync-episodes for active TV series that already have a TMDB ID but zero season/episode units yet.
+  // Also queue sync-episodes for monitored (or on-disk) TV series that already have a TMDB ID but zero units yet.
+  // Unmonitored catalog shows hydrate seasons/episodes on demand when opened instead of burning thousands of season calls.
   await db.query(
     `insert into job (kind, payload, dedupe_key, priority)
      select 'sync-episodes', jsonb_build_object('workId', w.id), 'sync-episodes:' || w.id, -11
      from work w
      join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.namespace = 'tv' and e.status = 'current'
      where w.added_at is not null and w.status = 'active' and w.kind = 'series'
+       and (w.monitored or exists (select 1 from file f where f.work_id = w.id))
        and not exists (select 1 from unit u where u.work_id = w.id and u.status = 'active')
        and not exists (select 1 from job j where j.dedupe_key = 'sync-episodes:' || w.id and j.status in ('queued', 'running'))
      order by w.added_at desc
-     limit 200
+     limit 50
      on conflict do nothing`,
   ).catch(() => undefined);
 

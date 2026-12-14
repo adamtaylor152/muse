@@ -94,7 +94,8 @@ export async function requestJson<T>(fetchImpl: Fetch, url: string, init: Reques
     if (res.ok) return (await res.json()) as T;
     const after = Number(res.headers.get('retry-after'));
     const retryAfterSec = Number.isFinite(after) && after > 0 ? after : undefined;
-    const retryable = res.status === 429 || res.status >= 500;
+    const noRetry = res.headers.get('x-muse-no-retry') === '1' || (retryAfterSec !== undefined && retryAfterSec >= 30);
+    const retryable = !noRetry && (res.status === 429 || res.status >= 500);
     if (!retryable || i >= attempts) throw new HttpError(res.status, url, await res.text(), retryAfterSec);
     const delayMs = retryAfterSec !== undefined
       ? Math.min(retryAfterSec * 1000, MAX_RETRY_AFTER_MS)

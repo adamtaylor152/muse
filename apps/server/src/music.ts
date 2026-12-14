@@ -337,16 +337,87 @@ export async function addTrack(db: pg.Pool, mb: MusicBrainz, mbid: string, rootF
 }
 
 /** Creates or updates album works for an artist's discography (official albums and EPs; no live/compilation by default). */
-export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string): Promise<number> {
+export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string, agg?: Aggregator): Promise<number> {
   const { rows: [a] } = await db.query<{ title: string; mbid: string; monitor: MonitorAlbums | null; genres: string[] }>(
     `select w.title, e.value as mbid, w.metadata->>'monitorAlbums' as monitor, w.genres from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'artist' and e.status = 'current' where w.id = $1`, [artistId],
   );
   if (!a) return 0;
-  // MusicBrainz answers a merged MBID with the surviving one: re-point (or merge) and sync that artist instead.
-  const current = await mb.artist(a.mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] }).catch(() => undefined);
-  if (current && current.mbid !== a.mbid) {
+
+  type AggArtist = {
+    mbid?: string;
+    name?: string;
+    sortName?: string;
+    type?: string | null;
+    country?: string | null;
+    area?: string | null;
+    disambiguation?: string;
+    begin?: string | null;
+    end?: string | null;
+    genres?: string[];
+    rating?: number | null;
+    overview?: string | null;
+    image?: string | null;
+    relations?: MbRelation[];
+    releaseGroups?: { mbid: string; title: string; primaryType?: string | null; secondaryTypes?: string[]; firstReleaseDate?: string | null }[];
+  };
+
+  // Prefer 1-call assembled artist+discography record from the shared aggregator cache before separate MB lookups.
+  let aggArtist: AggArtist | undefined;
+  if (agg) {
+    aggArtist = await agg.musicJson<AggArtist>(`/v1/music/artist/${encodeURIComponent(a.mbid.toLowerCase())}`).catch(() => undefined);
+  }
+
+  let current: {
+    mbid: string;
+    name: string;
+    sortName: string;
+    disambiguation: string;
+    country: string | null;
+    area: string | null;
+    type: string | null;
+    begin: string | null;
+    end: string | null;
+    genres: string[];
+    rating?: { value: number | null; votesCount: number };
+    relations: MbRelation[];
+    overview: string | null;
+    image: string | null;
+  } | undefined = aggArtist?.mbid
+    ? {
+        mbid: aggArtist.mbid,
+        name: aggArtist.name ?? a.title,
+        sortName: aggArtist.sortName ?? aggArtist.name ?? a.title,
+        disambiguation: aggArtist.disambiguation ?? '',
+        country: aggArtist.country ?? null,
+        area: aggArtist.area ?? null,
+        type: aggArtist.type ?? null,
+        begin: aggArtist.begin ?? null,
+        end: aggArtist.end ?? null,
+        genres: aggArtist.genres ?? [],
+        rating: aggArtist.rating != null ? { value: aggArtist.rating / 2, votesCount: 0 } : undefined,
+        relations: aggArtist.relations ?? [],
+        overview: aggArtist.overview ?? null,
+        image: aggArtist.image ?? null,
+      }
+    : undefined;
+
+  if (!current) {
+    // MusicBrainz answers a merged MBID with the surviving one: re-point (or merge) and sync that artist instead.
+    const fetched = await mb.artist(a.mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] }).catch(() => undefined);
+    if (fetched) {
+      current = {
+        ...fetched,
+        area: fetched.area ?? null,
+        genres: fetched.genres ?? [],
+        relations: fetched.relations ?? [],
+        overview: null,
+        image: null,
+      };
+    }
+  }
+  if (current && current.mbid.toLowerCase() !== a.mbid.toLowerCase()) {
     const into = await followRedirect(db, 'artist', a.mbid, current.mbid);
-    return into ? syncAlbums(db, mb, into) : 0;
+    return into ? syncAlbums(db, mb, into, agg) : 0;
   }
   let artistTitle = a.title;
   let artistGenres = a.genres;
@@ -371,6 +442,8 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string)
           begin: current.begin,
           end: current.end,
           ...(genres.length ? { genres } : {}),
+          ...(current.overview ? { overview: current.overview } : {}),
+          ...(current.image ? { poster_path: current.image } : {}),
           ...(current.rating?.value != null ? { rating: Number((current.rating.value * 2).toFixed(1)) } : {}),
           links,
         },
@@ -378,7 +451,17 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string)
     );
   }
   const today = new Date().toISOString().slice(0, 10);
-  const allGroups = await mb.releaseGroups(a.mbid, { types: ['album', 'ep'] });
+  const allGroups = aggArtist && Array.isArray(aggArtist.releaseGroups)
+    ? aggArtist.releaseGroups
+        .filter((rg) => !rg.primaryType || rg.primaryType === 'Album' || rg.primaryType === 'EP')
+        .map((rg) => ({
+          mbid: rg.mbid,
+          title: rg.title,
+          primaryType: rg.primaryType ?? null,
+          secondaryTypes: rg.secondaryTypes ?? [],
+          firstReleaseDate: rg.firstReleaseDate ?? null,
+        }))
+    : await mb.releaseGroups(a.mbid, { types: ['album', 'ep'] });
   const studio = allGroups.filter((rg) => !rg.secondaryTypes.some((t) => ['Live', 'Compilation', 'Remix', 'DJ-mix', 'Demo', 'Soundtrack'].includes(t)));
   const latestMbid = [...studio].sort((x, y) => {
     const dx = x.firstReleaseDate ?? '';

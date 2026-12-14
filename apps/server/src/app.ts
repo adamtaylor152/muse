@@ -202,28 +202,28 @@ export function buildApp({
   );
 
   releaseDatesHook.lookup = agg ? (tmdbId) => agg.releaseDates(tmdbId, 'US') : undefined;
+  const musicFetch = agg ? agg.musicFetch(fetchImpl ?? fetch) : fetchImpl;
   authRoutes(app, { db, fetch: fetchImpl, aggregatorUrl: agg?.url ?? null });
   coreRoutes(app, { db, tmdb, agg });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });
   statsRoutes(app, { db });
   importRoutes(app, { db, fetch: fetchImpl });
-  libraryImportRoutes(app, { db, tmdb, fetch: fetchImpl });
+  libraryImportRoutes(app, { db, tmdb, fetch: fetchImpl, musicFetch });
   acquireRoutes(app, { db, fetch: fetchImpl });
   wantedRoutes(app, { db });
-  peopleRoutes(app, { db, tmdb, fetch: fetchImpl });
+  peopleRoutes(app, { db, tmdb, fetch: fetchImpl, musicFetch });
   // Trakt for each person (sign-in goes through the aggregator), their watchlist kept in step, and lists.
   const t = trakt(db, agg, fetchImpl);
   traktRoutes(app, { db, t });
   watchlistRoutes(app, { db, tmdb, fetch: fetchImpl, t });
   listsRoutes(app, { db, tmdb, agg, fetch: fetchImpl, t, capped: (rows, cap, kindOf, limit) => capped(rows, cap, kindOf, limit) });
   plexSharingRoutes(app, { db, fetch: fetchImpl });
-  plexOpsRoutes(app, { db, fetch: fetchImpl });
+  plexOpsRoutes(app, { db, tmdb, fetch: fetchImpl });
   subtitleRoutes(app, { db, fetch: fetchImpl, agg, runner: subtitleRunner });
   collectionRoutes(app, { db, fetch: fetchImpl });
   watchedRoutes(app, { db, fetch: fetchImpl });
   ratingsRoutes(app, { db, fetch: fetchImpl });
-  const musicFetch = agg ? agg.musicFetch(fetchImpl ?? fetch) : fetchImpl;
   musicRoutes(app, { db, fetch: musicFetch });
   musicDiscoverRoutes(app, { db, fetch: musicFetch, agg });
   musicListRoutes(app, { db, fetch: musicFetch, agg });
@@ -325,7 +325,8 @@ export function buildApp({
       } catch (err) {
         const status = (err as { statusCode?: number }).statusCode;
         if (status === 404) throw err;
-        if (!canDirectTmdb && (status === 429 || status === 403)) throw err;
+        // Without a user-supplied direct TMDB key, never bypass the aggregator to call TMDB/TVMaze/Wikidata/OMDb directly.
+        if (!canDirectTmdb) throw err;
       }
     }
     return direct();
