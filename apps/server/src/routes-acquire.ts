@@ -5,7 +5,7 @@ import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustom
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, queueSnapshot, renamePlan, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
+import { applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findPreviewReleases, findReleases, grab, grabPendingNow, indexerFor, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, queueSnapshot, renamePlan, type Decision, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { can } from './auth.ts';
 import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
 import { getJackettSyncConfig, getProwlarrSyncConfig, validateHttpEndpoint } from './indexer-ops.ts';
@@ -533,18 +533,35 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   // Results are kept a few minutes, so sorting, filtering or reopening doesn't ask every indexer again.
   const recent = new Map<string, { at: number; body: unknown }>();
   const unitsFor = (workId: string, season?: number, episodes?: number[]) => unitsForSeason(db, workId, season, episodes);
+  const formatDecisions = (decisions: Decision[], unitIds: string[]) => decisions.map((d, i) => {
+    const r = d.candidate.release;
+    const music = parseMusic(d.release.title);
+    return {
+      rank: i + 1, release: d.release, accepted: d.accepted, verdict: d.verdict, rejections: d.rejections, matches: d.matches, misses: d.misses, unitIds,
+      music: music.formats.length ? music : null,
+      // What the name says, for the sortable columns and for which episodes a release covers.
+      facts: {
+        quality: [r.resolution, r.source].filter(Boolean).join(' '), resolution: r.resolution ?? null, source: r.source ?? null, codec: r.videoCodec ?? null,
+        hdr: r.hdr, audio: [...r.audioCodecs.slice(0, 1), r.audioChannels, r.atmos && 'atmos'].filter(Boolean), edition: r.edition ?? null,
+        service: r.streamingService ?? null, proper: r.proper || r.repack, languages: r.languages, group: r.releaseGroup ?? null, season: r.season ?? r.seasons?.[0] ?? null, episodes: r.episodes ?? null, seasonPack: Boolean(r.seasonPack), title: r.title },
+    };
+  });
 
-  app.get<{ Params: { id: string }; Querystring: { season?: string; episode?: string; version?: string; q?: string; fresh?: string } }>('/api/works/:id/releases', {
-    schema: { params: uuidParam, querystring: { type: 'object', properties: { season: { type: 'string', pattern: '^\\d+$' }, episode: { type: 'string', pattern: '^\\d+$' }, version: { type: 'string', format: 'uuid' }, q: { type: 'string', maxLength: 300 }, fresh: { type: 'string' } } } },
+  app.get<{ Params: { id: string }; Querystring: { season?: string; episode?: string; version?: string; q?: string; fresh?: string; scope?: 'all' } }>('/api/works/:id/releases', {
+    schema: { params: uuidParam, querystring: { type: 'object', properties: { season: { type: 'string', pattern: '^\\d+$' }, episode: { type: 'string', pattern: '^\\d+$' }, version: { type: 'string', format: 'uuid' }, q: { type: 'string', maxLength: 300 }, fresh: { type: 'string' }, scope: { enum: ['all'] } } } },
   }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search indexers' });
-    const key = JSON.stringify([req.params.id, req.query.season, req.query.episode, req.query.version, req.query.q?.trim()]);
+    const key = JSON.stringify([req.params.id, req.query.season, req.query.episode, req.query.version, req.query.q?.trim(), req.query.scope]);
     const hit = recent.get(key);
     if (hit && !req.query.fresh && Date.now() - hit.at < 5 * 60_000) return hit.body;
     const season = req.query.season !== undefined ? Number(req.query.season) : undefined;
     const episode = req.query.episode !== undefined ? Number(req.query.episode) : undefined;
     const unitIds = await unitsFor(req.params.id, season, episode !== undefined ? [episode] : undefined);
-    const want = season === undefined ? undefined : { season, episodes: episode !== undefined ? [episode] : undefined, unitIds, label: '' };
+    const want = season !== undefined
+      ? { season, episodes: episode !== undefined ? [episode] : undefined, unitIds, label: '' }
+      : req.query.scope === 'all'
+        ? { unitIds: [], label: '' }
+        : undefined;
     const text = req.query.q?.trim();
     if (req.query.version) {
       const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [req.params.id]);
@@ -553,19 +570,52 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       }
     }
     const { decisions } = await findReleases(db, req.params.id, want, f, req.query.version ?? null, 'interactive', text ? { text, anyTitle: true } : {});
-    const body = decisions.map((d, i) => {
-      const r = d.candidate.release;
-      const music = parseMusic(d.release.title);
-      return {
-        rank: i + 1, release: d.release, accepted: d.accepted, verdict: d.verdict, rejections: d.rejections, matches: d.matches, misses: d.misses, unitIds,
-        music: music.formats.length ? music : null,
-        // What the name says, for the sortable columns and for which episodes a release covers.
-        facts: {
-          quality: [r.resolution, r.source].filter(Boolean).join(' '), resolution: r.resolution ?? null, source: r.source ?? null, codec: r.videoCodec ?? null,
-          hdr: r.hdr, audio: [...r.audioCodecs.slice(0, 1), r.audioChannels, r.atmos && 'atmos'].filter(Boolean), edition: r.edition ?? null,
-          service: r.streamingService ?? null, proper: r.proper || r.repack, languages: r.languages, group: r.releaseGroup ?? null, season: r.season ?? r.seasons?.[0] ?? null, episodes: r.episodes ?? null, seasonPack: Boolean(r.seasonPack), title: r.title },
-      };
-    });
+    const body = formatDecisions(decisions, unitIds);
+    recent.set(key, { at: Date.now(), body });
+    if (recent.size > 200) recent.delete(recent.keys().next().value!);
+    return body;
+  });
+
+  /** Admin: interactive release search for any TMDB movie or TV show (even before adding it to the library). */
+  app.get<{
+    Querystring: { type: 'movie' | 'tv'; tmdbId: string; title?: string; year?: string; imdbId?: string; tvdbId?: string; season?: string; episode?: string; q?: string; fresh?: string };
+  }>('/api/releases/search', {
+    schema: {
+      querystring: {
+        type: 'object',
+        required: ['type', 'tmdbId'],
+        additionalProperties: false,
+        properties: {
+          type: { enum: ['movie', 'tv'] },
+          tmdbId: { type: 'string', pattern: '^[1-9]\\d*$' },
+          title: { type: 'string', maxLength: 300 },
+          year: { type: 'string', pattern: '^\\d{4}$' },
+          imdbId: { type: 'string', pattern: '^tt\\d{5,12}$' },
+          tvdbId: { type: 'string', pattern: '^[1-9]\\d*$' },
+          season: { type: 'string', pattern: '^\\d+$' },
+          episode: { type: 'string', pattern: '^\\d+$' },
+          q: { type: 'string', maxLength: 300 },
+          fresh: { type: 'string' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search indexers' });
+    const key = JSON.stringify(['preview', req.query.type, req.query.tmdbId, req.query.season, req.query.episode, req.query.q?.trim()]);
+    const hit = recent.get(key);
+    if (hit && !req.query.fresh && Date.now() - hit.at < 5 * 60_000) return hit.body;
+    const res = await findPreviewReleases(db, {
+      type: req.query.type,
+      tmdbId: Number(req.query.tmdbId),
+      title: req.query.title,
+      year: req.query.year ? Number(req.query.year) : undefined,
+      imdbId: req.query.imdbId,
+      tvdbId: req.query.tvdbId ? Number(req.query.tvdbId) : undefined,
+      season: req.query.season !== undefined ? Number(req.query.season) : undefined,
+      episode: req.query.episode !== undefined ? Number(req.query.episode) : undefined,
+      text: req.query.q?.trim() || undefined,
+    }, f);
+    const body = formatDecisions(res.decisions, res.unitIds);
     recent.set(key, { at: Date.now(), body });
     if (recent.size > 200) recent.delete(recent.keys().next().value!);
     return body;

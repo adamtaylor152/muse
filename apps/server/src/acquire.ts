@@ -858,7 +858,14 @@ function matchesTrackFile(filePath: string, w: Pick<WorkInfo, 'title' | 'artist'
 }
 
 /** Only releases that are really this title (and this season/episode, translating XEM scene numbering when configured). */
-function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: string, sceneRules: SceneMappingRule[] = []): boolean {
+function matches(
+  w: WorkInfo,
+  want: Want,
+  rel: ReturnType<typeof parse>,
+  raw: string,
+  sceneRules: SceneMappingRule[] = [],
+  allowSingleEpisodesInSeason = false,
+): boolean {
   // Music releases are "Artist - Album/Song (Year) [Format]": compare title after stripping release decorations.
   if (isMusicKind(w.kind)) return matchesMusicRelease(raw, w.title, w.artist, w.kind as 'album' | 'track');
   if (![w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
@@ -878,6 +885,9 @@ function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: st
           if (want.episodes) {
             return want.episodes.every((e) => pairs.some((p) => p.season === want.season && p.episode === e));
           }
+          if (allowSingleEpisodesInSeason) {
+            return pairs.some((p) => p.season === want.season);
+          }
           // Season-pack want requires full season coverage, never a single translated episode.
           const inSeason = new Set(pairs.filter((p) => p.season === want.season).map((p) => p.episode));
           return rel.seasonPack ? inSeason.size > 0 : (want.unitIds.length > 0 && inSeason.size >= want.unitIds.length);
@@ -890,6 +900,9 @@ function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: st
           if (want.episodes) {
             return want.episodes.every((e) => mapped.some((m) => m.season === want.season && m.episode === e));
           }
+          if (allowSingleEpisodesInSeason) {
+            return mapped.some((m) => m.season === want.season);
+          }
           const inSeason = new Set(mapped.filter((m) => m.season === want.season).map((m) => m.episode));
           return want.unitIds.length > 0 && inSeason.size >= want.unitIds.length;
         }
@@ -898,12 +911,62 @@ function matches(w: WorkInfo, want: Want, rel: ReturnType<typeof parse>, raw: st
     const seasons = rel.seasons ?? (rel.season !== undefined ? [rel.season] : []);
     if (!seasons.includes(want.season)) return false;
     if (want.episodes) return rel.seasonPack || want.episodes.every((e) => rel.episodes?.includes(e));
-    return rel.seasonPack;
+    return allowSingleEpisodesInSeason ? true : rel.seasonPack;
   }
   return true;
 }
 
 export type Decision = Ranked & { release: IndexerRelease };
+
+async function rankRawReleases(
+  db: pg.Pool,
+  w: WorkInfo,
+  wnt: Want,
+  target: QualityTarget,
+  raw: IndexerRelease[],
+  opts: {
+    workId?: string;
+    version?: Version;
+    sceneRules?: SceneMappingRule[];
+    anyTitle?: boolean;
+    allowSingleEpisodesInSeason?: boolean;
+  } = {},
+): Promise<Decision[]> {
+  const needsSoulseekAge = Boolean(target.delay && (!target.delay.protocol || target.delay.protocol === 'soulseek'));
+  const firstSeen = needsSoulseekAge ? await persistedFirstSeen(db, raw) : undefined;
+  const blocked = opts.workId
+    ? new Set((await db.query<{ title: string }>(`select title from blocklist where work_id = $1`, [opts.workId])).rows.map((r) => r.title))
+    : new Set<string>();
+  const seen = new Set<string>();
+  const candidates: (Candidate & { r: IndexerRelease })[] = [];
+  for (const r of raw) {
+    const key = r.infoHash ?? r.title.toLowerCase();
+    if (seen.has(key) || blocked.has(r.title)) continue;
+    seen.add(key);
+    const release = parse(r.title);
+    // A search in your own words shows everything it finds; you pick which episodes a release covers.
+    if (!opts.anyTitle && !matches(w, wnt, release, r.title, opts.sceneRules ?? [], Boolean(opts.allowSingleEpisodesInSeason))) continue;
+    const seenAt = firstSeen?.get(firstSeenKey(r));
+    const effectiveRelease = seenAt && !r.publishedAt ? { ...r, publishedAt: seenAt } : r;
+    candidates.push({ ...candidateOf(effectiveRelease, seenAt), r: effectiveRelease });
+  }
+  const episodes = wnt.unitIds.length || 1;
+  const current = opts.workId ? await currentFile(db, opts.workId, wnt.unitIds, opts.version ?? null) : undefined;
+  const ctx = { runtimeMinutes: w.runtime ? w.runtime * episodes : undefined, episodes, originalLanguage: w.original_language ?? undefined, current, ...(await engineOptions(db)) };
+  return rank(candidates, target, ctx).map((d) => {
+    const release = (d.candidate as (typeof candidates)[number]).r;
+    if (release.passwordProtected) {
+      return {
+        ...d,
+        accepted: false,
+        verdict: 'Rejected: password-protected archive',
+        rejections: ['Password-protected Usenet archive', ...d.rejections],
+        release,
+      };
+    }
+    return { ...d, release };
+  });
+}
 
 /** Searches every indexer for one want and ranks what comes back against the work's Quality Target. */
 export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?: Fetch, version: Version = null, mode: SearchMode = 'interactive',
@@ -918,38 +981,103 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
   const wnt = ws[0] ?? { unitIds: [], label: w.title };
   const sceneRules = w.kind === 'series' ? await getSceneMappings(db, workId).catch(() => []) : [];
   const raw = opts.raw ?? await searchIndexers(db, w, wnt, mode, f, opts.text, sceneRules);
-  const needsSoulseekAge = Boolean(target.delay && (!target.delay.protocol || target.delay.protocol === 'soulseek'));
-  const firstSeen = needsSoulseekAge ? await persistedFirstSeen(db, raw) : undefined;
-  const blocked = new Set((await db.query<{ title: string }>(`select title from blocklist where work_id = $1`, [workId])).rows.map((r) => r.title));
-  const seen = new Set<string>();
-  const candidates: (Candidate & { r: IndexerRelease })[] = [];
-  for (const r of raw) {
-    const key = r.infoHash ?? r.title.toLowerCase();
-    if (seen.has(key) || blocked.has(r.title)) continue;
-    seen.add(key);
-    const release = parse(r.title);
-    // A search in your own words shows everything it finds; you pick which episodes a release covers.
-    if (!opts.anyTitle && !matches(w, wnt, release, r.title, sceneRules)) continue;
-    const seenAt = firstSeen?.get(firstSeenKey(r));
-    const effectiveRelease = seenAt && !r.publishedAt ? { ...r, publishedAt: seenAt } : r;
-    candidates.push({ ...candidateOf(effectiveRelease, seenAt), r: effectiveRelease });
-  }
-  const episodes = wnt.unitIds.length || 1;
-  const ctx = { runtimeMinutes: w.runtime ? w.runtime * episodes : undefined, episodes, originalLanguage: w.original_language ?? undefined, current: await currentFile(db, workId, wnt.unitIds, version), ...(await engineOptions(db)) };
-  const decisions = rank(candidates, target, ctx).map((d) => {
-    const release = (d.candidate as (typeof candidates)[number]).r;
-    if (release.passwordProtected) {
-      return {
-        ...d,
-        accepted: false,
-        verdict: 'Rejected: password-protected archive',
-        rejections: ['Password-protected Usenet archive', ...d.rejections],
-        release,
-      };
-    }
-    return { ...d, release };
+  const decisions = await rankRawReleases(db, w, wnt, target, raw, {
+    workId,
+    version,
+    sceneRules,
+    anyTitle: opts.anyTitle,
+    allowSingleEpisodesInSeason: mode === 'interactive',
   });
   return { work: w, want: wnt, decisions, target };
+}
+
+/** Interactive preview search for a TMDB movie or TV show that may not be in the library yet. */
+export async function findPreviewReleases(
+  db: pg.Pool,
+  input: {
+    type: 'movie' | 'tv';
+    tmdbId: number;
+    title?: string;
+    year?: number;
+    imdbId?: string;
+    tvdbId?: number;
+    season?: number;
+    episode?: number;
+    text?: string;
+  },
+  f?: Fetch,
+): Promise<{ workId: string | null; unitIds: string[]; decisions: Decision[]; target: QualityTarget }> {
+  const { rows: [existing] } = await db.query<{ work_id: string }>(
+    `select work_id from external_id where provider = 'tmdb' and namespace = $1 and value = $2 and status = 'current' limit 1`,
+    [input.type, String(input.tmdbId)],
+  );
+  if (existing) {
+    const unitIds = input.season !== undefined
+      ? await unitsFor(db, existing.work_id, input.season, input.episode !== undefined ? [input.episode] : undefined)
+      : [];
+    const want: Want = input.season !== undefined
+      ? { season: input.season, episodes: input.episode !== undefined ? [input.episode] : undefined, unitIds, label: '' }
+      : { unitIds: [], label: '' };
+    const res = await findReleases(db, existing.work_id, want, f, null, 'interactive', input.text ? { text: input.text, anyTitle: true } : {});
+    return { workId: existing.work_id, unitIds, decisions: res.decisions, target: res.target };
+  }
+
+  const { rows: [cached] } = await db.query<{
+    title: string | null;
+    year: number | null;
+    runtime: number | null;
+    original_language: string | null;
+    alt_titles: string[];
+    imdb_id: string | null;
+    tvdb_id: string | null;
+  }>(
+    `select coalesce(s.payload->>'title', s.payload->>'name') as title,
+            nullif(left(coalesce(s.payload->>'release_date', s.payload->>'first_air_date', ''), 4), '')::int as year,
+            coalesce((s.payload->>'runtime')::int, (s.payload->'episode_run_time'->>0)::int) as runtime,
+            s.payload->>'original_language' as original_language,
+            ${ALT_TITLES_SQL} as alt_titles,
+            coalesce(s.payload->>'imdb_id', s.payload->'external_ids'->>'imdb_id') as imdb_id,
+            s.payload->'external_ids'->>'tvdb_id' as tvdb_id
+     from source_record s
+     where s.provider = 'tmdb' and s.namespace = $1 and s.value = $2
+     limit 1`,
+    [input.type, String(input.tmdbId)],
+  );
+
+  const resolvedTitle = (input.title?.trim() || cached?.title || '').trim();
+  if (!resolvedTitle && !input.text?.trim()) {
+    throw Object.assign(new Error('Title is required to search releases for an unadded item'), { statusCode: 400 });
+  }
+  const aliases: { provider: string; value: string }[] = [{ provider: 'tmdb', value: String(input.tmdbId) }];
+  const imdb = input.imdbId?.trim() || cached?.imdb_id || undefined;
+  const tvdb = input.tvdbId || (cached?.tvdb_id ? Number(cached.tvdb_id) : undefined);
+  if (imdb) aliases.push({ provider: 'imdb', value: imdb });
+  if (tvdb && Number.isFinite(tvdb)) aliases.push({ provider: 'tvdb', value: String(tvdb) });
+
+  const synthetic: WorkInfo = {
+    id: '',
+    kind: input.type === 'movie' ? 'movie' : 'series',
+    title: resolvedTitle || input.text!.trim(),
+    year: input.year ?? cached?.year ?? null,
+    path: null,
+    root_folder_id: null,
+    artist: null,
+    aliases,
+    runtime: cached?.runtime ?? null,
+    original_language: cached?.original_language ?? null,
+    alt_titles: (cached?.alt_titles ?? []).filter(Boolean),
+    release: null,
+  };
+  const wnt: Want = input.season !== undefined
+    ? { season: input.season, episodes: input.episode !== undefined ? [input.episode] : undefined, unitIds: [], label: synthetic.title }
+    : { unitIds: [], label: synthetic.title };
+  const target = (await defaultQualityTargets(db)).video.config;
+  const raw = await searchIndexers(db, synthetic, wnt, 'interactive', f, input.text?.trim() || undefined, []);
+  const decisions = await rankRawReleases(db, synthetic, wnt, target, raw, {
+    anyTitle: Boolean(input.text?.trim()),
+    allowSingleEpisodesInSeason: true,
+  });
+  return { workId: null, unitIds: [], decisions, target };
 }
 
 const firstSeenKey = (r: Pick<IndexerRelease, 'guid' | 'title'>) =>

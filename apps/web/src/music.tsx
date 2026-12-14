@@ -1849,7 +1849,7 @@ export function MusicAlbumPage() {
                     Upgrade to lossless
                   </button>
                 )}
-                <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Choose a release</button>
+                <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Interactive search</button>
                 <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Editions &amp; cover</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeAlbum()}>Remove</button>
               </>
@@ -2216,7 +2216,7 @@ export function MusicSongPage() {
             ) : standaloneWorkId && admin ? (
               <>
                 <button className="pill pill-white pill-lg" onClick={() => void triggerWorkSearch(standaloneWorkId, data.title)}><Icon.search /> Search now</button>
-                <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Choose a release</button>
+                <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Interactive search</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeSong()}>Remove</button>
               </>
             ) : null}

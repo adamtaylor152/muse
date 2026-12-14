@@ -6,7 +6,7 @@ import type React from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { hue, img, tmdbImg } from './data.ts';
-import { reloadLibrary, toast, type Entry } from './library.ts';
+import { reloadLibrary, remember, toast, type Entry } from './library.ts';
 import { ReportProblem } from './requests.tsx';
 import type { QueueRow } from './activity.tsx';
 import { Face, markWatched, useWorkPlays, Watchers, WatchHistory } from './history.tsx';
@@ -238,7 +238,9 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                       toast(r.grabbed ? `Downloading ${r.release}.` : r.message ?? `No matching releases found for Season ${s.number}.`);
                     } catch (err) { toast((err as Error).message); }
                   }}>Search season now</button>
-                  <button className="link-btn" onClick={() => setSearch({ season: s.number, label: `${e.title}, season ${s.number}` })}>Choose a season pack</button>
+                  <button className="pill pill-glass pill-sm" onClick={() => setSearch({ season: s.number, label: `${e.title} — ${seasonLabel(s.number)}` })}>
+                    <Icon.search /> Interactive search
+                  </button>
                   {data.files.length > 0 && (
                     <button type="button" className="pill pill-glass pill-sm" disabled={probing} onClick={() => void inspectFiles()}>
                       {probing ? 'Inspecting…' : 'Inspect files'}
@@ -272,7 +274,9 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                           : <span className={ep.monitored ? 's-wanted' : 'muted'}>{ep.monitored ? (ep.airDate && ep.airDate.slice(0, 10) > localDay() ? 'Upcoming' : 'Missing') : 'Skipped'}</span>}
                         {admin && <>
                           <input type="checkbox" aria-label={`Download episode ${ep.number}`} checked={ep.monitored} onChange={(x) => monitorUnit(ep, x.target.checked)} />
-                          <button className="icon-link" aria-label={`Choose a release for episode ${ep.number}`} onClick={() => setSearch({ season: s.number, episode: ep.number, label: `${e.title} S${s.number} E${ep.number}` })}>Search</button>
+                          <button className="pill pill-glass pill-sm" aria-label={`Interactive search for episode ${ep.number}`} onClick={() => setSearch({ season: s.number, episode: ep.number, label: `${e.title} S${String(s.number).padStart(2, '0')}E${String(ep.number).padStart(2, '0')}` })}>
+                            <Icon.search /> Interactive search
+                          </button>
                         </>}
                       </li>
                     );
@@ -282,7 +286,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
             </div>
           )}
         </div>
-        {search && <ReleaseSearch workId={workId} {...search} onClose={() => setSearch(undefined)} />}
+        {search && <ReleaseSearch workId={workId} seasons={data.seasons} {...search} onClose={() => setSearch(undefined)} />}
       </div>
     );
   }
@@ -328,7 +332,16 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
             )}
           </div>
           <ul className="season-cards">
-            {seasonOrder(data.seasons).map((s) => <SeasonCard key={s.id} workId={workId} show={e.title} s={s} watched={watched ?? []} />)}
+            {seasonOrder(data.seasons).map((s) => (
+              <SeasonCard
+                key={s.id}
+                workId={workId}
+                show={e.title}
+                s={s}
+                watched={watched ?? []}
+                onSearch={admin ? () => setSearch({ season: s.number, label: `${e.title} — ${seasonLabel(s.number)}` }) : undefined}
+              />
+            ))}
           </ul>
         </section>
       )}
@@ -342,7 +355,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
           </div>
           <div className="hub-actions">
             {admin && standalone && <button className="pill pill-glass hub-btn" onClick={searchNow}>Search now</button>}
-            {admin && standalone && <button className="pill pill-glass hub-btn" onClick={() => setSearch({ label: e.title })}>Choose a release</button>}
+            {admin && standalone && <button className="pill pill-glass hub-btn" onClick={() => setSearch({ label: e.title })}><Icon.search /> Interactive search</button>}
             {admin && data.files.length > 0 && <button className="pill pill-glass hub-btn" onClick={() => setRename(true)}>Rename files</button>}
             {admin && data.files.length > 0 && (
               <button type="button" className="pill pill-glass hub-btn" disabled={probing} onClick={() => void inspectFiles()}>
@@ -528,7 +541,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
         </div>
       </section>
 
-      {search && <ReleaseSearch workId={workId} {...search} onClose={() => setSearch(undefined)} />}
+      {search && <ReleaseSearch workId={workId} seasons={series ? data.seasons : undefined} {...search} onClose={() => setSearch(undefined)} />}
       {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}
       {rename && <RenamePreview workId={workId} onClose={() => { setRename(false); reload(); }} />}
     </>
@@ -574,7 +587,7 @@ export function Ring({ name, avatar, share, size = 32 }: { name: string; avatar:
   );
 }
 
-function SeasonCard({ workId, show, s, watched }: { workId: string; show: string; s: Season; watched: EpisodeWatch[] }) {
+function SeasonCard({ workId, show, s, watched, onSearch }: { workId: string; show: string; s: Season; watched: EpisodeWatch[]; onSearch?: () => void }) {
   const total = s.episodes.length;
   const have = s.episodes.filter((x) => x.hasFile).length;
   const missing = s.episodes.filter((x) => !x.hasFile && x.monitored && x.airDate && x.airDate.slice(0, 10) <= localDay()).length;
@@ -593,6 +606,11 @@ function SeasonCard({ workId, show, s, watched }: { workId: string; show: string
         </span>
         {total > 0 && <span className="meter season-card-meter"><span style={{ width: `${(100 * have) / total}%` }} /></span>}
       </Link>
+      {onSearch && (
+        <button type="button" className="pill pill-glass pill-sm season-card-search" aria-label={`Interactive search for ${seasonLabel(s.number)}`} onClick={onSearch}>
+          <Icon.search /> Interactive search
+        </button>
+      )}
       {people.length > 0 && (
         <ul className="season-rings" aria-label={`Watched by ${people.map((p) => `${p.name} (${p.said})`).join(', ')}`}>
           {people.slice(0, 4).map((p) => <li key={p.account} title={`${p.name}: ${p.said}`}><Ring name={p.name} avatar={p.avatar} share={p.share} size={26} /></li>)}
@@ -732,21 +750,92 @@ const SERVICE_LABEL: Record<string, string> = { AMZN: 'Amazon', NF: 'Netflix', D
 const audioOf = (f: Facts) => f.audio.map((a) => AUDIO_LABEL[a] ?? a).join(' ');
 const coverage = (f: Facts) => f.season === null ? '' : f.seasonPack ? `Season ${f.season}` : f.episodes?.length ? `S${String(f.season).padStart(2, '0')}${f.episodes.map((e) => `E${String(e).padStart(2, '0')}`).join('')}` : '';
 
+export type SearchSeason = {
+  number: number;
+  episodeCount?: number;
+  episodes?: { number: number; title?: string | null }[];
+};
+
+export type PreviewTarget = {
+  type: 'movie' | 'tv';
+  tmdbId: number;
+  title: string;
+  year?: number | null;
+  imdbId?: string | null;
+  tvdbId?: number | null;
+};
+
 /**
- * Every release your indexers have for a title (or an episode), best first: why each one fits or doesn't, sortable and
- * filterable, with a search in your own words when the name is unusual. Rejected releases ask before downloading.
+ * Interactive search across every connected indexer (Prowlarr / Jackett) for a movie, TV series, season, or episode.
+ * Shows all releases by default (Quality Target matches first, followed by rejected releases with clear reasons and
+ * "Download anyway"), sortable/filterable, with a TV season/episode scope picker and custom free-text query override.
  */
-export function ReleaseSearch({ workId, season, episode, label, onClose }: { workId: string; season?: number; episode?: number; label: string; onClose: () => void }) {
+export function ReleaseSearch({
+  workId,
+  preview,
+  season,
+  episode,
+  seasons: propSeasons,
+  isSeries,
+  label,
+  onClose,
+}: {
+  workId?: string;
+  preview?: PreviewTarget;
+  season?: number;
+  episode?: number;
+  seasons?: SearchSeason[];
+  isSeries?: boolean;
+  label: string;
+  onClose: () => void;
+}) {
   const [text, setText] = useState('');
   const [query, setQuery] = useState('');
   const [fresh, setFresh] = useState(0);
+  const [pickedSeason, setPickedSeason] = useState<number | undefined>(season);
+  const [pickedEpisode, setPickedEpisode] = useState<number | undefined>(episode);
+  const [grabbingGuid, setGrabbingGuid] = useState<string | null>(null);
+
+  // Load seasons/episodes when opened from a TV series hero that only passed workId.
+  const { data: workDetail } = useApi<WorkDetail>(workId && !propSeasons && isSeries ? `/works/${workId}` : null);
+  const seasons: SearchSeason[] = propSeasons ?? (workDetail?.seasons ?? []);
+  const orderedSeasons = seasons.length
+    ? [...seasons].sort((a, b) => (a.number === 0 ? 1 : b.number === 0 ? -1 : a.number - b.number))
+    : [];
+  const activeSeason = pickedSeason !== undefined ? orderedSeasons.find((s) => s.number === pickedSeason) : undefined;
+  const seasonEpisodes: { number: number; title?: string | null }[] = activeSeason
+    ? (activeSeason.episodes?.length
+        ? activeSeason.episodes
+        : Array.from({ length: activeSeason.episodeCount ?? 0 }, (_, idx) => ({ number: idx + 1 })))
+    : [];
+  const showSeriesScope = orderedSeasons.length > 0;
+
   const params = new URLSearchParams();
-  if (season !== undefined) params.set('season', String(season));
-  if (episode !== undefined) params.set('episode', String(episode));
-  if (query) params.set('q', query);
-  if (fresh) params.set('fresh', String(fresh));
-  const { data, error } = useApi<Decision[]>(`/works/${workId}/releases?${params}`);
-  const [showAll, setShowAll] = useState(false);
+  if (workId) {
+    if (pickedSeason !== undefined) params.set('season', String(pickedSeason));
+    else if (showSeriesScope || isSeries) params.set('scope', 'all');
+    if (pickedEpisode !== undefined) params.set('episode', String(pickedEpisode));
+    if (query) params.set('q', query);
+    if (fresh) params.set('fresh', String(fresh));
+  } else if (preview) {
+    params.set('type', preview.type);
+    params.set('tmdbId', String(preview.tmdbId));
+    if (preview.title) params.set('title', preview.title);
+    if (preview.year) params.set('year', String(preview.year));
+    if (preview.imdbId) params.set('imdbId', preview.imdbId);
+    if (preview.tvdbId) params.set('tvdbId', String(preview.tvdbId));
+    if (pickedSeason !== undefined) params.set('season', String(pickedSeason));
+    if (pickedEpisode !== undefined) params.set('episode', String(pickedEpisode));
+    if (query) params.set('q', query);
+    if (fresh) params.set('fresh', String(fresh));
+  }
+  const searchUrl = workId
+    ? `/works/${workId}/releases?${params}`
+    : preview
+      ? `/releases/search?${params}`
+      : null;
+  const { data, error } = useApi<Decision[]>(searchUrl);
+  const [matchFilter, setMatchFilter] = useState<'all' | 'fit' | 'rejected'>('all');
   const [sort, setSort] = useState<SortKey>('rank');
   const [res, setRes] = useState('');
   const [indexer, setIndexer] = useState('');
@@ -763,6 +852,7 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
   const own = Boolean(query);
 
   const blockRelease = async (d: Decision) => {
+    if (!workId) return;
     try {
       await api(`/works/${workId}/blocklist`, { json: { title: d.release.title, guid: d.release.guid } });
       setBlocked((prev) => new Set([...prev, d.release.guid]));
@@ -774,17 +864,30 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
 
   const grab = async (d: Decision) => {
     if (!d.accepted && !confirm(`This release doesn’t fit your Quality Target:\n\n• ${d.rejections.join('\n• ')}\n\nDownload it anyway?`)) return;
-    const o = override[d.release.guid];
-    const eps = (o?.episodes ?? '').split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n > 0);
-    const body = o && (o.season !== '' || eps.length)
-      ? { release: d.release, verdict: d.verdict, season: Number(o.season || season || 1), episodes: eps.length ? eps : undefined }
-      : { release: d.release, verdict: d.verdict, unitIds: d.unitIds };
+    setGrabbingGuid(d.release.guid);
     try {
-      await api(`/works/${workId}/grab`, { json: body });
+      let targetWorkId = workId;
+      if (!targetWorkId && preview) {
+        const added = await api<Entry>('/library', { json: { type: preview.type, tmdbId: preview.tmdbId, search: false } });
+        remember([added]);
+        targetWorkId = added.id;
+      }
+      if (!targetWorkId) throw new Error('Could not resolve library title to grab release');
+      const o = override[d.release.guid];
+      const eps = (o?.episodes ?? '').split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+      const body = o && (o.season !== '' || eps.length)
+        ? { release: d.release, verdict: d.verdict, season: Number(o.season || pickedSeason || 1), episodes: eps.length ? eps : undefined }
+        : !workId && pickedSeason !== undefined
+          ? { release: d.release, verdict: d.verdict, season: pickedSeason, ...(pickedEpisode !== undefined ? { episodes: [pickedEpisode] } : {}) }
+          : { release: d.release, verdict: d.verdict, unitIds: d.unitIds };
+      await api(`/works/${targetWorkId}/grab`, { json: body });
       toast(`Downloading ${d.release.title}.`);
+      if (!workId) void reloadLibrary();
       onClose();
     } catch (e) {
       toast((e as Error).message);
+    } finally {
+      setGrabbingGuid(null);
     }
   };
 
@@ -796,25 +899,70 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
   const hasFreeleech = all.some((d) => d.release.flags?.includes('freeleech'));
   const hasPacks = all.some((d) => d.facts.seasonPack) && all.some((d) => !d.facts.seasonPack);
   const hasMusic = all.some((d) => Boolean((d as Decision & { music?: { lossless?: boolean } | null }).music));
+  const fits = all.filter((d) => d.accepted).length;
+  const rejectedCount = all.length - fits;
   const shown = all
-    .filter((d) => showAll || own || d.accepted)
+    .filter((d) => own || matchFilter === 'all' || (matchFilter === 'fit' ? d.accepted : !d.accepted))
     .filter((d) => (!res || d.facts.resolution === res) && (!indexer || d.release.indexer === indexer) && (!protocol || d.release.protocol === protocol)
       && (!codec || d.facts.codec === codec) && (!hdr || (hdr === 'hdr') === d.facts.hdr.length > 0)
       && (!freeleechOnly || Boolean(d.release.flags?.includes('freeleech')))
       && (!packFilter || (packFilter === 'pack' ? d.facts.seasonPack : !d.facts.seasonPack))
       && (!losslessOnly || Boolean((d as Decision & { music?: { lossless?: boolean } | null }).music?.lossless)))
     .sort(SORTS[sort]);
-  const fits = all.filter((d) => d.accepted).length;
-  const pickedUnits = season !== undefined;
+  const pickedUnits = pickedSeason !== undefined;
+  const baseLabel = label.split(' — ')[0];
+  const scopeLabel = pickedSeason === undefined
+    ? label
+    : pickedEpisode !== undefined
+      ? `${baseLabel} · S${String(pickedSeason).padStart(2, '0')}E${String(pickedEpisode).padStart(2, '0')}`
+      : `${baseLabel} · ${seasonLabel(pickedSeason)}`;
 
   return (
-    <Modal title={`Releases for ${label}`} onClose={onClose}>
+    <Modal title={`Interactive search — ${scopeLabel}`} onClose={onClose}>
+      {showSeriesScope && (
+        <div className="release-scope" role="group" aria-label="Search scope">
+          <label className="select-label">
+            <span>Season</span>
+            <select
+              aria-label="Search season"
+              value={pickedSeason === undefined ? '' : String(pickedSeason)}
+              onChange={(e) => {
+                const next = e.target.value === '' ? undefined : Number(e.target.value);
+                setPickedSeason(next);
+                setPickedEpisode(undefined);
+              }}
+            >
+              <option value="">All seasons (series search)</option>
+              {orderedSeasons.map((s) => (
+                <option key={s.number} value={String(s.number)}>{seasonLabel(s.number)}</option>
+              ))}
+            </select>
+          </label>
+          {pickedSeason !== undefined && (
+            <label className="select-label">
+              <span>Episode</span>
+              <select
+                aria-label="Search episode"
+                value={pickedEpisode === undefined ? '' : String(pickedEpisode)}
+                onChange={(e) => setPickedEpisode(e.target.value === '' ? undefined : Number(e.target.value))}
+              >
+                <option value="">All in {seasonLabel(pickedSeason)} (packs &amp; episodes)</option>
+                {seasonEpisodes.map((ep) => (
+                  <option key={ep.number} value={String(ep.number)}>
+                    E{String(ep.number).padStart(2, '0')}{ep.title ? ` — ${ep.title}` : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+      )}
       <form className="inline-form" onSubmit={(e) => { e.preventDefault(); setQuery(text.trim()); }}>
-        <input type="search" value={text} onChange={(e) => setText(e.target.value)} placeholder="Search in your own words, e.g. the original title" aria-label="Search in your own words" />
-        <button className="pill pill-glass">{text.trim() ? 'Search' : 'Back to the usual search'}</button>
-        <button type="button" className="link-btn" onClick={() => setFresh(Date.now())}>Ask the indexers again</button>
+        <input type="search" value={text} onChange={(e) => setText(e.target.value)} placeholder="Override search query (optional, e.g. original or alternate title)" aria-label="Search in your own words" />
+        <button className="pill pill-glass">{text.trim() ? 'Search' : 'Reset query'}</button>
+        <button type="button" className="link-btn" onClick={() => setFresh(Date.now())}>Refresh from indexers</button>
       </form>
-      {error ? <p className="form-error">{error}</p> : !data ? <p className="empty">Asking your indexers…</p> : (
+      {error ? <p className="form-error">{error}</p> : !data ? <p className="empty">Querying your indexers…</p> : (
         <>
           <div className="toolbar release-tools">
             <label className="select-label">Sort by
@@ -844,10 +992,21 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
               </div>
             )}
           </div>
-          <p className="muted">
-            {own ? `${all.length} releases for “${query}”. Check each name: say which episodes it covers if it isn’t this title’s usual name.` : `${fits} of ${all.length} releases fit your Quality Target.`}
-            {!own && all.some((d) => !d.accepted) && <button className="link-btn" onClick={() => setShowAll(!showAll)}>{showAll ? ' Hide the ones that don’t fit' : ' Show all'}</button>}
-          </p>
+          <div className="release-summary-bar">
+            <p className="muted" style={{ margin: 0 }}>
+              {own
+                ? `${all.length} release${all.length === 1 ? '' : 's'} for “${query}”.`
+                : `${all.length} release${all.length === 1 ? '' : 's'} found · ${fits} match${fits === 1 ? 'es' : ''} your Quality Target${rejectedCount > 0 ? ` · ${rejectedCount} outside profile (downloadable anyway)` : ''}.`}
+              {!workId && preview && ' Picking a release adds this title to your library automatically.'}
+            </p>
+            {!own && all.length > 0 && rejectedCount > 0 && (
+              <div className="chips" role="group" aria-label="Profile match filter">
+                <button type="button" aria-pressed={matchFilter === 'all'} onClick={() => setMatchFilter('all')}>All ({all.length})</button>
+                <button type="button" aria-pressed={matchFilter === 'fit'} onClick={() => setMatchFilter('fit')}>Matches ({fits})</button>
+                <button type="button" aria-pressed={matchFilter === 'rejected'} onClick={() => setMatchFilter('rejected')}>Outside profile ({rejectedCount})</button>
+              </div>
+            )}
+          </div>
           <ul className="releases">
             {shown.map((d) => {
               const r = d.release;
@@ -882,25 +1041,33 @@ export function ReleaseSearch({ workId, season, episode, label, onClose }: { wor
                     </span>
                     <small className="muted">{[r.indexer, r.sizeBytes && bytes(r.sizeBytes), r.protocol === 'torrent' ? `${r.seeders ?? 0} seeders${r.peers !== undefined ? `, ${r.peers} peers` : ''}` : 'Usenet', r.publishedAt && ago(r.publishedAt), d.facts.group && `by ${d.facts.group}`].filter(Boolean).join(', ')}</small>
                     <small className={d.accepted ? 's-available' : 's-problem'}>
-                      {d.accepted ? (d.rank === 1 && !own ? `Best match: ${d.verdict}` : d.verdict) : d.rejections[0]}
-                      {d.rejections.length > 1 && <button className="link-btn" aria-expanded={why} onClick={() => setOpen(why ? undefined : r.guid)}>{why ? ' Less' : ` +${d.rejections.length - 1} more`}</button>}
+                      {d.accepted ? (d.rank === 1 && !own ? `Best match: ${d.verdict}` : d.verdict) : `Outside profile: ${d.rejections[0]}`}
+                      {d.rejections.length > 1 && <> · <button className="link-btn" aria-expanded={why} onClick={() => setOpen(why ? undefined : r.guid)}>{why ? 'Less' : `+${d.rejections.length - 1} more`}</button></>}
                     </small>
                     {why && <ul className="why">{d.rejections.slice(1).map((x) => <li key={x}>{x}</li>)}</ul>}
-                    {(own || (pickedUnits && !d.unitIds.length)) && (
+                    {(own || (pickedUnits && !d.unitIds.length && Boolean(workId))) && (
                       <span className="episode-pick">
-                        Covers <label>season <input type="number" min={0} value={o?.season ?? String(d.facts.season ?? season ?? '')} onChange={(e) => setOverride({ ...override, [r.guid]: { season: e.target.value, episodes: o?.episodes ?? (d.facts.episodes?.join(', ') ?? '') } })} aria-label="Season" /></label>
-                        <label>episodes <input value={o?.episodes ?? (d.facts.episodes?.join(', ') ?? '')} onChange={(e) => setOverride({ ...override, [r.guid]: { season: o?.season ?? String(d.facts.season ?? season ?? ''), episodes: e.target.value } })} placeholder="all" aria-label="Episodes" /></label>
+                        Covers <label>season <input type="number" min={0} value={o?.season ?? String(d.facts.season ?? pickedSeason ?? '')} onChange={(e) => setOverride({ ...override, [r.guid]: { season: e.target.value, episodes: o?.episodes ?? (d.facts.episodes?.join(', ') ?? '') } })} aria-label="Season" /></label>
+                        <label>episodes <input value={o?.episodes ?? (d.facts.episodes?.join(', ') ?? '')} onChange={(e) => setOverride({ ...override, [r.guid]: { season: o?.season ?? String(d.facts.season ?? pickedSeason ?? ''), episodes: e.target.value } })} placeholder="all" aria-label="Episodes" /></label>
                       </span>
                     )}
                   </div>
                   <div className="row-actions">
-                    <button className={d.accepted && d.rank === 1 && !own ? 'pill pill-white' : 'pill pill-glass'} onClick={() => grab(d)}>{d.accepted ? 'Download' : 'Download anyway'}</button>
-                    <button type="button" className="pill pill-glass pill-sm" title="Blocklist this release so Muse 360 never picks it" onClick={() => void blockRelease(d)}>Block</button>
+                    <button
+                      className={d.accepted && d.rank === 1 && !own ? 'pill pill-white' : 'pill pill-glass'}
+                      disabled={grabbingGuid !== null}
+                      onClick={() => void grab(d)}
+                    >
+                      {grabbingGuid === r.guid ? 'Sending…' : d.accepted ? 'Download' : 'Download anyway'}
+                    </button>
+                    {workId && (
+                      <button type="button" className="pill pill-glass pill-sm" title="Blocklist this release so Muse 360 never picks it" onClick={() => void blockRelease(d)}>Block</button>
+                    )}
                   </div>
                 </li>
               );
             })}
-            {!shown.length && <li className="empty">{all.length ? 'No releases match these filters.' : own ? `Nothing found for “${query}”.` : 'No releases found. Try your own words above, or check that an indexer is connected in Settings.'}</li>}
+            {!shown.length && <li className="empty">{all.length ? 'No releases match these filters.' : own ? `Nothing found for “${query}”.` : 'No releases found. Try an override query above, or verify Prowlarr / Jackett is connected in Settings → Indexers.'}</li>}
           </ul>
         </>
       )}
