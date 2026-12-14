@@ -185,9 +185,9 @@ export function ListsPage() {
         </div>
         <div className="lists-head-controls">
           <div className="chips chips-scroll" role="tablist" aria-label="Collections view">
-            <button role="tab" aria-selected={tab === 'lists'} aria-pressed={tab === 'lists'} onClick={() => setTab('lists')}>Movies &amp; TV</button>
-            <button role="tab" aria-selected={tab === 'music'} aria-pressed={tab === 'music'} onClick={() => setTab('music')}>Music</button>
-            <button role="tab" aria-selected={tab === 'smart'} aria-pressed={tab === 'smart'} onClick={() => setTab('smart')}>Smart collections</button>
+            <button role="tab" aria-selected={tab === 'lists'} onClick={() => setTab('lists')}>Movies &amp; TV</button>
+            <button role="tab" aria-selected={tab === 'music'} onClick={() => setTab('music')}>Music</button>
+            <button role="tab" aria-selected={tab === 'smart'} onClick={() => setTab('smart')}>Smart collections</button>
           </div>
           {tab !== 'smart' && (
             <form className="lists-search" onSubmit={(e) => void open(e)}>

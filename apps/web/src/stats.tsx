@@ -256,8 +256,8 @@ export function StatsPage() {
       </div>
       <div className="stats-filters">
         <div className="chips" role="tablist" aria-label="Stats section">
-          <button role="tab" aria-selected={statsTab === 'overview'} aria-pressed={statsTab === 'overview'} onClick={() => setStatsTab('overview')}>Overview</button>
-          <button role="tab" aria-selected={statsTab === 'music'} aria-pressed={statsTab === 'music'} onClick={() => setStatsTab('music')}>Music</button>
+          <button role="tab" aria-selected={statsTab === 'overview'} onClick={() => setStatsTab('overview')}>Overview</button>
+          <button role="tab" aria-selected={statsTab === 'music'} onClick={() => setStatsTab('music')}>Music</button>
         </div>
         <div className="chips chips-scroll" role="group" aria-label="Time range">{RANGES.map(([d, l]) => <button key={d} aria-pressed={days === d} onClick={() => setDays(d)}>{l}</button>)}</div>
         {statsTab === 'overview' && people.length > 1 && (

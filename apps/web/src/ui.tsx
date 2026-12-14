@@ -1,5 +1,5 @@
 import { Link } from '@tanstack/react-router';
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { hue, img, nextImageFallback, STATUS_LABEL, type Item, type Status } from './data.ts';
 import { api, useApi } from './api.ts';
 import type { QueueRow } from './activity.tsx';
@@ -218,6 +218,59 @@ export function WideCard({ item, label, progress, stalled }: { item: Item; label
       </div>
     </Link>
   );
+}
+
+const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Traps keyboard focus inside a modal/drawer/sheet, handles Escape, and restores focus on close. */
+export function useFocusTrap(
+  containerRef: RefObject<HTMLElement | null>,
+  active: boolean,
+  onEscape?: () => void,
+) {
+  const onEscRef = useRef(onEscape);
+  onEscRef.current = onEscape;
+
+  useEffect(() => {
+    if (!active) return;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    const el = containerRef.current;
+    if (el) {
+      const focusables = [...el.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)];
+      (focusables[0] ?? el).focus();
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (onEscRef.current) {
+          e.preventDefault();
+          onEscRef.current();
+        }
+        return;
+      }
+      if (e.key !== 'Tab' || !containerRef.current) return;
+      const focusables = [...containerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter((n) => n.offsetParent !== null);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      if (e.shiftKey) {
+        if (document.activeElement === first || !containerRef.current.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !containerRef.current.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (prevFocus && document.contains(prevFocus)) prevFocus.focus();
+    };
+  }, [active, containerRef]);
 }
 
 // ---------- Horizontal shelf with paging arrows ----------

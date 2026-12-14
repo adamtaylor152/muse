@@ -91,9 +91,9 @@ export function WatchlistPage() {
           <h1 className="page-title">Watchlist</h1>
         </div>
         <div className="chips" role="tablist" aria-label="Saved media">
-          <button role="tab" aria-selected={tab === 'all'} aria-pressed={tab === 'all'} onClick={() => setTab('all')}>All ({videoCount + musicCount})</button>
-          <button role="tab" aria-selected={tab === 'video'} aria-pressed={tab === 'video'} onClick={() => setTab('video')}>Movies &amp; TV ({videoCount})</button>
-          <button role="tab" aria-selected={tab === 'music'} aria-pressed={tab === 'music'} onClick={() => setTab('music')}>Music ({musicCount})</button>
+          <button role="tab" aria-selected={tab === 'all'} onClick={() => setTab('all')}>All ({videoCount + musicCount})</button>
+          <button role="tab" aria-selected={tab === 'video'} onClick={() => setTab('video')}>Movies &amp; TV ({videoCount})</button>
+          <button role="tab" aria-selected={tab === 'music'} onClick={() => setTab('music')}>Music ({musicCount})</button>
         </div>
       </div>
       <p className="muted">

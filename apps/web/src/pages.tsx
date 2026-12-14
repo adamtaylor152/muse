@@ -8,7 +8,7 @@ import { entryOf, entryToItem, reloadLibrary, remember, removeFromLibrary, resol
 import { LogoMark } from './logo.tsx';
 import { Art, Badge, detailLink, HeroTitleLogo, Icon, localDay, PosterCard, PrimaryAction, Shelf, WideCard } from './ui.tsx';
 import { AddArtist, ReleaseSearch, WorkPanel } from './work.tsx';
-import { AddFromServers } from './settings.tsx';
+import { AddFromServers } from './settings-primitives.tsx';
 import { Watchers } from './history.tsx';
 import { RatingIcon } from './rating-icons.tsx';
 import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
@@ -386,8 +386,8 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
         </div>
         {type === 'movie' && !offline && (
           <div className="chips" role="tablist" aria-label="Movies view">
-            <button role="tab" aria-selected={movieTab === 'all'} aria-pressed={movieTab === 'all'} onClick={() => setMovieTab('all')}>All movies</button>
-            <button role="tab" aria-selected={movieTab === 'franchises'} aria-pressed={movieTab === 'franchises'} onClick={() => setMovieTab('franchises')}>Franchises</button>
+            <button role="tab" aria-selected={movieTab === 'all'} onClick={() => setMovieTab('all')}>All movies</button>
+            <button role="tab" aria-selected={movieTab === 'franchises'} onClick={() => setMovieTab('franchises')}>Franchises</button>
           </div>
         )}
       </div>

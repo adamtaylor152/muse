@@ -202,7 +202,7 @@ export function LiveRadioView() {
                 alt=""
                 width={38}
                 height={38}
-                style={{ borderRadius: 8, objectFit: 'cover', flexShrink: 0, background: 'var(--bg-2)' }}
+                style={{ borderRadius: 8, objectFit: 'cover', flexShrink: 0, background: 'var(--surface-2)' }}
                 onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
               />
             ) : (
@@ -214,7 +214,7 @@ export function LiveRadioView() {
                   borderRadius: 8,
                   display: 'grid',
                   placeItems: 'center',
-                  background: 'var(--bg-2)',
+                  background: 'var(--surface-2)',
                   flexShrink: 0,
                   fontSize: 18,
                 }}

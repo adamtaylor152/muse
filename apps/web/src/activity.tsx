@@ -8,7 +8,6 @@ import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { Identify } from './work.tsx';
 import { img, tmdbImg } from './data.ts';
-import { DownloadsCenter } from './downloads-center.tsx';
 
 
 // ---------- History (Activity) ----------
@@ -155,7 +154,7 @@ export function Activity() {
                   ) : null}
                   {open === a.id && (
                     <ul className="verdicts">
-                      {a.data!.top!.map((t) => <li key={t.title} className={t.accepted ? 'ok' : 'no'}><span>{t.title}</span><small className="muted">{t.verdict}</small></li>)}
+                      {a.data!.top!.map((t, idx) => <li key={`${t.title}-${idx}`} className={t.accepted ? 'ok' : 'no'}><span>{t.title}</span><small className="muted">{t.verdict}</small></li>)}
                     </ul>
                   )}
                 </td>
@@ -252,9 +251,13 @@ export function Attention() {
       setSelectedKind('all');
       setPage(0);
     }
+  }, [selectedKind, summary]);
+
+  // Reset pending inline confirmations only when the user switches filter tabs (not on background SSE summary ticks).
+  useEffect(() => {
     setConfirmDismiss(false);
     setConfirmAcceptSuggested(false);
-  }, [selectedKind, summary]);
+  }, [selectedKind]);
 
   const activeTotal = selectedKind === 'all'
     ? (summary?.total ?? data?.length ?? 0)
@@ -393,7 +396,14 @@ export function Attention() {
               <button className="pill pill-glass" onClick={() => setBulk(null)}>Hide</button>
             )}
           </div>
-          <div style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.1)', overflow: 'hidden', margin: '0.7rem 0' }}>
+          <div
+            role="progressbar"
+            aria-label={bulk.mode === 'accept-suggestions' ? 'Bulk accept suggested matches progress' : 'Auto-match progress'}
+            aria-valuenow={pct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.1)', overflow: 'hidden', margin: '0.7rem 0' }}
+          >
             <div style={{ width: `${pct}%`, height: '100%', background: 'var(--accent, #fff)', transition: 'width 200ms ease' }} />
           </div>
           <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', fontSize: '0.85rem' }} className="muted">
@@ -690,10 +700,6 @@ export const queueLabel = (q: QueueRow) =>
     : q.state === 'stalled' ? 'Stalled, waiting for peers'
     : q.state === 'queued' || q.status === 'grabbed' ? 'Waiting to start'
     : `${Math.round(q.progress * 100)}%${q.etaSeconds ? `, ${q.etaSeconds > 3600 ? `${Math.round(q.etaSeconds / 3600)} hr` : `${Math.max(1, Math.round(q.etaSeconds / 60))} min`} left` : ''}`;
-
-export function Queue() {
-  return <DownloadsCenter />;
-}
 
 // ---------- Calendar ----------
 type CalRow = { id: string; workId: string; kind?: 'episode' | 'movie' | 'album'; seriesTitle: string; title: string | null; artistName?: string | null; mbid?: string | null; airDate: string; numbering: { aired?: { season: number; episode: number } }; monitored: boolean; hasFile: boolean; downloadedAt: string | null; downloading: boolean; posterPath: string | null };

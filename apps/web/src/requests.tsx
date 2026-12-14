@@ -94,8 +94,8 @@ export function Requests() {
           <h1 className="page-title">Requests</h1>
         </div>
         <div className="chips" role="tablist">
-          <button role="tab" aria-selected={tab === 'requests'} aria-pressed={tab === 'requests'} onClick={() => setTab('requests')}>Requests</button>
-          <button role="tab" aria-selected={tab === 'issues'} aria-pressed={tab === 'issues'} onClick={() => setTab('issues')}>Problems reported</button>
+          <button role="tab" aria-selected={tab === 'requests'} onClick={() => setTab('requests')}>Requests</button>
+          <button role="tab" aria-selected={tab === 'issues'} onClick={() => setTab('issues')}>Problems reported</button>
         </div>
       </div>
       {tab === 'issues' ? <Issues /> : (

@@ -10,7 +10,7 @@ import {
   type DetectedImportApp,
 } from './import-queue.tsx';
 import { toast } from './library.ts';
-import { Panel, StatusPill } from './settings.tsx';
+import { Panel, StatusPill } from './settings-primitives.tsx';
 
 export function Import() {
   const { staged, setStaged } = usePersistedStagedImports(true);

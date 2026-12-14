@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { absolute, api, bytes, useApi } from './api.ts';
 import { tmdbImg } from './data.ts';
 import { toast } from './library.ts';
-import { Panel, StatusPill } from './settings.tsx';
+import { Panel, StatusPill } from './settings-primitives.tsx';
 
 function CopyField({ label, value, hint }: { label: string; value: string; hint?: string }) {
   const [copied, setCopied] = useState(false);
@@ -357,10 +357,15 @@ export function SeedingManagerPanel() {
   const [visibleTorrents, setVisibleTorrents] = useState(50);
   const [busy, setBusy] = useState(false);
 
-  // Cross-seed finder state
+  // Cross-seed finder state (debounced search so typing doesn't hammer /library/search)
   const [searchQ, setSearchQ] = useState('');
+  const [debouncedSearchQ, setDebouncedSearchQ] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearchQ(searchQ.trim()), 250);
+    return () => clearTimeout(t);
+  }, [searchQ]);
   const { data: libHits } = useApi<{ id: string; title: string; year: number | null; kind: string }[]>(
-    searchQ.trim().length >= 2 ? `/library/search?q=${encodeURIComponent(searchQ.trim())}&limit=8` : null,
+    debouncedSearchQ.length >= 2 ? `/library/search?q=${encodeURIComponent(debouncedSearchQ)}&limit=8` : null,
   );
   const [crossResult, setCrossResult] = useState<CrossSeedRes | null>(null);
   const [crossClientId, setCrossClientId] = useState('');
@@ -622,6 +627,8 @@ export function HouseholdVotingPanel() {
     }
   };
 
+  if (!data) return null;
+
   return (
     <Panel
       title="Household request voting"
@@ -741,7 +748,7 @@ export function MediaOptimizerPanel() {
             <span className="setting-row-title">Compatibility audio track</span>
             <small className="muted">Append a stereo AAC or 5.1 AC3 track alongside TrueHD/DTS-HD so clients direct-play without video transcoding.</small>
           </div>
-          <select value={policy.addCompatAudio} disabled={busy} onChange={(e) => void save({ addCompatAudio: e.target.value as OptimizerPolicy['addCompatAudio'] })}>
+          <select aria-label="Compatibility audio track" value={policy.addCompatAudio} disabled={busy} onChange={(e) => void save({ addCompatAudio: e.target.value as OptimizerPolicy['addCompatAudio'] })}>
             <option value="aac">AAC Stereo (192k)</option>
             <option value="ac3">AC3 5.1 (384k)</option>
             <option value="off">Off</option>
@@ -817,76 +824,7 @@ export function MediaOptimizerPanel() {
   );
 }
 
-// ---------- 6. Indexer Health, Daily API Budgets & Cooldowns ----------
-type IndexerHealthItem = {
-  indexerId: string;
-  name: string;
-  implementation: string;
-  enabled: boolean;
-  requestsToday: number;
-  dailyApiLimit: number;
-  grabsToday: number;
-  dailyGrabLimit: number;
-  consecutiveFailures: number;
-  avgLatencyMs: number;
-  lastError: string | null;
-  cooldownUntil: string | null;
-  status: 'healthy' | 'cooldown' | 'budget-exceeded' | 'disabled';
-};
-
-export function IndexerHealthPanel() {
-  const { data, reload } = useApi<{ indexers: IndexerHealthItem[] }>('/indexers/health');
-  const [busyId, setBusyId] = useState<string>();
-  if (!data?.indexers.length) return null;
-
-  const reset = async (id: string, name: string) => {
-    setBusyId(id);
-    try {
-      await api(`/indexers/${id}/reset-health`, { method: 'POST' });
-      toast(`Cleared cooldown for ${name}.`);
-      reload();
-    } catch (e) {
-      toast((e as Error).message);
-    } finally {
-      setBusyId(undefined);
-    }
-  };
-
-  return (
-    <Panel
-      title="Indexer health & daily budgets"
-      lede="Live request latency, daily API/grab caps, and automatic cooldown backoff when indexers rate-limit or fail."
-      actions={<button type="button" className="pill pill-glass pill-sm" onClick={reload}>Refresh</button>}
-    >
-      <ul className="rows">
-        {data.indexers.map((ix) => (
-          <li key={ix.indexerId} className="row">
-            <div className="row-main">
-              <span className="row-title">
-                {ix.name}{' '}
-                <StatusPill tone={ix.status === 'healthy' ? 'ok' : ix.status === 'disabled' ? 'muted' : ix.status === 'budget-exceeded' ? 'warn' : 'bad'}>
-                  {ix.status === 'healthy' ? 'Healthy' : ix.status === 'cooldown' ? 'Cooling down' : ix.status === 'budget-exceeded' ? 'Budget reached' : 'Disabled'}
-                </StatusPill>
-              </span>
-              <small className="muted row-sub">
-                API today: {ix.requestsToday}{ix.dailyApiLimit > 0 ? `/${ix.dailyApiLimit}` : ''} · Grabs today: {ix.grabsToday}{ix.dailyGrabLimit > 0 ? `/${ix.dailyGrabLimit}` : ''}
-                {ix.avgLatencyMs > 0 ? ` · ${ix.avgLatencyMs}ms avg` : ''}
-                {ix.lastError ? ` · Last error: ${ix.lastError}` : ''}
-              </small>
-            </div>
-            {(ix.status === 'cooldown' || ix.consecutiveFailures > 0) && (
-              <button type="button" className="pill pill-glass pill-sm" disabled={busyId === ix.indexerId} onClick={() => void reset(ix.indexerId, ix.name)}>
-                Reset cooldown
-              </button>
-            )}
-          </li>
-        ))}
-      </ul>
-    </Panel>
-  );
-}
-
-// ---------- 7. Custom Automation Hooks (Webhooks & Scripts) ----------
+// ---------- 6. Custom Automation Hooks (Webhooks & Scripts) ----------
 type HookItem = {
   id: string;
   name: string;
@@ -911,8 +849,10 @@ export function AutomationHooksPanel() {
 
   const toggleEvent = (ev: string) => setEvents((prev) => (prev.includes(ev) ? prev.filter((x) => x !== ev) : [...prev, ev]));
 
+  const hasTarget = kind === 'webhook' ? Boolean(url.trim()) : Boolean(scriptPath.trim());
+
   const createHook = async () => {
-    if (!name.trim() || !events.length) return;
+    if (!name.trim() || !events.length || !hasTarget) return;
     setBusy(true);
     try {
       await api('/hooks', {
@@ -953,12 +893,15 @@ export function AutomationHooksPanel() {
 
   const deleteHook = async (h: HookItem) => {
     if (!confirm(`Delete automation hook “${h.name}”?`)) return;
+    setBusy(true);
     try {
       await api(`/hooks/${h.id}`, { method: 'DELETE' });
       toast(`Deleted “${h.name}”.`);
       reload();
     } catch (e) {
       toast((e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -975,16 +918,16 @@ export function AutomationHooksPanel() {
       {adding && (
         <div className="callout" style={{ display: 'grid', gap: '0.65rem', marginBottom: '0.75rem' }}>
           <div className="inline-form">
-            <input placeholder="Hook name (e.g. Notify NAS script)" value={name} onChange={(e) => setName(e.target.value)} style={{ flex: 2 }} />
-            <select value={kind} onChange={(e) => setKind(e.target.value as 'webhook' | 'script')}>
+            <input aria-label="Hook name" placeholder="Hook name (e.g. Notify NAS script)" value={name} onChange={(e) => setName(e.target.value)} style={{ flex: 2 }} />
+            <select aria-label="Hook kind" value={kind} onChange={(e) => setKind(e.target.value as 'webhook' | 'script')}>
               <option value="webhook">HTTP webhook</option>
               <option value="script">Local script</option>
             </select>
           </div>
           {kind === 'webhook' ? (
-            <input type="url" placeholder="https://hooks.example.com/muse" value={url} onChange={(e) => setUrl(e.target.value)} />
+            <input type="url" aria-label="Webhook URL" placeholder="https://hooks.example.com/muse" value={url} onChange={(e) => setUrl(e.target.value)} />
           ) : (
-            <input placeholder="/scripts/on-import.sh (must be executable)" value={scriptPath} onChange={(e) => setScriptPath(e.target.value)} />
+            <input aria-label="Script path" placeholder="/scripts/on-import.sh (must be executable)" value={scriptPath} onChange={(e) => setScriptPath(e.target.value)} />
           )}
           <div className="chips" role="group" aria-label="Trigger events">
             {(data?.events ?? ['grab', 'import', 'upgrade', 'rename', 'delete', 'request', 'health']).map((ev) => (
@@ -992,7 +935,7 @@ export function AutomationHooksPanel() {
             ))}
           </div>
           <div>
-            <button type="button" className="pill pill-white pill-sm" disabled={busy || !name.trim() || !events.length} onClick={() => void createHook()}>
+            <button type="button" className="pill pill-white pill-sm" disabled={busy || !name.trim() || !events.length || !hasTarget} onClick={() => void createHook()}>
               {busy ? 'Saving…' : 'Save hook'}
             </button>
           </div>

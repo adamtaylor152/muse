@@ -8,7 +8,7 @@ import { ImportCelebrationHost, ImportQueueBanner, useImportQueue } from './impo
 import { entryToItem, remember, statusOf, toast, useLibrary, useToasts, type Entry } from './library.ts';
 import { Logo } from './logo.tsx';
 import { AutoOnboarding } from './plex-panel.tsx';
-import { Art, detailLink, Icon } from './ui.tsx';
+import { Art, detailLink, Icon, useFocusTrap } from './ui.tsx';
 import { MusicPreviewBar } from './music-extras.tsx';
 import { desktopBridge } from './desktop.ts';
 
@@ -123,6 +123,8 @@ export function Shell() {
   const downloadIssues = (downloadsOverview?.summary.blockedCount ?? 0) + (downloadsOverview?.summary.failedCount ?? 0);
   const [open, setOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const mobileSheetRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(mobileSheetRef, sheetOpen, () => setSheetOpen(false));
   const [scrolled, setScrolled] = useState(false);
   const more = useRef<HTMLDetailsElement>(null);
   const path = useLocation({ select: (l) => l.pathname });
@@ -302,7 +304,7 @@ export function Shell() {
       {sheetOpen && (
         <>
           <div className="mobile-sheet-backdrop" onClick={() => setSheetOpen(false)} aria-hidden="true" />
-          <div id="mobile-more-sheet" className="mobile-sheet" role="dialog" aria-label="More navigation">
+          <div id="mobile-more-sheet" ref={mobileSheetRef} tabIndex={-1} className="mobile-sheet" role="dialog" aria-modal="true" aria-label="More navigation">
             <div className="mobile-sheet-handle" aria-hidden="true" />
             <button
               type="button"

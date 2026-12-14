@@ -17,7 +17,7 @@ import {
 } from './import-queue.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Logo } from './logo.tsx';
-import { CopyBox, KindTag, StatusPill } from './settings.tsx';
+import { CopyBox, KindTag, StatusPill } from './settings-primitives.tsx';
 
 export type WizardStatus = 'in_progress' | 'completed' | 'skipped';
 export type WizardPath = 'fresh' | 'migrate';
@@ -2415,14 +2415,14 @@ function MediaServerStep({
       )}
 
       <div className="chips" role="tablist" aria-label="Media server type">
-        <button type="button" role="tab" aria-selected={tab === 'plex'} aria-pressed={tab === 'plex'} onClick={() => { setTab('plex'); setError(undefined); }}>
+        <button type="button" role="tab" aria-selected={tab === 'plex'} onClick={() => { setTab('plex'); setError(undefined); }}>
           Plex{detected.some((d) => d.kind === 'plex') ? ' ●' : ''}
         </button>
-        <button type="button" role="tab" aria-selected={tab === 'jellyfin'} aria-pressed={tab === 'jellyfin'} onClick={() => { setTab('jellyfin'); setError(undefined); }}>
+        <button type="button" role="tab" aria-selected={tab === 'jellyfin'} onClick={() => { setTab('jellyfin'); setError(undefined); }}>
           Jellyfin / Emby{detectedJf ? ' ●' : ''}
         </button>
         {showMusic && (
-          <button type="button" role="tab" aria-selected={tab === 'subsonic'} aria-pressed={tab === 'subsonic'} onClick={() => { setTab('subsonic'); setError(undefined); }}>
+          <button type="button" role="tab" aria-selected={tab === 'subsonic'} onClick={() => { setTab('subsonic'); setError(undefined); }}>
             Navidrome{detectedNav ? ' ●' : ''}
           </button>
         )}

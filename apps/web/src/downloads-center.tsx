@@ -9,6 +9,7 @@ import { canDo, useMe } from './auth.tsx';
 import { img, tmdbImg } from './data.ts';
 import { toast, type IndexEntry } from './library.ts';
 import { LogoMark } from './logo.tsx';
+import { useFocusTrap } from './ui.tsx';
 
 export type DownloadStatusMessage = {
   code: string;
@@ -211,7 +212,7 @@ export function DownloadsCenter() {
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [polling, setPolling] = useState(false);
-  const [inspectItem, setInspectItem] = useState<TrackedDownloadItem | null>(null);
+  const [inspectId, setInspectId] = useState<string | null>(null);
   const [removeTargets, setRemoveTargets] = useState<TrackedDownloadItem[] | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [speedHistory, setSpeedHistory] = useState<number[]>([]);
@@ -248,6 +249,7 @@ export function DownloadsCenter() {
   const clients = overview?.clients ?? [];
   const items = overview?.items ?? [];
   const summary = overview?.summary;
+  const inspectItem = useMemo(() => (inspectId ? items.find((i) => i.id === inspectId) ?? null : null), [inspectId, items]);
 
   // "Now arriving" cinema stage items: active downloading / post-processing / importing.
   const arrivingItems = useMemo(
@@ -364,7 +366,7 @@ export function DownloadsCenter() {
 
   const importOne = async (item: TrackedDownloadItem, force = false) => {
     if (!item.workId && !item.grabId) {
-      setInspectItem(item);
+      setInspectId(item.id);
       return;
     }
     setBusy(true);
@@ -650,10 +652,12 @@ export function DownloadsCenter() {
                 <article
                   key={item.id}
                   className="dl-wide-card"
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => admin && setInspectItem(item)}
-                  onKeyDown={(e) => { if (admin && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); setInspectItem(item); } }}
+                  {...(admin ? {
+                    role: 'button',
+                    tabIndex: 0,
+                    onClick: () => setInspectId(item.id),
+                    onKeyDown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setInspectId(item.id); } },
+                  } : {})}
                 >
                   <div className="dl-wide-art" style={bg ? { backgroundImage: `url(${bg})` } : undefined} />
                   <div className="dl-wide-scrim" />
@@ -668,7 +672,7 @@ export function DownloadsCenter() {
                       <span className="tabular">{[eta || `${pct}%`, item.sizeBytes > 0 ? bytes(item.sizeBytes) : null].filter(Boolean).join(' · ')}</span>
                     </div>
                   </div>
-                  <div className={`dl-wide-bar${isMoving ? ' is-moving' : ''}`} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                  <div className={`dl-wide-bar${isMoving ? ' is-moving' : ''}`} role="progressbar" aria-label={`${item.workTitle} download progress`} aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
                     <span style={{ width: `${isMoving ? 100 : pct}%` }} />
                   </div>
                 </article>
@@ -787,15 +791,15 @@ export function DownloadsCenter() {
             ].filter(Boolean);
 
             return (
-              <div key={item.id} role="listitem" className={`dl-row${isPicked ? ' is-picked' : ''}`}>
-                {admin ? (
+              <div key={item.id} role="listitem" className={`dl-row${isPicked ? ' is-picked' : ''}${!admin ? ' is-readonly' : ''}`}>
+                {admin && (
                   <input
                     type="checkbox"
                     aria-label={`Select ${item.workTitle}`}
                     checked={isPicked}
                     onChange={() => togglePick(item.id)}
                   />
-                ) : <span />}
+                )}
 
                 {/* 2:3 Poster Anchor */}
                 {poster ? (
@@ -853,7 +857,7 @@ export function DownloadsCenter() {
                             : ''}
                   </div>
                   {item.state !== 'imported' && (
-                    <div className={`dl-thin-bar is-${st.tone}`} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                    <div className={`dl-thin-bar is-${st.tone}`} role="progressbar" aria-label={`${item.workTitle} progress`} aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
                       <span style={{ width: `${pct}%` }} />
                     </div>
                   )}
@@ -872,7 +876,7 @@ export function DownloadsCenter() {
                         {item.workId ? (item.state === 'import_blocked' ? 'Force import' : 'Import') : 'Assign'}
                       </button>
                     )}
-                    <button type="button" className="dl-btn-text" onClick={() => setInspectItem(item)}>
+                    <button type="button" className="dl-btn-text" onClick={() => setInspectId(item.id)}>
                       Inspect
                     </button>
                     {item.state !== 'imported' && (
@@ -934,9 +938,10 @@ export function DownloadsCenter() {
       {/* Fixed Slide-Over Manual Import & Rescue Inspector */}
       {admin && inspectItem && (
         <ManualImportDrawer
+          key={inspectItem.id}
           item={inspectItem}
-          onClose={() => setInspectItem(null)}
-          onDone={() => { setInspectItem(null); reload(); reloadPending(); }}
+          onClose={() => setInspectId(null)}
+          onDone={() => { setInspectId(null); reload(); reloadPending(); }}
         />
       )}
     </div>
@@ -961,12 +966,9 @@ function SafeRemoveModal({
   const [search, setSearch] = useState(false);
   const [confirmStopSeeding, setConfirmStopSeeding] = useState(false);
   const [busy, setBusy] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  useFocusTrap(dialogRef, true, () => { if (!busy) onClose(); });
 
   const submit = async () => {
     setBusy(true);
@@ -1016,11 +1018,11 @@ function SafeRemoveModal({
   const heading = items.length === 1 ? `Remove “${items[0]!.workTitle}”?` : `Remove ${items.length} downloads?`;
 
   return createPortal(
-    <div className="dl-modal-backdrop" role="dialog" aria-modal="true" aria-label={heading} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="dl-dialog">
+    <div className="dl-modal-backdrop" role="dialog" aria-modal="true" aria-label={heading} onClick={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
+      <div className="dl-dialog" ref={dialogRef} tabIndex={-1}>
         <div className="dl-dialog-head">
           <h2>{heading}</h2>
-          <button type="button" className="dl-icon-close" aria-label="Close" onClick={onClose}>×</button>
+          <button type="button" className="dl-icon-close" disabled={busy} aria-label="Close" onClick={onClose}>×</button>
         </div>
         <div className="dl-dialog-body">
           {items.length === 1 && items[0]!.releaseTitle && (
@@ -1166,6 +1168,8 @@ function ManualImportDrawer({
   const [forceImport, setForceImport] = useState(item.state === 'import_blocked');
   const [busy, setBusy] = useState(false);
   const sheetRef = useRef<HTMLDivElement>(null);
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (blurTimerRef.current) clearTimeout(blurTimerRef.current); }, []);
 
   type ScanState =
     | { status: 'loading' }
@@ -1181,11 +1185,7 @@ function ManualImportDrawer({
 
   const [scanState, setScanState] = useState<ScanState>({ status: 'loading' });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  useFocusTrap(sheetRef, true, () => { if (!busy) onClose(); });
 
   useEffect(() => {
     if (!workPickerOpen || workQuery.trim().length < 2) {
@@ -1193,14 +1193,18 @@ function ManualImportDrawer({
       setActiveHit(0);
       return;
     }
+    const ctrl = new AbortController();
     const t = setTimeout(() => {
-      void api<IndexEntry[]>(`/library/search?q=${encodeURIComponent(workQuery.trim())}&limit=8`)
+      void api<IndexEntry[]>(`/library/search?q=${encodeURIComponent(workQuery.trim())}&limit=8`, { signal: ctrl.signal })
         .then((l) => {
+          if (ctrl.signal.aborted) return;
           setWorkHits(l.filter((e) => e.kind !== 'artist'));
           setActiveHit(0);
-        }, () => setWorkHits([]));
+        }, (e: Error) => {
+          if (!ctrl.signal.aborted && e.name !== 'AbortError') setWorkHits([]);
+        });
     }, 180);
-    return () => clearTimeout(t);
+    return () => { clearTimeout(t); ctrl.abort(); };
   }, [workQuery, workPickerOpen]);
 
   const inspectUrl = useMemo(() => {
@@ -1345,14 +1349,14 @@ function ManualImportDrawer({
   };
 
   return createPortal(
-    <div className="dl-drawer-backdrop" role="dialog" aria-modal="true" aria-label={`Inspect ${item.workTitle}`} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="dl-sheet" ref={sheetRef}>
+    <div className="dl-drawer-backdrop" role="dialog" aria-modal="true" aria-label={`Inspect ${item.workTitle}`} onClick={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
+      <div className="dl-sheet" ref={sheetRef} tabIndex={-1}>
         <div className="dl-sheet-head">
           <div className="dl-sheet-title-wrap">
             <h2>Manual import &amp; inspector</h2>
             <p className="dl-sheet-sub">{item.workTitle}{item.unitLabel ? ` · ${item.unitLabel}` : ''}</p>
           </div>
-          <button type="button" className="dl-icon-close" aria-label="Close inspector" onClick={onClose}>×</button>
+          <button type="button" className="dl-icon-close" disabled={busy} aria-label="Close inspector" onClick={onClose}>×</button>
         </div>
 
         <div className="dl-sheet-body">
@@ -1386,12 +1390,21 @@ function ManualImportDrawer({
               <input
                 id="dl-work-picker"
                 className="dl-field-input"
+                role="combobox"
+                aria-autocomplete="list"
                 value={workQuery}
                 placeholder="Search movies, TV shows, or albums in your library…"
                 aria-expanded={workPickerOpen && workHits.length > 0}
                 aria-controls="dl-work-picker-list"
-                onFocus={() => setWorkPickerOpen(true)}
-                onBlur={() => setTimeout(() => setWorkPickerOpen(false), 180)}
+                aria-activedescendant={workPickerOpen && workHits[activeHit] ? `dl-work-opt-${activeHit}` : undefined}
+                onFocus={() => {
+                  if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+                  setWorkPickerOpen(true);
+                }}
+                onBlur={() => {
+                  if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+                  blurTimerRef.current = setTimeout(() => setWorkPickerOpen(false), 180);
+                }}
                 onChange={(e) => {
                   const val = e.target.value;
                   setWorkQuery(val);
@@ -1416,21 +1429,23 @@ function ManualImportDrawer({
                 }}
               />
               {workPickerOpen && workHits.length > 0 && (
-                <ul id="dl-work-picker-list" role="listbox">
+                <div id="dl-work-picker-list" role="listbox" className="dl-picker-list">
                   {workHits.map((h, idx) => (
-                    <li key={h.id} role="option" aria-selected={idx === activeHit}>
-                      <button
-                        type="button"
-                        className="dl-picker-opt"
-                        onMouseDown={(e) => { e.preventDefault(); pickWorkHit(h); }}
-                        onClick={() => pickWorkHit(h)}
-                      >
-                        <span>{h.title}{h.year ? ` (${h.year})` : ''}</span>
-                        <small className="muted">{h.type === 'tv' ? 'TV' : h.type === 'music' ? 'Album' : 'Movie'}</small>
-                      </button>
-                    </li>
+                    <button
+                      key={h.id}
+                      id={`dl-work-opt-${idx}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeHit}
+                      className="dl-picker-opt"
+                      onMouseDown={(e) => { e.preventDefault(); pickWorkHit(h); }}
+                      onClick={() => pickWorkHit(h)}
+                    >
+                      <span>{h.title}{h.year ? ` (${h.year})` : ''}</span>
+                      <small className="muted">{h.type === 'tv' ? 'TV' : h.type === 'music' ? 'Album' : 'Movie'}</small>
+                    </button>
                   ))}
-                </ul>
+                </div>
               )}
             </div>
             {workQuery.trim() && !assignedWorkId && (

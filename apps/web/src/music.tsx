@@ -1543,11 +1543,11 @@ export function MusicArtistPage() {
         </div>
 
         <div className="chips" role="tablist" aria-label="Release type" style={{ marginBottom: '1rem' }}>
-          <button role="tab" aria-selected={discoTab === 'albums'} aria-pressed={discoTab === 'albums'} onClick={() => setDiscoTab('albums')}>Studio albums ({data.discography.albums.length})</button>
-          {data.discography.eps.length > 0 && <button role="tab" aria-selected={discoTab === 'eps'} aria-pressed={discoTab === 'eps'} onClick={() => setDiscoTab('eps')}>EPs ({data.discography.eps.length})</button>}
-          {data.discography.singles.length > 0 && <button role="tab" aria-selected={discoTab === 'singles'} aria-pressed={discoTab === 'singles'} onClick={() => setDiscoTab('singles')}>Singles ({data.discography.singles.length})</button>}
-          {data.discography.other.length > 0 && <button role="tab" aria-selected={discoTab === 'other'} aria-pressed={discoTab === 'other'} onClick={() => setDiscoTab('other')}>Live &amp; compilations ({data.discography.other.length})</button>}
-          <button role="tab" aria-selected={discoTab === 'all'} aria-pressed={discoTab === 'all'} onClick={() => setDiscoTab('all')}>All ({allReleases.length})</button>
+          <button role="tab" aria-selected={discoTab === 'albums'} onClick={() => setDiscoTab('albums')}>Studio albums ({data.discography.albums.length})</button>
+          {data.discography.eps.length > 0 && <button role="tab" aria-selected={discoTab === 'eps'} onClick={() => setDiscoTab('eps')}>EPs ({data.discography.eps.length})</button>}
+          {data.discography.singles.length > 0 && <button role="tab" aria-selected={discoTab === 'singles'} onClick={() => setDiscoTab('singles')}>Singles ({data.discography.singles.length})</button>}
+          {data.discography.other.length > 0 && <button role="tab" aria-selected={discoTab === 'other'} onClick={() => setDiscoTab('other')}>Live &amp; compilations ({data.discography.other.length})</button>}
+          <button role="tab" aria-selected={discoTab === 'all'} onClick={() => setDiscoTab('all')}>All ({allReleases.length})</button>
         </div>
 
         {shownReleases.length === 0 ? (
