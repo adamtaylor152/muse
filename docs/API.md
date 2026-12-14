@@ -135,8 +135,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/works/:id/merge` | `{ from }`: fold another entry into this one. |
 | POST | `/api/works/:id/match` | `{ type, tmdbId }` (movie/tv) or `{ type, mbid }` (artist/album): identify a title MUSE couldn't match. |
 | PATCH | `/api/files/:id` | `{ unitIds }`: match a file to episodes by hand. |
-| GET, POST | `/api/root-folders` | List; add `{ path, kind: movie/series/music }` (validates readability with permission, broken-symlink, and case-mismatch diagnostics). |
-| POST | `/api/root-folders/:id/remap` | Admin. `{ path }`: atomically remap a root folder (e.g. from Radarr/Sonarr `/movies` to Muse `/media/movies`), rewriting `work.path`, `work.root_folder_id`, and `file.path` prefixes (merging cleanly if the destination root already exists). |
+| GET, POST | `/api/root-folders` | List (with live `exists`, `readable`, `writable`, `status`, `error`, and `suggestedPath` diagnostics for unmounted/unwritable folders); add `{ path, kind: movie/series/music }` (validates readability with permission, broken-symlink, and case-mismatch diagnostics). |
+| POST | `/api/root-folders/:id/remap` | Admin. `{ path }`: atomically remap a root folder (e.g. from Radarr/Sonarr `/media/media/movies` to Muse `/data/media/movies`), rewriting `work.path`, `work.root_folder_id`, and `file.path` prefixes (merging cleanly if the destination root already exists), unblocking stuck `EACCES`/`library-path-error` downloads, and returning `{ id, path, kind, writable, worksUpdated, filesUpdated, retriedDownloads, merged }`. |
 | DELETE | `/api/root-folders/:id` | Remove a root folder. |
 | POST | `/api/root-folders/:id/scan` | Rescan it. |
 | GET | `/api/activity` | `?before&limit&kind&q`: history, newest first, with optional event-kind and search filtering. |

@@ -29,8 +29,9 @@ import {
   readContainerUserMounts,
   type PathMapping,
 } from './path-healing.ts';
-import { isPathInside, sanitizeFilenameSegment } from './paths.ts';
+import { isPathInside, isRunningInContainer, normalizeRootPath, sanitizeFilenameSegment } from './paths.ts';
 import { mapFileUnits } from './scanner.ts';
+import { probeLocalDirectory, suggestLocalPathForRemote } from './storage-audit.ts';
 import { findSubtitleArchives, unpackDownloadArchives } from './unpack.ts';
 import { canonicalToScene, getSceneMappings, sceneToCanonical, type SceneMappingRule } from './xem.ts';
 
@@ -2806,6 +2807,44 @@ export type ImportMode = 'keep' | 'move';
  * Puts one file into the library under the naming format and records it: hardlinked or copied (keep), or moved. Side
  * files (subtitles) travel with it. Worse files for the same episodes go to the recycle bin. Throws with a plain reason.
  */
+async function explainLibraryPlaceError(db: pg.Pool, w: WorkInfo, to: string, err: unknown): Promise<Error> {
+  const e = err as NodeJS.ErrnoException;
+  const code = e?.code;
+  if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS' && code !== 'ENOENT') {
+    return err instanceof Error ? err : new Error(String(err));
+  }
+  const { rows: allRoots } = await db.query<{ id: string; path: string; kind: string }>(`select id, path, kind from root_folder`);
+  const matchedRoot = allRoots.find((r) => r.id === w.root_folder_id)
+    ?? allRoots
+      .filter((r) => isPathInside(r.path, to))
+      .sort((a, b) => b.path.length - a.path.length)[0];
+  const rootPath = matchedRoot ? normalizeRootPath(matchedRoot.path) : dirname(to);
+  const probe = await probeLocalDirectory(rootPath);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const gid = typeof process.getgid === 'function' ? process.getgid() : null;
+  const idInfo = uid !== null ? `UID ${uid}, GID ${gid ?? uid}` : 'current user';
+  const inContainer = isRunningInContainer();
+  const failedPath = (e as { path?: string }).path || dirname(to);
+
+  if (!probe.exists) {
+    const kindHint = matchedRoot?.kind === 'movie' || matchedRoot?.kind === 'series' || matchedRoot?.kind === 'music'
+      ? matchedRoot.kind
+      : (w.kind === 'movie' ? 'movie' : isMusicKind(w.kind) ? 'music' : 'series');
+    const suggested = await suggestLocalPathForRemote(db, rootPath, { kind: kindHint }).catch(() => undefined);
+    const where = inContainer ? 'in this container' : 'on disk';
+    const msg = suggested
+      ? `Library folder ${rootPath} isn’t mounted ${where} (found ${suggested} on disk). Remap it in Settings → Folders, or update your Docker volume mount.`
+      : `Library folder ${rootPath} doesn’t exist or isn’t mounted ${where} (${code} on ${failedPath}). Remap it in Settings → Folders, or update your Docker volume mount.`;
+    return Object.assign(new Error(msg), { code: 'library-path-error', cause: err });
+  }
+  if (!probe.writable) {
+    const msg = `Library folder ${rootPath} isn’t writable by Muse 360 (${idInfo}, ${code}). Check folder permissions${inContainer ? ' or container PUID/PGID' : ''}.`;
+    return Object.assign(new Error(msg), { code: 'library-path-error', cause: err });
+  }
+  const msg = `Permission denied writing to ${failedPath} inside ${rootPath} (${idInfo}, ${code}). Check folder ownership/permissions${inContainer ? ' or container PUID/PGID' : ''}.`;
+  return Object.assign(new Error(msg), { code: 'library-path-error', cause: err });
+}
+
 export async function importFile(
   db: pg.Pool,
   w: WorkInfo,
@@ -2839,10 +2878,14 @@ export async function importFile(
       if (effectiveFileMove) await unlink(file).catch(() => undefined);
     } catch (err) {
       await unlink(tmpTo).catch(() => undefined);
-      throw err;
+      throw await explainLibraryPlaceError(db, w, to, err);
     }
   } else {
-    await place(file, to, hardlinkOnly, media.minFreeSpaceMb, effectiveFileMove);
+    try {
+      await place(file, to, hardlinkOnly, media.minFreeSpaceMb, effectiveFileMove);
+    } catch (err) {
+      throw await explainLibraryPlaceError(db, w, to, err);
+    }
   }
   const destStem = to.replace(/\.[^.]+$/, '');
   const sidecarHardlinkOnly = mode === 'keep' && Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
@@ -3368,8 +3411,9 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
     } catch (err) {
       // Transition cleanly out of 'importing' and raise attention; do not rethrow so job retry cannot resurrect cancelled/failed grabs.
       const msg = (err as Error).message || 'Unexpected import failure';
+      const errCode = (err as { code?: string }).code === 'library-path-error' ? 'library-path-error' : 'unexpected-error';
       await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1 and status = 'importing'`, [grabId, msg]).catch(() => undefined);
-      await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'error', stage: null, statusMessages: [{ code: 'unexpected-error', message: msg }] });
+      await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'error', stage: null, statusMessages: [{ code: errCode, message: msg }] });
       await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, cause: err, detail: explainFailure(err), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` }).catch(() => undefined);
     } finally {
       await unpacked?.cleanup();

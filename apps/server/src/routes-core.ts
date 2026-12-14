@@ -12,11 +12,11 @@ import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
 import { entryById, hydratePageArtwork, hydrateSeriesEpisodes, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
-import { isAbsoluteCrossPlatform, normalizeRootPath } from './paths.ts';
+import { isAbsoluteCrossPlatform, isRunningInContainer, normalizeRootPath } from './paths.ts';
 import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
 import { mapFileUnits, withScannerExclusion } from './scanner.ts';
-import { formatPathProbeError, probeLocalDirectory } from './storage-audit.ts';
+import { formatPathProbeError, probeLocalDirectory, suggestLocalPathForRemote } from './storage-audit.ts';
 
 type DupCandidate = { id: string; kind: string; title: string; year: number | null; path: string | null; files: number; identified: boolean };
 
@@ -83,9 +83,33 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
   // ---------- Root folders ----------
   app.get('/api/root-folders', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view root folders' });
-    return (await db.query(
+    const { rows } = await db.query<{ id: string; path: string; kind: 'movie' | 'series' | 'music'; works: number }>(
       `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
-    )).rows;
+    );
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const gid = typeof process.getgid === 'function' ? process.getgid() : null;
+    const inContainer = isRunningInContainer();
+    return Promise.all(rows.map(async (r) => {
+      const probe = await probeLocalDirectory(r.path);
+      let suggestedPath: string | undefined;
+      if (!probe.readable) {
+        suggestedPath = await suggestLocalPathForRemote(db, r.path, { kind: r.kind }).catch(() => undefined);
+      }
+      const error = !probe.readable
+        ? formatPathProbeError(probe, { uid, gid, inContainer })
+        : !probe.writable
+          ? `Muse 360 can read ${r.path}, but can’t write to it${uid !== null ? ` (UID ${uid}, GID ${gid ?? uid})` : ''}. Check folder permissions${inContainer ? ' or container PUID/PGID' : ''}.`
+          : undefined;
+      return {
+        ...r,
+        exists: probe.exists,
+        readable: probe.readable,
+        writable: probe.writable,
+        status: probe.status,
+        ...(error ? { error } : {}),
+        ...(suggestedPath ? { suggestedPath } : {}),
+      };
+    }));
   });
 
   app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music' } }>('/api/root-folders', {
@@ -196,18 +220,46 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
       }
 
       await client.query('commit');
+
+      // Automatically unblock downloads previously stuck on EACCES / unmounted library path errors for this folder.
+      const unblockedTracked = await db.query(
+        `update tracked_download td
+            set state = 'import_pending', status = 'ok', stage = null, importing_started_at = null, status_messages = '[]'::jsonb, updated_at = now()
+          where td.state = 'import_blocked'
+            and (
+              td.work_id in (select id from work where root_folder_id = $1)
+              or td.status_messages::text ~* 'EACCES|EROFS|library-path-error|permission denied|isn’t mounted|not writable'
+            )`,
+        [targetRootId],
+      ).catch(() => ({ rowCount: 0 }));
+      const unblockedGrabs = await db.query(
+        `update grab g
+            set status = 'downloading', error = null, updated_at = now()
+          where g.status = 'failed'
+            and g.work_id in (select id from work where root_folder_id = $1)
+            and coalesce(g.error, '') ~* 'EACCES|EROFS|permission denied|isn’t mounted|not writable|doesn’t exist'`,
+        [targetRootId],
+      ).catch(() => ({ rowCount: 0 }));
+      const retriedDownloads = Math.max(unblockedTracked.rowCount ?? 0, unblockedGrabs.rowCount ?? 0);
+
       await enqueue(db, 'scan-root', { rootId: targetRootId }, { dedupeKey: `scan-root:${targetRootId}` });
+      if (retriedDownloads > 0) {
+        await enqueue(db, 'check-queue', {}, { dedupeKey: 'check-queue' }).catch(() => undefined);
+        publish('downloads', { updatedAt: new Date().toISOString() });
+      }
       app.watchRoots?.();
       await logActivity(db, {
         kind: 'config',
-        message: `Remapped library folder ${oldPath} → ${newPath} (${worksUpdated} titles, ${filesUpdated} files updated)`,
+        message: `Remapped library folder ${oldPath} → ${newPath} (${worksUpdated} titles, ${filesUpdated} files updated${retriedDownloads > 0 ? `, ${retriedDownloads} blocked downloads queued for retry` : ''})`,
       });
       return {
         id: targetRootId,
         path: newPath,
         kind: existingTarget?.kind ?? oldRoot.kind,
+        writable: probe.writable,
         worksUpdated,
         filesUpdated,
+        retriedDownloads,
         merged: Boolean(existingTarget),
       };
     } catch (err) {
