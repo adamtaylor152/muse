@@ -834,12 +834,18 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
   });
 
   // ---------- Activity, attention, live events ----------
-  app.get<{ Querystring: { before?: string; limit?: string } }>('/api/activity', async (req, reply) => {
+  app.get<{ Querystring: { before?: string; limit?: string; kind?: string; q?: string } }>('/api/activity', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view system activity' });
+    const kind = req.query.kind?.trim() || null;
+    const q = req.query.q?.trim() ? `%${req.query.q.trim()}%` : null;
     return (await db.query(
       `select a.id, a.at, a.kind, a.work_id as "workId", w.title, a.message, a.data, a.undo is not null as undoable
-       from activity a left join work w on w.id = a.work_id where ($1::bigint is null or a.id < $1) order by a.id desc limit $2`,
-      [req.query.before ?? null, Math.min(Number(req.query.limit) || 50, 200)],
+       from activity a left join work w on w.id = a.work_id
+       where ($1::bigint is null or a.id < $1)
+         and ($2::text is null or a.kind = $2)
+         and ($3::text is null or a.message ilike $3 or coalesce(w.title, '') ilike $3)
+       order by a.id desc limit $4`,
+      [req.query.before ?? null, kind, q, Math.min(Number(req.query.limit) || 50, 200)],
     )).rows;
   });
 
@@ -1042,8 +1048,8 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
           if (!allowed) return;
         }
       }
-      // For non-admins, send an empty refresh signal on 'activity' so library/household views refresh without leaking admin details.
-      const payload = !isAdmin && e.type === 'activity' ? {} : e.data;
+      // For non-admins, send an empty refresh signal on 'activity' and 'downloads' so household views refresh without leaking admin details.
+      const payload = !isAdmin && (e.type === 'activity' || e.type === 'downloads') ? {} : e.data;
       if (!reply.raw.writableEnded) reply.raw.write(`event: ${e.type}\ndata: ${JSON.stringify(payload)}\n\n`);
     };
     const ping = setInterval(() => {

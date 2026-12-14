@@ -139,7 +139,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/root-folders/:id/remap` | Admin. `{ path }`: atomically remap a root folder (e.g. from Radarr/Sonarr `/movies` to Muse `/media/movies`), rewriting `work.path`, `work.root_folder_id`, and `file.path` prefixes (merging cleanly if the destination root already exists). |
 | DELETE | `/api/root-folders/:id` | Remove a root folder. |
 | POST | `/api/root-folders/:id/scan` | Rescan it. |
-| GET | `/api/activity` | `?before&limit`: history, newest first. |
+| GET | `/api/activity` | `?before&limit&kind&q`: history, newest first, with optional event-kind and search filtering. |
 | POST | `/api/activity/:id/undo` | Undo an action that can be undone (rename, delete and so on). |
 | GET | `/api/attention` | `?kind&limit&offset`: open items needing attention (paginated, admin-only). |
 | GET | `/api/attention/summary` | Lightweight open attention counts grouped by `kind`, `suggestedCount` of ready `Use <Title>` folder suggestions, plus top preview titles (admin-only). |
@@ -302,7 +302,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET, POST | `/api/downloads/throttle` | Streaming-aware QoS status; POST (admin) `{ limited, limitKbps? }` manually engages or releases download throttling across enabled clients. |
 | GET | `/api/downloads/overview` | Unified real-time Downloads overview: live client telemetry (`speed`, `freeSpaceBytes`, `paused`, `reachable`), tracked Muse grabs + external/untracked category downloads with artwork, episode labels, structured `statusMessages`, and aggregate summary counts. |
 | POST | `/api/downloads/poll` | Admin. Immediately run a single-writer Tracked Download poll across all enabled download clients. |
-| POST | `/api/downloads/:id/import` | Admin. Import a tracked download (Muse grab or external client item) with optional `{ workId?, force? }`; runs pre-import quality/sample gatekeeper unless `force: true`. |
+| GET | `/api/downloads/:id/inspect` | Admin. Inspect a tracked download's local folder (`?path&workId`), archive count, detected media files, and episode unit mappings for the Manual Import Inspector. |
+| POST | `/api/downloads/:id/import` | Admin. Import a tracked download (Muse grab or external client item) with optional `{ workId?, localPath?, force? }`; runs pre-import quality/sample gatekeeper unless `force: true`. |
 | DELETE | `/api/downloads/:id` | Admin. Remove or ignore a tracked download (`?deleteData&blocklist&search&ignore`) with library-overlap deletion protection. |
 | POST | `/api/downloads/bulk` | Admin. Run bulk `{ action: 'import' \| 'remove' \| 'ignore', ids, deleteData?, blocklist?, search?, force? }` over tracked downloads. |
 | GET | `/api/naming/presets` | Built-in naming format presets (`standard`, `plex`, `jellyfin`, `mediainfo`) and supported filename/folder tokens. |

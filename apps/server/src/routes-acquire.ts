@@ -11,7 +11,7 @@ import { can } from './auth.ts';
 import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
 import { getJackettSyncConfig, getProwlarrSyncConfig, validateHttpEndpoint } from './indexer-ops.ts';
 import { auditDownloadClient } from './integration-health.ts';
-import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
+import { enqueue, getSetting, logActivity, publish, raise, setSetting } from './jobs.ts';
 import { attentionActions } from './routes-core.ts';
 import { importHooks } from './routes-import.ts';
 import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
@@ -900,7 +900,11 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const isAdmin = can(req.user, 'admin');
     let visibleWorkIds: Set<string> | null = null;
     if (req.user?.ratingCap) {
-      const { rows } = await db.query<{ work_id: string }>(`select distinct work_id from tracked_download where work_id is not null`);
+      const { rows } = await db.query<{ work_id: string }>(
+        `select distinct work_id from tracked_download where work_id is not null
+         union
+         select distinct work_id from grab where work_id is not null`,
+      );
       visibleWorkIds = await visibleWorks(db, rows.map((r) => r.work_id), allowedRatings(req.user.ratingCap));
     }
     return getDownloadsOverview(db, { isAdmin, visibleWorkIds });
@@ -912,7 +916,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return { ok: true, ...res };
   });
 
-  app.post<{ Params: { id: string }; Body?: { workId?: string; force?: boolean } }>('/api/downloads/:id/import', {
+  app.post<{ Params: { id: string }; Body?: { workId?: string; localPath?: string; mode?: 'keep' | 'move'; force?: boolean } }>('/api/downloads/:id/import', {
     schema: {
       params: uuidParam,
       body: {
@@ -920,6 +924,8 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         additionalProperties: false,
         properties: {
           workId: { type: 'string', format: 'uuid' },
+          localPath: { type: 'string', maxLength: 1000 },
+          mode: { type: 'string', enum: ['keep', 'move'] },
           force: { type: 'boolean' },
         },
       },
@@ -928,6 +934,8 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can import downloads' });
     const res = await importTrackedDownload(db, req.params.id, {
       workId: req.body?.workId,
+      localPath: req.body?.localPath,
+      mode: req.body?.mode,
       force: Boolean(req.body?.force),
       fetch: f,
     });
@@ -989,7 +997,13 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         }
         deleteData = true;
       }
-      await cli.remove(td.client_item_id, deleteData).catch(() => undefined);
+      try {
+        await cli.remove(td.client_item_id, deleteData);
+      } catch (err) {
+        return reply.code(502).send({
+          error: `${td.client_name} rejected removal: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
     }
 
     if (wantBlocklist && td.work_id) {
@@ -1081,7 +1095,12 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         const hit = items.find((i) => i.id.toLowerCase() === td.client_item_id.toLowerCase());
         safeDel = Boolean(hit && canSafelyDeleteDownloadData(mappings, td.client_id, hit, filePaths, rootPaths));
       }
-      await cli.remove(td.client_item_id, safeDel).catch(() => undefined);
+      try {
+        await cli.remove(td.client_item_id, safeDel);
+      } catch (err) {
+        errors.push({ id, error: `${td.client_name} rejected removal: ${err instanceof Error ? err.message : String(err)}` });
+        continue;
+      }
       if (blocklist && td.work_id) {
         await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Bulk removed from downloads')`, [td.work_id, td.title, td.grab_guid ?? null]);
       }
@@ -1100,8 +1119,13 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   /** Admin: clear completed/failed history items from the active download queue view. */
   app.delete('/api/queue/failed', async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can clear failed downloads' });
-    const r = await db.query(`delete from grab where status = 'failed'`);
-    return { cleared: r.rowCount ?? 0 };
+    const [r, tdRes] = await Promise.all([
+      db.query(`delete from grab where status = 'failed'`),
+      db.query(`update tracked_download set state = 'ignored', updated_at = now() where state in ('failed', 'failed_pending')`),
+    ]);
+    publish('queue', { clearedFailed: true });
+    publish('downloads', { clearedFailed: true });
+    return { cleared: (r.rowCount ?? 0) + (tdRes.rowCount ?? 0) };
   });
 
   // ---------- Pending releases (Smart Release Delay hold queue) ----------

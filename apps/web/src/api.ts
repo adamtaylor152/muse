@@ -46,7 +46,7 @@ let source: EventSource | undefined;
 function connect() {
   if (source) return;
   source = new EventSource('api/events');
-  for (const type of ['activity', 'attention', 'attention-bulk', 'queue', 'library-import', 'import-queue', 'log', 'music-connect', 'music-jam']) source.addEventListener(type, (e) => listeners.forEach((l) => l(type, JSON.parse((e as MessageEvent).data))));
+  for (const type of ['activity', 'attention', 'attention-bulk', 'downloads', 'queue', 'library-import', 'import-queue', 'log', 'music-connect', 'music-jam']) source.addEventListener(type, (e) => listeners.forEach((l) => l(type, JSON.parse((e as MessageEvent).data))));
 }
 /** Tears down and (if listeners remain) recreates the SSE EventSource when auth session changes. */
 export function resetLive() {
@@ -114,6 +114,7 @@ export function useApi<T>(path: string | null, on: string[] = []) {
 }
 
 export const bytes = (n: number) => n >= 1e12 ? `${(n / 1e12).toFixed(1)} TB` : n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.round(n / 1e3)} KB`;
+export const speed = (bps: number) => bps >= 1e9 ? `${(bps / 1e9).toFixed(1)} GB/s` : bps >= 1e6 ? `${(bps / 1e6).toFixed(1)} MB/s` : bps >= 1e3 ? `${Math.round(bps / 1e3)} KB/s` : `${Math.round(bps)} B/s`;
 export const ago = (iso: string) => {
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
   return s < 60 ? 'just now' : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86400 ? `${Math.floor(s / 3600)} hr ago` : new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });

@@ -1,67 +1,177 @@
 // Activity, Needs attention, Downloads (queue) and Calendar: the live views of what Muse 360 is doing.
 import { localDay } from './ui.tsx';
 import { Link } from '@tanstack/react-router';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { absolute, ago, api, bytes, useApi, useLive } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { Identify } from './work.tsx';
 import { img, tmdbImg } from './data.ts';
-import { QueueRescueDrawer } from './power-intelligence-panels.tsx';
+import { DownloadsCenter } from './downloads-center.tsx';
 
 
-// ---------- Activity ----------
+// ---------- History (Activity) ----------
 type ActivityRow = { id: string; at: string; kind: string; workId: string | null; title: string | null; message: string; data: { top?: { title: string; verdict?: string; accepted?: boolean }[] } | null; undoable: boolean };
 
+const HISTORY_KINDS = [
+  ['', 'All'],
+  ['grab', 'Grabbed'],
+  ['import', 'Imported'],
+  ['search', 'Search'],
+  ['failed', 'Failed'],
+  ['blocklisted', 'Blocklisted'],
+  ['undo', 'Undone'],
+] as const;
+
 export function Activity() {
-  const { data, reload } = useApi<ActivityRow[]>('/activity?limit=100', ['activity']);
+  const [kind, setKind] = useState('');
+  const [q, setQ] = useState('');
+  const [term, setTerm] = useState('');
+  const [extraRows, setExtraRows] = useState<ActivityRow[]>([]);
+  const [hasMore, setHasMore] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [open, setOpen] = useState<string>();
+  const filterGenRef = useRef(0);
+
+  useEffect(() => {
+    const t = setTimeout(() => setTerm(q.trim()), 220);
+    return () => clearTimeout(t);
+  }, [q]);
+
+  useEffect(() => {
+    filterGenRef.current += 1;
+    setExtraRows([]);
+    setHasMore(true);
+    setLoadingMore(false);
+  }, [kind, term]);
+
+  const qs = new URLSearchParams({ limit: '100' });
+  if (kind) qs.set('kind', kind);
+  if (term) qs.set('q', term);
+  const { data, reload } = useApi<ActivityRow[]>(`/activity?${qs.toString()}`, ['activity', 'downloads']);
+
+  const allRows = (() => {
+    const base = data ?? [];
+    if (!extraRows.length) return base;
+    const seen = new Set(base.map((r) => r.id));
+    return [...base, ...extraRows.filter((r) => !seen.has(r.id))];
+  })();
+
+  const loadMore = async () => {
+    const lastId = allRows.at(-1)?.id;
+    if (!lastId) return;
+    const gen = filterGenRef.current;
+    setLoadingMore(true);
+    try {
+      const moreQs = new URLSearchParams({ limit: '100', before: lastId });
+      if (kind) moreQs.set('kind', kind);
+      if (term) moreQs.set('q', term);
+      const next = await api<ActivityRow[]>(`/activity?${moreQs.toString()}`);
+      if (gen !== filterGenRef.current) return;
+      if (next.length < 100) setHasMore(false);
+      setExtraRows((prev) => [...prev, ...next]);
+    } catch (e) {
+      if (gen === filterGenRef.current) toast((e as Error).message);
+    } finally {
+      if (gen === filterGenRef.current) setLoadingMore(false);
+    }
+  };
+
   const undo = async (a: ActivityRow) => {
     try {
       await api(`/activity/${a.id}/undo`, { method: 'POST' });
       toast('Undone.');
+      filterGenRef.current += 1;
+      setExtraRows([]);
+      setHasMore(true);
+      setLoadingMore(false);
       reload();
     } catch (e) {
       toast((e as Error).message);
     }
   };
+
   return (
     <div className="page">
       <div className="page-title-block">
-        <h1 className="page-title">Activity</h1>
+        <h1 className="page-title">History</h1>
       </div>
-      <p className="lede">Every search, download and import, with the reason each release was picked or skipped. Anything that moved files can be undone.</p>
-      {!data ? <p className="empty">Loading…</p> : !data.length ? (
+      <p className="lede">Every search, grab, import, and blocklist decision, with why each release was chosen or skipped. File moves can be undone.</p>
+
+      <div className="dl-filter-bar" style={{ marginBottom: '0.75rem' }}>
+        <div className="dl-subtabs" role="tablist" aria-label="Filter history by type">
+          {HISTORY_KINDS.map(([id, label]) => (
+            <button
+              key={id || 'all'}
+              type="button"
+              role="tab"
+              aria-selected={kind === id}
+              className={`dl-subtab${kind === id ? ' is-active' : ''}`}
+              onClick={() => setKind(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="dl-filter-controls">
+          <input
+            type="search"
+            className="dl-quiet-input"
+            placeholder="Filter history…"
+            aria-label="Filter history"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+        </div>
+      </div>
+
+      {!data ? <p className="empty">Loading…</p> : !allRows.length ? (
         <div className="empty-card">
           <LogoMark size={28} />
-          <p className="empty">Nothing has happened yet. Add a title or connect a library folder to get started.</p>
+          <p className="empty">{term || kind ? 'No history entries match this filter.' : 'Nothing has happened yet. Add a title or connect a library folder to get started.'}</p>
         </div>
       ) : (
-        <table className="data data-page">
-          <thead><tr><th>When</th><th>What happened</th><th><span className="sr-only">Actions</span></th></tr></thead>
-          <tbody>
-          {data.map((a) => (
-            <tr key={a.id}>
-              <td className="col-fit"><time dateTime={a.at} title={new Date(a.at).toLocaleString()}>{ago(a.at)}</time></td>
-              <td className="col-main">
-                <p>{a.message}</p>
-                {a.data?.top?.length ? (
-                  <button className="link-btn" aria-expanded={open === a.id} onClick={() => setOpen(open === a.id ? undefined : a.id)}>
-                    {open === a.id ? 'Hide releases' : `Why this release (${a.data.top.length} checked)`}
-                  </button>
-                ) : null}
-                {open === a.id && (
-                  <ul className="verdicts">
-                    {a.data!.top!.map((t) => <li key={t.title} className={t.accepted ? 'ok' : 'no'}><span>{t.title}</span><small className="muted">{t.verdict}</small></li>)}
-                  </ul>
-                )}
-              </td>
-              <td className="col-actions">{a.undoable && <button className="pill pill-glass" onClick={() => undo(a)}>Undo</button>}</td>
-            </tr>
-          ))}
-          </tbody>
-        </table>
+        <>
+          <table className="data data-page">
+            <thead><tr><th>When</th><th>What happened</th><th><span className="sr-only">Actions</span></th></tr></thead>
+            <tbody>
+            {allRows.map((a) => (
+              <tr key={a.id}>
+                <td className="col-fit"><time dateTime={a.at} title={new Date(a.at).toLocaleString()}>{ago(a.at)}</time></td>
+                <td className="col-main">
+                  <p>
+                    {a.workId && a.title ? (
+                      <>
+                        <Link to="/work/$id" params={{ id: a.workId }} className="row-title" style={{ marginRight: '0.45rem' }}>{a.title}</Link>
+                        <span className="muted">{a.message}</span>
+                      </>
+                    ) : a.message}
+                  </p>
+                  {a.data?.top?.length ? (
+                    <button className="link-btn" aria-expanded={open === a.id} onClick={() => setOpen(open === a.id ? undefined : a.id)}>
+                      {open === a.id ? 'Hide releases' : `Why this release (${a.data.top.length} checked)`}
+                    </button>
+                  ) : null}
+                  {open === a.id && (
+                    <ul className="verdicts">
+                      {a.data!.top!.map((t) => <li key={t.title} className={t.accepted ? 'ok' : 'no'}><span>{t.title}</span><small className="muted">{t.verdict}</small></li>)}
+                    </ul>
+                  )}
+                </td>
+                <td className="col-actions">{a.undoable && <button className="pill pill-glass pill-sm" onClick={() => void undo(a)}>Undo</button>}</td>
+              </tr>
+            ))}
+            </tbody>
+          </table>
+          {hasMore && data.length >= 100 && (
+            <div className="toolbar pager" style={{ justifyContent: 'center', marginTop: '1rem' }}>
+              <button type="button" className="dl-btn-ghost" disabled={loadingMore} onClick={() => void loadMore()}>
+                {loadingMore ? 'Loading older history…' : 'Load more'}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -571,13 +681,6 @@ function DuplicateCopies() {
 
 // ---------- Downloads ----------
 export type QueueRow = { id: string; workId: string; unitIds: string[]; title: string; release: string; status: string; error: string | null; verdict?: string | null; client: string | null; progress: number; etaSeconds?: number; state?: string; sizeBytes?: number; grabbedAt: string };
-type PendingReleaseRow = { id: string; workId: string; title: string; kind: string; year: number | null; wantLabel: string; releaseTitle: string; indexer: string | null; protocol: string | null; sizeBytes: number | null; verdict: string; reason: string; grabAfter: string; createdAt: string };
-
-const waitRemaining = (iso: string) => {
-  const mins = Math.ceil((new Date(iso).getTime() - Date.now()) / 60_000);
-  if (mins <= 0) return 'Grabbing shortly…';
-  return mins >= 60 ? `Grabs in ${Math.floor(mins / 60)}h ${mins % 60}m` : `Grabs in ${mins} min`;
-};
 
 export const queueLabel = (q: QueueRow) =>
   q.status === 'failed' ? `Failed: ${q.error ?? 'unknown error'}`
@@ -589,237 +692,7 @@ export const queueLabel = (q: QueueRow) =>
     : `${Math.round(q.progress * 100)}%${q.etaSeconds ? `, ${q.etaSeconds > 3600 ? `${Math.round(q.etaSeconds / 3600)} hr` : `${Math.max(1, Math.round(q.etaSeconds / 60))} min`} left` : ''}`;
 
 export function Queue() {
-  const admin = canDo(useMe(), 'admin');
-  const { data, reload } = useApi<QueueRow[]>('/queue', ['queue', 'activity']);
-  const { data: pending, reload: reloadPending } = useApi<PendingReleaseRow[]>(admin ? '/queue/pending' : null, ['queue', 'activity']);
-  const { data: throttle, reload: reloadThrottle } = useApi<{
-    enabled: boolean;
-    remoteOnly: boolean;
-    limitKbps: number;
-    limited: boolean;
-    desiredLimited?: boolean;
-    activeStreams: number;
-    clientsUpdated?: number;
-    pendingClients?: string[] | number;
-  }>(admin ? '/downloads/throttle' : null, ['queue', 'activity']);
-  const pendingCount = (p?: string[] | number) => (Array.isArray(p) ? p.length : (p ?? 0));
-  const [filter, setFilter] = useState<'all' | 'active' | 'stalled' | 'failed' | 'completed'>('all');
-  const [clientFilter, setClientFilter] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [rescueGrabId, setRescueGrabId] = useState<string | null>(null);
-
-  const grabPending = async (p: PendingReleaseRow) => {
-    try {
-      await api(`/queue/pending/${p.id}/grab`, { method: 'POST' });
-      toast(`Grabbed ${p.releaseTitle} immediately.`);
-      reloadPending();
-      reload();
-    } catch (e) { toast((e as Error).message); }
-  };
-  const cancelPending = async (p: PendingReleaseRow) => {
-    try {
-      await api(`/queue/pending/${p.id}`, { method: 'DELETE' });
-      toast(`Cancelled pending hold for ${p.title}.`);
-      reloadPending();
-    } catch (e) { toast((e as Error).message); }
-  };
-
-  const remove = async (q: QueueRow, blocklist: boolean) => {
-    if (!confirm(`Remove ${q.release} from downloads?${blocklist ? ' Muse 360 won’t pick this release again and will look for another.' : ''}`)) return;
-    try {
-      await api(`/queue/${q.id}?deleteData=true&blocklist=${blocklist}`, { method: 'DELETE' });
-      if (blocklist) await api(`/works/${q.workId}/search`, { method: 'POST' });
-      reload();
-    } catch (e) {
-      toast((e as Error).message);
-    }
-  };
-  const retryOne = async (q: QueueRow) => {
-    try {
-      await api(`/queue/${q.id}/retry`, { method: 'POST' });
-      toast(`Blocklisted failed release and searching for another copy of ${q.title}.`);
-      reload();
-    } catch (e) { toast((e as Error).message); }
-  };
-  const retryAllFailed = async () => {
-    setBusy(true);
-    try {
-      const r = await api<{ retried: number; works: number }>('/queue/retry-failed', { method: 'POST' });
-      toast(r.retried ? `Retrying ${r.works} ${r.works === 1 ? 'title' : 'titles'} (${r.retried} failed ${r.retried === 1 ? 'release' : 'releases'} blocklisted).` : 'No failed downloads to retry.');
-      reload();
-    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
-  };
-  const clearFailed = async () => {
-    setBusy(true);
-    try {
-      const r = await api<{ cleared: number }>('/queue/failed', { method: 'DELETE' });
-      toast(`Cleared ${r.cleared} failed ${r.cleared === 1 ? 'download' : 'downloads'}.`);
-      reload();
-    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
-  };
-
-  const rows = data ?? [];
-  const clients = [...new Set(rows.map((q) => q.client).filter((c): c is string => Boolean(c)))].sort();
-  const activeCount = rows.filter((q) => ['grabbed', 'downloading', 'importing'].includes(q.status) && q.state !== 'stalled').length;
-  const stalledCount = rows.filter((q) => q.state === 'stalled').length;
-  const failedCount = rows.filter((q) => q.status === 'failed').length;
-  const shown = rows
-    .filter((q) => !clientFilter || q.client === clientFilter)
-    .filter((q) => {
-      if (filter === 'active') return ['grabbed', 'downloading', 'importing'].includes(q.status) && q.state !== 'stalled';
-      if (filter === 'stalled') return q.state === 'stalled';
-      if (filter === 'failed') return q.status === 'failed';
-      if (filter === 'completed') return q.status === 'imported' || q.state === 'completed' || q.state === 'seeding';
-      return true;
-    });
-
-  return (
-    <div className="page">
-      <div className="page-head">
-        <div className="page-title-block">
-          <h1 className="page-title">Downloads</h1>
-          <p className="lede">What Muse 360 is downloading right now — with why each release was chosen and one-click recovery.</p>
-        </div>
-        {admin && (
-          <div className="toolbar">
-            {throttle && (() => {
-              const throttlePending = pendingCount(throttle.pendingClients);
-              const effectiveLimited = throttle.desiredLimited ?? throttle.limited;
-              return (
-                <button
-                  className={effectiveLimited ? 'pill pill-white pill-sm' : 'pill pill-glass pill-sm'}
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      const r = await api<{
-                        limited: boolean;
-                        desiredLimited?: boolean;
-                        clientsUpdated?: number;
-                        pendingClients?: string[] | number;
-                        limitKbps: number;
-                      }>('/downloads/throttle', { method: 'POST', json: { limited: !effectiveLimited } });
-                      const pending = pendingCount(r.pendingClients);
-                      const updated = r.clientsUpdated ?? 0;
-                      const wantLimited = r.desiredLimited ?? r.limited;
-                      if (pending > 0 && updated === 0) {
-                        toast(`Could not update ${pending} download ${pending === 1 ? 'client' : 'clients'} — will retry automatically.`);
-                      } else if (pending > 0 && updated > 0) {
-                        toast(`${wantLimited ? 'Slowed' : 'Restored speed on'} ${updated} ${updated === 1 ? 'client' : 'clients'}; ${pending} remaining ${pending === 1 ? 'client' : 'clients'} will retry automatically.`);
-                      } else {
-                        toast(r.limited ? (r.limitKbps > 0 ? `Slowed downloads to ${r.limitKbps} KB/s.` : 'Slowed downloads.') : 'Restored full download speed.');
-                      }
-                      reloadThrottle();
-                    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
-                  }}
-                >
-                  {throttlePending > 0
-                    ? `${effectiveLimited ? 'Throttling' : 'Restoring speed'} (${throttlePending} pending retry) · ${effectiveLimited ? 'Resume full speed' : 'Slow down downloads'}`
-                    : throttle.limited
-                      ? `Throttled${throttle.limitKbps ? ` (${throttle.limitKbps} KB/s)` : ''} · Resume full speed`
-                      : 'Slow down downloads'}
-                </button>
-              );
-            })()}
-            {failedCount > 0 && (
-              <>
-                <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void retryAllFailed()}>Retry all failed ({failedCount})</button>
-                <button className="pill pill-glass pill-sm" disabled={busy} onClick={() => void clearFailed()}>Clear failed</button>
-              </>
-            )}
-          </div>
-        )}
-      </div>
-      {admin && rescueGrabId && (
-        <QueueRescueDrawer
-          key={rescueGrabId}
-          grabId={rescueGrabId}
-          onClose={() => setRescueGrabId(null)}
-          onDone={() => { reload(); reloadPending(); }}
-        />
-      )}
-      {(pending?.length ?? 0) > 0 && (
-        <section className="panel" aria-labelledby="pending-heading" style={{ marginBottom: '1rem' }}>
-          <div className="toolbar" style={{ marginBottom: '0.5rem' }}>
-            <div>
-              <h2 id="pending-heading" style={{ margin: 0 }}>Waiting for a better release ({pending!.length})</h2>
-              <small className="muted">Held by your Quality Target’s release delay. If a better release arrives first, Muse 360 swaps automatically.</small>
-            </div>
-          </div>
-          <ul className="rows">
-            {pending!.map((p) => (
-              <li key={p.id} className="row">
-                <div className="row-main">
-                  <Link to="/work/$id" params={{ id: p.workId }} className="row-title">{p.title}{p.year ? ` (${p.year})` : ''}</Link>
-                  <small className="muted row-sub">{p.releaseTitle}{p.indexer ? ` · ${p.indexer}` : ''}{p.sizeBytes ? ` · ${bytes(p.sizeBytes)}` : ''}</small>
-                  <small className="s-wanted">{waitRemaining(p.grabAfter)} — {p.reason}</small>
-                </div>
-                {admin && (
-                  <div className="row-actions">
-                    <button className="pill pill-white pill-sm" onClick={() => void grabPending(p)}>Grab now</button>
-                    <button className="pill pill-glass pill-sm" onClick={() => void cancelPending(p)}>Cancel</button>
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-      {rows.length > 0 && (
-        <div className="toolbar dl-toolbar" style={{ marginBottom: '0.85rem' }}>
-          <div className="chips chips-scroll" role="group" aria-label="Filter downloads">
-            <button aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>All ({rows.length})</button>
-            <button aria-pressed={filter === 'active'} onClick={() => setFilter('active')}>Active ({activeCount})</button>
-            {stalledCount > 0 && <button aria-pressed={filter === 'stalled'} onClick={() => setFilter('stalled')}>Stalled ({stalledCount})</button>}
-            {failedCount > 0 && <button aria-pressed={filter === 'failed'} onClick={() => setFilter('failed')}>Failed ({failedCount})</button>}
-            <button aria-pressed={filter === 'completed'} onClick={() => setFilter('completed')}>Completed</button>
-          </div>
-          {clients.length > 1 && (
-            <select className="select-pill" aria-label="Download client" value={clientFilter} onChange={(e) => setClientFilter(e.target.value)}>
-              <option value="">All clients</option>
-              {clients.map((c) => <option key={c} value={c}>{c}</option>)}
-            </select>
-          )}
-        </div>
-      )}
-      {!data ? <p className="empty">Loading…</p> : !shown.length ? (
-        <div className="empty-card">
-          <LogoMark size={28} />
-          <p className="empty">{rows.length ? 'No downloads match this filter.' : 'Nothing downloading right now. Muse 360 checks your indexers regularly for wanted titles.'}</p>
-        </div>
-      ) : (
-        <ul className="rows">
-          {shown.map((q) => (
-            <li key={q.id} className="row">
-              <div className="row-main">
-                <Link to="/work/$id" params={{ id: q.workId }} className="row-title">{q.title}</Link>
-                <small className="muted row-sub">{q.release}{q.client ? `, via ${q.client}` : ''}{q.sizeBytes ? `, ${bytes(q.sizeBytes)}` : ''}</small>
-                {q.verdict && <small className="muted">Picked: {q.verdict}</small>}
-                <div className={q.status === 'failed' || q.state === 'stalled' ? 'meter meter-bad' : 'meter'} role="progressbar" aria-label={`${q.title} progress`} aria-valuenow={Math.round(q.progress * 100)} aria-valuemin={0} aria-valuemax={100}>
-                  <span style={{ width: `${q.progress * 100}%` }} />
-                </div>
-                <small className={q.status === 'failed' ? 's-problem' : 'muted'}>{queueLabel(q)}</small>
-              </div>
-              {['grabbed', 'downloading'].includes(q.status) && (
-                <div className="row-actions">
-                  {(q.state === 'completed' || q.state === 'seeding') && <button className="pill pill-white" onClick={() => api(`/queue/${q.id}/import`, { method: 'POST' }).then(reload, (e: Error) => toast(e.message))}>Import</button>}
-                  {admin && <button className="pill pill-glass" onClick={() => setRescueGrabId(q.id)}>Manual import</button>}
-                  <button className="pill pill-glass" onClick={() => remove(q, true)}>Try another release</button>
-                  <button className="pill pill-glass" onClick={() => remove(q, false)}>Cancel</button>
-                </div>
-              )}
-              {admin && (q.status === 'failed' || q.status === 'importing') && (
-                <div className="row-actions">
-                  <button className="pill pill-white pill-sm" onClick={() => setRescueGrabId(q.id)}>Rescue / manual import</button>
-                  {q.status === 'failed' && <button className="pill pill-glass pill-sm" onClick={() => void retryOne(q)}>Retry another release</button>}
-                </div>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
+  return <DownloadsCenter />;
 }
 
 // ---------- Calendar ----------

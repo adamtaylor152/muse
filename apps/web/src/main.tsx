@@ -3,6 +3,7 @@ import { createHashHistory, createRootRoute, createRoute, createRouter, RouterPr
 import { StrictMode, type JSX } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, Attention, Calendar, Queue } from './activity.tsx';
+import { SeedingPage } from './ecosystem-panels.tsx';
 import { AuthGate } from './auth.tsx';
 import { desktopBridge } from './desktop.ts';
 import { History } from './history.tsx';
@@ -83,6 +84,7 @@ const routeTree = root.addChildren([
   page('/credits', Credits),
   hub.addChildren([
     hubPage('/downloads', Queue),
+    hubPage('/seeding', SeedingPage),
     hubPage('/wanted', Wanted),
     hubPage('/attention', Attention),
     hubPage('/blocklist', Blocklist),
