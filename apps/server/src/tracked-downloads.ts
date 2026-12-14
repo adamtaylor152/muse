@@ -98,9 +98,18 @@ function itemMatchesWatchedCategories(item: QueueItem, watchedCats: string[]): b
   return watchedCats.some((c) => c.toLowerCase() === cat);
 }
 
-/** Matches an external/untracked client item name against the local Muse library (movies & TV series). */
+const MAX_INT4 = 2_147_483_647;
+const clampInt4 = (v: number | null | undefined): number | null => {
+  if (v === null || v === undefined || !Number.isFinite(v)) return null;
+  return Math.max(0, Math.min(MAX_INT4, Math.round(v)));
+};
+
+type ActiveWorkRow = { id: string; kind: string; title: string; year: number | null };
+
+/** Matches an external/untracked client item name against a preloaded index of local movies & TV series (no per-item DB scan). */
 async function matchExternalItemToWork(
   db: pg.Pool,
+  worksByNormTitle: Map<string, ActiveWorkRow[]>,
   itemName: string,
   category?: string,
 ): Promise<{ workId: string; unitIds: string[] } | null> {
@@ -117,14 +126,9 @@ async function matchExternalItemToWork(
       : null;
 
   const desiredKind = isLikelySeries ? 'series' : catHint;
-  const { rows: works } = await db.query<{ id: string; kind: string; title: string; year: number | null }>(
-    `select id, kind, title, year from work
-     where added_at is not null and status = 'active' and kind in ('movie', 'series')`,
-  );
-
-  const candidates = works.filter((w) => {
+  const bucket = worksByNormTitle.get(titleKey) ?? [];
+  const candidates = bucket.filter((w) => {
     if (desiredKind && w.kind !== desiredKind) return false;
-    if (normTitle(w.title) !== titleKey) return false;
     if (parsed.year && w.year && Math.abs(parsed.year - w.year) > 1) return false;
     return true;
   });
@@ -153,6 +157,7 @@ async function matchExternalItemToWork(
 export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ polledClients: number; trackedCount: number }> {
   const lockClient = await db.connect();
   let locked = false;
+  let unlockErr: Error | undefined;
   try {
     const lockRes = await lockClient.query<{ locked: boolean }>(`select pg_try_advisory_lock($1) as locked`, [POLL_LOCK_KEY]);
     locked = Boolean(lockRes.rows[0]?.locked);
@@ -193,13 +198,17 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
         id: string;
         client_id: string;
         client_item_id: string;
+        origin: string;
+        grab_id: string | null;
         state: TrackedState;
+        status: TrackedStatus;
+        status_messages: StatusMessage[];
         work_id: string | null;
         unit_ids: string[];
         last_progress_bytes: string;
         last_progress_at: Date;
         local_path: string | null;
-      }>(`select id, client_id, client_item_id, state, work_id, unit_ids, last_progress_bytes, last_progress_at, local_path from tracked_download`),
+      }>(`select id, client_id, client_item_id, origin, grab_id, state, status, status_messages, work_id, unit_ids, last_progress_bytes, last_progress_at, local_path from tracked_download`),
       pathMappings(db),
       getConfig(db, 'downloads'),
       db.query<{ path: string }>(`select path from root_folder`),
@@ -214,6 +223,23 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
     const snapshot: (QueueItem & { grabId: string; workId: string; title: string; client: string })[] = [];
     let polledClients = 0;
     let trackedCount = 0;
+    let worksByNormTitle: Map<string, ActiveWorkRow[]> | null = null;
+    const loadWorksIndex = async (): Promise<Map<string, ActiveWorkRow[]>> => {
+      if (worksByNormTitle) return worksByNormTitle;
+      const { rows } = await db.query<ActiveWorkRow>(
+        `select id, kind, title, year from work
+         where added_at is not null and status = 'active' and kind in ('movie', 'series')`,
+      );
+      worksByNormTitle = new Map();
+      for (const w of rows) {
+        const k = normTitle(w.title);
+        if (!k) continue;
+        const arr = worksByNormTitle.get(k);
+        if (arr) arr.push(w);
+        else worksByNormTitle.set(k, [w]);
+      }
+      return worksByNormTitle;
+    };
 
     for (const row of clients) {
       const cli = clientFor(row, f);
@@ -368,7 +394,7 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
         snapshot.push({ ...item, grabId: g.id, workId: g.work_id, title: g.title, client: row.name });
 
         const remote = downloadRemotePath(item);
-        const mappedLocal = remote ? await localPath(db, row.id, remote) : null;
+        const mappedLocal = remote ? mapPath(mappings, row.id, remote) : null;
         const prev = trackedByKey.get(`${row.id}:${itemKey}`);
         const prevBytes = Number(prev?.last_progress_bytes ?? 0);
         const curBytes = Math.max(0, Math.round(item.downloadedBytes || 0));
@@ -414,15 +440,15 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
              title = excluded.title,
              category = excluded.category,
              state = case
-               when tracked_download.state in ('importing', 'imported') then tracked_download.state
+               when tracked_download.state in ('importing', 'imported', 'ignored') then tracked_download.state
                else excluded.state
              end,
              status = case
-               when tracked_download.state in ('importing', 'imported') then tracked_download.status
+               when tracked_download.state in ('importing', 'imported', 'ignored') then tracked_download.status
                else excluded.status
              end,
              status_messages = case
-               when tracked_download.state in ('importing', 'imported') then tracked_download.status_messages
+               when tracked_download.state in ('importing', 'imported', 'ignored') then tracked_download.status_messages
                else excluded.status_messages
              end,
              stage = excluded.stage,
@@ -450,7 +476,7 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
             trackedState, trackedStatus, JSON.stringify(messages), item.stage ?? null,
             Math.max(0, Math.round(item.sizeBytes || 0)), curBytes, item.progress ?? 0,
             Math.max(0, Math.round(item.downloadSpeedBps || 0)), Math.max(0, Math.round(item.uploadSpeedBps || 0)),
-            item.etaSeconds ?? null, item.seeders ?? null, item.leechers ?? null, item.ratio ?? null, item.seedingSeconds ?? null,
+            clampInt4(item.etaSeconds), clampInt4(item.seeders), clampInt4(item.leechers), item.ratio ?? null, clampInt4(item.seedingSeconds),
             remote, mappedLocal, curBytes, lastProgressAt,
           ],
         );
@@ -502,19 +528,21 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
 
         seenItemIds.add(itemKey);
         const prev = trackedByKey.get(`${row.id}:${itemKey}`);
-        if (prev && (prev.state === 'ignored' || prev.state === 'imported')) {
+        // Never adopt or overwrite Muse-originated grabs (including failed/blocked grabs) in the external adoption loop!
+        if (prev && (prev.origin === 'muse' || prev.grab_id || prev.state === 'ignored' || prev.state === 'imported')) {
           await db.query(`update tracked_download set last_seen_at = now() where id = $1`, [prev.id]);
           continue;
         }
+        if (!prev && claimedItemIds.has(itemKey)) continue;
 
         const remote = downloadRemotePath(item);
-        const mappedLocal = remote ? await localPath(db, row.id, remote) : null;
+        const mappedLocal = remote ? mapPath(mappings, row.id, remote) : null;
         const curBytes = Math.max(0, Math.round(item.downloadedBytes || 0));
 
         let workId = prev?.work_id ?? null;
         let unitIds = prev?.unit_ids ?? [];
         if (!workId) {
-          const matched = await matchExternalItemToWork(db, item.name, item.category);
+          const matched = await matchExternalItemToWork(db, await loadWorksIndex(), item.name, item.category);
           if (matched) {
             workId = matched.workId;
             unitIds = matched.unitIds;
@@ -524,7 +552,7 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
         const isCompleted = item.state === 'completed' || item.state === 'seeding';
         let state: TrackedState;
         let status: TrackedStatus = 'ok';
-        const messages: StatusMessage[] = [];
+        let messages: StatusMessage[] = [];
 
         if (prev?.state === 'importing') {
           state = 'importing';
@@ -535,14 +563,28 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
         } else if (item.stage) {
           state = 'post_processing';
         } else if (isCompleted) {
+          const prevBlockCodes = new Set((prev?.status_messages ?? []).map((m) => m.code));
+          const prevBlocked = prev?.state === 'import_blocked';
+          const resolvedUnmatched = prevBlocked && prevBlockCodes.has('unmatched-external') && Boolean(workId);
+          const resolvedPath = prevBlocked && prevBlockCodes.has('path-mismatch') && Boolean(mappedLocal && await exists(mappedLocal));
+
           if (!workId) {
             state = 'import_blocked';
             status = 'warning';
             messages.push({ code: 'unmatched-external', message: `Completed in ${row.name} but doesn’t match a title in your library yet. Open Manual Import to assign.` });
-          } else if (mappedLocal && !(await exists(mappedLocal))) {
+          } else if (!mappedLocal) {
+            state = 'import_blocked';
+            status = 'warning';
+            messages.push({ code: 'missing-path', message: `${row.name} did not report a file path for this completed download.` });
+          } else if (!(await exists(mappedLocal))) {
             state = 'import_blocked';
             status = 'error';
             messages.push({ code: 'path-mismatch', message: `Container path ${remote ?? mappedLocal} is not visible to Muse. Auto-heal or add a path mapping.` });
+          } else if (prevBlocked && !resolvedUnmatched && !resolvedPath) {
+            // Preserve non-path/non-match block reasons (downgrade, sample, no-media-files, import-error) so we never loop every 30s!
+            state = 'import_blocked';
+            status = prev.status;
+            messages = prev.status_messages ?? [];
           } else {
             state = 'import_pending';
             messages.push({ code: 'external-matched', message: `Auto-matched from ${row.name} — ready to import into your library.` });
@@ -557,70 +599,74 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
           state = 'downloading';
         }
 
-        const { rows: [upserted] } = await db.query<{ id: string; state: TrackedState }>(
-          `insert into tracked_download (
-             client_id, client_item_id, protocol, origin, work_id, unit_ids, title, category,
-             state, status, status_messages, stage, size_bytes, downloaded_bytes, progress,
-             speed_bytes_sec, upload_speed_bytes_sec, eta_seconds, seeders, leechers, ratio, seeding_seconds,
-             output_path, local_path, last_progress_bytes, last_progress_at, last_seen_at, updated_at
-           ) values (
-             $1, $2, $3, 'external', $4, $5, $6, $7,
-             $8, $9, $10::jsonb, $11, $12, $13, $14,
-             $15, $16, $17, $18, $19, $20, $21,
-             $22, $23, $24, now(), now(), now()
-           )
-           on conflict (client_id, client_item_id) do update set
-             work_id = coalesce(tracked_download.work_id, excluded.work_id),
-             unit_ids = case when cardinality(tracked_download.unit_ids) > 0 then tracked_download.unit_ids else excluded.unit_ids end,
-             title = excluded.title,
-             category = excluded.category,
-             state = case
-               when tracked_download.state in ('importing', 'imported', 'ignored') then tracked_download.state
-               else excluded.state
-             end,
-             status = case
-               when tracked_download.state in ('importing', 'imported', 'ignored') then tracked_download.status
-               else excluded.status
-             end,
-             status_messages = case
-               when tracked_download.state in ('importing', 'imported', 'ignored') then tracked_download.status_messages
-               else excluded.status_messages
-             end,
-             stage = excluded.stage,
-             size_bytes = excluded.size_bytes,
-             downloaded_bytes = excluded.downloaded_bytes,
-             progress = excluded.progress,
-             speed_bytes_sec = excluded.speed_bytes_sec,
-             upload_speed_bytes_sec = excluded.upload_speed_bytes_sec,
-             eta_seconds = excluded.eta_seconds,
-             seeders = excluded.seeders,
-             leechers = excluded.leechers,
-             ratio = excluded.ratio,
-             seeding_seconds = excluded.seeding_seconds,
-             output_path = excluded.output_path,
-             local_path = excluded.local_path,
-             last_progress_bytes = greatest(tracked_download.last_progress_bytes, excluded.last_progress_bytes),
-             last_progress_at = case
-               when excluded.downloaded_bytes > tracked_download.last_progress_bytes then now()
-               else tracked_download.last_progress_at
-             end,
-             last_seen_at = now(),
-             updated_at = now()
-           returning id, state`,
-          [
-            row.id, item.id, proto, workId, unitIds, item.name, item.category ?? null,
-            state, status, JSON.stringify(messages), item.stage ?? null,
-            Math.max(0, Math.round(item.sizeBytes || 0)), curBytes, item.progress ?? 0,
-            Math.max(0, Math.round(item.downloadSpeedBps || 0)), Math.max(0, Math.round(item.uploadSpeedBps || 0)),
-            item.etaSeconds ?? null, item.seeders ?? null, item.leechers ?? null, item.ratio ?? null, item.seedingSeconds ?? null,
-            remote, mappedLocal, curBytes,
-          ],
-        );
-        trackedCount++;
+        try {
+          const { rows: [upserted] } = await db.query<{ id: string; state: TrackedState }>(
+            `insert into tracked_download (
+               client_id, client_item_id, protocol, origin, work_id, unit_ids, title, category,
+               state, status, status_messages, stage, size_bytes, downloaded_bytes, progress,
+               speed_bytes_sec, upload_speed_bytes_sec, eta_seconds, seeders, leechers, ratio, seeding_seconds,
+               output_path, local_path, last_progress_bytes, last_progress_at, last_seen_at, updated_at
+             ) values (
+               $1, $2, $3, 'external', $4, $5, $6, $7,
+               $8, $9, $10::jsonb, $11, $12, $13, $14,
+               $15, $16, $17, $18, $19, $20, $21,
+               $22, $23, $24, now(), now(), now()
+             )
+             on conflict (client_id, client_item_id) do update set
+               work_id = coalesce(tracked_download.work_id, excluded.work_id),
+               unit_ids = case when cardinality(tracked_download.unit_ids) > 0 then tracked_download.unit_ids else excluded.unit_ids end,
+               title = excluded.title,
+               category = excluded.category,
+               state = case
+                 when tracked_download.state in ('importing', 'imported', 'ignored') then tracked_download.state
+                 else excluded.state
+               end,
+               status = case
+                 when tracked_download.state in ('importing', 'imported', 'ignored') then tracked_download.status
+                 else excluded.status
+               end,
+               status_messages = case
+                 when tracked_download.state in ('importing', 'imported', 'ignored') then tracked_download.status_messages
+                 else excluded.status_messages
+               end,
+               stage = excluded.stage,
+               size_bytes = excluded.size_bytes,
+               downloaded_bytes = excluded.downloaded_bytes,
+               progress = excluded.progress,
+               speed_bytes_sec = excluded.speed_bytes_sec,
+               upload_speed_bytes_sec = excluded.upload_speed_bytes_sec,
+               eta_seconds = excluded.eta_seconds,
+               seeders = excluded.seeders,
+               leechers = excluded.leechers,
+               ratio = excluded.ratio,
+               seeding_seconds = excluded.seeding_seconds,
+               output_path = excluded.output_path,
+               local_path = excluded.local_path,
+               last_progress_bytes = greatest(tracked_download.last_progress_bytes, excluded.last_progress_bytes),
+               last_progress_at = case
+                 when excluded.downloaded_bytes > tracked_download.last_progress_bytes then now()
+                 else tracked_download.last_progress_at
+               end,
+               last_seen_at = now(),
+               updated_at = now()
+             returning id, state`,
+            [
+              row.id, item.id, proto, workId, unitIds, item.name, item.category ?? null,
+              state, status, JSON.stringify(messages), item.stage ?? null,
+              Math.max(0, Math.round(item.sizeBytes || 0)), curBytes, item.progress ?? 0,
+              Math.max(0, Math.round(item.downloadSpeedBps || 0)), Math.max(0, Math.round(item.uploadSpeedBps || 0)),
+              clampInt4(item.etaSeconds), clampInt4(item.seeders), clampInt4(item.leechers), item.ratio ?? null, clampInt4(item.seedingSeconds),
+              remote, mappedLocal, curBytes,
+            ],
+          );
+          trackedCount++;
 
-        // Automatically adopt and enqueue matched external downloads when enabled!
-        if (upserted && upserted.state === 'import_pending' && workId && handling.completedHandling && handling.adoptExternalDownloads) {
-          await enqueue(db, 'import-tracked-download', { trackedId: upserted.id }, { dedupeKey: `import-tracked:${upserted.id}` });
+          // Automatically adopt and enqueue matched external downloads when enabled!
+          if (upserted && upserted.state === 'import_pending' && workId && handling.completedHandling && handling.adoptExternalDownloads) {
+            await enqueue(db, 'import-tracked-download', { trackedId: upserted.id }, { dedupeKey: `import-tracked:${upserted.id}` });
+          }
+        } catch (itemErr) {
+          console.error('[tracked-downloads] failed to sync external item', item.id, itemErr instanceof Error ? itemErr.message : itemErr);
         }
       }
 
@@ -677,8 +723,12 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
     publish('downloads', { updatedAt: new Date().toISOString() });
     return { polledClients, trackedCount };
   } finally {
-    if (locked) await lockClient.query(`select pg_advisory_unlock($1)`, [POLL_LOCK_KEY]).catch(() => undefined);
-    lockClient.release();
+    if (locked) {
+      await lockClient.query(`select pg_advisory_unlock($1)`, [POLL_LOCK_KEY]).catch((err: unknown) => {
+        unlockErr = err instanceof Error ? err : new Error(String(err));
+      });
+    }
+    lockClient.release(unlockErr);
   }
 }
 
@@ -719,8 +769,10 @@ export async function importTrackedDownload(
 
   // If linked to a Muse grab, run the canonical grab importer (which also updates tracked_download).
   if (td.grab_id) {
-    const resolvedLocal = opts?.localPath?.trim() || td.local_path || (td.output_path ? await localPath(db, td.client_id, td.output_path) : null);
-    await importDownload(db, td.grab_id, resolvedLocal, td.output_path ?? resolvedLocal, { force: opts?.force, fetch: opts?.fetch });
+    const resolvedLocal = opts?.localPath?.trim()
+      || (td.output_path ? await localPath(db, td.client_id, td.output_path) : null)
+      || td.local_path;
+    await importDownload(db, td.grab_id, resolvedLocal, td.output_path ?? resolvedLocal, { force: opts?.force, retry: true, fetch: opts?.fetch });
     const { rows: [after] } = await db.query<{ state: string; status_messages: StatusMessage[] }>(`select state, status_messages from tracked_download where id = $1`, [trackedId]);
     if (after?.state === 'imported') return { imported: [td.title] };
     return { imported: [], blocked: after?.status_messages?.[0]?.message ?? 'Import blocked' };
@@ -729,6 +781,7 @@ export async function importTrackedDownload(
   // External/adopted client download import with advisory lock.
   const lockClient = await db.connect();
   let locked = false;
+  let unlockErr: Error | undefined;
   try {
     const lockRes = await lockClient.query<{ locked: boolean }>(`select pg_try_advisory_lock(hashtext($1)) as locked`, [`import-tracked:${trackedId}`]);
     locked = Boolean(lockRes.rows[0]?.locked);
@@ -755,7 +808,9 @@ export async function importTrackedDownload(
     }
 
     const rawRemote = td.output_path ?? opts?.localPath?.trim() ?? td.local_path;
-    let path = opts?.localPath?.trim() || td.local_path || (rawRemote ? await localPath(db, td.client_id, rawRemote) : null);
+    let path = opts?.localPath?.trim()
+      || (rawRemote ? await localPath(db, td.client_id, rawRemote) : null)
+      || td.local_path;
     if (!path || !rawRemote) {
       const msg = `${td.client_name} did not report a completed file path.`;
       await db.query(
@@ -890,6 +945,7 @@ export async function importTrackedDownload(
           workId: w.id,
           workKind: w.kind,
           runtimeMin: w.runtime,
+          originalLanguage: w.original_language,
           filePath: file,
           releaseTitle: td.title,
           facts: baseFacts,
@@ -903,7 +959,15 @@ export async function importTrackedDownload(
           blockedReasons.push({ code: decision.code, message: decision.reason });
           continue;
         }
-        imported.push(await importFile(db, w, file, td.title, decision.enrichedFacts, importMode));
+        const extraSubDirs = [
+          ...(unpacked ? [unpacked.stagingDir] : []),
+          ...(unpacked && path !== unpacked.stagingDir ? [path] : []),
+        ];
+        imported.push(await importFile(db, w, file, td.title, decision.enrichedFacts, importMode, {
+          isSingleVideo: !isMusicKind(w.kind) && files.length === 1,
+          extraSubDirs,
+          fromStaging: Boolean(unpacked),
+        }));
       }
 
       if (!imported.length) {
@@ -954,8 +1018,12 @@ export async function importTrackedDownload(
       await unpacked?.cleanup();
     }
   } finally {
-    if (locked) await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [`import-tracked:${trackedId}`]).catch(() => undefined);
-    lockClient.release();
+    if (locked) {
+      await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [`import-tracked:${trackedId}`]).catch((err: unknown) => {
+        unlockErr = err instanceof Error ? err : new Error(String(err));
+      });
+    }
+    lockClient.release(unlockErr);
   }
 }
 

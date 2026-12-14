@@ -410,7 +410,7 @@ export class SabnzbdClient implements DownloadClient {
         progress: st === 'completed' ? 1 : 0.99,
         state: st,
       };
-      if (st === 'downloading' && rawStage && ['verifying', 'repairing', 'extracting', 'moving', 'running', 'fetching'].includes(rawStage)) {
+      if (st === 'downloading' && rawStage && ['verifying', 'repairing', 'extracting', 'moving', 'running', 'fetching', 'queued', 'quickcheck'].includes(rawStage)) {
         item.stage = rawStage;
       }
       if (s.storage) {

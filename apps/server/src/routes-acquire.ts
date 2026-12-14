@@ -853,7 +853,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   /** Admin: blocklist one failed/stalled grab and immediately queue a search for a replacement release. */
   app.post<{ Params: { id: string } }>('/api/queue/:id/retry', { schema: { params: uuidParam } }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can retry downloads' });
-    const { rows: [g] } = await db.query<{ status: string; work_id: string; release: { title?: string; guid?: string }; client_item_id: string | null; cid: string | null; name: string | null; implementation: string | null; settings: Record<string, unknown> | null; enabled: boolean | null }>(
+    const { rows: [g] } = await db.query<{ status: string; work_id: string; release: Partial<IndexerRelease>; client_item_id: string | null; cid: string | null; name: string | null; implementation: string | null; settings: Record<string, unknown> | null; enabled: boolean | null }>(
       `select g.status, g.work_id, g.release, g.client_item_id, c.id as cid, c.name, c.implementation, c.settings, c.enabled
        from grab g left join download_client c on c.id = g.client_id where g.id = $1`,
       [req.params.id],
@@ -862,19 +862,31 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (g.status === 'imported') return reply.code(409).send({ error: 'Cannot retry an already imported download' });
     if (g.cid && g.client_item_id) {
       const cli = clientFor({ id: g.cid, name: g.name!, implementation: g.implementation!, settings: g.settings!, enabled: Boolean(g.enabled) }, f);
-      const [items, mappings, allFiles, rootsRes] = await Promise.all([
+      const [items, mappings, workFiles, rootsRes] = await Promise.all([
         cli.list().catch(() => []),
         pathMappings(db),
-        db.query<{ path: string }>(`select path from file`),
+        db.query<{ path: string }>(`select path from file where work_id = $1`, [g.work_id]),
         db.query<{ path: string }>(`select path from root_folder`),
       ]);
       const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
-      const libPaths = [...allFiles.rows.map((wf) => wf.path), ...rootsRes.rows.map((r) => r.path)];
-      const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.cid, hit, libPaths) : false;
+      const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.cid, hit, workFiles.rows.map((wf) => wf.path), rootsRes.rows.map((r) => r.path)) : false;
       await cli.remove(g.client_item_id, safeDelete).catch(() => undefined);
     }
     if (g.release?.title) {
-      await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Retried from download queue')`, [g.work_id, g.release.title, g.release.guid ?? null]);
+      const torrentHash = g.release.infoHash ?? (g.release.protocol === 'torrent' ? g.client_item_id : null);
+      await addToBlocklist(db, {
+        workId: g.work_id,
+        title: g.release.title,
+        guid: g.release.guid ?? null,
+        infoHash: torrentHash,
+        indexerId: g.release.indexerId ?? null,
+        indexerName: g.release.indexer ?? null,
+        protocol: g.release.protocol ?? null,
+        sizeBytes: g.release.sizeBytes ?? null,
+        qualityLabel: qualityLabel(parse(g.release.title)),
+        reasonCode: 'queue-retry',
+        reason: 'Retried from download queue',
+      });
     }
     await db.query(`delete from grab where id = $1`, [req.params.id]);
     await enqueue(db, 'search-work', { workId: g.work_id, manual: true }, { dedupeKey: `search-work:${g.work_id}` });
@@ -887,7 +899,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const { rows } = await db.query<{
       id: string;
       work_id: string;
-      release: { title?: string; guid?: string };
+      release: Partial<IndexerRelease>;
       client_item_id: string | null;
       cid: string | null;
       name: string | null;
@@ -903,26 +915,45 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
          and coalesce(g.error, '') not ilike '%can’t see%'
          and coalesce(g.error, '') not ilike '%doesn’t know where%'`,
     );
-    const [mappings, allFiles, rootsRes] = rows.length
+    const workIds = [...new Set(rows.map((r) => r.work_id))];
+    const [mappings, workFilesRes, rootsRes] = rows.length
       ? await Promise.all([
         pathMappings(db),
-        db.query<{ path: string }>(`select path from file`),
+        db.query<{ path: string }>(`select path from file where work_id = any($1::uuid[])`, [workIds]),
         db.query<{ path: string }>(`select path from root_folder`),
       ])
       : [[], { rows: [] as { path: string }[] }, { rows: [] as { path: string }[] }];
-    const filePaths = allFiles.rows.map((wf) => wf.path);
+    const filePaths = workFilesRes.rows.map((wf) => wf.path);
     const rootPaths = rootsRes.rows.map((r) => r.path);
+    const clientItemsCache = new Map<string, Awaited<ReturnType<ReturnType<typeof clientFor>['list']>>>();
     const works = new Set<string>();
     for (const g of rows) {
       if (g.cid && g.client_item_id && g.implementation && g.settings) {
         const cli = clientFor({ id: g.cid, name: g.name!, implementation: g.implementation, settings: g.settings, enabled: Boolean(g.enabled) }, f);
-        const items = await cli.list().catch(() => []);
+        let items = clientItemsCache.get(g.cid);
+        if (!items) {
+          items = await cli.list().catch(() => []);
+          clientItemsCache.set(g.cid, items);
+        }
         const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
         const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.cid, hit, filePaths, rootPaths) : false;
         await cli.remove(g.client_item_id, safeDelete).catch(() => undefined);
       }
       if (g.release?.title) {
-        await db.query(`insert into blocklist (work_id, title, guid, reason) values ($1, $2, $3, 'Batch retry of failed downloads')`, [g.work_id, g.release.title, g.release.guid ?? null]);
+        const torrentHash = g.release.infoHash ?? (g.release.protocol === 'torrent' ? g.client_item_id : null);
+        await addToBlocklist(db, {
+          workId: g.work_id,
+          title: g.release.title,
+          guid: g.release.guid ?? null,
+          infoHash: torrentHash,
+          indexerId: g.release.indexerId ?? null,
+          indexerName: g.release.indexer ?? null,
+          protocol: g.release.protocol ?? null,
+          sizeBytes: g.release.sizeBytes ?? null,
+          qualityLabel: qualityLabel(parse(g.release.title)),
+          reasonCode: 'batch-retry',
+          reason: 'Batch retry of failed downloads',
+        });
       }
       works.add(g.work_id);
     }
@@ -993,17 +1024,19 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       work_id: string | null;
       client_id: string;
       client_item_id: string;
+      protocol: string;
+      size_bytes: string | null;
       title: string;
       state: string;
       client_name: string;
       client_impl: string;
       client_settings: Record<string, unknown>;
       client_enabled: boolean;
-      grab_guid: string | null;
+      grab_release: Partial<IndexerRelease> | null;
     }>(
-      `select td.id, td.grab_id, td.work_id, td.client_id, td.client_item_id, td.title, td.state,
+      `select td.id, td.grab_id, td.work_id, td.client_id, td.client_item_id, td.protocol, td.size_bytes, td.title, td.state,
               c.name as client_name, c.implementation as client_impl, c.settings as client_settings, c.enabled as client_enabled,
-              g.release->>'guid' as grab_guid
+              g.release as grab_release
        from tracked_download td
        join download_client c on c.id = td.client_id
        left join grab g on g.id = td.grab_id
@@ -1028,7 +1061,9 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         const [items, mappings, filesRes, rootsRes] = await Promise.all([
           cli.list().catch(() => []),
           pathMappings(db),
-          db.query<{ path: string }>(`select path from file`),
+          td.work_id
+            ? db.query<{ path: string }>(`select path from file where work_id = $1`, [td.work_id])
+            : Promise.resolve({ rows: [] as { path: string }[] }),
           db.query<{ path: string }>(`select path from root_folder`),
         ]);
         const hit = items.find((i) => i.id.toLowerCase() === td.client_item_id.toLowerCase());
@@ -1047,10 +1082,17 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     }
 
     if (wantBlocklist && td.work_id) {
+      const rel = td.grab_release;
+      const infoHash = rel?.infoHash ?? (td.protocol === 'torrent' ? td.client_item_id : null);
       await addToBlocklist(db, {
         workId: td.work_id,
         title: td.title,
-        guid: td.grab_guid ?? null,
+        guid: rel?.guid ?? null,
+        infoHash,
+        indexerId: rel?.indexerId ?? null,
+        indexerName: rel?.indexer ?? null,
+        protocol: rel?.protocol ?? td.protocol,
+        sizeBytes: rel?.sizeBytes ?? (td.size_bytes ? Number(td.size_bytes) : null),
         qualityLabel: qualityLabel(parse(td.title)),
         reasonCode: 'download-removed',
         reason: 'Removed from downloads',
@@ -1102,31 +1144,38 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       return { ok: true, processed, errors };
     }
 
+    const { rows: bulkRows } = await db.query<{
+      id: string; grab_id: string | null; work_id: string | null; client_id: string; client_item_id: string;
+      protocol: string; size_bytes: string | null; title: string; state: string;
+      client_name: string; client_impl: string; client_settings: Record<string, unknown>;
+      client_enabled: boolean; grab_release: Partial<IndexerRelease> | null;
+    }>(
+      `select td.id, td.grab_id, td.work_id, td.client_id, td.client_item_id, td.protocol, td.size_bytes, td.title, td.state,
+              c.name as client_name, c.implementation as client_impl, c.settings as client_settings, c.enabled as client_enabled,
+              g.release as grab_release
+       from tracked_download td
+       join download_client c on c.id = td.client_id
+       left join grab g on g.id = td.grab_id
+       where td.id = any($1::uuid[])`,
+      [ids],
+    );
+    const bulkById = new Map(bulkRows.map((r) => [r.id, r]));
+    const bulkWorkIds = [...new Set(bulkRows.map((r) => r.work_id).filter((w): w is string => Boolean(w)))];
     const [mappings, filesRes, rootsRes] = deleteData
       ? await Promise.all([
         pathMappings(db),
-        db.query<{ path: string }>(`select path from file`),
+        bulkWorkIds.length
+          ? db.query<{ path: string }>(`select path from file where work_id = any($1::uuid[])`, [bulkWorkIds])
+          : Promise.resolve({ rows: [] as { path: string }[] }),
         db.query<{ path: string }>(`select path from root_folder`),
       ])
       : [[], { rows: [] as { path: string }[] }, { rows: [] as { path: string }[] }];
     const filePaths = filesRes.rows.map((r) => r.path);
     const rootPaths = rootsRes.rows.map((r) => r.path);
+    const clientListCache = new Map<string, Awaited<ReturnType<ReturnType<typeof clientFor>['list']>>>();
 
     for (const id of ids) {
-      const { rows: [td] } = await db.query<{
-        id: string; grab_id: string | null; work_id: string | null; client_id: string; client_item_id: string;
-        title: string; state: string; client_name: string; client_impl: string; client_settings: Record<string, unknown>;
-        client_enabled: boolean; grab_guid: string | null;
-      }>(
-        `select td.id, td.grab_id, td.work_id, td.client_id, td.client_item_id, td.title, td.state,
-                c.name as client_name, c.implementation as client_impl, c.settings as client_settings, c.enabled as client_enabled,
-                g.release->>'guid' as grab_guid
-         from tracked_download td
-         join download_client c on c.id = td.client_id
-         left join grab g on g.id = td.grab_id
-         where td.id = $1`,
-        [id],
-      );
+      const td = bulkById.get(id);
       if (!td) continue;
       if (deleteData && td.state === 'imported') {
         errors.push({ id, error: 'Already imported' });
@@ -1135,9 +1184,17 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       const cli = clientFor({ id: td.client_id, name: td.client_name, implementation: td.client_impl, settings: td.client_settings, enabled: td.client_enabled }, f);
       let safeDel = false;
       if (deleteData) {
-        const items = await cli.list().catch(() => []);
+        let items = clientListCache.get(td.client_id);
+        if (!items) {
+          items = await cli.list().catch(() => []);
+          clientListCache.set(td.client_id, items);
+        }
         const hit = items.find((i) => i.id.toLowerCase() === td.client_item_id.toLowerCase());
         safeDel = Boolean(hit && canSafelyDeleteDownloadData(mappings, td.client_id, hit, filePaths, rootPaths));
+        if (!safeDel) {
+          errors.push({ id, error: 'Refused to delete download data because its folder overlaps a library folder' });
+          continue;
+        }
       }
       try {
         await cli.remove(td.client_item_id, safeDel);
@@ -1146,10 +1203,17 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         continue;
       }
       if (blocklist && td.work_id) {
+        const rel = td.grab_release;
+        const infoHash = rel?.infoHash ?? (td.protocol === 'torrent' ? td.client_item_id : null);
         await addToBlocklist(db, {
           workId: td.work_id,
           title: td.title,
-          guid: td.grab_guid ?? null,
+          guid: rel?.guid ?? null,
+          infoHash,
+          indexerId: rel?.indexerId ?? null,
+          indexerName: rel?.indexer ?? null,
+          protocol: rel?.protocol ?? td.protocol,
+          sizeBytes: rel?.sizeBytes ?? (td.size_bytes ? Number(td.size_bytes) : null),
           qualityLabel: qualityLabel(parse(td.title)),
           reasonCode: 'bulk-removed',
           reason: 'Bulk removed from downloads',

@@ -6,7 +6,8 @@ import { basename } from 'node:path';
 import type { Aggregator } from '@muse/cache';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { recycle } from './acquire.ts';
+import { addToBlocklist, qualityLabel, recycle } from './acquire.ts';
+import { parse } from '@muse/parser';
 import { can } from './auth.ts';
 import { enqueue, logActivity, publish } from './jobs.ts';
 import { checkFileIntegrity, optimizeMediaFile, type OptimizerAction, type OptimizerRunner } from './media-optimizer.ts';
@@ -223,7 +224,13 @@ export function issueRemediationRoutes(
     } else if (action === 'replace-release') {
       if (!issue.file_id || !issue.path) return reply.code(400).send({ error: 'No media file is linked to this issue' });
       if (issue.release_title) {
-        await db.query(`insert into blocklist (work_id, title, reason) values ($1, $2, 'Replaced via Issue Auto-Fix')`, [issue.work_id, issue.release_title]);
+        await addToBlocklist(db, {
+          workId: issue.work_id,
+          title: issue.release_title,
+          qualityLabel: qualityLabel(parse(issue.release_title)),
+          reasonCode: 'issue-autofix',
+          reason: 'Replaced via Issue Auto-Fix',
+        });
       }
       const bin = await recycle(db, issue.path, issue.root);
       await db.query(`delete from file where id = $1`, [issue.file_id]);

@@ -338,12 +338,18 @@ export function DownloadsCenter() {
   const autoDetectMappings = async () => {
     setBusy(true);
     try {
-      const res = await api<{ applied: number; checked: number; suggestions?: unknown[] }>('/path-mappings/auto-detect', {
+      const res = await api<{
+        checkedClients: number;
+        healed: { clientName: string; remote: string; local: string }[];
+        retriedGrabs: number;
+        unreachableClients?: string[];
+      }>('/path-mappings/auto-detect', {
         method: 'POST',
-        json: { apply: true },
       });
-      if (res.applied > 0) {
-        toast(`Auto-healed ${res.applied} path ${res.applied === 1 ? 'mapping' : 'mappings'}. Polling clients now…`);
+      const healedCount = res.healed?.length ?? 0;
+      if (healedCount > 0) {
+        const retryNote = res.retriedGrabs > 0 ? ` Retried ${res.retriedGrabs} stuck import${res.retriedGrabs === 1 ? '' : 's'}.` : '';
+        toast(`Auto-healed ${healedCount} path ${healedCount === 1 ? 'mapping' : 'mappings'}.${retryNote} Polling clients now…`);
         await api('/downloads/poll', { method: 'POST' }).catch(() => undefined);
       } else {
         toast('Checked connected clients — no new path mappings could be auto-detected. Check volume mounts in Settings → Download Clients.');
@@ -363,14 +369,13 @@ export function DownloadsCenter() {
     }
     setBusy(true);
     try {
-      const res = await api<{ status: string; imported?: number; message?: string }>(`/downloads/${item.id}/import`, {
+      const res = await api<{ ok: boolean; imported: string[] }>(`/downloads/${item.id}/import`, {
         method: 'POST',
         json: { force },
       });
-      if (res.status === 'imported') {
-        toast(`Imported ${item.workTitle}.`);
-      } else if (res.message) {
-        toast(res.message);
+      const count = res.imported?.length ?? 0;
+      if (count > 0) {
+        toast(`Imported ${item.workTitle} (${count} ${count === 1 ? 'file' : 'files'}).`);
       } else {
         toast(`Queued import for ${item.workTitle}.`);
       }
@@ -386,11 +391,21 @@ export function DownloadsCenter() {
     if (!ids.length) return;
     setBusy(true);
     try {
-      const res = await api<{ processed: number; failed?: number }>('/downloads/bulk', {
-        method: 'POST',
-        json: { action: 'import', ids },
-      });
-      toast(`Processed import for ${res.processed} ${res.processed === 1 ? 'download' : 'downloads'}${res.failed ? ` (${res.failed} need manual review)` : ''}.`);
+      let totalProcessed = 0;
+      const allErrors: { id: string; error: string }[] = [];
+      for (let i = 0; i < ids.length; i += 100) {
+        const batch = ids.slice(i, i + 100);
+        const res = await api<{ ok: boolean; processed: number; errors: { id: string; error: string }[] }>('/downloads/bulk', {
+          method: 'POST',
+          json: { action: 'import', ids: batch },
+        });
+        totalProcessed += res.processed ?? 0;
+        if (Array.isArray(res.errors)) allErrors.push(...res.errors);
+      }
+      const errNote = allErrors.length > 0
+        ? ` (${allErrors.length} blocked${allErrors[0]?.error ? `: ${allErrors[0].error}` : ''})`
+        : '';
+      toast(`Imported ${totalProcessed} ${totalProcessed === 1 ? 'download' : 'downloads'}${errNote}.`);
       setPicked(new Set());
       reload();
     } catch (e) {
@@ -404,7 +419,9 @@ export function DownloadsCenter() {
     if (!ids.length) return;
     setBusy(true);
     try {
-      await api('/downloads/bulk', { method: 'POST', json: { action: 'ignore', ids } });
+      for (let i = 0; i < ids.length; i += 100) {
+        await api('/downloads/bulk', { method: 'POST', json: { action: 'ignore', ids: ids.slice(i, i + 100) } });
+      }
       toast(`Hidden ${ids.length} ${ids.length === 1 ? 'item' : 'items'} from Muse downloads.`);
       setPicked(new Set());
       reload();
@@ -964,21 +981,28 @@ function SafeRemoveModal({
         await api(`/downloads/${one.id}?${qs.toString()}`, { method: 'DELETE' });
         toast(`Removed ${one.workTitle}${blocklist ? ' and blocklisted release' : ''}.`);
       } else {
-        const res = await api<{ processed: number; errors?: { id: string; error: string }[] }>('/downloads/bulk', {
-          method: 'POST',
-          json: {
-            action: 'remove',
-            ids: items.map((i) => i.id),
-            deleteData,
-            blocklist,
-            search,
-          },
-        });
-        const errCount = res.errors?.length ?? 0;
+        const allIds = items.map((i) => i.id);
+        let totalProcessed = 0;
+        const allErrors: { id: string; error: string }[] = [];
+        for (let i = 0; i < allIds.length; i += 100) {
+          const res = await api<{ processed: number; errors?: { id: string; error: string }[] }>('/downloads/bulk', {
+            method: 'POST',
+            json: {
+              action: 'remove',
+              ids: allIds.slice(i, i + 100),
+              deleteData,
+              blocklist,
+              search,
+            },
+          });
+          totalProcessed += res.processed ?? 0;
+          if (res.errors?.length) allErrors.push(...res.errors);
+        }
+        const errCount = allErrors.length;
         if (errCount > 0) {
-          toast(`Removed ${res.processed} download${res.processed === 1 ? '' : 's'}; ${errCount} failed (${res.errors![0]!.error}).`);
+          toast(`Removed ${totalProcessed} download${totalProcessed === 1 ? '' : 's'}; ${errCount} failed (${allErrors[0]!.error}).`);
         } else {
-          toast(`Removed ${res.processed} download${res.processed === 1 ? '' : 's'}.`);
+          toast(`Removed ${totalProcessed} download${totalProcessed === 1 ? '' : 's'}${blocklist ? ' and blocklisted releases' : ''}.`);
         }
       }
       onDone();

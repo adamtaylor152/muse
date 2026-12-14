@@ -117,6 +117,7 @@ export async function evaluatePreImportQuality(
     workId: string;
     workKind: string;
     runtimeMin?: number | null;
+    originalLanguage?: string | null;
     filePath: string;
     releaseTitle: string;
     facts: EnrichedImportFacts;
@@ -127,7 +128,7 @@ export async function evaluatePreImportQuality(
     force?: boolean;
   },
 ): Promise<PreImportDecision> {
-  const { workId, workKind, runtimeMin, filePath, releaseTitle, facts, unitIds = [], version = null, target, propersMode = 'preferAndUpgrade', force = false } = opts;
+  const { workId, workKind, runtimeMin, originalLanguage, filePath, releaseTitle, facts, unitIds = [], version = null, target, propersMode = 'preferAndUpgrade', force = false } = opts;
   const isVideo = workKind === 'movie' || workKind === 'series';
 
   const [fileStat, probed] = await Promise.all([
@@ -163,13 +164,13 @@ export async function evaluatePreImportQuality(
 
   // Check existing library files that would be replaced by this import.
   const existingRows = workKind === 'movie'
-    ? (await db.query<{ id: string; release_title: string | null; path: string; size: number; facts: ReturnType<typeof parse> }>(
+    ? (await db.query<{ id: string; release_title: string | null; path: string; size: number; facts: Partial<ReturnType<typeof parse>> | null }>(
       `select id, release_title, path, size, facts from file
        where work_id = $1 and coalesce(facts->>'version', '') = coalesce($2::text, '')`,
       [workId, version],
     )).rows
     : unitIds.length > 0
-      ? (await db.query<{ id: string; release_title: string | null; path: string; size: number; facts: ReturnType<typeof parse> }>(
+      ? (await db.query<{ id: string; release_title: string | null; path: string; size: number; facts: Partial<ReturnType<typeof parse>> | null }>(
         `select id, release_title, path, size, facts from file
          where work_id = $1 and unit_ids && $2::uuid[] and coalesce(facts->>'version', '') = coalesce($3::text, '')`,
         [workId, unitIds, version],
@@ -180,23 +181,45 @@ export async function evaluatePreImportQuality(
     return { allowed: true, probed, enrichedFacts };
   }
 
-  const ctx = { runtimeMinutes: runtimeMin ?? undefined, propers: propersMode };
+  // Strip search-time-only rules (indexer flags, indexer allowlists, release delay) when judging already-downloaded files on disk.
+  const importTarget: QualityTarget = {
+    ...target,
+    indexerFlags: undefined,
+    indexers: undefined,
+    delay: undefined,
+  };
+  const episodeCount = workKind === 'series' ? Math.max(1, unitIds.length) : 1;
+  const ctx = {
+    runtimeMinutes: runtimeMin ? runtimeMin * episodeCount : undefined,
+    episodes: workKind === 'series' ? episodeCount : undefined,
+    originalLanguage: originalLanguage ?? undefined,
+    propers: propersMode,
+  };
   const incomingCandidate: Candidate = { release: enrichedFacts, title: releaseTitle, sizeBytes };
-  const incomingEval = evaluate(incomingCandidate, target, ctx);
+  const incomingEval = evaluate(incomingCandidate, importTarget, ctx);
 
   for (const existing of existingRows) {
-    const existingParsed = existing.facts ?? parse(existing.release_title ?? basename(existing.path));
+    const fallback = parse(existing.release_title ?? basename(existing.path));
+    const raw = existing.facts && typeof existing.facts === 'object' ? existing.facts : {};
+    // Guard against `{}` or partial `file.facts` JSONB missing required arrays (audioCodecs/languages/hdr/editions).
+    const existingParsed: ReturnType<typeof parse> = {
+      ...fallback,
+      ...raw,
+      hdr: Array.isArray(raw.hdr) ? raw.hdr : fallback.hdr,
+      audioCodecs: Array.isArray(raw.audioCodecs) ? raw.audioCodecs : fallback.audioCodecs,
+      languages: Array.isArray(raw.languages) ? raw.languages : fallback.languages,
+    };
     const existingFile: CurrentFile = {
       release: existingParsed,
       title: existing.release_title ?? basename(existing.path),
       sizeBytes: Number(existing.size) || undefined,
     };
-    const existingEval = evaluate({ release: existingParsed, title: existingFile.title, sizeBytes: existingFile.sizeBytes }, target, ctx);
+    const existingEval = evaluate({ release: existingParsed, title: existingFile.title, sizeBytes: existingFile.sizeBytes }, importTarget, ctx);
 
     const existingRank = existingParsed.resolution ? (RES_RANK[existingParsed.resolution] ?? 0) : 0;
     const incomingRank = enrichedFacts.resolution ? (RES_RANK[enrichedFacts.resolution] ?? 0) : 0;
 
-    const upgrade = isUpgrade(existingFile, incomingCandidate, target, ctx);
+    const upgrade = isUpgrade(existingFile, incomingCandidate, importTarget, ctx);
     const existingLabel = formatQualitySummary(existingParsed);
     const incomingLabel = formatQualitySummary(enrichedFacts);
 

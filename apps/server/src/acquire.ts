@@ -1142,7 +1142,7 @@ export async function isReleaseBlocklisted(db: pg.Pool, workId: string, r: Pick<
   return matchBlocklistReason(matcher, r);
 }
 
-async function rankRawReleases(
+export async function rankRawReleases(
   db: pg.Pool,
   w: WorkInfo,
   wnt: Want,
@@ -1199,6 +1199,10 @@ async function rankRawReleases(
     }
     return { ...d, release };
   });
+
+  // Re-sort so accepted releases always precede rejected (passwordProtected / blocklisted) copies
+  // before post-score deduplication and Smart Release Delay checks.
+  ranked.sort((a, b) => Number(b.accepted) - Number(a.accepted));
 
   // Post-score deduplication: rank ALL indexers first so we always keep the highest-scored / best-seeded copy,
   // while retaining duplicate copies from other indexers as `alternates`.
@@ -2752,36 +2756,42 @@ export async function importFile(
   releaseTitle: string,
   facts: ReturnType<typeof parse> & { file?: string; version?: string; manual?: boolean; canonicalMapped?: boolean; mediaInfo?: MediaInfo },
   mode: ImportMode = 'keep',
-  sidecarOpts?: { isSingleVideo?: boolean; extraSubDirs?: string[] },
+  sidecarOpts?: { isSingleVideo?: boolean; extraSubDirs?: string[]; fromStaging?: boolean },
 ) {
   const media = await getConfig(db, 'media');
-  const hardlinkOnly = mode === 'keep' && Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
+  // Ephemeral unpacked staging files (e.g. /cache/unpack or /tmp) are deleted in finally — bypass hardlinkOnly and move them.
+  const fileFromStaging = Boolean(sidecarOpts?.fromStaging);
+  const effectiveFileMove = mode === 'move' || fileFromStaging;
+  const hardlinkOnly = !effectiveFileMove && Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
   const extras = sideFiles(media);
   const planned = await plannedPath(db, w, facts, extname(file));
   // Rename off: same folder layout, original file name.
   const to = planned && !media.renameOnImport ? join(dirname(planned), basename(file)) : planned;
   if (!to) throw Object.assign(new Error(`MUSE doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live. Add a folder in Settings.`), { code: 'no-root' });
   const subs = extras ? await discoverSidecarSubtitles(file, extras, sidecarOpts) : [];
-  // Zero-data-loss placement: when overwriting an existing path, place to a sibling temp path FIRST,
-  // verify it succeeded, then recycle the existing destination and atomically rename the new file into place.
+  // Zero-data-loss placement: when overwriting an existing path, stage to a sibling temp path WITHOUT unlinking `file` first,
+  // recycle the existing destination, atomically rename `tmpTo -> to`, and ONLY then unlink `file` if moving.
   const [src, prior] = await Promise.all([stat(file), stat(to).catch(() => undefined)]);
   if (prior && !(prior.ino === src.ino && prior.dev === src.dev)) {
     const tmpTo = `${to}.muse-tmp-${process.pid}-${Date.now()}`;
     try {
-      await place(file, tmpTo, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
+      await place(file, tmpTo, hardlinkOnly, media.minFreeSpaceMb, false);
       const { rows: [root] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [w.root_folder_id]);
       await recycle(db, to, root?.path ?? null);
       await rename(tmpTo, to);
+      if (effectiveFileMove) await unlink(file).catch(() => undefined);
     } catch (err) {
       await unlink(tmpTo).catch(() => undefined);
       throw err;
     }
   } else {
-    await place(file, to, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
+    await place(file, to, hardlinkOnly, media.minFreeSpaceMb, effectiveFileMove);
   }
   const destStem = to.replace(/\.[^.]+$/, '');
+  const sidecarHardlinkOnly = mode === 'keep' && Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
   for (const sub of subs) {
-    await place(sub.src, destStem + sub.suffix, hardlinkOnly, 0, mode === 'move').catch(() => undefined);
+    const subInStaging = fileFromStaging && isPathInside(dirname(file), sub.src);
+    await place(sub.src, destStem + sub.suffix, subInStaging ? false : sidecarHardlinkOnly, 0, subInStaging || mode === 'move').catch(() => undefined);
   }
   const s = await stat(to);
   const probed = facts.mediaInfo ? null : await probeFile(to).catch(() => null);
@@ -2892,10 +2902,11 @@ async function syncTrackedForGrab(
 }
 
 /** Imports a finished download: moves Usenet downloads (and cleans empty job folders) or hardlinks/copies torrents into the library. */
-export async function importDownload(db: pg.Pool, grabId: string, path: string | null, remote: string | null = path, opts?: { force?: boolean; fetch?: Fetch }) {
+export async function importDownload(db: pg.Pool, grabId: string, path: string | null, remote: string | null = path, opts?: { force?: boolean; retry?: boolean; fetch?: Fetch }) {
   // Per-grab advisory lock prevents concurrent automated import and manual rescue from colliding on disk.
   const lockClient = await db.connect();
   let locked = false;
+  let unlockErr: Error | undefined;
   try {
     const lockRes = await lockClient.query<{ locked: boolean }>(`select pg_try_advisory_lock(hashtext($1)) as locked`, [`import-grab:${grabId}`]);
     locked = Boolean(lockRes.rows[0]?.locked);
@@ -2932,9 +2943,12 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'warning', statusMessages: [{ code: 'missing-path', message: reason }] });
       return;
     }
+    const claimStatuses = opts?.force || opts?.retry
+      ? ['grabbed', 'downloading', 'importing', 'failed']
+      : ['grabbed', 'downloading', 'importing'];
     const claimed = await db.query(
-      `update grab set status = 'importing', updated_at = now() where id = $1 and status in ('grabbed', 'downloading', 'importing', 'failed')`,
-      [grabId],
+      `update grab set status = 'importing', updated_at = now() where id = $1 and status = any($2::text[])`,
+      [grabId, claimStatuses],
     );
     if (!claimed.rowCount) return;
     await syncTrackedForGrab(db, grabId, { state: 'importing', status: 'ok', stage: 'probing', localPath: path });
@@ -3162,6 +3176,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
           workId: w.id,
           workKind: w.kind,
           runtimeMin: w.runtime,
+          originalLanguage: w.original_language,
           filePath: file,
           releaseTitle: g.release.title,
           facts: baseFacts,
@@ -3178,6 +3193,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
         }
 
         const extraSubDirs = [
+          ...(unpacked ? [unpacked.stagingDir] : []),
           ...(unpackedSubs ? [unpackedSubs.stagingDir] : []),
           ...(unpacked && path !== unpacked.stagingDir ? [path] : []),
         ];
@@ -3185,6 +3201,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
           imported.push(await importFile(db, w, file, g.release.title, decision.enrichedFacts, importMode, {
             isSingleVideo: !isMusicKind(w.kind) && files.length === 1,
             extraSubDirs,
+            fromStaging: Boolean(unpacked),
           }));
         } catch (err) {
           if ((err as { code?: string }).code === 'no-root') {
@@ -3298,8 +3315,12 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       await unpackedSubs?.cleanup();
     }
   } finally {
-    if (locked) await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [`import-grab:${grabId}`]).catch(() => undefined);
-    lockClient.release();
+    if (locked) {
+      await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [`import-grab:${grabId}`]).catch((err: unknown) => {
+        unlockErr = err instanceof Error ? err : new Error(String(err));
+      });
+    }
+    lockClient.release(unlockErr);
   }
 }
 

@@ -64,6 +64,23 @@ function groupState(g: NgGroup): QueueState {
   return 'downloading'; // DOWNLOADING, FETCHING and post-processing (PP_*, UNPACKING, MOVING, ...)
 }
 
+function groupStage(status: string): string | undefined {
+  switch (status) {
+    case 'FETCHING': return 'fetching';
+    case 'PP_QUEUED': return 'queued';
+    case 'LOADING_PARS':
+    case 'VERIFYING_SOURCES':
+    case 'VERIFYING_REPAIRED': return 'verifying';
+    case 'REPAIRING': return 'repairing';
+    case 'RENAMING':
+    case 'UNPACKING': return 'extracting';
+    case 'MOVING': return 'moving';
+    case 'EXECUTING_SCRIPT':
+    case 'PP_FINISHED': return 'running';
+    default: return undefined;
+  }
+}
+
 const FATAL_WARNINGS = new Set(['WARNING/PASSWORD', 'WARNING/DAMAGED', 'WARNING/HEALTH', 'WARNING/REPAIRABLE', 'WARNING/URL']);
 const PAUSED_WARNINGS = new Set(['WARNING/SPACE']);
 
@@ -313,6 +330,8 @@ export class NzbgetClient implements DownloadClient {
         progress: clamp01(size > 0 ? (size - left) / size : 0),
         state: groupState(g),
       };
+      const stage = groupStage(g.Status);
+      if (stage) item.stage = stage;
       if (g.Category) item.category = g.Category;
       const dir = g.FinalDir?.trim() || g.DestDir?.trim();
       if (dir) item.savePath = dir;
