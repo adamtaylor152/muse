@@ -101,7 +101,7 @@ export function normalizeRootPath(raw: string, platform: NodeJS.Platform = proce
   return trimmed.replace(/\/+$/, '') || '/';
 }
 
-/** Cross-platform check that `target` is equal to or inside `root` (handles `/` and `\`, case-insensitive on Windows). */
+/** Cross-platform check that `target` is equal to or inside `root` (resolves `..` segments, handles `/` and `\`, case-insensitive on Windows). */
 export function isPathInside(
   root: string,
   target: string,
@@ -110,7 +110,40 @@ export function isPathInside(
   const win = platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(root) || root.startsWith('\\\\');
   const norm = (p: string) => {
     const cleaned = normalizeRootPath(p, win ? 'win32' : 'linux');
-    return win ? cleaned.replace(/\\/g, '/').toLowerCase() : cleaned;
+    const unified = cleaned.replace(/\\/g, '/');
+    const isUnc = unified.startsWith('//');
+    const driveMatch = /^([a-zA-Z]:)(.*)$/.exec(unified);
+    let prefix = '';
+    let rest = unified;
+    if (driveMatch) {
+      prefix = driveMatch[1]!.toLowerCase();
+      rest = driveMatch[2] || '/';
+    } else if (isUnc) {
+      prefix = '//';
+      rest = unified.slice(2);
+    } else if (unified.startsWith('/')) {
+      prefix = '/';
+      rest = unified.slice(1);
+    }
+    const parts: string[] = [];
+    for (const seg of rest.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
+        else if (!prefix) parts.push('..');
+      } else {
+        parts.push(seg);
+      }
+    }
+    const joined = prefix === '/'
+      ? `/${parts.join('/')}`
+      : prefix === '//'
+        ? `//${parts.join('/')}`
+        : prefix
+          ? `${prefix}/${parts.join('/')}`
+          : parts.join('/');
+    const out = joined.replace(/\/+$/, '') || (prefix || '/');
+    return win ? out.toLowerCase() : out;
   };
   const r = norm(root);
   const t = norm(target);

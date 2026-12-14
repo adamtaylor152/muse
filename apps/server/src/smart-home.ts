@@ -10,7 +10,7 @@ import type { MergedPlayer, PlayerManager } from '@muse/players';
 import { can } from './auth.ts';
 import { getSetting, logActivity, publish, setSetting } from './jobs.ts';
 import { buildDailyMixes } from './opensubsonic.ts';
-import { openFields, sealFields } from './secrets.ts';
+import { openFields, redactUrlCredentials, sealFields } from './secrets.ts';
 
 export type SmartHomeMqttConfig = {
   enabled: boolean;
@@ -552,7 +552,7 @@ export function smartHomeRoutes(
     const cfg = await loadMqttConfig(db);
     return {
       enabled: cfg.enabled,
-      brokerUrl: cfg.brokerUrl,
+      brokerUrl: redactUrlCredentials(cfg.brokerUrl),
       username: cfg.username,
       hasPassword: Boolean(cfg.password),
       topicPrefix: cfg.topicPrefix,

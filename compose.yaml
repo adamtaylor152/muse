@@ -41,10 +41,10 @@ services:
       - config:/config
       - cache:/cache
       - ${MEDIA_DIR:-./media}:/media
-      # Temporary 1-click Docker auto-setup mount (read-only): lets Muse 360 auto-detect sibling
-      # *arr, indexer, download client, and media server containers & exact volume paths during setup.
-      # Remove this line and run `docker compose --profile app up -d` once setup finishes.
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Optional 1-click Docker auto-setup: do NOT mount /var/run/docker.sock in steady-state production
+      # (note: `:ro` does NOT restrict Docker Engine API writes). To run 1-click auto-discovery temporarily
+      # during first-time setup, use: `docker compose -f compose.yaml -f compose.autodiscover.yaml --profile app up -d`
+      # or point MUSE_DOCKER_HOST at a read-only proxy (e.g. tecnativa/docker-socket-proxy with CONTAINERS=1 POST=0).
     restart: unless-stopped
 
 volumes:

@@ -104,10 +104,15 @@ describe('music remote access helpers (Tier 1 & Tier 2)', () => {
     assert.ok(blocked.retryAfterSec >= 55);
     assert.equal(limiter.check('1.2.3.4', 65_000).allowed, true);
 
-    // Trusted local/private proxy: honor validated Cloudflare / XFF client IP
+    // Trusted local/private proxy: honor validated Cloudflare (with cf-ray) / rightmost XFF client IP
+    assert.equal(
+      clientIpForRateLimit({ headers: { 'cf-connecting-ip': '203.0.113.5', 'cf-ray': 'abc123-DFW' }, ip: '127.0.0.1' }),
+      '203.0.113.5',
+    );
+    // Spoofed cf-connecting-ip without cf-ray is ignored
     assert.equal(
       clientIpForRateLimit({ headers: { 'cf-connecting-ip': '203.0.113.5' }, ip: '127.0.0.1' }),
-      '203.0.113.5',
+      '127.0.0.1',
     );
     assert.equal(
       clientIpForRateLimit({ headers: { 'x-forwarded-for': '198.51.100.42, 10.0.0.2' }, ip: '10.0.0.2' }),

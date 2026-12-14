@@ -19,7 +19,7 @@ import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { plexClientId, userPlexToken } from './identity.ts';
 import { isPublicIp } from './music-power.ts';
-import { sealFields } from './secrets.ts';
+import { sanitizeErrorMessage, sealFields } from './secrets.ts';
 import { addToLibrary, saveTmdbRecord, syncEpisodes, upsertWork, type TmdbType } from './library.ts';
 import { addAlbum, addArtist, addTrack, COVER, musicBrainz, pickPrimaryRelease } from './music.ts';
 import { getRetentionConfig, recycleWork, rescueFromRetention, runRetention, syncLeavingSoonCollections, type RetentionConfig } from './retention.ts';
@@ -1199,7 +1199,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f, musicFe
   // ---------- Backups (pg_dump custom format), restore, and daily backups to a folder ----------
   app.get('/api/backup', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can download backups' });
-    const dump = spawn(pgBin('pg_dump'), ['--format=custom', '--no-owner', process.env.DATABASE_URL ?? ''], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const dump = spawn(pgBin('pg_dump'), ['--format=custom', '--no-owner'], { stdio: ['ignore', 'pipe', 'pipe'], env: pgToolEnv() });
     dump.stderr.resume();
     dump.on('error', () => undefined);
     const killOnAbort = () => {
@@ -1237,9 +1237,9 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f, musicFe
       await mkdir(dir, { recursive: true });
       await dumpToFile(safety);
       await writeFile(file, body);
-      await runPg('pg_restore', ['--clean', '--if-exists', '--no-owner', '--single-transaction', '--dbname', process.env.DATABASE_URL ?? '', file]);
+      await runPg('pg_restore', ['--clean', '--if-exists', '--no-owner', '--single-transaction', file]);
     } catch (err) {
-      return reply.code(500).send({ error: `Restore failed, nothing was changed: ${(err as Error).message.slice(0, 300)}` });
+      return reply.code(500).send({ error: `Restore failed, nothing was changed: ${sanitizeErrorMessage(err, 300)}` });
     } finally {
       restoreInFlight = false;
       await rm(file, { force: true });
@@ -1253,13 +1253,34 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f, musicFe
 /** Postgres client tools; resolves PG_BIN, MUSE_PG_BIN, bundled desktop postgres/bin, or PATH. */
 const pgBin = (name: 'pg_dump' | 'pg_restore') => resolveBin(name);
 
+/** Builds PG* env vars from DATABASE_URL so DB credentials are never exposed in process argv (`ps` / `/proc`). */
+function pgToolEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const raw = process.env.DATABASE_URL;
+  if (!raw) return env;
+  try {
+    const u = new URL(raw);
+    if (u.hostname) env.PGHOST = u.hostname;
+    if (u.port) env.PGPORT = u.port;
+    if (u.username) env.PGUSER = decodeURIComponent(u.username);
+    if (u.password) env.PGPASSWORD = decodeURIComponent(u.password);
+    const dbName = u.pathname.replace(/^\/+/, '');
+    if (dbName) env.PGDATABASE = decodeURIComponent(dbName);
+    const sslmode = u.searchParams.get('sslmode');
+    if (sslmode) env.PGSSLMODE = sslmode;
+  } catch {
+    // Fallback to existing PG* env vars if DATABASE_URL is not a standard URI.
+  }
+  return env;
+}
+
 async function runPg(name: 'pg_dump' | 'pg_restore', args: string[], out?: NodeJS.WritableStream): Promise<void> {
-  const p = spawn(pgBin(name), args, { stdio: ['ignore', out ? 'pipe' : 'ignore', 'pipe'] });
+  const p = spawn(pgBin(name), args, { stdio: ['ignore', out ? 'pipe' : 'ignore', 'pipe'], env: pgToolEnv() });
   let err = '';
   p.stderr!.on('data', (d) => { if (err.length < 16_384) err += d; });
   const exitPromise = new Promise<void>((res, rej) => {
     p.on('error', rej);
-    p.on('close', (code) => (code === 0 ? res() : rej(new Error(err.trim() || `${name} exited with ${code}`))));
+    p.on('close', (code) => (code === 0 ? res() : rej(new Error(sanitizeErrorMessage(err.trim() || `${name} exited with ${code}`, 400)))));
   });
   if (out) {
     try {
@@ -1276,7 +1297,7 @@ async function runPg(name: 'pg_dump' | 'pg_restore', args: string[], out?: NodeJ
 
 export async function dumpToFile(path: string) {
   const out = createWriteStream(path);
-  await runPg('pg_dump', ['--format=custom', '--no-owner', process.env.DATABASE_URL ?? ''], out);
+  await runPg('pg_dump', ['--format=custom', '--no-owner'], out);
 }
 
 /** Daily: a backup into the chosen folder, keeping the newest N. */

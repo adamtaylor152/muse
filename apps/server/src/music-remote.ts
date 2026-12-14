@@ -101,6 +101,17 @@ function stripPort(hostHeader: string): string {
   return idx > 0 ? h.slice(0, idx) : h;
 }
 
+function rightmostForwardedIp(xffHeader: string | string[] | undefined): string | undefined {
+  if (typeof xffHeader !== 'string') return undefined;
+  const parts = xffHeader.split(',').map((s) => s.trim()).filter((s) => s && net.isIP(s) !== 0);
+  if (!parts.length) return undefined;
+  // Walk right-to-left (proxy-appended side) and pick the first non-private IP so clients cannot spoof the leftmost entry.
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (!isPrivateOrLoopbackIp(parts[i])) return parts[i];
+  }
+  return parts[parts.length - 1];
+}
+
 export function isRemoteRequest(
   req: Pick<FastifyRequest, 'headers' | 'ip'>,
   publicHost: string | null,
@@ -118,9 +129,7 @@ export function isRemoteRequest(
     return true;
   }
 
-  const xff = typeof req.headers['x-forwarded-for'] === 'string'
-    ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-    : undefined;
+  const xff = rightmostForwardedIp(req.headers['x-forwarded-for']);
   if (xff && !isPrivateOrLoopbackIp(xff)) return true;
 
   return !isPrivateOrLoopbackIp(req.ip);
@@ -138,6 +147,9 @@ const LAN_ONLY_MUSIC_PATHS = [
   /^\/api\/music\/scan(\/|$)/,
   /^\/api\/music\/folders(\/|$)/,
   /^\/api\/music\/settings(\/|$)/,
+  /^\/api\/music\/surgery(\/|$)/,
+  /^\/api\/music\/players\/(homeassistant|static)(\/|$)/,
+  /^\/api\/music\/spotify\/config(\/|$)/,
 ];
 
 /**
@@ -145,7 +157,13 @@ const LAN_ONLY_MUSIC_PATHS = [
  * Note: Fastify's rewriteUrl converts `/api/v1/*` -> `/api/*` before `onRequest`.
  */
 export function isAllowedInMusicOnlyMode(rawUrl: string, method: string): boolean {
-  const path = rawUrl.split('?')[0]!;
+  const raw = rawUrl.split('?')[0]!;
+  let path: string;
+  try {
+    path = decodeURI(raw);
+  } catch {
+    return false; // Fail closed on malformed percent-encoding.
+  }
   // Never block non-API static assets or OpenSubsonic (/rest/*)
   if (!path.startsWith('/api/')) return true;
   if (path === '/api/health' && method === 'GET') return true;
@@ -247,10 +265,13 @@ export function clientIpForRateLimit(req: Pick<FastifyRequest, 'headers' | 'ip'>
   const peerIp = (req.ip || '').trim();
   const fromTrustedLocalProxy = peerIp !== '' && isPrivateOrLoopbackIp(peerIp);
   if (fromTrustedLocalProxy) {
-    const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
-    if (cfIp && net.isIP(cfIp)) return cfIp;
-    const xff = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',')[0]?.trim() : '';
-    if (xff && net.isIP(xff)) return xff;
+    const trustCf = Boolean(req.headers['cf-ray']) || process.env.MUSE_TRUST_CLOUDFLARE === '1';
+    if (trustCf) {
+      const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
+      if (cfIp && net.isIP(cfIp)) return cfIp;
+    }
+    const xff = rightmostForwardedIp(req.headers['x-forwarded-for']);
+    if (xff) return xff;
   }
   return peerIp || 'unknown';
 }
@@ -356,11 +377,24 @@ export function musicRemoteRoutes(
 
   // Music-Only Remote Mode Security Guard
   app.addHook('onRequest', async (req, reply) => {
-    if (!req.url.startsWith('/api/')) return;
+    const raw = req.url.split('?')[0]!;
+    let decoded = raw;
+    try {
+      decoded = decodeURI(raw);
+    } catch {
+      const { musicOnly, publicHost } = await loadGuardState();
+      if (musicOnly && isRemoteRequest(req, publicHost)) {
+        return reply.code(403).send({ error: 'Malformed URL rejected in Music-Only Remote Mode.' });
+      }
+      return;
+    }
+    const matchedRoute = req.routeOptions?.url;
+    const isApi = decoded.startsWith('/api/') || Boolean(matchedRoute?.startsWith('/api/'));
+    if (!isApi) return;
     const { musicOnly, publicHost } = await loadGuardState();
     if (!musicOnly) return;
     if (!isRemoteRequest(req, publicHost)) return;
-    if (isAllowedInMusicOnlyMode(req.url, req.method)) return;
+    if (isAllowedInMusicOnlyMode(decoded, req.method) && (!matchedRoute || isAllowedInMusicOnlyMode(matchedRoute, req.method))) return;
     return reply.code(403).send({
       error: 'Remote access is restricted to Music-Only Mode. Open Muse from your home LAN to manage server settings.',
     });

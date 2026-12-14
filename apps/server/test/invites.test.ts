@@ -17,11 +17,12 @@ const accounts: Record<string, { id: number; uuid: string; username: string; ema
 const friends = [{ id: 21, uuid: 'u21', username: 'admin', email: 'friend@example.com' }, { id: 24, uuid: 'u24', username: 'erin' }];
 const homeXml = `<MediaContainer><User id="10" uuid="u10" username="owner" email="owner@example.com" restricted="0"/><User id="22" uuid="u22" username="davey" email="DAVE@example.com" restricted="0"/><User id="25" uuid="u25" title="Kids" username="" email="" restricted="1"/></MediaContainer>`;
 
+let nextPin = 1;
 const plexFetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
   const u = new URL(String(input));
   const token = new Headers(init.headers).get('x-plex-token') ?? '';
   if (u.host === 'jf.test' && u.pathname === '/Users') return Response.json([{ Id: 'jf-1', Name: 'Erin' }, { Id: 'jf-2', Name: 'gramps', Policy: { IsAdministrator: true } }]);
-  if (u.pathname === '/api/v2/pins') return Response.json({ id: 1, code: 'c' });
+  if (u.pathname === '/api/v2/pins') return Response.json({ id: nextPin, code: 'c' });
   const pin = /^\/api\/v2\/pins\/(\d+)$/.exec(u.pathname)?.[1];
   if (pin) return Response.json({ authToken: `tok-${pin}` });
   if (u.pathname === '/api/v2/user') return accounts[token] ? Response.json(accounts[token]) : new Response('no', { status: 401 });
@@ -40,8 +41,22 @@ before(async () => {
 });
 after(async () => { if (url) { await app.close(); await drop(); } });
 
-const cookieOf = (res: { headers: Record<string, unknown> }) => ({ cookie: String(res.headers['set-cookie']).split(';')[0]! });
-const plexSignIn = (pin: number, invite?: string) => app.inject({ method: 'GET', url: `/api/auth/plex/${pin}${invite ? `?invite=${invite}` : ''}` });
+const cookieOf = (res: { headers: Record<string, unknown> }) => {
+  const raw = res.headers['set-cookie'];
+  const list = Array.isArray(raw) ? raw.map(String) : raw ? [String(raw)] : [];
+  const sess = list.find((c) => c.startsWith('muse_session=')) ?? list[0] ?? '';
+  return { cookie: sess.split(';')[0]! };
+};
+const plexSignIn = async (pin: number, invite?: string) => {
+  nextPin = pin;
+  const started = await app.inject({ method: 'POST', url: '/api/auth/plex' });
+  const pinCookie = String(started.headers['set-cookie'] ?? '').split(';')[0]!;
+  return app.inject({
+    method: 'POST',
+    url: `/api/auth/plex/${pin}${invite ? `?invite=${invite}` : ''}`,
+    headers: { cookie: pinCookie },
+  });
+};
 const userByName = async (name: string) => (await db.query(`select username, email, plex_id, roles, avatar from app_user where username = $1`, [name])).rows[0];
 
 test('invites, Plex sign-in rules, linking and importing Plex users', { skip }, async () => {
@@ -87,9 +102,12 @@ test('invites, Plex sign-in rules, linking and importing Plex users', { skip }, 
 
   // Linking Plex to your own account.
   assert.equal((await app.inject({ method: 'GET', url: '/api/me/logins', headers: mum })).json().plex, false);
+  nextPin = 4;
   assert.equal((await app.inject({ method: 'POST', url: '/api/me/plex', headers: mum })).statusCode, 200);
-  assert.equal((await app.inject({ method: 'GET', url: '/api/me/plex/4', headers: mum })).statusCode, 409, 'already someone else’s');
-  assert.equal((await app.inject({ method: 'GET', url: '/api/me/plex/6', headers: mum })).json().username, 'mumplex');
+  assert.equal((await app.inject({ method: 'POST', url: '/api/me/plex/4', headers: mum })).statusCode, 409, 'already someone else’s');
+  nextPin = 6;
+  assert.equal((await app.inject({ method: 'POST', url: '/api/me/plex', headers: mum })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/me/plex/6', headers: mum })).json().username, 'mumplex');
   assert.equal((await userByName('mum')).plex_id, '23');
   assert.equal((await userByName('mum')).email, 'mum@example.com', 'keeps the email they had');
   assert.equal(cookieOf(await plexSignIn(6)).cookie.length > 20, true, 'now signs in with Plex');

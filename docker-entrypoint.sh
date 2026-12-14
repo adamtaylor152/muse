@@ -42,8 +42,8 @@ case "$TARGET_GID" in
     ;;
 esac
 
-# Explicit root override (PUID=0 and PGID=0).
-if [ "$TARGET_UID" = "0" ] && [ "$TARGET_GID" = "0" ]; then
+# Explicit root override (PUID=0 — never mutate root's primary group via usermod).
+if [ "$TARGET_UID" = "0" ]; then
   mkdir -p "${MUSE_CONFIG_DIR:-/config}" "${MUSE_CACHE_DIR:-/cache}"
   exec "$@"
 fi

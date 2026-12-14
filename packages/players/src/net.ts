@@ -9,6 +9,8 @@ export type SafeNetOptions = {
   allowLoopback?: boolean;
   /** When true, refuse redirects that leave the initial request's origin (protects Bearer tokens). */
   sameOriginRedirects?: boolean;
+  /** When true, reject RFC1918, CGNAT/Tailnet, and IPv6 ULA private LAN ranges (for internet-facing relays). */
+  publicOnly?: boolean;
 };
 
 const MAX_REDIRECTS = 3;
@@ -56,7 +58,7 @@ function parseIpv6Hextets(raw: string): number[] | null {
   return [...left, ...new Array<number>(fill).fill(0), ...right];
 }
 
-export function isBlockedSpeakerIp(ip: string, allowLoopback = false): boolean {
+export function isBlockedSpeakerIp(ip: string, allowLoopback = false, publicOnly = false): boolean {
   const clean = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
   const version = net.isIP(clean);
   if (version === 4) {
@@ -73,6 +75,13 @@ export function isBlockedSpeakerIp(ip: string, allowLoopback = false): boolean {
     if (a === 100 && b === 100 && c === 100 && d === 200) return true;
     // Multicast & reserved broadcast (224.0.0.0/4, 240.0.0.0/4)
     if (a >= 224) return true;
+    if (publicOnly) {
+      // RFC1918 private LAN & RFC6598 CGNAT/Tailnet ranges
+      if (a === 10) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+    }
     return false;
   }
   if (version === 6) {
@@ -88,7 +97,7 @@ export function isBlockedSpeakerIp(ip: string, allowLoopback = false): boolean {
     // ::ffff:0:0/96 (IPv4-mapped IPv6, both hex and dotted-quad forms)
     if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
       const v4 = `${(h[6]! >> 8) & 0xff}.${h[6]! & 0xff}.${(h[7]! >> 8) & 0xff}.${h[7]! & 0xff}`;
-      return isBlockedSpeakerIp(v4, allowLoopback);
+      return isBlockedSpeakerIp(v4, allowLoopback, publicOnly);
     }
     // fe80::/10 (IPv6 link-local)
     if ((h[0]! & 0xffc0) === 0xfe80) return true;
@@ -98,6 +107,7 @@ export function isBlockedSpeakerIp(ip: string, allowLoopback = false): boolean {
     if (h[0] === 0xfd00 && h[1] === 0x0ec2 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 0x0254) {
       return true;
     }
+    if (publicOnly && (h[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
     return false;
   }
   return true;
@@ -113,7 +123,7 @@ export async function assertSafeSpeakerHost(host: string, opts: SafeNetOptions =
     }
   }
   if (net.isIP(clean)) {
-    if (isBlockedSpeakerIp(clean, opts.allowLoopback)) {
+    if (isBlockedSpeakerIp(clean, opts.allowLoopback, opts.publicOnly)) {
       throw new Error(`Blocked speaker destination IP: ${clean}`);
     }
     return clean;
@@ -123,7 +133,7 @@ export async function assertSafeSpeakerHost(host: string, opts: SafeNetOptions =
     throw new Error(`Could not resolve speaker host: ${clean}`);
   }
   for (const a of addrs) {
-    if (isBlockedSpeakerIp(a.address, opts.allowLoopback)) {
+    if (isBlockedSpeakerIp(a.address, opts.allowLoopback, opts.publicOnly)) {
       throw new Error(`Speaker host "${clean}" resolves to blocked IP ${a.address}`);
     }
   }

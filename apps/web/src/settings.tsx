@@ -161,13 +161,21 @@ function useNavStatus(refresh: unknown): Partial<Record<SectionId, Status>> {
   };
 }
 
+const MEMBER_SECTIONS = new Set<SectionId>(['account', 'lists', 'notifications']);
+
 export function Settings() {
   const me = useMe();
   const admin = canDo(me, 'admin');
-  const fromHash = () => { const s = location.hash.split('?s=')[1] as SectionId; return s in SECTION_LABEL ? s : undefined; };
+  const allowedSection = (s: SectionId | undefined): SectionId | undefined =>
+    s && s in SECTION_LABEL && (admin || MEMBER_SECTIONS.has(s)) ? s : undefined;
+  const fromHash = () => {
+    const query = location.hash.split('?')[1];
+    const s = (query ? new URLSearchParams(query).get('s') : null) as SectionId | null;
+    return allowedSection(s ?? undefined);
+  };
   // No section in the address: the first one on a wide screen, the list of sections on a phone.
   const [picked, setPicked] = useState<SectionId | undefined>(fromHash);
-  const section = picked ?? (admin ? 'folders' : 'account');
+  const section = allowedSection(picked) ?? (admin ? 'folders' : 'account');
   const [q, setQ] = useState('');
   const [savers, setSavers] = useState<Record<string, Saver>>({});
   const [saving, setSaving] = useState(false);
@@ -179,13 +187,14 @@ export function Settings() {
     const on = () => setPicked(fromHash());
     window.addEventListener('hashchange', on);
     return () => window.removeEventListener('hashchange', on);
-  }, []);
+  }, [admin]);
   const go = (s?: SectionId, show?: string) => {
-    if (s !== picked && unsaved.length && !confirm('Leave without saving your changes?')) return;
-    if (s !== picked) { setSaveError(undefined); window.scrollTo(0, 0); }
-    setPicked(s);
+    const next = allowedSection(s);
+    if (next !== picked && unsaved.length && !confirm('Leave without saving your changes?')) return;
+    if (next !== picked) { setSaveError(undefined); window.scrollTo(0, 0); }
+    setPicked(next);
     setQ('');
-    history.replaceState(null, '', s ? `#/settings?s=${s}` : '#/settings');
+    history.replaceState(null, '', next ? `#/settings?s=${next}` : '#/settings');
     if (show) reveal(show);
   };
   const saveAll = async () => {
@@ -194,12 +203,18 @@ export function Settings() {
     setSaveError(errors[0]);
     setSaving(false);
   };
+  const visibleGroups = admin
+    ? GROUPS
+    : GROUPS.map(([group, items]) => [group, items.filter(([id]) => MEMBER_SECTIONS.has(id))] as const).filter(([, items]) => items.length > 0);
+  const sectionPanels = section === 'notifications' && !admin ? undefined : PANELS[section];
   const [activeJump, setActiveJump] = useState<string>('');
   useEffect(() => {
-    setActiveJump(PANELS[section]?.[0] ?? '');
-  }, [section]);
+    setActiveJump(sectionPanels?.[0] ?? '');
+  }, [section, admin]);
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const hits = words.length ? searchIndex().filter((e) => words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12) : undefined;
+  const hits = words.length
+    ? searchIndex().filter((e) => (admin || MEMBER_SECTIONS.has(e.section)) && words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12)
+    : undefined;
   const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualitySection, files: Files, notifications: Notifications, people: People, signin: SignInSettings, integrations: ExternalIntegrations, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
   return (
     <div className="page settings" data-open={picked ? '' : undefined}>
@@ -221,7 +236,7 @@ export function Settings() {
               ))}
               {!hits.length && <p className="muted">No setting matches “{q.trim()}”.</p>}
             </>
-          ) : GROUPS.map(([group, items]) => (
+          ) : visibleGroups.map(([group, items]) => (
             <div key={group} role="group" aria-label={group}>
               <h2>{group}</h2>
               {items.map(([id, label]) => {
@@ -243,9 +258,9 @@ export function Settings() {
         </nav>
         <div className="settings-body">
           <button className="link-btn settings-back" onClick={() => go()}>‹ All settings</button>
-          {PANELS[section] && (section !== 'account' || me) && (
+          {sectionPanels && (section !== 'account' || me) && (
             <div className="settings-jumps" role="group" aria-label="Jump to">
-              {PANELS[section].map((p) => (
+              {sectionPanels.map((p) => (
                 <button
                   key={p}
                   className={activeJump === p ? 'is-active' : undefined}
@@ -2237,6 +2252,8 @@ function PlaybackPolicies() {
 }
 
 function Notifications() {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
   const { data, reload } = useApi<{ id: string; name: string; kind: string; eventTypes: string[] }[]>('/notifications');
   const [kind, setKind] = useState<string>();
   const [events, setEvents] = useState<string[]>(ESSENTIAL_EVENTS);
@@ -2244,7 +2261,7 @@ function Notifications() {
   const toConfig = (v: Record<string, string>) => ({ type: kind, ...clean(v), ...(v.port ? { port: Number(v.port) } : {}), ...(kind === 'email' ? { to: v.to!.split(',').map((s) => s.trim()) } : {}) });
   return (
     <>
-    <Panel title="Notifications" lede="Tell people when something is ready on Plex, transcoding, failed or needs a decision. Muse 360 sends a test message before saving.">
+    <Panel title="Notifications" lede={admin ? 'Tell people when something is ready on Plex, transcoding, failed or needs a decision. Muse 360 sends a test message before saving.' : 'Turn on browser notifications for your requests and ready titles.'}>
       {data && data.length > 0 ? (
         <ul className="rows">
           {data.map((c) => (
@@ -2256,13 +2273,15 @@ function Notifications() {
                 </span>
                 <small className="muted">{c.eventTypes.map((e) => EVENT_LABEL[e] ?? e).join(', ')}</small>
               </div>
-              <div className="row-actions">
-                <button className="pill pill-glass pill-danger" onClick={() => del(`/notifications/${c.id}`, c.name, reload)}>Remove</button>
-              </div>
+              {admin && (
+                <div className="row-actions">
+                  <button className="pill pill-glass pill-danger" onClick={() => del(`/notifications/${c.id}`, c.name, reload)}>Remove</button>
+                </div>
+              )}
             </li>
           ))}
         </ul>
-      ) : data ? (
+      ) : data && admin ? (
         <div className="settings-empty">
           <p>No notification channels configured yet. Turn on browser push alerts or add Discord, ntfy, Telegram, Pushover, Email, Webhook, or Apprise below.</p>
         </div>
@@ -2278,6 +2297,7 @@ function Notifications() {
         </div>
       </div>
 
+      {admin && (
       <div className="panel-sub">
         <h3 className="sub-label">Add a notification channel</h3>
         <div className="chips" role="group" aria-label="Add a channel">
@@ -2309,9 +2329,10 @@ function Notifications() {
           </div>
         )}
       </div>
+      )}
     </Panel>
-    <NewsletterStudioPanel />
-    <PlaybackPolicies />
+    {admin && <NewsletterStudioPanel />}
+    {admin && <PlaybackPolicies />}
     </>
   );
 }
@@ -3586,7 +3607,7 @@ function Logins() {
           </div>
           {data.plex
             ? <button className="pill pill-glass pill-sm pill-danger" onClick={() => run(() => api('/me/plex', { method: 'DELETE' }))}>Unlink Plex</button>
-            : <button className="pill pill-white pill-sm" onClick={() => run(async () => toast(`Linked Plex account ${(await plexPopup<{ done: boolean; username: string }>('/me/plex', (id) => `/me/plex/${id}`)).username}.`))}>Link Plex account</button>}
+            : <button className="pill pill-white pill-sm" onClick={() => run(async () => toast(`Linked Plex account ${(await plexPopup<{ done: boolean; username: string }>('/me/plex', (id) => `/me/plex/${id}`, { checkMethod: 'POST' })).username}.`))}>Link Plex account</button>}
         </div>
         <div className="setting-row">
           <div className="setting-row-main">

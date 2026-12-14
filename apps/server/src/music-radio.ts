@@ -50,11 +50,17 @@ async function readBoundedText(body: ReadableStream<Uint8Array>, maxBytes: numbe
   return Buffer.concat(chunks).toString('utf8');
 }
 
-export function rewriteHlsPlaylist(text: string, baseUrl: string, relayPrefix: string): string {
+export function rewriteHlsPlaylist(
+  text: string,
+  baseUrl: string,
+  relayPrefix: string,
+  onRewrittenUrl?: (absUrl: string) => void,
+): string {
   const toRelay = (ref: string): string | null => {
     try {
       const abs = new URL(ref, baseUrl);
       if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return null;
+      onRewrittenUrl?.(abs.href);
       return `${relayPrefix}${encodeURIComponent(abs.href)}`;
     } catch {
       return null;
@@ -89,11 +95,12 @@ export async function relayRemoteAudioStream(
     allowLoopback?: boolean;
     relayPrefix?: string;
     streamMode?: string;
+    onRewrittenUrl?: (absUrl: string) => void;
   } = {},
 ) {
   let safeUrl: URL;
   try {
-    safeUrl = await assertSafeSpeakerUrl(targetUrl.trim(), { allowLoopback: opts.allowLoopback });
+    safeUrl = await assertSafeSpeakerUrl(targetUrl.trim(), { allowLoopback: opts.allowLoopback, publicOnly: true });
   } catch (err) {
     return reply.code(400).send({ error: (err as Error).message });
   }
@@ -108,7 +115,7 @@ export async function relayRemoteAudioStream(
       headers: { 'user-agent': 'Muse360/1.0', icy_metadata: '0' },
       signal: ctrl.signal,
       timeoutMs: 12_000,
-    }, { allowLoopback: opts.allowLoopback });
+    }, { allowLoopback: opts.allowLoopback, publicOnly: true });
 
     if (!res.ok || !res.body) {
       await res.body?.cancel().catch(() => undefined);
@@ -136,14 +143,14 @@ export async function relayRemoteAudioStream(
         return reply.code(415).send({ error: `Unsupported upstream radio content type: ${mime || 'unknown'}` });
       }
       const prefix = opts.relayPrefix ?? '/api/music/radio/relay?url=';
-      const rewritten = rewriteHlsPlaylist(playlistText, parsedFinalUrl.href, prefix);
+      const rewritten = rewriteHlsPlaylist(playlistText, parsedFinalUrl.href, prefix, opts.onRewrittenUrl);
       reply.header('content-type', 'application/vnd.apple.mpegurl; charset=utf-8');
       return reply.send(rewritten);
     }
 
-    if (mime && !isAllowedAudioRelayMime(mime)) {
+    if (!mime || !isAllowedAudioRelayMime(mime)) {
       await res.body.cancel().catch(() => undefined);
-      return reply.code(415).send({ error: `Unsupported upstream radio content type: ${mime}` });
+      return reply.code(415).send({ error: `Unsupported upstream radio content type: ${mime || 'missing'}` });
     }
 
     reply.header('content-type', mime || 'audio/mpeg');
@@ -444,7 +451,7 @@ export function musicRadioRoutes(
     const uid = req.user?.id ?? 'local';
     let safeStreamUrl: string;
     try {
-      const parsed = await assertSafeSpeakerUrl(req.body.streamUrl.trim(), { allowLoopback: allowLoopbackSpeakers });
+      const parsed = await assertSafeSpeakerUrl(req.body.streamUrl.trim(), { allowLoopback: allowLoopbackSpeakers, publicOnly: true });
       safeStreamUrl = parsed.href;
     } catch (err) {
       return reply.code(400).send({ error: (err as Error).message });
@@ -494,7 +501,7 @@ export function musicRadioRoutes(
       [req.params.id],
     );
     if (!row) return reply.code(404).send({ error: 'Radio station not found' });
-    if (row.user_id !== uid && row.user_id !== 'local' && !isAdmin) {
+    if (row.user_id !== uid && !isAdmin) {
       return reply.code(403).send({ error: 'Not allowed to remove another user’s saved station' });
     }
     await db.query(`delete from music_radio_station where id = $1`, [row.id]);

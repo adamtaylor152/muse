@@ -242,6 +242,10 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
       if (hydrated) entry = (await entryById(db, req.params.id, allowed)) ?? entry;
     }
     const id = req.params.id;
+    const isAdmin = can(req.user, 'admin');
+    const canManageRequests = can(req.user, 'manage_requests');
+    const canManageIssues = can(req.user, 'manage_issues');
+    const uid = req.user?.id ?? null;
     const [files, units, activity, requests, issues, origLang, workMeta] = await Promise.all([
       db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
       db.query(
@@ -252,9 +256,19 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
          from unit u where u.work_id = $1 order by (u.numbering->'aired'->>'season')::int nulls first, (u.numbering->'aired'->>'episode')::int nulls first, (u.numbering->>'disc')::int nulls first, coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) nulls first`,
         [id],
       ),
-      db.query(`select id, at, kind, message, data from activity where work_id = $1 order by at desc limit 50`, [id]),
-      db.query(`select r.id, r.status, r.seasons, r.is_4k as "is4k", r.created_at as "createdAt", u.username from request r left join app_user u on u.id = r.user_id where r.work_id = $1 order by r.created_at desc`, [id]),
-      db.query(`select id, kind, message, status, created_at as "createdAt" from issue where work_id = $1 order by created_at desc`, [id]),
+      isAdmin
+        ? db.query(`select id, at, kind, message, data from activity where work_id = $1 order by at desc limit 50`, [id])
+        : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
+      canManageRequests
+        ? db.query(`select r.id, r.status, r.seasons, r.is_4k as "is4k", r.created_at as "createdAt", u.username from request r left join app_user u on u.id = r.user_id where r.work_id = $1 order by r.created_at desc`, [id])
+        : uid
+          ? db.query(`select r.id, r.status, r.seasons, r.is_4k as "is4k", r.created_at as "createdAt", u.username from request r left join app_user u on u.id = r.user_id where r.work_id = $1 and r.user_id = $2 order by r.created_at desc`, [id, uid])
+          : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
+      canManageIssues
+        ? db.query(`select id, kind, message, status, created_at as "createdAt" from issue where work_id = $1 order by created_at desc`, [id])
+        : uid
+          ? db.query(`select id, kind, message, status, created_at as "createdAt" from issue where work_id = $1 and user_id = $2 order by created_at desc`, [id, uid])
+          : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
       db.query<{ lang: string | null }>(
         `select s.payload->>'original_language' as lang from external_id e
          join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
@@ -323,7 +337,10 @@ export function coreRoutes(app: FastifyInstance, { db, tmdb, agg }: { db: pg.Poo
         upgradeStatus = { wanted, summary: whatWouldBeatThis(current, target, ctx) };
       }
     }
-    return { entry, files: files.rows, seasons, tracks, music, activity: activity.rows, requests: requests.rows, issues: issues.rows, upgradeStatus };
+    const visibleFiles = isAdmin
+      ? files.rows
+      : files.rows.map((f) => ({ id: f.id, size: f.size, facts: f.facts, unitIds: f.unitIds, importedAt: f.importedAt }));
+    return { entry, files: visibleFiles, seasons, tracks, music, activity: activity.rows, requests: requests.rows, issues: issues.rows, upgradeStatus };
   });
 
   app.patch<{ Params: { id: string }; Body: { monitored?: boolean; targetId?: string | null; ordering?: 'aired' | 'dvd' | 'absolute'; versions?: string[]; tags?: string[] } }>('/api/works/:id', {
