@@ -148,11 +148,14 @@ test('pure helpers: subtitle HI/ad cleaning, ±ms timestamp shifting, and safe Z
   await unpacked.cleanup();
   assert.equal(await access(unpacked.stagingDir).then(() => true, () => false), false, 'staging cleaned up');
 
-  // Corrupt CRC-32 ZIP is rejected
+  // Corrupt CRC-32 ZIP is rejected with ARCHIVE_CORRUPT
   const badDir = await mkdtemp(join(workDir, 'dl-badzip-'));
   await writeFile(join(badDir, 'corrupt.zip'), makeZip([{ name: 'bad.mkv', data: Buffer.from('corrupt-payload'), corruptCrc: true }]));
-  const badUnpacked = await unpackDownloadArchives(badDir);
-  assert.equal(badUnpacked, null, 'corrupt CRC-32 archive rejected');
+  await assert.rejects(
+    () => unpackDownloadArchives(badDir),
+    (err: Error & { code?: string }) => err.code === 'ARCHIVE_CORRUPT',
+    'corrupt CRC-32 archive rejected',
+  );
 });
 
 test('Media Ops Power Suite: Optimizer, Aggregator Subtitles, H&R + Indexer Health, Bulk Root Move, and Automation Hooks', { skip }, async () => {

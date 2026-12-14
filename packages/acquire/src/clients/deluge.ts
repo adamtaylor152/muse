@@ -28,7 +28,9 @@ interface DeTorrent {
   seeding_time?: number;
   message?: string;
   num_seeds?: number;
+  num_peers?: number;
   download_payload_rate?: number;
+  upload_payload_rate?: number;
   tracker_status?: string;
   trackers?: { url: string }[];
 }
@@ -43,7 +45,7 @@ interface DeConfig {
   max_download_speed?: number;
 }
 
-const FIELDS = ['name', 'total_size', 'total_done', 'progress', 'eta', 'state', 'save_path', 'download_location', 'label', 'ratio', 'seeding_time', 'message', 'num_seeds', 'download_payload_rate'];
+const FIELDS = ['name', 'total_size', 'total_done', 'progress', 'eta', 'state', 'save_path', 'download_location', 'label', 'ratio', 'seeding_time', 'message', 'num_seeds', 'num_peers', 'download_payload_rate', 'upload_payload_rate'];
 const VALID_DELUGE_LABEL = /^[a-z0-9_-]+$/;
 const LOW_SPACE_BYTES = 1024 * 1024 * 1024;
 
@@ -271,6 +273,10 @@ export class DelugeClient implements DownloadClient {
       if (t.label) item.category = t.label;
       if (t.ratio !== undefined && t.ratio >= 0) item.ratio = t.ratio;
       if (t.seeding_time !== undefined && Number.isFinite(t.seeding_time) && t.seeding_time >= 0) item.seedingSeconds = t.seeding_time;
+      if (t.download_payload_rate !== undefined && t.download_payload_rate > 0) item.downloadSpeedBps = Math.round(t.download_payload_rate);
+      if (t.upload_payload_rate !== undefined && t.upload_payload_rate > 0) item.uploadSpeedBps = Math.round(t.upload_payload_rate);
+      if (t.num_seeds !== undefined && t.num_seeds >= 0) item.seeders = t.num_seeds;
+      if (t.num_peers !== undefined && t.num_peers >= 0) item.leechers = t.num_peers;
       if (t.state === 'Error' && t.message) item.errorMessage = t.message;
       return item;
     });

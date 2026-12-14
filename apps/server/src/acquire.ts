@@ -31,7 +31,7 @@ import {
 } from './path-healing.ts';
 import { isPathInside, sanitizeFilenameSegment } from './paths.ts';
 import { mapFileUnits } from './scanner.ts';
-import { unpackDownloadArchives } from './unpack.ts';
+import { findSubtitleArchives, unpackDownloadArchives } from './unpack.ts';
 import { canonicalToScene, getSceneMappings, sceneToCanonical, type SceneMappingRule } from './xem.ts';
 
 type Fetch = typeof fetch;
@@ -2584,11 +2584,136 @@ export async function emptyRecycleBin(db: pg.Pool) {
   return removed;
 }
 
+const IN_PROGRESS_FILE_RE = /\.(part|!qb|tmp|downloading|incomplete|crdownload|aria2|nzb|torrent)$/i;
+const IN_PROGRESS_DIR_RE = /^(_UNPACK_|_FAILED_)/i;
+const SUBTITLE_DIR_NAMES = new Set(['subs', 'sub', 'subtitles', 'subtitle', 'subpack']);
+
+const SUB_LANG_MAP: [RegExp, string][] = [
+  [/\b(english|eng|en)\b/i, 'en'],
+  [/\b(spanish|espanol|spa|es)\b/i, 'es'],
+  [/\b(french|francais|fra|fre|fr)\b/i, 'fr'],
+  [/\b(german|deutsch|deu|ger|de)\b/i, 'de'],
+  [/\b(italian|italiano|ita|it)\b/i, 'it'],
+  [/\b(portuguese|portugues|por|pt)\b/i, 'pt'],
+  [/\b(japanese|jpn|ja)\b/i, 'ja'],
+  [/\b(korean|kor|ko)\b/i, 'ko'],
+  [/\b(chinese|mandarin|chi|zho|zh)\b/i, 'zh'],
+  [/\b(dutch|nld|dut|nl)\b/i, 'nl'],
+  [/\b(polish|pol|pl)\b/i, 'pl'],
+  [/\b(russian|rus|ru)\b/i, 'ru'],
+  [/\b(arabic|ara|ar)\b/i, 'ar'],
+  [/\b(swedish|swe|sv)\b/i, 'sv'],
+  [/\b(norwegian|nor|no|nb)\b/i, 'no'],
+  [/\b(danish|dan|da)\b/i, 'da'],
+  [/\b(finnish|fin|fi)\b/i, 'fi'],
+  [/\b(turkish|tur|tr)\b/i, 'tr'],
+];
+
+/** Returns true if a sidecar filename matches `videoStem` without prefix collisions (e.g. S01E01 vs S01E010). */
+function matchesExactStemPrefix(filename: string, videoStem: string): boolean {
+  if (!filename.startsWith(videoStem)) return false;
+  const next = filename.slice(videoStem.length, videoStem.length + 1);
+  return next === '.' || next === '_' || next === '-' || next === ' ';
+}
+
+/** Formats a scene subtitle filename (e.g. `2_English.srt`, `3_English_SDH.srt`, `4_Forced.srt`) into a clean sidecar suffix (`.en.srt`, `.en.sdh.srt`, `.en.forced.srt`). */
+function normalizeSceneSubtitleSuffix(subFilename: string): string {
+  const ext = extname(subFilename).toLowerCase();
+  const stem = basename(subFilename, extname(subFilename));
+  const tokens = stem.replace(/[._-]+/g, ' ');
+  let lang = '';
+  for (const [re, code] of SUB_LANG_MAP) {
+    if (re.test(tokens)) { lang = code; break; }
+  }
+  const tags: string[] = [];
+  if (lang) tags.push(lang);
+  if (/\b(forced|foreign)\b/i.test(tokens)) tags.push('forced');
+  if (/\b(sdh|hi|cc)\b/i.test(tokens)) tags.push('sdh');
+  if (!tags.length) {
+    const clean = stem.replace(/^\d+[._\s-]+/, '').replace(/[^a-z0-9_-]+/gi, '.').replace(/^\.+|\.+$/g, '').toLowerCase();
+    if (clean) tags.push(clean.slice(0, 24));
+  }
+  return `${tags.length ? `.${tags.join('.')}` : ''}${ext}`;
+}
+
+/**
+ * Discovers sidecar subtitle/extra files for a media file:
+ * 1. Exact stem-matched siblings in the same folder (avoiding `S01E01` vs `S01E010` collisions).
+ * 2. Matching subtitles inside `Subs/` / `Subtitles/` subdirectories (including `<Subs>/<videoStem>/*.srt`
+ *    and flat `<Subs>/*.srt` for single-video folders) plus any unpacked subtitle staging folders.
+ */
+export async function discoverSidecarSubtitles(
+  videoPath: string,
+  extras: RegExp,
+  opts?: { isSingleVideo?: boolean; extraSubDirs?: string[] },
+): Promise<{ src: string; suffix: string }[]> {
+  const dir = dirname(videoPath);
+  const videoStem = basename(videoPath, extname(videoPath));
+  const results: { src: string; suffix: string }[] = [];
+  const usedSuffixes = new Set<string>();
+  const addUnique = (src: string, rawSuffix: string) => {
+    const ext = extname(rawSuffix);
+    const stemPart = rawSuffix.slice(0, rawSuffix.length - ext.length);
+    let candidate = rawSuffix;
+    let idx = 2;
+    while (usedSuffixes.has(candidate.toLowerCase())) {
+      candidate = `${stemPart}.${idx++}${ext}`;
+    }
+    usedSuffixes.add(candidate.toLowerCase());
+    results.push({ src, suffix: candidate });
+  };
+
+  // 1. Sibling sidecars in the same folder with boundary-safe stem matching.
+  const siblings = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const e of siblings) {
+    if (!e.isFile() || !extras.test(e.name)) continue;
+    if (!matchesExactStemPrefix(e.name, videoStem)) continue;
+    addUnique(join(dir, e.name), e.name.slice(videoStem.length));
+  }
+
+  // 2. Subs / Subtitles subdirectories next to the video + any unpacked subtitle dirs.
+  const subRoots: string[] = [];
+  for (const e of siblings) {
+    if (e.isDirectory() && SUBTITLE_DIR_NAMES.has(e.name.toLowerCase())) {
+      subRoots.push(join(dir, e.name));
+    }
+  }
+  for (const extra of opts?.extraSubDirs ?? []) {
+    subRoots.push(extra);
+  }
+
+  const walkSubDir = async (subDir: string, depth: number, insideMatchedStem: boolean) => {
+    if (depth > 3) return;
+    const entries = await readdir(subDir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
+      const full = join(subDir, e.name);
+      if (e.isDirectory()) {
+        const dirMatchesStem = e.name.toLowerCase() === videoStem.toLowerCase();
+        await walkSubDir(full, depth + 1, insideMatchedStem || dirMatchesStem);
+      } else if (e.isFile() && extras.test(e.name)) {
+        if (matchesExactStemPrefix(e.name, videoStem)) {
+          addUnique(full, e.name.slice(videoStem.length));
+        } else if (insideMatchedStem || opts?.isSingleVideo) {
+          addUnique(full, normalizeSceneSubtitleSuffix(e.name));
+        }
+      }
+    }
+  };
+
+  for (const root of subRoots) {
+    await walkSubDir(root, 0, false);
+  }
+  return results;
+}
+
 export async function mediaFiles(p: string, media = VIDEO, rootReal?: string): Promise<string[]> {
   const s = await lstat(p).catch(() => undefined);
   if (!s || s.isSymbolicLink()) return [];
   const baseReal = rootReal ?? await realpath(p).catch(() => resolvePath(p));
   if (s.isFile()) {
+    if (IN_PROGRESS_FILE_RE.test(basename(p))) return [];
     const realFile = await realpath(p).catch(() => null);
     if (!realFile || (realFile !== baseReal && !realFile.startsWith(baseReal + sep))) return [];
     if (!media.test(p)) return [];
@@ -2601,9 +2726,10 @@ export async function mediaFiles(p: string, media = VIDEO, rootReal?: string): P
     if (e.isSymbolicLink()) continue;
     const full = join(p, e.name);
     if (e.isDirectory()) {
+      if (IN_PROGRESS_DIR_RE.test(e.name)) continue;
       if (media === VIDEO && isExcludedVideoSubdir(e.name)) continue;
       out.push(...(await mediaFiles(full, media, baseReal)));
-    } else if (e.isFile() && media.test(e.name)) {
+    } else if (e.isFile() && !IN_PROGRESS_FILE_RE.test(e.name) && media.test(e.name)) {
       const st = await stat(full).catch(() => null);
       if (media === VIDEO && st && classifySampleOrCorrupt({ filePath: full, sizeBytes: st.size })) continue;
       const realFile = await realpath(full).catch(() => null);
@@ -2626,6 +2752,7 @@ export async function importFile(
   releaseTitle: string,
   facts: ReturnType<typeof parse> & { file?: string; version?: string; manual?: boolean; canonicalMapped?: boolean; mediaInfo?: MediaInfo },
   mode: ImportMode = 'keep',
+  sidecarOpts?: { isSingleVideo?: boolean; extraSubDirs?: string[] },
 ) {
   const media = await getConfig(db, 'media');
   const hardlinkOnly = mode === 'keep' && Boolean(await getSetting<boolean>(db, 'hardlinkOnly'));
@@ -2634,7 +2761,7 @@ export async function importFile(
   // Rename off: same folder layout, original file name.
   const to = planned && !media.renameOnImport ? join(dirname(planned), basename(file)) : planned;
   if (!to) throw Object.assign(new Error(`MUSE doesn’t know where your ${w.kind === 'movie' ? 'movies' : isMusicKind(w.kind) ? 'music' : 'shows'} live. Add a folder in Settings.`), { code: 'no-root' });
-  const subs = extras ? (await readdir(dirname(file)).catch(() => [])).filter((n) => extras.test(n) && n.startsWith(basename(file, extname(file)))) : [];
+  const subs = extras ? await discoverSidecarSubtitles(file, extras, sidecarOpts) : [];
   // Zero-data-loss placement: when overwriting an existing path, place to a sibling temp path FIRST,
   // verify it succeeded, then recycle the existing destination and atomically rename the new file into place.
   const [src, prior] = await Promise.all([stat(file), stat(to).catch(() => undefined)]);
@@ -2652,8 +2779,9 @@ export async function importFile(
   } else {
     await place(file, to, hardlinkOnly, media.minFreeSpaceMb, mode === 'move');
   }
+  const destStem = to.replace(/\.[^.]+$/, '');
   for (const sub of subs) {
-    await place(join(dirname(file), sub), to.replace(/\.[^.]+$/, '') + sub.slice(basename(file, extname(file)).length), hardlinkOnly, 0, mode === 'move').catch(() => undefined);
+    await place(sub.src, destStem + sub.suffix, hardlinkOnly, 0, mode === 'move').catch(() => undefined);
   }
   const s = await stat(to);
   const probed = facts.mediaInfo ? null : await probeFile(to).catch(() => null);
@@ -2816,7 +2944,9 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       || g.client_impl?.toLowerCase() === 'sabnzbd'
       || g.client_impl?.toLowerCase() === 'nzbget';
     let unpacked: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
+    let unpackedSubs: Awaited<ReturnType<typeof unpackDownloadArchives>> = null;
     let unpackMissingTool: string | null = null;
+    let unpackFatalError: { code: 'ARCHIVE_ENCRYPTED' | 'ARCHIVE_CORRUPT'; message: string } | null = null;
     try {
       if (!(await exists(path))) {
         const rawRemote = remote ?? path;
@@ -2859,22 +2989,52 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
         return isPathInside(resRoot, resSource) || isPathInside(resSource, resRoot);
       });
       let files = await mediaFiles(path, wantExt);
-      if (!files.length) {
-        const dlCfg = await getConfig(db, 'downloads');
-        if (dlCfg.autoUnpack) {
-          await syncTrackedForGrab(db, grabId, { state: 'importing', status: 'ok', stage: 'unpacking', localPath: path });
-          try {
-            unpacked = await unpackDownloadArchives(path);
-          } catch (err) {
-            if ((err as { code?: string }).code === 'MISSING_UNPACK_TOOL') unpackMissingTool = (err as Error).message;
+      const dlCfg = await getConfig(db, 'downloads');
+      if (!files.length && dlCfg.autoUnpack) {
+        await syncTrackedForGrab(db, grabId, { state: 'importing', status: 'ok', stage: 'unpacking', localPath: path });
+        try {
+          unpacked = await unpackDownloadArchives(path);
+        } catch (err) {
+          const code = (err as { code?: string }).code;
+          if (code === 'MISSING_UNPACK_TOOL') unpackMissingTool = (err as Error).message;
+          else if (code === 'ARCHIVE_ENCRYPTED' || code === 'ARCHIVE_CORRUPT') {
+            unpackFatalError = { code, message: (err as Error).message };
           }
-          if (unpacked) files = await mediaFiles(unpacked.stagingDir, wantExt);
+        }
+        if (unpacked) files = await mediaFiles(unpacked.stagingDir, wantExt);
+      } else if (files.length && !isMusicKind(w.kind) && dlCfg.autoUnpack) {
+        // Also extract packed scene subtitle archives (Subs/*.rar) alongside already-unpacked video files.
+        const subArchives = await findSubtitleArchives(path);
+        if (subArchives.length) {
+          unpackedSubs = await unpackDownloadArchives(path, subArchives).catch(() => null);
         }
       }
       if (!files.length) {
         const kindWord = isMusicKind(w.kind) ? 'audio' : 'video';
-        const detail = unpackMissingTool ?? `No ${kindWord} files found in ${path}.`;
-        await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, unpackMissingTool ?? `No ${kindWord} files in the download`]);
+        const detail = unpackFatalError?.message ?? unpackMissingTool ?? `No ${kindWord} files found in ${path}.`;
+        await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, unpackFatalError?.message ?? unpackMissingTool ?? `No ${kindWord} files in the download`]);
+        if (unpackFatalError) {
+          const reasonCode = unpackFatalError.code === 'ARCHIVE_ENCRYPTED' ? 'encrypted-archive' : 'corrupt-archive';
+          await addToBlocklist(db, {
+            workId: w.id,
+            title: g.release.title,
+            guid: g.release.guid,
+            infoHash: g.release.infoHash,
+            indexerId: g.release.indexerId,
+            indexerName: g.release.indexer,
+            protocol: g.release.protocol,
+            sizeBytes: g.release.sizeBytes,
+            qualityLabel: qualityLabel(parse(g.release.title)),
+            reasonCode,
+            reason: unpackFatalError.message,
+          }).catch(() => undefined);
+          await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'error', stage: null, statusMessages: [{ code: reasonCode, message: detail }] });
+          await raise(db, { kind: 'import-failed', workId: w.id, title: `Blocklisted bad archive for ${w.title}`, detail, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
+          if (dlCfg.redownloadFailed) {
+            await enqueue(db, 'search-work', { workId: w.id }, { dedupeKey: `search-work:${w.id}:${grabId.slice(0, 8)}` }).catch(() => undefined);
+          }
+          return;
+        }
         await syncTrackedForGrab(db, grabId, { state: 'import_blocked', status: 'error', stage: null, statusMessages: [{ code: 'no-media-files', message: detail }] });
         await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, detail, actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` });
         return;
@@ -3017,8 +3177,15 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
           continue;
         }
 
+        const extraSubDirs = [
+          ...(unpackedSubs ? [unpackedSubs.stagingDir] : []),
+          ...(unpacked && path !== unpacked.stagingDir ? [path] : []),
+        ];
         try {
-          imported.push(await importFile(db, w, file, g.release.title, decision.enrichedFacts, importMode));
+          imported.push(await importFile(db, w, file, g.release.title, decision.enrichedFacts, importMode, {
+            isSingleVideo: !isMusicKind(w.kind) && files.length === 1,
+            extraSubDirs,
+          }));
         } catch (err) {
           if ((err as { code?: string }).code === 'no-root') {
             await db.query(`update grab set status = 'failed', error = $2, updated_at = now() where id = $1`, [grabId, (err as Error).message]);
@@ -3128,6 +3295,7 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       await raise(db, { kind: 'import-failed', workId: w.id, title: `Couldn’t import ${g.release.title}`, cause: err, detail: explainFailure(err), actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `import:${grabId}` }).catch(() => undefined);
     } finally {
       await unpacked?.cleanup();
+      await unpackedSubs?.cleanup();
     }
   } finally {
     if (locked) await lockClient.query(`select pg_advisory_unlock(hashtext($1))`, [`import-grab:${grabId}`]).catch(() => undefined);

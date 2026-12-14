@@ -125,6 +125,8 @@ export interface AddRequest {
   seedTimeMinutes?: number;
   /** Optional priority (-1 low, 0 normal, 1 high). */
   priority?: -1 | 0 | 1;
+  /** Optional tags to attach on clients that support tagging (e.g. qBittorrent). */
+  tags?: string[];
 }
 
 export interface DownloadClient {
@@ -139,6 +141,8 @@ export interface DownloadClient {
   setThrottle?(limited: boolean, limitKbps?: number): Promise<void>;
   /** Inspect tracker statuses for a torrent hash (for detecting unregistered/failing trackers). */
   trackers?(id: string): Promise<{ url: string; working: boolean; message?: string }[]>;
+  /** Change the category of an existing download (e.g. post-import category switching). */
+  setCategory?(id: string, category: string): Promise<void>;
 }
 
 export interface ClientSettings {

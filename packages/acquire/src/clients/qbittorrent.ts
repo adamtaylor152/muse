@@ -329,10 +329,18 @@ export class QBittorrentClient implements DownloadClient {
 
   async add(req: AddRequest): Promise<{ id: string }> {
     const src = await resolveTorrent(req, this.fetchFn);
+    if (req.category) {
+      // Ensure category exists so qBittorrent honors AutoTMM category paths (409 Conflict if it already exists is expected).
+      await this.call('torrents/createCategory', {
+        method: 'POST',
+        body: new URLSearchParams({ category: req.category, savePath: '' }),
+      }).catch(() => undefined);
+    }
     const form = new FormData();
     if (src.kind === 'magnet') form.append('urls', src.uri);
     else form.append('torrents', new Blob([new Uint8Array(src.data)], { type: 'application/x-bittorrent' }), `${src.hash}.torrent`);
     if (req.category) form.append('category', req.category);
+    if (req.tags?.length) form.append('tags', req.tags.join(','));
     if (req.savePath) {
       form.append('savepath', req.savePath);
       form.append('autoTMM', 'false');
@@ -352,17 +360,32 @@ export class QBittorrentClient implements DownloadClient {
     return { id: src.hash };
   }
 
+  async setCategory(id: string, category: string): Promise<void> {
+    if (category) {
+      await this.call('torrents/createCategory', {
+        method: 'POST',
+        body: new URLSearchParams({ category, savePath: '' }),
+      }).catch(() => undefined);
+    }
+    await this.call('torrents/setCategory', {
+      method: 'POST',
+      body: new URLSearchParams({ hashes: id, category }),
+    });
+  }
+
   async list(category?: string): Promise<QueueItem[]> {
     const qs = category ? `?${new URLSearchParams({ category })}` : '';
     const torrents = (await (await this.call(`torrents/info${qs}`)).json()) as QbTorrent[];
     return torrents.map((t) => {
+      const isMetaDl = t.state === 'metaDL' || t.state === 'forcedMetaDL';
+      const metaStalled = isMetaDl && (t.dlspeed ?? 0) === 0 && (t.num_seeds ?? 0) === 0 && (t.num_leechs ?? 0) === 0;
       const item: QueueItem = {
         id: t.hash.toLowerCase(),
         name: t.name,
         sizeBytes: t.size,
         downloadedBytes: t.completed ?? Math.round(t.size * t.progress),
         progress: clamp01(t.progress),
-        state: STATES[t.state] ?? 'queued',
+        state: metaStalled ? 'stalled' : (STATES[t.state] ?? 'queued'),
       };
       if (t.eta >= 0 && t.eta < 8640000) item.etaSeconds = t.eta;
       if (t.save_path) item.savePath = t.save_path;
@@ -375,6 +398,7 @@ export class QBittorrentClient implements DownloadClient {
       if (t.num_seeds !== undefined && t.num_seeds >= 0) item.seeders = t.num_seeds;
       if (t.num_leechs !== undefined && t.num_leechs >= 0) item.leechers = t.num_leechs;
       if (t.state === 'moving') item.stage = 'moving';
+      else if (isMetaDl) item.stage = 'metadata';
       if (item.state === 'failed') item.errorMessage = t.state === 'missingFiles' ? 'Files are missing' : 'qBittorrent reported an error';
       return item;
     });
