@@ -201,7 +201,7 @@ test('request routing rules, automatic subtitles, retention, and Tautulli import
   await expect(page.getByRole('heading', { name: 'Request routing rules' })).toBeVisible();
   await page.getByRole('button', { name: 'Add a routing rule' }).click();
   await page.getByLabel('Rule name').fill('Anime 1080p');
-  await page.getByRole('button', { name: 'Save rule' }).click();
+  await page.getByRole('button', { name: 'Save rule', exact: true }).click();
   await expect(page.getByText('Anime 1080p')).toBeVisible();
   await page.getByRole('button', { name: 'Remove' }).last().click();
 
