@@ -6071,3 +6071,18 @@ html.desktop .nav-search .kbd { display: inline-flex; }
 .side-item[aria-current='page'] { color: var(--text); background: var(--pill-active-bg); box-shadow: var(--rim); }
 .side-count { min-width: 20px; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--problem); color: #fff; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
 .side-me { height: 40px; margin-top: 8px; }
+
+/* Music in the desktop app: the studio's own navigation becomes a flat second column beside the
+   sidebar (as in Mail or Finder) instead of a floating card with a second set of chrome. */
+html.desktop .music-studio:not(.is-standalone) { --studio-top: calc(var(--nav-h) + 8px); grid-template-columns: 224px minmax(0, 1fr); padding-left: 0; gap: 12px; }
+html.desktop .music-studio.has-right:not(.is-standalone) { grid-template-columns: 224px minmax(0, 1fr) 316px; }
+html.desktop .music-studio:not(.is-standalone) .studio-rail {
+  top: 0; height: 100vh; max-height: none; margin: calc(-1 * var(--studio-top)) 0 -116px;
+  padding: var(--nav-h) 10px 10px; gap: 4px; border-right: 1px solid var(--hairline);
+}
+html.desktop .music-studio:not(.is-standalone) :is(.studio-rail-brand, .studio-rail-nav, .studio-rail-lib) { padding: 0; border: 0; border-radius: 0; background: none; }
+html.desktop .music-studio:not(.is-standalone) .studio-rail-lib { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--hairline); }
+html.desktop .music-studio:not(.is-standalone) .studio-rail-group { gap: 2px; }
+html.desktop .music-studio:not(.is-standalone) .studio-rail-group h2 { margin: 16px 10px 4px; font-size: 12px; letter-spacing: 0; text-transform: none; color: var(--muted); }
+html.desktop .music-studio:not(.is-standalone) .studio-rail-btn { gap: 10px; height: 32px; padding: 0 10px; font-weight: 500; }
+html.desktop .music-studio:not(.is-standalone) .studio-rail-btn.is-active { background: var(--pill-active-bg); box-shadow: var(--rim); }
