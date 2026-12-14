@@ -1,5 +1,5 @@
 import { Link, Outlet, useLocation, useNavigate } from '@tanstack/react-router';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { allItems, fromTmdb, img, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
@@ -10,6 +10,7 @@ import { Logo } from './logo.tsx';
 import { AutoOnboarding } from './plex-panel.tsx';
 import { Art, detailLink, Icon } from './ui.tsx';
 import { MusicPreviewBar } from './music-extras.tsx';
+import { desktopBridge } from './desktop.ts';
 
 const TABS = [
   { path: '/', label: 'Home' },
@@ -54,6 +55,13 @@ const MOBILE_MORE_ITEMS = [
   { path: '/stats', label: 'Stats', icon: Icon.chart },
   { path: '/history', label: 'History', icon: Icon.clock },
 ] as const;
+
+/** Desktop app sidebar: every section, grouped. Activity and the account row are added in the shell. */
+const SIDE_GROUPS: { label?: string; items: readonly { path: string; label: string; icon: () => JSX.Element }[] }[] = [
+  { items: MOBILE_TABS },
+  { label: 'Yours', items: MOBILE_MORE_ITEMS.slice(0, 4) },
+  { label: 'Library', items: MOBILE_MORE_ITEMS.slice(4) },
+];
 
 /** Wraps the Activity pages: admins get tabs between them. */
 export function ActivityHub() {
@@ -172,44 +180,97 @@ export function Shell() {
         : tabPath === '/tv' ? path.startsWith('/tv') || path.startsWith('/title/tv-')
           : path.startsWith(tabPath);
   const inActivity = ACTIVITY.some((a) => path.startsWith(a.path));
+  // Muse 360 Desktop gets an app layout: a sidebar with every section and a slim title bar.
+  const desktop = Boolean(desktopBridge());
+  const desktopTitle = inActivity ? (admin ? 'Activity' : 'Downloads')
+    : path.startsWith('/settings') ? 'Settings'
+      : SIDE_GROUPS.flatMap((g) => g.items).find((i) => isPrimaryMobile(i.path))?.label ?? '';
   const mobileMoreActive = sheetOpen || !MOBILE_TABS.some((t) => isPrimaryMobile(t.path));
 
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
-      <header className={scrolled ? 'nav nav-solid' : 'nav'}>
-        <Link to="/" className="wordmark" aria-label="Muse 360 home"><Logo height={26} /></Link>
-        <nav aria-label="Main" className="tabs">
-          {TABS.map((t) => (
-            <Link key={t.path} to={t.path} activeOptions={{ exact: t.path === '/' }} activeProps={{ 'aria-current': 'page' }}>
-              {t.label}
+      {desktop ? (
+        <>
+          <aside className="side">
+            <Link to="/" className="wordmark" aria-label="Muse 360 home"><Logo height={20} /></Link>
+            <nav aria-label="Main" className="side-nav">
+              {SIDE_GROUPS.map((group) => (
+                <div key={group.label ?? 'main'} role="group" aria-label={group.label}>
+                  {group.label && <p className="side-label">{group.label}</p>}
+                  {group.items.map((item) => {
+                    const Glyph = item.icon;
+                    return (
+                      <Link key={item.path} to={item.path} className="side-item" aria-current={isPrimaryMobile(item.path) ? 'page' : undefined}>
+                        <Glyph />
+                        <span className="side-text">{item.label}</span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              ))}
+              <Link to={admin && problems ? '/attention' : '/downloads'} className="side-item" aria-current={inActivity ? 'page' : undefined}>
+                <Icon.downloads />
+                <span className="side-text">{admin ? 'Activity' : 'Downloads'}</span>
+                {admin && problems > 0 && <span className="side-count" aria-label={`${problems} ${problems === 1 ? 'needs' : 'need'} attention`}>{problems}</span>}
+              </Link>
+            </nav>
+            <Link to="/settings" className="side-item side-me" activeProps={{ 'aria-current': 'page' }}>
+              <Face name={me?.username ?? 'Muse'} avatar={me?.avatar ?? null} size={24} />
+              <span className="side-text">{me?.username ?? 'Settings'}</span>
+              <Icon.settings />
             </Link>
-          ))}
-          <details className="more" ref={more}>
-            <summary className={MORE.some((m) => path.startsWith(m.path)) ? 'on' : undefined}>More</summary>
-            <div className="more-menu" onClick={closeMore}>
-              {MORE.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
-              {!admin && <Link to="/downloads" activeProps={{ 'aria-current': 'page' }}>Downloads</Link>}
+          </aside>
+          <header className={scrolled ? 'nav nav-solid' : 'nav'}>
+            <div className="nav-history" role="group" aria-label="History">
+              <button type="button" className="icon-btn" aria-label="Back" onClick={() => window.history.back()}><Icon.left /></button>
+              <button type="button" className="icon-btn" aria-label="Forward" onClick={() => window.history.forward()}><Icon.right /></button>
             </div>
-          </details>
-        </nav>
-        <div className="nav-right">
-          <button className="nav-search" onClick={() => setOpen(true)} aria-label="Search (⌘K)">
-            <Icon.search />
-            <span className="nav-search-label">Search</span>
-            <kbd className="kbd" aria-hidden="true">⌘K</kbd>
-          </button>
-          {admin && (
-            <Link to={problems ? '/attention' : '/downloads'} className="icon-btn" aria-label={`Activity, ${problems} ${problems === 1 ? 'needs' : 'need'} attention`}>
-              <Icon.bell />
-              {problems > 0 && <span className="dot" aria-hidden="true">{problems}</span>}
+            <p className="nav-title">{desktopTitle}</p>
+            <div className="nav-right">
+              <button className="nav-search" onClick={() => setOpen(true)} aria-label="Search (⌘K)">
+                <Icon.search />
+                <span className="nav-search-label">Search</span>
+                <kbd className="kbd" aria-hidden="true">⌘K</kbd>
+              </button>
+            </div>
+          </header>
+        </>
+      ) : (
+        <header className={scrolled ? 'nav nav-solid' : 'nav'}>
+          <Link to="/" className="wordmark" aria-label="Muse 360 home"><Logo height={26} /></Link>
+          <nav aria-label="Main" className="tabs">
+            {TABS.map((t) => (
+              <Link key={t.path} to={t.path} activeOptions={{ exact: t.path === '/' }} activeProps={{ 'aria-current': 'page' }}>
+                {t.label}
+              </Link>
+            ))}
+            <details className="more" ref={more}>
+              <summary className={MORE.some((m) => path.startsWith(m.path)) ? 'on' : undefined}>More</summary>
+              <div className="more-menu" onClick={closeMore}>
+                {MORE.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
+                {!admin && <Link to="/downloads" activeProps={{ 'aria-current': 'page' }}>Downloads</Link>}
+              </div>
+            </details>
+          </nav>
+          <div className="nav-right">
+            <button className="nav-search" onClick={() => setOpen(true)} aria-label="Search (⌘K)">
+              <Icon.search />
+              <span className="nav-search-label">Search</span>
+              <kbd className="kbd" aria-hidden="true">⌘K</kbd>
+            </button>
+            {admin && (
+              <Link to={problems ? '/attention' : '/downloads'} className="icon-btn" aria-label={`Activity, ${problems} ${problems === 1 ? 'needs' : 'need'} attention`}>
+                <Icon.bell />
+                {problems > 0 && <span className="dot" aria-hidden="true">{problems}</span>}
+              </Link>
+            )}
+            <Link to="/settings" className="avatar-link" aria-label="Settings">
+              <Face name={me?.username ?? 'Muse'} avatar={me?.avatar ?? null} size={32} />
             </Link>
-          )}
-          <Link to="/settings" className="avatar-link" aria-label="Settings">
-            <Face name={me?.username ?? 'Muse'} avatar={me?.avatar ?? null} size={32} />
-          </Link>
-        </div>
-      </header>
+          </div>
+        </header>
+      )}
       <main id="main" data-section={section}>
         <ImportQueueBanner mode="app" queue={importQueue} onQueueChange={setImportQueue} />
         <Outlet />
