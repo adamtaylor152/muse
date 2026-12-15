@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   buildDesktopMusicPayload,
   formatPipClock,
+  getBrowserAutoPipStatus,
   isAnyBrowserPipSupported,
   isDocumentPipSupported,
   isVideoPipSupported,
@@ -10,6 +11,7 @@ import {
   PIP_STYLES,
   shouldAutoCloseBrowserPipOnVisible,
   shouldAutoEnterBrowserPip,
+  shouldRegisterEnterPipHandler,
   type MusicPipTrackSnapshot,
 } from '../src/music-pip-core.ts';
 
@@ -171,6 +173,73 @@ describe('Muse Music Picture-in-Picture & Desktop Mini Player helpers', () => {
     assert.ok(single);
     assert.equal(single.queuePosition, null);
     assert.equal(single.coverUrl, null);
+  });
+
+  it('registers Chrome enterpictureinpicture eagerly when Auto-PiP is enabled and unregisters when disabled or on desktop', () => {
+    assert.equal(
+      shouldRegisterEnterPipHandler({ isDesktop: false, browserSupported: true, autoPip: true }),
+      true,
+      'Eagerly registers before playback so Chrome exposes Automatic picture-in-picture in Site Settings',
+    );
+    assert.equal(
+      shouldRegisterEnterPipHandler({ isDesktop: false, browserSupported: true, autoPip: false }),
+      false,
+      'Unregisters when user disables Auto-PiP',
+    );
+    assert.equal(
+      shouldRegisterEnterPipHandler({ isDesktop: true, browserSupported: true, autoPip: true }),
+      false,
+      'Never registers browser Auto-PiP on Desktop app',
+    );
+    assert.equal(
+      shouldRegisterEnterPipHandler({ isDesktop: false, browserSupported: false, autoPip: true }),
+      false,
+      'Skips registration when browser lacks PiP APIs',
+    );
+  });
+
+  it('reports accurate Chrome Auto-PiP eligibility across HTTPS, HTTP, Desktop, disabled, and unsupported contexts', () => {
+    const desktop = getBrowserAutoPipStatus({ isDesktop: true, browserSupported: true, autoPip: true, protocol: 'https:' });
+    assert.equal(desktop.code, 'desktop');
+    assert.equal(desktop.eligible, false);
+
+    const disabled = getBrowserAutoPipStatus({ isDesktop: false, browserSupported: true, autoPip: false, protocol: 'https:' });
+    assert.equal(disabled.code, 'disabled');
+    assert.equal(disabled.eligible, false);
+
+    const unsupportedBrowser = getBrowserAutoPipStatus({ isDesktop: false, browserSupported: false, autoPip: true, protocol: 'https:' });
+    assert.equal(unsupportedBrowser.code, 'unsupported');
+    assert.equal(unsupportedBrowser.eligible, false);
+
+    const unsupportedAction = getBrowserAutoPipStatus({
+      isDesktop: false,
+      browserSupported: true,
+      autoPip: true,
+      protocol: 'https:',
+      enterPipActionSupported: false,
+    });
+    assert.equal(unsupportedAction.code, 'unsupported');
+    assert.equal(unsupportedAction.eligible, false);
+
+    const httpLan = getBrowserAutoPipStatus({ isDesktop: false, browserSupported: true, autoPip: true, protocol: 'http:' });
+    assert.equal(httpLan.code, 'requires-https');
+    assert.equal(httpLan.eligible, false);
+    assert.match(httpLan.hint, /HTTPS/i);
+
+    const httpsReady = getBrowserAutoPipStatus({
+      isDesktop: false,
+      browserSupported: true,
+      autoPip: true,
+      protocol: 'https:',
+      enterPipActionSupported: true,
+    });
+    assert.equal(httpsReady.code, 'ready');
+    assert.equal(httpsReady.eligible, true);
+    assert.match(httpsReady.hint, /Site settings/i);
+
+    const fileReady = getBrowserAutoPipStatus({ isDesktop: false, browserSupported: true, autoPip: true, protocol: 'file:' });
+    assert.equal(fileReady.code, 'ready');
+    assert.equal(fileReady.eligible, true);
   });
 
   it('normalizes both space-separated and comma-separated accent RGB channels and uses valid CSS Color 4 alpha syntax', () => {

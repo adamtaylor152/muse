@@ -6,6 +6,7 @@ import { desktopBridge, type DesktopMusicCommand } from './desktop.ts';
 import {
   buildDesktopMusicPayload,
   formatPipClock,
+  getBrowserAutoPipStatus,
   isAnyBrowserPipSupported,
   isVideoPipSupported,
   normalizeAccentRgb,
@@ -13,11 +14,14 @@ import {
   resolveCoverHref,
   shouldAutoCloseBrowserPipOnVisible,
   shouldAutoEnterBrowserPip,
+  shouldRegisterEnterPipHandler,
+  type BrowserAutoPipStatus,
   type MusicPipTrackSnapshot,
   type PipOpenSource,
 } from './music-pip-core.ts';
 
-export type { MusicPipTrackSnapshot, PipOpenSource } from './music-pip-core.ts';
+export { getBrowserAutoPipStatus, isAnyBrowserPipSupported } from './music-pip-core.ts';
+export type { BrowserAutoPipStatus, MusicPipTrackSnapshot, PipOpenSource } from './music-pip-core.ts';
 
 type DocumentPictureInPictureApi = {
   requestWindow: (options?: {
@@ -188,11 +192,13 @@ export function renderCanvasPipFrame(
 function MusicPipPortalView({
   snap,
   autoPip,
+  autoPipHint,
   actions,
   onReturnToTab,
 }: {
   snap: MusicPipTrackSnapshot;
   autoPip: boolean;
+  autoPipHint: string;
   actions: MusicPipActions;
   onReturnToTab: () => void;
 }) {
@@ -308,7 +314,7 @@ function MusicPipPortalView({
             type="button"
             className={`pip-chip${autoPip ? ' is-active' : ''}`}
             aria-pressed={autoPip}
-            title={autoPip ? 'Auto Picture-in-Picture on tab switch: On' : 'Auto Picture-in-Picture on tab switch: Off'}
+            title={autoPipHint}
             onClick={actions.onToggleAutoPip}
           >
             Auto
@@ -399,6 +405,7 @@ export type UseMusicMiniPlayerResult = {
   supported: boolean;
   isDesktop: boolean;
   isOpen: boolean;
+  autoPipStatus: BrowserAutoPipStatus;
   toggleMiniPlayer: () => Promise<void>;
   portal: ReturnType<typeof createPortal> | null;
 };
@@ -421,6 +428,7 @@ export function useMusicMiniPlayer(
   const [pipWindow, setPipWindow] = useState<Window | null>(null);
   const [videoPipOpen, setVideoPipOpen] = useState(false);
   const [desktopMiniOpen, setDesktopMiniOpen] = useState(false);
+  const [enterPipActionSupported, setEnterPipActionSupported] = useState<boolean | null>(null);
 
   const snapRef = useRef<MusicPipTrackSnapshot | null>(snap);
   snapRef.current = snap;
@@ -434,6 +442,7 @@ export function useMusicMiniPlayer(
   const openSourceRef = useRef<PipOpenSource>(null);
   const dismissedWhileHiddenRef = useRef(false);
   const closingProgrammaticallyRef = useRef(false);
+  const openingPipRef = useRef(false);
 
   // Canvas/Video PiP fallback resources
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -507,7 +516,12 @@ export function useMusicMiniPlayer(
       canvas.width = 480;
       canvas.height = 240;
       canvasRef.current = canvas;
+
+      const stream = canvas.captureStream(5);
+      // Paint after captureStream() starts so the track immediately receives a frame for loadedmetadata.
       drawVideoPipCanvas(current);
+      const videoTrack = stream.getVideoTracks()[0] as (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
+      try { videoTrack?.requestFrame?.(); } catch { /* unsupported */ }
 
       const video = document.createElement('video');
       video.muted = true;
@@ -517,13 +531,22 @@ export function useMusicMiniPlayer(
       video.style.height = '1px';
       video.style.opacity = '0';
       video.style.pointerEvents = 'none';
-      video.srcObject = canvas.captureStream(5);
+      video.srcObject = stream;
       document.body.appendChild(video);
       videoRef.current = video;
 
       await video.play();
+      if (video.readyState < 1) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1500);
+          video.addEventListener('loadedmetadata', () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        });
+      }
       const onLeave = () => {
-        if (!closingProgrammaticallyRef.current && document.visibilityState === 'hidden') {
+        if (!closingProgrammaticallyRef.current && document.visibilityState === 'hidden' && !document.hasFocus()) {
           dismissedWhileHiddenRef.current = true;
         }
         cleanupVideoPipResources();
@@ -532,6 +555,10 @@ export function useMusicMiniPlayer(
       };
       video.addEventListener('leavepictureinpicture', onLeave, { once: true });
       await video.requestPictureInPicture();
+      if (source === 'auto' && document.visibilityState === 'visible') {
+        closeBrowserPip(true);
+        return false;
+      }
       openSourceRef.current = source;
       setVideoPipOpen(true);
       return true;
@@ -539,7 +566,7 @@ export function useMusicMiniPlayer(
       cleanupVideoPipResources();
       return false;
     }
-  }, [cleanupVideoPipResources, drawVideoPipCanvas]);
+  }, [cleanupVideoPipResources, closeBrowserPip, drawVideoPipCanvas]);
 
   const openBrowserPip = useCallback(async (source: Exclude<PipOpenSource, null>): Promise<boolean> => {
     const current = snapRef.current;
@@ -551,65 +578,79 @@ export function useMusicMiniPlayer(
       try { existing.focus(); } catch { /* ignore */ }
       return true;
     }
-
-    const dpip = (window as WindowWithDocumentPip).documentPictureInPicture;
-    if (dpip && typeof dpip.requestWindow === 'function') {
-      try {
-        const win = await dpip.requestWindow({
-          width: 376,
-          height: 178,
-          disallowReturnToOpener: false,
-        });
-        win.document.title = `${current.title} · Muse Music`;
-        const styleEl = win.document.createElement('style');
-        styleEl.textContent = PIP_STYLES;
-        win.document.head.appendChild(styleEl);
-
-        const onKeyDown = (e: KeyboardEvent) => {
-          if (e.metaKey || e.ctrlKey || e.altKey) return;
-          const target = e.target as HTMLElement | null;
-          if (target && /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target.tagName)) return;
-          if (e.defaultPrevented) return;
-          if (e.code === 'Space') {
-            e.preventDefault();
-            actionsRef.current.onTogglePlay();
-          } else if (e.key === 'ArrowLeft') {
-            e.preventDefault();
-            const cur = snapRef.current;
-            if (cur) actionsRef.current.onSeek(Math.max(0, cur.currentTimeSec - 10));
-          } else if (e.key === 'ArrowRight') {
-            e.preventDefault();
-            const cur = snapRef.current;
-            if (cur) actionsRef.current.onSeek(cur.currentTimeSec + 10);
-          } else if (e.key === 'm' || e.key === 'M') {
-            e.preventDefault();
-            actionsRef.current.onToggleMute();
-          }
-        };
-        win.addEventListener('keydown', onKeyDown);
-
-        win.addEventListener('pagehide', () => {
-          win.removeEventListener('keydown', onKeyDown);
-          if (!closingProgrammaticallyRef.current && document.visibilityState === 'hidden') {
-            dismissedWhileHiddenRef.current = true;
-          }
-          if (pipWindowRef.current === win) {
-            pipWindowRef.current = null;
-            setPipWindow(null);
-            openSourceRef.current = null;
-          }
-        }, { once: true });
-
-        openSourceRef.current = source;
-        pipWindowRef.current = win;
-        setPipWindow(win);
-        return true;
-      } catch {
-        // Fall through to canvas video PiP fallback if Document PiP was rejected/unsupported.
-      }
+    if (videoPipOpenRef.current) {
+      if (source === 'manual') openSourceRef.current = 'manual';
+      return true;
     }
+    if (openingPipRef.current) return false;
+    openingPipRef.current = true;
 
-    return openVideoPipFallback(source);
+    try {
+      const dpip = (window as WindowWithDocumentPip).documentPictureInPicture;
+      if (dpip && typeof dpip.requestWindow === 'function') {
+        try {
+          const win = await dpip.requestWindow({
+            width: 376,
+            height: 178,
+            disallowReturnToOpener: false,
+          });
+          if (source === 'auto' && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+            try { win.close(); } catch { /* ignore */ }
+            return false;
+          }
+          win.document.title = `${current.title} · Muse Music`;
+          const styleEl = win.document.createElement('style');
+          styleEl.textContent = PIP_STYLES;
+          win.document.head.appendChild(styleEl);
+
+          const onKeyDown = (e: KeyboardEvent) => {
+            if (e.metaKey || e.ctrlKey || e.altKey) return;
+            const target = e.target as HTMLElement | null;
+            if (target && /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target.tagName)) return;
+            if (e.defaultPrevented) return;
+            if (e.code === 'Space') {
+              e.preventDefault();
+              actionsRef.current.onTogglePlay();
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              const cur = snapRef.current;
+              if (cur) actionsRef.current.onSeek(Math.max(0, cur.currentTimeSec - 10));
+            } else if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              const cur = snapRef.current;
+              if (cur) actionsRef.current.onSeek(cur.currentTimeSec + 10);
+            } else if (e.key === 'm' || e.key === 'M') {
+              e.preventDefault();
+              actionsRef.current.onToggleMute();
+            }
+          };
+          win.addEventListener('keydown', onKeyDown);
+
+          win.addEventListener('pagehide', () => {
+            win.removeEventListener('keydown', onKeyDown);
+            if (!closingProgrammaticallyRef.current && document.visibilityState === 'hidden' && !document.hasFocus()) {
+              dismissedWhileHiddenRef.current = true;
+            }
+            if (pipWindowRef.current === win) {
+              pipWindowRef.current = null;
+              setPipWindow(null);
+              openSourceRef.current = null;
+            }
+          }, { once: true });
+
+          openSourceRef.current = source;
+          pipWindowRef.current = win;
+          setPipWindow(win);
+          return true;
+        } catch {
+          // Fall through to canvas video PiP fallback if Document PiP was rejected/unsupported.
+        }
+      }
+
+      return await openVideoPipFallback(source);
+    } finally {
+      openingPipRef.current = false;
+    }
   }, [isDesktop, openVideoPipFallback]);
 
   // Update Document PiP title & Canvas fallback frame whenever track/progress updates.
@@ -642,24 +683,28 @@ export function useMusicMiniPlayer(
   ]);
 
   // Register Chrome Automatic Picture-in-Picture (`enterpictureinpicture`) Media Session handler.
-  const hasTrack = Boolean(snap);
+  // Kept registered eagerly whenever Auto-PiP is enabled (even before a track starts) so Chrome
+  // exposes "Automatic picture-in-picture" in Page Info / Site Settings and attaches tab observers.
+  const shouldRegisterEnterPip = shouldRegisterEnterPipHandler({ isDesktop, browserSupported, autoPip });
   useEffect(() => {
     if (isDesktop || typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
-    const setEnterPipHandler = (handler: ((details: EnterPipActionDetails) => void) | null) => {
+    const setEnterPipHandler = (handler: ((details: EnterPipActionDetails) => void) | null): boolean => {
       try {
         ms.setActionHandler('enterpictureinpicture' as MediaSessionAction, handler as MediaSessionActionHandler | null);
+        return true;
       } catch {
         // Browser does not support the enterpictureinpicture Media Session action.
+        return false;
       }
     };
 
-    if (!hasTrack || !browserSupported) {
+    if (!shouldRegisterEnterPip) {
       setEnterPipHandler(null);
       return;
     }
 
-    setEnterPipHandler((details) => {
+    const ok = setEnterPipHandler((details) => {
       const current = snapRef.current;
       const reason = details?.enterPictureInPictureReason ?? details?.reason ?? null;
       const allowed = shouldAutoEnterBrowserPip({
@@ -674,28 +719,35 @@ export function useMusicMiniPlayer(
       const source: Exclude<PipOpenSource, null> = reason === 'useraction' ? 'manual' : 'auto';
       void openBrowserPip(source);
     });
+    setEnterPipActionSupported(ok);
 
     return () => {
       setEnterPipHandler(null);
     };
-  }, [isDesktop, hasTrack, browserSupported, openBrowserPip]);
+  }, [isDesktop, shouldRegisterEnterPip, openBrowserPip]);
 
   // Auto-close browser PiP when the user returns to the Muse Music tab (if opened automatically).
   useEffect(() => {
     if (isDesktop || typeof document === 'undefined') return;
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        dismissedWhileHiddenRef.current = false;
-        if (shouldAutoCloseBrowserPipOnVisible({ openSource: openSourceRef.current, visibilityState: document.visibilityState })) {
-          closeBrowserPip(true);
-        }
+    const onReturn = () => {
+      dismissedWhileHiddenRef.current = false;
+      if (shouldAutoCloseBrowserPipOnVisible({ openSource: openSourceRef.current, visibilityState: document.visibilityState })) {
+        closeBrowserPip(true);
       }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') onReturn();
+    };
+    const onFocus = () => {
+      dismissedWhileHiddenRef.current = false;
     };
     const onPageHide = () => closeBrowserPip(true);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
     window.addEventListener('pagehide', onPageHide);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
       window.removeEventListener('pagehide', onPageHide);
     };
   }, [isDesktop, closeBrowserPip]);
@@ -847,11 +899,20 @@ export function useMusicMiniPlayer(
     closeBrowserPip(true);
   }, [closeBrowserPip]);
 
+  const autoPipStatus = getBrowserAutoPipStatus({
+    isDesktop,
+    browserSupported,
+    autoPip,
+    protocol: typeof window !== 'undefined' ? window.location.protocol : null,
+    enterPipActionSupported,
+  });
+
   const portal = pipWindow && !pipWindow.closed && snap
     ? createPortal(
         <MusicPipPortalView
           snap={snap}
           autoPip={autoPip}
+          autoPipHint={autoPipStatus.hint}
           actions={actions}
           onReturnToTab={handleReturnToTab}
         />,
@@ -863,6 +924,7 @@ export function useMusicMiniPlayer(
     supported,
     isDesktop,
     isOpen,
+    autoPipStatus,
     toggleMiniPlayer,
     portal,
   };
