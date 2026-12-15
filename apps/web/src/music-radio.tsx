@@ -372,7 +372,16 @@ export function LiveRadioView() {
         </div>
 
         {dirError ? (
-          <p className="muted">{dirError}. You can still play any saved or custom stream URL above.</p>
+          <div className="toolbar" style={{ gap: 10, flexWrap: 'wrap' }}>
+            <p className="muted" style={{ margin: 0 }}>{dirError}. You can still play any saved or custom stream URL above.</p>
+            <button
+              type="button"
+              className="pill pill-glass pill-sm"
+              onClick={() => void searchDirectory(query, activeTag)}
+            >
+              Retry
+            </button>
+          </div>
         ) : loadingDir ? (
           <p className="muted">Loading live radio directory…</p>
         ) : directory.length === 0 ? (

@@ -249,7 +249,11 @@ export function buildApp({
   musicAudioRoutes(app, { db });
   musicSurgeryRoutes(app, { db });
   const connect = musicConnectRoutes(app, { db, allowLoopbackSpeakers });
-  musicRadioRoutes(app, { db, fetch: musicFetch, agg, allowLoopbackSpeakers });
+  // Radio Browser is a free public mirror pool; prefer the shared aggregator cache when available,
+  // but fall back directly to Radio Browser mirrors if the aggregator route is unimplemented or down.
+  const baseRadioFetch = fetchImpl ?? fetch;
+  const radioFetch = agg ? agg.musicFetch(baseRadioFetch, { allowDirectFallback: true }) : baseRadioFetch;
+  musicRadioRoutes(app, { db, fetch: radioFetch, directFetch: baseRadioFetch, agg, allowLoopbackSpeakers });
   musicIntelligenceRoutes(app, { db, fetch: musicFetch, agg });
   musicMobileRoutes(app, { db, aggregatorUrl: agg?.url });
   musicRemoteRoutes(app, { db, fetch: fetchImpl });
