@@ -1,6 +1,6 @@
 // Unified System Health, Disk Space, Background Task Runner, Hardlink Verifier, and Recycle Bin Browser.
-import { useState, type FormEvent } from 'react';
-import { ago, api, bytes, useApi } from './api.ts';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { ago, api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { configureImageCdn } from './data.ts';
 import { toast } from './library.ts';
@@ -928,6 +928,22 @@ type AggStatsPayload = {
 };
 
 type MuseIdBucket = { total: number; linked: number; percent: number };
+type MuseIdLinkJob = {
+  sweepId?: string;
+  running: boolean;
+  status?: 'running' | 'done' | 'interrupted' | 'unconfigured';
+  phase: 'works' | 'episodes' | 'done';
+  kindIndex: number;
+  retryCount?: number;
+  error?: string | null;
+  worksChecked: number;
+  worksLinked: number;
+  seriesChecked: number;
+  episodesLinked: number;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+};
 type MuseIdStatsPayload = {
   movies: MuseIdBucket;
   series: MuseIdBucket;
@@ -935,19 +951,110 @@ type MuseIdStatsPayload = {
   artists: MuseIdBucket;
   albums: MuseIdBucket;
   overall: MuseIdBucket;
+  linkJob?: MuseIdLinkJob | null;
 };
 
+const MUSE_KIND_LABELS = ['movies', 'TV shows', 'artists', 'albums'] as const;
+
 function MuseIdCoveragePanel() {
-  const { data, reload } = useApi<MuseIdStatsPayload>('/system/muse-id/stats', ['activity']);
+  const [data, setData] = useState<MuseIdStatsPayload>();
   const [busy, setBusy] = useState<'link' | 'nfo' | null>(null);
+  const inFlightRef = useRef(false);
+  const pendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const fetchStats = useCallback(async () => {
+    if (inFlightRef.current) {
+      pendingRef.current = true;
+      return;
+    }
+    inFlightRef.current = true;
+    try {
+      const next = await api<MuseIdStatsPayload>('/system/muse-id/stats');
+      if (mountedRef.current) setData(next);
+    } catch {
+      // keep last known stats on transient UI poll errors
+    } finally {
+      inFlightRef.current = false;
+      if (mountedRef.current && pendingRef.current) {
+        pendingRef.current = false;
+        void fetchStats();
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void fetchStats();
+    const unsub = onLive((type) => {
+      if (type === 'activity') void fetchStats();
+    });
+    return () => {
+      mountedRef.current = false;
+      unsub();
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [fetchStats]);
+
+  const linkRunning = Boolean(data?.linkJob?.running);
+
+  // Schedule the next poll only after the previous response settles (never aborting in-flight polls).
+  useEffect(() => {
+    if (!linkRunning) return;
+    let cancelled = false;
+    const scheduleNext = () => {
+      pollTimerRef.current = window.setTimeout(async () => {
+        if (cancelled) return;
+        await fetchStats();
+        if (!cancelled) scheduleNext();
+      }, 3000);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [linkRunning, fetchStats]);
+
   if (!data) return null;
 
   const linkAll = async () => {
     setBusy('link');
     try {
-      const res = await api<{ linked: number; remaining: number }>('/system/muse-id/backfill', { method: 'POST', json: {} });
-      toast(res.linked > 0 ? `Linked ${res.linked.toLocaleString()} titles to canonical MuseIDs (zero upstream quota).` : 'All cached MuseID matches are already linked.');
-      reload();
+      const res = await api<{
+        linked: number;
+        episodesLinked?: number;
+        remaining: number;
+        backgroundQueued?: boolean;
+        linkJob?: MuseIdLinkJob | null;
+        stats?: MuseIdStatsPayload;
+      }>('/system/muse-id/backfill', { method: 'POST', json: {} });
+      if (res.stats) setData({ ...res.stats, linkJob: res.linkJob ?? null });
+      const jobStatus = res.linkJob?.status;
+      if (jobStatus === 'unconfigured') {
+        toast(res.linkJob?.error ?? 'Cloud metadata aggregator is not configured.');
+      } else if (jobStatus === 'interrupted') {
+        toast(res.linkJob?.error ?? 'MuseID linking was interrupted by a temporary aggregator error. Try again shortly.');
+      } else if (res.backgroundQueued) {
+        toast(`Started full zero-quota MuseID sweep (${res.linked.toLocaleString()} linked so far; continuing in background across all titles & episodes).`);
+      } else if (res.linked > 0 || (res.episodesLinked ?? 0) > 0) {
+        const parts: string[] = [];
+        if (res.linked > 0) parts.push(`${res.linked.toLocaleString()} titles`);
+        if ((res.episodesLinked ?? 0) > 0) parts.push(`${res.episodesLinked!.toLocaleString()} episodes`);
+        toast(`Linked ${parts.join(' and ')} to canonical MuseIDs (zero upstream quota).`);
+      } else if (jobStatus === 'done' || res.linkJob?.phase === 'done') {
+        toast('All cached MuseID matches are already linked.');
+      } else {
+        toast('MuseID linking stopped before completing. Try again shortly.');
+      }
+      void fetchStats();
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -976,16 +1083,40 @@ function MuseIdCoveragePanel() {
   ];
 
   const tone = data.overall.total === 0 ? 'muted' : data.overall.percent >= 90 ? 'ok' : data.overall.percent >= 50 ? 'info' : 'warn';
+  const lj = data.linkJob;
+  const linkInterrupted = Boolean(lj && !lj.running && (lj.status === 'interrupted' || (lj.phase !== 'done' && lj.status !== 'unconfigured')));
+  const linkUnconfigured = Boolean(lj && lj.status === 'unconfigured');
+  const linkProgressLabel = lj?.running
+    ? lj.phase === 'episodes'
+      ? `Linking episodes in background (${lj.episodesLinked.toLocaleString()} episodes linked across ${lj.seriesChecked.toLocaleString()} shows…)`
+      : `Linking ${MUSE_KIND_LABELS[lj.kindIndex] ?? 'library'} in background (${lj.worksLinked.toLocaleString()} linked / ${lj.worksChecked.toLocaleString()} checked…)`
+    : linkInterrupted
+      ? `Last sweep was interrupted (${lj?.error ?? 'aggregator unavailable'}). Click “Link library (zero-quota)” to retry.`
+      : linkUnconfigured
+        ? (lj?.error ?? 'Cloud metadata aggregator is not configured.')
+        : null;
 
   return (
     <Panel
       title="Canonical MuseID coverage"
       lede="Permanent provider-independent IDs shared across Muse 360, Jellyfin, Plex, and .nfo sidecars. Linking uses zero upstream API quota."
-      badge={<StatusPill tone={tone}>{data.overall.total > 0 ? `${data.overall.percent}% linked (${data.overall.linked.toLocaleString()} / ${data.overall.total.toLocaleString()})` : 'No items yet'}</StatusPill>}
+      badge={
+        <StatusPill tone={linkRunning ? 'info' : linkInterrupted ? 'warn' : linkUnconfigured ? 'muted' : tone}>
+          {linkRunning
+            ? 'Linking in background…'
+            : linkInterrupted
+              ? 'Sweep interrupted'
+              : linkUnconfigured
+                ? 'Aggregator unconfigured'
+                : data.overall.total > 0
+                  ? `${data.overall.percent}% linked (${data.overall.linked.toLocaleString()} / ${data.overall.total.toLocaleString()})`
+                  : 'No items yet'}
+        </StatusPill>
+      }
       actions={
         <div className="toolbar">
-          <button type="button" className="pill pill-white" disabled={busy !== null} onClick={() => void linkAll()}>
-            {busy === 'link' ? 'Linking…' : 'Link library (zero-quota)'}
+          <button type="button" className="pill pill-white" disabled={busy !== null || linkRunning} onClick={() => void linkAll()}>
+            {busy === 'link' || linkRunning ? 'Linking…' : 'Link library (zero-quota)'}
           </button>
           <button type="button" className="pill pill-glass" disabled={busy !== null} onClick={() => void exportNfo()}>
             {busy === 'nfo' ? 'Exporting…' : 'Export .nfo sidecars'}
@@ -993,6 +1124,11 @@ function MuseIdCoveragePanel() {
         </div>
       }
     >
+      {linkProgressLabel && (
+        <p className={linkInterrupted ? 's-wanted' : 'muted'} style={{ marginTop: 0, marginBottom: '0.75rem', fontSize: '0.85rem' }}>
+          {linkProgressLabel}
+        </p>
+      )}
       <div className="settings-stack">
         {rows.map(({ key, label, stat }) => (
           <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>

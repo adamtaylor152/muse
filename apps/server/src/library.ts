@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { cachedJson, type Aggregator, type MuseEntityRecord } from '@muse/cache';
 import { detectRedirect, episodeOrderings, isTmdbNotFoundError, Tvdb, type Tmdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
@@ -10,6 +11,7 @@ import {
   metadataCooldownRemainingMs,
   publish,
   setMetadataCooldown,
+  setSetting,
   setTvdbCooldown,
   transientRateLimitDelaySec,
   tvdbCooldownRemainingMs,
@@ -2019,17 +2021,74 @@ export async function museIdCoverageStats(db: Db): Promise<MuseIdCoverageStats> 
   };
 }
 
+export type MuseIdLinkState = {
+  sweepId: string;
+  running: boolean;
+  status: 'running' | 'done' | 'interrupted' | 'unconfigured';
+  phase: 'works' | 'episodes' | 'done';
+  kindIndex: number;
+  afterId: string | null;
+  retryCount: number;
+  error: string | null;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  worksChecked: number;
+  worksLinked: number;
+  seriesChecked: number;
+  episodesLinked: number;
+  byKind: Record<string, number>;
+};
+
+export const MUSE_ID_LINK_STATE_KEY = 'muse-id.link.state';
+const MUSE_LINK_KINDS = ['movie', 'series', 'artist', 'album'] as const;
+const MUSE_ID_LINK_MAX_RETRIES = 4;
+
+export async function getMuseIdLinkState(db: Db): Promise<MuseIdLinkState | null> {
+  const s = await getSetting<MuseIdLinkState>(db, MUSE_ID_LINK_STATE_KEY);
+  return s && typeof s === 'object' ? s : null;
+}
+
+/** Atomically reads and updates `muse-id.link.state` under a Postgres transaction advisory lock so concurrent sweeps never clobber each other. */
+async function withMuseIdLinkStateLock<T>(
+  db: pg.Pool,
+  fn: (tx: pg.PoolClient, current: MuseIdLinkState | null) => Promise<{ next?: MuseIdLinkState; result: T }>,
+): Promise<T> {
+  const tx = await db.connect();
+  try {
+    await tx.query('begin');
+    await tx.query(`select pg_advisory_xact_lock(hashtext($1))`, [MUSE_ID_LINK_STATE_KEY]);
+    const current = await getMuseIdLinkState(tx);
+    const { next, result } = await fn(tx, current);
+    if (next !== undefined) {
+      await setSetting(tx, MUSE_ID_LINK_STATE_KEY, next);
+    }
+    await tx.query('commit');
+    return result;
+  } catch (err) {
+    await tx.query('rollback').catch(() => undefined);
+    throw err;
+  } finally {
+    tx.release();
+  }
+}
+
 export type LinkMuseIdsResult = {
   checked: number;
   linked: number;
   remaining: number;
   byKind: Record<string, number>;
+  done: boolean;
+  aborted?: boolean;
+  nextCursor: { kindIndex: number; afterId: string | null } | null;
 };
 
 /**
  * Zero-quota canonical MuseID backfill for existing libraries (movies, series, artists, albums):
- * resolves active works with `muse_id is null` in batches of 50 via `agg.museResolve(..., { cacheOnly: true })`
- * so even 30k+ libraries link to canonical MuseIDs without consuming any upstream API quota.
+ * keyset-paginates deterministically by `(kind, work.id)` so huge libraries (135k+ works) never restart
+ * on the same top uncached rows, sends primary + fallback external IDs per work in batches up to 200
+ * via `agg.museResolve(..., { cacheOnly: true })`, and commits MuseID + alias writes atomically per page
+ * after revalidating each candidate under a row lock.
  */
 export async function linkLibraryMuseIds(
   db: pg.Pool,
@@ -2038,9 +2097,12 @@ export async function linkLibraryMuseIds(
     maxBatches?: number;
     pauseMs?: number;
     kinds?: ('movie' | 'series' | 'artist' | 'album')[];
+    startKindIndex?: number;
+    afterId?: string | null;
+    pageSize?: number;
   } = {},
 ): Promise<LinkMuseIdsResult> {
-  const kinds = opts.kinds?.length ? opts.kinds : (['movie', 'series', 'artist', 'album'] as const);
+  const kinds = opts.kinds?.length ? opts.kinds : MUSE_LINK_KINDS;
   const countRemaining = async () => {
     const { rows: [r] } = await db.query<{ n: number }>(
       `select count(*)::int as n from work w
@@ -2050,111 +2112,702 @@ export async function linkLibraryMuseIds(
     return r?.n ?? 0;
   };
   if (!agg || typeof agg.museResolve !== 'function') {
-    return { checked: 0, linked: 0, remaining: await countRemaining(), byKind: {} };
+    return { checked: 0, linked: 0, remaining: await countRemaining(), byKind: {}, done: false, aborted: true, nextCursor: null };
   }
 
-  const maxBatches = opts.maxBatches ?? 40;
-  const pauseMs = opts.pauseMs ?? 100;
+  const maxBatches = Math.max(1, opts.maxBatches ?? 40);
+  const pageSize = Math.max(1, Math.min(opts.pageSize ?? 100, 150));
+  const pauseMs = opts.pauseMs ?? 50;
   const sleep = (ms: number) => (ms > 0 ? new Promise<void>((r) => setTimeout(r, ms).unref()) : Promise.resolve());
-  const excludeIds: string[] = [];
+
+  let kindIndex = Math.max(0, opts.startKindIndex ?? 0);
+  let afterId: string | null = opts.afterId ?? null;
   let checked = 0;
   let linked = 0;
   const byKind: Record<string, number> = {};
+  let batchesUsed = 0;
+  let aborted = false;
 
-  for (let b = 0; b < maxBatches; b++) {
-    const { rows } = await db.query<{
-      work_id: string;
-      kind: 'movie' | 'series' | 'artist' | 'album';
-      provider: string;
-      namespace: string;
-      value: string;
-    }>(
-      `select w.id as work_id, w.kind, picked.provider, picked.namespace, picked.value
+  while (kindIndex < kinds.length && batchesUsed < maxBatches) {
+    const kind = kinds[kindIndex]!;
+    const { rows: works } = await db.query<{ id: string }>(
+      `select w.id
        from work w
-       join lateral (
-         select e.provider,
-                case
-                  when e.provider = 'tmdb' and w.kind = 'series' then 'tv'
-                  when e.provider = 'tmdb' then 'movie'
-                  when e.provider = 'tvdb' then 'series'
-                  when e.provider = 'imdb' then w.kind
-                  else e.namespace
-                end as namespace,
-                case when e.provider in ('imdb', 'musicbrainz') then lower(e.value) else e.value end as value
-         from external_id e
-         where e.work_id = w.id and e.status = 'current'
-           and (
-             (w.kind = 'movie' and (
-               (e.provider = 'tmdb' and e.value ~ '^[0-9]+$')
-               or (e.provider = 'imdb' and e.value ~* '^tt[0-9]+$')
-             ))
-             or (w.kind = 'series' and (
-               (e.provider = 'tmdb' and e.value ~ '^[0-9]+$')
-               or (e.provider = 'tvdb' and e.value ~ '^[0-9]+$')
-               or (e.provider = 'imdb' and e.value ~* '^tt[0-9]+$')
-             ))
-             or (w.kind = 'artist' and e.provider = 'musicbrainz' and e.namespace = 'artist')
-             or (w.kind = 'album' and e.provider = 'musicbrainz' and e.namespace = 'release_group')
-           )
-         order by case e.provider when 'tmdb' then 0 when 'musicbrainz' then 0 when 'tvdb' then 1 when 'imdb' then 2 else 3 end
-         limit 1
-       ) picked on true
-       where w.added_at is not null and w.status = 'active' and w.muse_id is null
-         and w.kind = any ($1::text[])
-         and not (w.id = any ($2::uuid[]))
-       order by w.added_at desc, w.id
-       limit 50`,
-      [kinds, excludeIds],
+       where w.added_at is not null and w.status = 'active' and w.muse_id is null and w.kind = $1
+         and ($2::uuid is null or w.id > $2)
+         and exists (
+           select 1 from external_id e
+           where e.work_id = w.id and e.status = 'current'
+             and (
+               ($1 = 'movie' and ((e.provider = 'tmdb' and e.value ~ '^[0-9]+$') or (e.provider = 'imdb' and e.value ~* '^tt[0-9]+$')))
+               or ($1 = 'series' and ((e.provider = 'tmdb' and e.value ~ '^[0-9]+$') or (e.provider = 'tvdb' and e.value ~ '^[0-9]+$') or (e.provider = 'imdb' and e.value ~* '^tt[0-9]+$')))
+               or ($1 = 'artist' and e.provider = 'musicbrainz' and e.namespace = 'artist')
+               or ($1 = 'album' and e.provider = 'musicbrainz' and e.namespace = 'release_group')
+             )
+         )
+       order by w.id asc
+       limit $3`,
+      [kind, afterId, pageSize],
     );
-    if (!rows.length) break;
-    checked += rows.length;
-    for (const r of rows) excludeIds.push(r.work_id);
-
-    const resolveRes = await agg.museResolve(
-      rows.map((r) => ({
-        provider: r.provider,
-        namespace: r.namespace,
-        value: r.value,
-        kind: r.kind,
-      })),
-      { cacheOnly: true },
-    ).catch(() => undefined);
-    if (!resolveRes || !resolveRes.items || typeof resolveRes.items !== 'object') break;
-
-    for (const r of rows) {
-      const key = `${r.provider}:${r.namespace}:${r.value}`;
-      const entity = resolveRes.items[key];
-      if (!entity?.museId) continue;
-      const c = entity.canonical;
-      const isMusic = r.kind === 'artist' || r.kind === 'album';
-      const aliases: Alias[] = [{ provider: 'muse', namespace: r.kind, value: entity.museId }];
-      if (!isMusic) {
-        if (c.ids.tmdb) aliases.push({ provider: 'tmdb', namespace: r.kind === 'movie' ? 'movie' : 'tv', value: String(c.ids.tmdb) });
-        if (c.ids.tvdb) aliases.push({ provider: 'tvdb', namespace: r.kind, value: String(c.ids.tvdb) });
-        if (c.ids.imdb) aliases.push({ provider: 'imdb', namespace: r.kind, value: c.ids.imdb.toLowerCase() });
-        if (c.ids.tvmaze && r.kind === 'series') aliases.push({ provider: 'tvmaze', namespace: 'series', value: String(c.ids.tvmaze) });
-        if (c.ids.wikidata) aliases.push({ provider: 'wikidata', namespace: 'item', value: c.ids.wikidata.toUpperCase() });
-      } else if (c.ids.musicbrainz) {
-        aliases.push({ provider: 'musicbrainz', namespace: r.kind === 'artist' ? 'artist' : 'release_group', value: c.ids.musicbrainz.toLowerCase() });
-      }
-      await attachAliases(db, r.work_id, aliases);
-      await db.query(
-        `insert into source_record (provider, namespace, value, payload) values ('muse', $1, $2, $3::jsonb)
-         on conflict (provider, namespace, value) do update set payload = excluded.payload, fetched_at = now()`,
-        [entity.kind, entity.museId, JSON.stringify(c)],
-      );
-      await db.query(
-        `update work set muse_id = coalesce(muse_id, $2), updated_at = now() where id = $1`,
-        [r.work_id, entity.museId],
-      );
-      linked++;
-      byKind[r.kind] = (byKind[r.kind] ?? 0) + 1;
+    if (!works.length) {
+      kindIndex++;
+      afterId = null;
+      continue;
     }
 
+    batchesUsed++;
+    const workIds = works.map((w) => w.id);
+    const { rows: extRows } = await db.query<{
+      work_id: string;
+      provider: string;
+      raw_namespace: string;
+      namespace: string;
+      raw_value: string;
+      value: string;
+    }>(
+      `select e.work_id, e.provider, e.namespace as raw_namespace,
+              case
+                when e.provider = 'tmdb' and $2 = 'series' then 'tv'
+                when e.provider = 'tmdb' then 'movie'
+                when e.provider = 'tvdb' then 'series'
+                when e.provider = 'imdb' then $2
+                else e.namespace
+              end as namespace,
+              e.value as raw_value,
+              case when e.provider in ('imdb', 'musicbrainz') then lower(e.value) else e.value end as value
+       from external_id e
+       where e.work_id = any ($1::uuid[]) and e.status = 'current'
+         and (
+           ($2 = 'movie' and ((e.provider = 'tmdb' and e.value ~ '^[0-9]+$') or (e.provider = 'imdb' and e.value ~* '^tt[0-9]+$')))
+           or ($2 = 'series' and ((e.provider = 'tmdb' and e.value ~ '^[0-9]+$') or (e.provider = 'tvdb' and e.value ~ '^[0-9]+$') or (e.provider = 'imdb' and e.value ~* '^tt[0-9]+$')))
+           or ($2 = 'artist' and e.provider = 'musicbrainz' and e.namespace = 'artist')
+           or ($2 = 'album' and e.provider = 'musicbrainz' and e.namespace = 'release_group')
+         )
+       order by e.work_id, case e.provider when 'tmdb' then 0 when 'musicbrainz' then 0 when 'tvdb' then 1 when 'imdb' then 2 else 3 end`,
+      [workIds, kind],
+    );
+
+    const refsByWork = new Map<string, { key: string; provider: string; rawNamespace: string; namespace: string; rawValue: string; value: string }[]>();
+    const uniqueRefs: { provider: string; namespace: string; value: string; kind: typeof kind }[] = [];
+    const seenRefKeys = new Set<string>();
+    for (const r of extRows) {
+      const key = `${r.provider}:${r.namespace}:${r.value}`;
+      let list = refsByWork.get(r.work_id);
+      if (!list) {
+        list = [];
+        refsByWork.set(r.work_id, list);
+      }
+      if (list.length < 3 && !list.some((x) => x.key === key)) {
+        list.push({ key, provider: r.provider, rawNamespace: r.raw_namespace, namespace: r.namespace, rawValue: r.raw_value, value: r.value });
+        if (!seenRefKeys.has(key)) {
+          seenRefKeys.add(key);
+          uniqueRefs.push({ provider: r.provider, namespace: r.namespace, value: r.value, kind });
+        }
+      }
+    }
+
+    const resolvedItems: Record<string, MuseEntityRecord | null> = {};
+    for (let i = 0; i < uniqueRefs.length; i += 200) {
+      const resolveRes = await agg.museResolve(uniqueRefs.slice(i, i + 200), { cacheOnly: true }).catch(() => undefined);
+      if (!resolveRes || !resolveRes.items || typeof resolveRes.items !== 'object') {
+        aborted = true;
+        break;
+      }
+      Object.assign(resolvedItems, resolveRes.items);
+    }
+    if (aborted) break;
+
+    checked += works.length;
+
+    const candidates: {
+      workId: string;
+      entity: MuseEntityRecord;
+      refProvider: string;
+      refNamespace: string;
+      refValue: string;
+    }[] = [];
+    for (const wid of workIds) {
+      const workRefs = refsByWork.get(wid) ?? [];
+      for (const c of workRefs) {
+        const hit = resolvedItems[c.key];
+        if (hit?.museId) {
+          candidates.push({
+            workId: wid,
+            entity: hit,
+            refProvider: c.provider,
+            refNamespace: c.rawNamespace,
+            refValue: c.rawValue,
+          });
+          break;
+        }
+      }
+    }
+
+    if (candidates.length) {
+      const tx = await db.connect();
+      try {
+        await tx.query('begin');
+        // Revalidate each matched work under a row lock so a concurrent admin rematch cannot be polluted with stale aliases.
+        const { rows: validRows } = await tx.query<{ work_id: string }>(
+          `select w.id as work_id
+           from unnest($1::uuid[], $2::text[], $3::text[], $4::text[]) as c(work_id, provider, namespace, value)
+           join work w on w.id = c.work_id
+           where w.status = 'active' and w.muse_id is null and w.kind = $5
+             and exists (
+               select 1 from external_id e
+               where e.work_id = w.id and e.provider = c.provider
+                 and e.namespace = c.namespace and e.value = c.value and e.status = 'current'
+             )
+           for update of w`,
+          [
+            candidates.map((c) => c.workId),
+            candidates.map((c) => c.refProvider),
+            candidates.map((c) => c.refNamespace),
+            candidates.map((c) => c.refValue),
+            kind,
+          ],
+        );
+        const validSet = new Set(validRows.map((r) => r.work_id));
+
+        const matchedWorkIds: string[] = [];
+        const matchedMuseIds: string[] = [];
+        const srKinds: string[] = [];
+        const srMuseIds: string[] = [];
+        const srPayloads: string[] = [];
+        const seenSr = new Set<string>();
+        const aliasProviders: string[] = [];
+        const aliasNamespaces: string[] = [];
+        const aliasValues: string[] = [];
+        const aliasWorkIds: string[] = [];
+
+        const pushAlias = (workId: string, provider: string, namespace: string, value: string) => {
+          aliasProviders.push(provider);
+          aliasNamespaces.push(namespace);
+          aliasValues.push(value);
+          aliasWorkIds.push(workId);
+        };
+
+        for (const cand of candidates) {
+          if (!validSet.has(cand.workId)) continue;
+          const { workId: wid, entity } = cand;
+          const c = entity.canonical;
+          const isMusic = kind === 'artist' || kind === 'album';
+          matchedWorkIds.push(wid);
+          matchedMuseIds.push(entity.museId);
+
+          const srKey = `${entity.kind}:${entity.museId}`;
+          if (!seenSr.has(srKey)) {
+            seenSr.add(srKey);
+            srKinds.push(entity.kind);
+            srMuseIds.push(entity.museId);
+            srPayloads.push(JSON.stringify(c));
+          }
+
+          pushAlias(wid, 'muse', kind, entity.museId);
+          if (!isMusic) {
+            if (c.ids.tmdb) pushAlias(wid, 'tmdb', kind === 'movie' ? 'movie' : 'tv', String(c.ids.tmdb));
+            if (c.ids.tvdb) pushAlias(wid, 'tvdb', kind, String(c.ids.tvdb));
+            if (c.ids.imdb) pushAlias(wid, 'imdb', kind, c.ids.imdb.toLowerCase());
+            if (c.ids.tvmaze && kind === 'series') pushAlias(wid, 'tvmaze', 'series', String(c.ids.tvmaze));
+            if (c.ids.wikidata) pushAlias(wid, 'wikidata', 'item', c.ids.wikidata.toUpperCase());
+          } else if (c.ids.musicbrainz) {
+            pushAlias(wid, 'musicbrainz', kind === 'artist' ? 'artist' : 'release_group', c.ids.musicbrainz.toLowerCase());
+          }
+        }
+
+        if (srMuseIds.length) {
+          await tx.query(
+            `insert into source_record (provider, namespace, value, payload)
+             select 'muse', t.ns, t.val, t.payload::jsonb
+             from unnest($1::text[], $2::text[], $3::text[]) as t(ns, val, payload)
+             on conflict (provider, namespace, value) do update set payload = excluded.payload, fetched_at = now()`,
+            [srKinds, srMuseIds, srPayloads],
+          );
+        }
+        if (matchedWorkIds.length) {
+          await tx.query(
+            `update work w
+             set muse_id = t.muse_id, updated_at = now()
+             from unnest($1::uuid[], $2::text[]) as t(work_id, muse_id)
+             where w.id = t.work_id and w.status = 'active' and w.muse_id is null`,
+            [matchedWorkIds, matchedMuseIds],
+          );
+        }
+        if (aliasWorkIds.length) {
+          await tx.query(
+            `insert into external_id (provider, namespace, value, work_id, status)
+             select t.provider, t.namespace, t.value, t.work_id, 'current'
+             from unnest($1::text[], $2::text[], $3::text[], $4::uuid[]) as t(provider, namespace, value, work_id)
+             on conflict do nothing`,
+            [aliasProviders, aliasNamespaces, aliasValues, aliasWorkIds],
+          );
+        }
+        await tx.query('commit');
+        linked += matchedWorkIds.length;
+        if (matchedWorkIds.length > 0) byKind[kind] = (byKind[kind] ?? 0) + matchedWorkIds.length;
+      } catch (err) {
+        await tx.query('rollback').catch(() => undefined);
+        throw err;
+      } finally {
+        tx.release();
+      }
+    }
+
+    if (works.length < pageSize) {
+      kindIndex++;
+      afterId = null;
+    } else {
+      afterId = works.at(-1)!.id;
+    }
     if (pauseMs > 0) await sleep(pauseMs);
   }
 
-  return { checked, linked, remaining: await countRemaining(), byKind };
+  const done = !aborted && kindIndex >= kinds.length;
+  return {
+    checked,
+    linked,
+    remaining: await countRemaining(),
+    byKind,
+    done,
+    aborted,
+    nextCursor: done ? null : { kindIndex, afterId },
+  };
+}
+
+export type LinkEpisodeMuseIdsResult = {
+  seriesChecked: number;
+  episodesLinked: number;
+  done: boolean;
+  aborted?: boolean;
+  nextAfterSeriesId: string | null;
+};
+
+/**
+ * Zero-quota canonical MuseID linking for existing episode `unit` rows:
+ * keyset-paginates over linked `series` works that still have unlinked episodes, fetches compact episode
+ * MuseIDs in 50-series batches via `agg.museUnitsBatch` (falling back to cache-only single-series GET when
+ * an older aggregator does not serve the batch POST), and commits updates + aliases atomically per page.
+ */
+export async function linkEpisodeMuseIds(
+  db: pg.Pool,
+  agg: Aggregator | undefined,
+  opts: { maxBatches?: number; pauseMs?: number; afterSeriesId?: string | null } = {},
+): Promise<LinkEpisodeMuseIdsResult> {
+  if (!agg || (typeof agg.museUnitsBatch !== 'function' && typeof agg.museUnits !== 'function')) {
+    return { seriesChecked: 0, episodesLinked: 0, done: false, aborted: true, nextAfterSeriesId: opts.afterSeriesId ?? null };
+  }
+  const maxBatches = Math.max(1, opts.maxBatches ?? 25);
+  const pauseMs = opts.pauseMs ?? 50;
+  const sleep = (ms: number) => (ms > 0 ? new Promise<void>((r) => setTimeout(r, ms).unref()) : Promise.resolve());
+  let useBatch = typeof agg.museUnitsBatch === 'function';
+
+  let afterSeriesId: string | null = opts.afterSeriesId ?? null;
+  let seriesChecked = 0;
+  let episodesLinked = 0;
+  let done = false;
+  let aborted = false;
+
+  const fetchSingleSeriesUnits = async (rows: { id: string; muse_id: string }[]) => {
+    const out = new Map<string, { museId: string; season: number | null; episode: number | null; tvdbId: number | null }[]>();
+    if (typeof agg.museUnits !== 'function') return { aborted: true, map: out };
+    for (const s of rows) {
+      const res = await agg.museUnits(s.muse_id, { hydrate: false, cacheOnly: true }).catch(() => undefined);
+      if (!res) return { aborted: true, map: out };
+      const eps = (res.units ?? []).filter((u) => u.kind === 'episode');
+      if (eps.length) {
+        out.set(s.muse_id, eps.map((u) => {
+          const aired = (u.numbering?.aired ?? {}) as { season?: number; episode?: number };
+          const ids = ((u.canonical as { ids?: { tvdb?: number | null } } | undefined)?.ids ?? {});
+          return {
+            museId: u.museId,
+            season: typeof aired.season === 'number' ? aired.season : null,
+            episode: typeof aired.episode === 'number' ? aired.episode : null,
+            tvdbId: typeof ids.tvdb === 'number' ? ids.tvdb : null,
+          };
+        }));
+      }
+    }
+    return { aborted: false, map: out };
+  };
+
+  for (let b = 0; b < maxBatches; b++) {
+    const batchSize = useBatch ? 50 : 10;
+    const { rows: seriesRows } = await db.query<{ id: string; muse_id: string }>(
+      `select w.id, w.muse_id
+       from work w
+       where w.added_at is not null and w.status = 'active' and w.kind = 'series' and w.muse_id is not null
+         and ($1::uuid is null or w.id > $1)
+         and exists (
+           select 1 from unit u
+           where u.work_id = w.id and u.kind = 'episode' and u.status = 'active' and u.muse_id is null
+         )
+       order by w.id asc
+       limit $2`,
+      [afterSeriesId, batchSize],
+    );
+    if (!seriesRows.length) {
+      done = true;
+      afterSeriesId = null;
+      break;
+    }
+
+    let unitsByMuseId = new Map<string, { museId: string; season: number | null; episode: number | null; tvdbId: number | null }[]>();
+    if (useBatch) {
+      const res = await agg.museUnitsBatch!(seriesRows.map((s) => s.muse_id), { kind: 'episode' }).catch(() => undefined);
+      if (res?.unsupported) {
+        useBatch = false;
+        const single = await fetchSingleSeriesUnits(seriesRows);
+        if (single.aborted) {
+          aborted = true;
+          break;
+        }
+        unitsByMuseId = single.map;
+      } else if (!res?.items) {
+        aborted = true;
+        break;
+      } else {
+        for (const [mid, list] of Object.entries(res.items)) {
+          if (Array.isArray(list) && list.length) {
+            unitsByMuseId.set(mid, list.map((u) => ({ museId: u.museId, season: u.season, episode: u.episode, tvdbId: u.tvdbId })));
+          }
+        }
+      }
+    } else {
+      const single = await fetchSingleSeriesUnits(seriesRows);
+      if (single.aborted) {
+        aborted = true;
+        break;
+      }
+      unitsByMuseId = single.map;
+    }
+
+    seriesChecked += seriesRows.length;
+
+    const tvdbWorkIds: string[] = [];
+    const tvdbEpIds: string[] = [];
+    const tvdbMuseIds: string[] = [];
+    const seCandidates: { workId: string; season: number; episode: number; museId: string; hasTvdbId: boolean }[] = [];
+    const seenSeKey = new Set<string>();
+
+    for (const s of seriesRows) {
+      const eps = unitsByMuseId.get(s.muse_id);
+      if (!eps?.length) continue;
+      for (const ep of eps) {
+        if (!ep.museId) continue;
+        const hasTvdb = Boolean(ep.tvdbId && Number.isInteger(ep.tvdbId) && ep.tvdbId > 0);
+        if (hasTvdb) {
+          tvdbWorkIds.push(s.id);
+          tvdbEpIds.push(String(ep.tvdbId));
+          tvdbMuseIds.push(ep.museId);
+        }
+        if (typeof ep.season === 'number' && Number.isInteger(ep.season) && typeof ep.episode === 'number' && Number.isInteger(ep.episode)) {
+          const seKey = `${s.id}:${ep.season}:${ep.episode}`;
+          if (!seenSeKey.has(seKey)) {
+            seenSeKey.add(seKey);
+            seCandidates.push({ workId: s.id, season: ep.season, episode: ep.episode, museId: ep.museId, hasTvdbId: hasTvdb });
+          }
+        }
+      }
+    }
+
+    if (tvdbWorkIds.length || seCandidates.length) {
+      const tx = await db.connect();
+      try {
+        await tx.query('begin');
+        const updatedUnits: { id: string; muse_id: string }[] = [];
+        const matchedMuseIds = new Set<string>();
+
+        if (tvdbWorkIds.length) {
+          const { rows: u1 } = await tx.query<{ id: string; muse_id: string }>(
+            `update unit u
+             set muse_id = m.muse_id, updated_at = now()
+             from unnest($1::uuid[], $2::text[], $3::text[]) as m(work_id, tvdb_id, muse_id)
+             join external_id e
+               on e.provider = 'tvdb' and e.namespace = 'episode' and e.value = m.tvdb_id
+              and e.unit_id is not null and e.status = 'current'
+             where u.id = e.unit_id and u.work_id = m.work_id
+               and u.kind = 'episode' and u.status = 'active' and u.muse_id is null
+               and not exists (select 1 from unit u2 where u2.work_id = m.work_id and u2.muse_id = m.muse_id)
+             returning u.id, u.muse_id`,
+            [tvdbWorkIds, tvdbEpIds, tvdbMuseIds],
+          );
+          for (const row of u1) {
+            updatedUnits.push(row);
+            matchedMuseIds.add(row.muse_id);
+          }
+        }
+
+        // Only run aired-number fallback for canonical episodes not already assigned via TVDB ID,
+        // and never overwrite a local unit whose current TVDB episode ID conflicts with a canonical TVDB ID.
+        const remainingSe = seCandidates.filter((c) => !matchedMuseIds.has(c.museId));
+        if (remainingSe.length) {
+          const { rows: u2 } = await tx.query<{ id: string; muse_id: string }>(
+            `with candidates as (
+               select distinct on (u.id) u.id as unit_id, m.muse_id
+               from unnest($1::uuid[], $2::int[], $3::int[], $4::text[], $5::boolean[]) as m(work_id, season, episode, muse_id, has_tvdb)
+               join unit u
+                 on u.work_id = m.work_id and u.kind = 'episode' and u.status = 'active' and u.muse_id is null
+                and (u.numbering->'aired'->>'season') ~ '^[0-9]+$'
+                and (u.numbering->'aired'->>'episode') ~ '^[0-9]+$'
+                and (u.numbering->'aired'->>'season')::int = m.season
+                and (u.numbering->'aired'->>'episode')::int = m.episode
+               where not exists (select 1 from unit u2 where u2.work_id = m.work_id and u2.muse_id = m.muse_id)
+                 and (
+                   not m.has_tvdb
+                   or not exists (
+                     select 1 from external_id e2
+                     where e2.unit_id = u.id and e2.provider = 'tvdb' and e2.namespace = 'episode' and e2.status = 'current'
+                   )
+                 )
+               order by u.id, m.muse_id
+             ),
+             dedup_muse as (
+               select distinct on (muse_id) unit_id, muse_id from candidates order by muse_id, unit_id
+             )
+             update unit u
+             set muse_id = d.muse_id, updated_at = now()
+             from dedup_muse d
+             where u.id = d.unit_id and u.muse_id is null
+             returning u.id, u.muse_id`,
+            [
+              remainingSe.map((c) => c.workId),
+              remainingSe.map((c) => c.season),
+              remainingSe.map((c) => c.episode),
+              remainingSe.map((c) => c.museId),
+              remainingSe.map((c) => c.hasTvdbId),
+            ],
+          );
+          updatedUnits.push(...u2);
+        }
+
+        if (updatedUnits.length) {
+          await tx.query(
+            `insert into external_id (provider, namespace, value, unit_id, status)
+             select 'muse', 'episode', t.muse_id, t.unit_id, 'current'
+             from unnest($1::uuid[], $2::text[]) as t(unit_id, muse_id)
+             on conflict do nothing`,
+            [updatedUnits.map((u) => u.id), updatedUnits.map((u) => u.muse_id)],
+          );
+        }
+        await tx.query('commit');
+        episodesLinked += updatedUnits.length;
+      } catch (err) {
+        await tx.query('rollback').catch(() => undefined);
+        throw err;
+      } finally {
+        tx.release();
+      }
+    }
+
+    if (seriesRows.length < batchSize) {
+      done = true;
+      afterSeriesId = null;
+      break;
+    }
+    afterSeriesId = seriesRows.at(-1)!.id;
+    if (pauseMs > 0) await sleep(pauseMs);
+  }
+
+  return { seriesChecked, episodesLinked, done, aborted, nextAfterSeriesId: done ? null : afterSeriesId };
+}
+
+/**
+ * Advances one bounded chunk of the persisted full-library zero-quota MuseID sweep (`works` -> `episodes`),
+ * guarding state transitions with `sweepId` ownership under a Postgres advisory lock so concurrent callers
+ * never clobber a newer sweep and transient aggregator failures preserve the last completed cursor for retry.
+ */
+export async function runMuseIdLinkTick(
+  db: pg.Pool,
+  agg: Aggregator | undefined,
+  opts: {
+    reset?: boolean;
+    resumeOnly?: boolean;
+    expectedSweepId?: string;
+    workBatches?: number;
+    episodeBatches?: number;
+    pageSize?: number;
+    pauseMs?: number;
+  } = {},
+): Promise<{
+  state: MuseIdLinkState | null;
+  skipped?: boolean;
+  transientAborted?: boolean;
+  tickWorksChecked: number;
+  tickWorksLinked: number;
+  tickEpisodesLinked: number;
+  tickByKind: Record<string, number>;
+}> {
+  const nowIso = new Date().toISOString();
+
+  // 1. Atomically claim or resume the sweep state under the advisory lock.
+  const claimed = await withMuseIdLinkStateLock<MuseIdLinkState | null>(db, async (_tx, current) => {
+    if (opts.resumeOnly) {
+      if (!current || !current.running) return { result: null };
+      if (opts.expectedSweepId && current.sweepId !== opts.expectedSweepId) return { result: null };
+      return { result: { ...current, byKind: { ...(current.byKind ?? {}) } } };
+    }
+    if (!opts.reset && current && current.running) {
+      return { result: { ...current, byKind: { ...(current.byKind ?? {}) } } };
+    }
+    const fresh: MuseIdLinkState = {
+      sweepId: randomUUID(),
+      running: true,
+      status: 'running',
+      phase: 'works',
+      kindIndex: 0,
+      afterId: null,
+      retryCount: 0,
+      error: null,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      finishedAt: null,
+      worksChecked: 0,
+      worksLinked: 0,
+      seriesChecked: 0,
+      episodesLinked: 0,
+      byKind: {},
+    };
+    return { next: fresh, result: { ...fresh, byKind: {} } };
+  });
+
+  if (!claimed) {
+    return {
+      state: await getMuseIdLinkState(db),
+      skipped: true,
+      tickWorksChecked: 0,
+      tickWorksLinked: 0,
+      tickEpisodesLinked: 0,
+      tickByKind: {},
+    };
+  }
+
+  const state: MuseIdLinkState = claimed;
+  const mySweepId = state.sweepId;
+  let tickWorksChecked = 0;
+  let tickWorksLinked = 0;
+  let tickEpisodesLinked = 0;
+  const tickByKind: Record<string, number> = {};
+  let transientAborted = false;
+
+  if (!agg || typeof agg.museResolve !== 'function') {
+    state.running = false;
+    state.status = 'unconfigured';
+    state.error = 'Cloud metadata aggregator is not configured';
+    state.updatedAt = new Date().toISOString();
+    const saved = await withMuseIdLinkStateLock(db, async (_tx, current) => {
+      if (current && current.sweepId !== mySweepId) return { result: current };
+      return { next: state, result: state };
+    });
+    return { state: saved, tickWorksChecked, tickWorksLinked, tickEpisodesLinked, tickByKind };
+  }
+
+  if (state.phase === 'works') {
+    const res = await linkLibraryMuseIds(db, agg, {
+      maxBatches: opts.workBatches ?? 25,
+      pageSize: opts.pageSize,
+      pauseMs: opts.pauseMs ?? 25,
+      startKindIndex: state.kindIndex,
+      afterId: state.afterId,
+    });
+    tickWorksChecked = res.checked;
+    tickWorksLinked = res.linked;
+    state.worksChecked += res.checked;
+    state.worksLinked += res.linked;
+    for (const [k, n] of Object.entries(res.byKind)) {
+      tickByKind[k] = (tickByKind[k] ?? 0) + n;
+      state.byKind[k] = (state.byKind[k] ?? 0) + n;
+    }
+    if (res.aborted) {
+      // Preserve the exact last completed cursor and retry with backoff up to MUSE_ID_LINK_MAX_RETRIES.
+      if (res.nextCursor) {
+        state.kindIndex = res.nextCursor.kindIndex;
+        state.afterId = res.nextCursor.afterId;
+      }
+      state.retryCount = (state.retryCount ?? 0) + 1;
+      state.error = 'Metadata aggregator was temporarily unavailable during work linking';
+      if (state.retryCount > MUSE_ID_LINK_MAX_RETRIES) {
+        state.running = false;
+        state.status = 'interrupted';
+      } else {
+        transientAborted = true;
+      }
+    } else if (res.done) {
+      state.retryCount = 0;
+      state.error = null;
+      state.phase = 'episodes';
+      state.kindIndex = MUSE_LINK_KINDS.length;
+      state.afterId = null;
+    } else if (res.nextCursor) {
+      state.retryCount = 0;
+      state.error = null;
+      state.kindIndex = res.nextCursor.kindIndex;
+      state.afterId = res.nextCursor.afterId;
+    }
+  }
+
+  if (state.running && !transientAborted && state.phase === 'episodes' && tickWorksChecked < 500) {
+    const epRes = await linkEpisodeMuseIds(db, agg, {
+      maxBatches: opts.episodeBatches ?? 30,
+      pauseMs: opts.pauseMs ?? 25,
+      afterSeriesId: state.afterId,
+    });
+    tickEpisodesLinked = epRes.episodesLinked;
+    state.seriesChecked += epRes.seriesChecked;
+    state.episodesLinked += epRes.episodesLinked;
+    if (epRes.aborted) {
+      state.afterId = epRes.nextAfterSeriesId;
+      state.retryCount = (state.retryCount ?? 0) + 1;
+      state.error = 'Metadata aggregator was temporarily unavailable during episode linking';
+      if (state.retryCount > MUSE_ID_LINK_MAX_RETRIES) {
+        state.running = false;
+        state.status = 'interrupted';
+      } else {
+        transientAborted = true;
+      }
+    } else if (epRes.done) {
+      state.retryCount = 0;
+      state.error = null;
+      state.phase = 'done';
+      state.running = false;
+      state.status = 'done';
+      state.afterId = null;
+      state.finishedAt = new Date().toISOString();
+    } else {
+      state.retryCount = 0;
+      state.error = null;
+      state.afterId = epRes.nextAfterSeriesId;
+    }
+  }
+
+  state.updatedAt = new Date().toISOString();
+  const committed = await withMuseIdLinkStateLock<{ saved: MuseIdLinkState; owned: boolean }>(db, async (_tx, current) => {
+    if (current && current.sweepId !== mySweepId) {
+      return { result: { saved: current, owned: false } };
+    }
+    return { next: state, result: { saved: state, owned: true } };
+  });
+
+  if (!committed.owned) {
+    return {
+      state: committed.saved,
+      skipped: true,
+      tickWorksChecked,
+      tickWorksLinked,
+      tickEpisodesLinked,
+      tickByKind,
+    };
+  }
+
+  publish('activity', { kind: 'muse-id', running: state.running, status: state.status, phase: state.phase });
+
+  if (!state.running && state.status === 'done' && (state.worksLinked > 0 || state.episodesLinked > 0)) {
+    const parts: string[] = [];
+    if (state.worksLinked > 0) parts.push(`${state.worksLinked.toLocaleString()} titles`);
+    if (state.episodesLinked > 0) parts.push(`${state.episodesLinked.toLocaleString()} episodes`);
+    await logActivity(db, { kind: 'muse-id', message: `Linked ${parts.join(' and ')} to canonical MuseIDs (zero upstream quota)` });
+  }
+
+  return { state, transientAborted, tickWorksChecked, tickWorksLinked, tickEpisodesLinked, tickByKind };
 }
 
 export type BackfillResult = {
@@ -2316,13 +2969,46 @@ export async function backfillMetadata(
     }
   }
 
-  // Pass 1b: Zero-quota MuseID linkage for already-hydrated libraries (movies, series, artists, albums where muse_id is null).
+  // Pass 1b: Zero-quota cursor-paginated MuseID linkage for already-hydrated libraries (works + episodes).
+  // Uses the persisted cursor so repeated backfill ticks sweep the entire library instead of re-scanning the top rows,
+  // while immediately running again if new unlinked works were added since the last sweep started.
   if (agg && maxCacheBatches > 0 && typeof agg.museResolve === 'function') {
-    const linkRes = await linkLibraryMuseIds(db, agg, {
-      maxBatches: Math.min(maxCacheBatches, 20),
-      pauseMs: cachePauseMs,
-    }).catch(() => undefined);
-    if (linkRes) museLinked += linkRes.linked;
+    const prevLink = await getMuseIdLinkState(db).catch(() => null);
+    let recentlyFinished = Boolean(
+      prevLink && !prevLink.running && prevLink.finishedAt
+      && (Date.now() - Date.parse(prevLink.finishedAt)) < 6 * 3600_000,
+    );
+    if (recentlyFinished && prevLink?.startedAt) {
+      const { rows: [newer] } = await db.query<{ has_newer: boolean }>(
+        `select exists (
+           select 1 from work w
+           where w.added_at is not null and w.status = 'active' and w.muse_id is null
+             and w.kind in ('movie', 'series', 'artist', 'album')
+             and greatest(w.added_at, w.updated_at) > $1::timestamptz
+         ) as has_newer`,
+        [prevLink.startedAt],
+      );
+      if (newer?.has_newer) recentlyFinished = false;
+    }
+    if (!recentlyFinished) {
+      const tick = await runMuseIdLinkTick(db, agg, {
+        reset: !prevLink?.running,
+        workBatches: Math.max(MUSE_LINK_KINDS.length, Math.min(maxCacheBatches, 15)),
+        episodeBatches: 15,
+        pauseMs: cachePauseMs,
+      }).catch(() => undefined);
+      if (tick?.state) {
+        museLinked += tick.tickWorksLinked;
+        if (tick.state.running && tick.state.sweepId) {
+          await enqueue(
+            db,
+            'link-muse-ids',
+            { sweepId: tick.state.sweepId },
+            { dedupeKey: `link-muse-ids:${tick.state.sweepId}`, priority: 2 },
+          ).catch(() => undefined);
+        }
+      }
+    }
   }
 
   // Before touching live upstream TMDB quota (Pass 0b / Pass 2 / Pass 3), check aggregator quota telemetry so we

@@ -713,8 +713,8 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 ### Cloud Metadata Cache & Direct Edge CDN Ops (`app.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/system/muse-id/stats` | Admin. Canonical MuseID linkage counts and coverage percentages across Movies, Series, Episodes, Artists, Albums, and Overall. |
-| POST | `/api/system/muse-id/backfill` | Admin. `{ maxBatches?, kinds? }`: run a zero-quota `cacheOnly` MuseID linkage sweep across existing library works and return `{ checked, linked, remaining, byKind, stats }`. |
+| GET | `/api/system/muse-id/stats` | Admin. Canonical MuseID linkage counts, coverage percentages across Movies, Series, Episodes, Artists, Albums, and Overall, plus persisted `linkJob` sweep status and progress. |
+| POST | `/api/system/muse-id/backfill` | Admin. Two modes (zero upstream API quota): (1) empty body `{}` starts a full cursor-paginated sweep across all library works and episodes, enqueuing a sweep-scoped background `link-muse-ids` job when more remain, and returns `{ checked, linked, episodesLinked, remaining, byKind, backgroundQueued, linkJob, stats }`; (2) bounded body `{ maxBatches?, kinds? }` (when `maxBatches` is provided or `kinds` is non-empty) runs a synchronous works-only pass without episode linking or background queuing and returns `{ checked, linked, remaining, byKind, done, aborted?, nextCursor, stats }`. |
 | GET | `/api/system/aggregator` | Admin. Live MUSE Aggregator health, cache coverage, upstream quota telemetry, Cloudflare R2 mirrored image count, and `directImages` toggle status. |
 | PUT | `/api/system/aggregator/settings` | Admin. `{ directImages: boolean }`: enable or disable direct browser delivery of Cloudflare R2 edge artwork URLs (`img.ajtaylor.net` / `api.ajtaylor.net/v1/img`). |
 | POST | `/api/system/aggregator/refresh` | Admin (requires `MUSE_AGGREGATOR_ADMIN_TOKEN`). `{ target }`: trigger an Aggregator maintenance/refresh job (`all`, `music`, `lists`, `anime`, `imdb`, `packs`, `hygiene`, `r2`, `art`, `evict`, `digest`). |

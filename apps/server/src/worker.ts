@@ -10,7 +10,7 @@ import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { enqueue, getSetting, metadataCooldownRemainingMs, pruneJobs, setMetadataCooldown, setSetting, transientRateLimitDelaySec, type Handler } from './jobs.ts';
 import { pruneApiCache } from '@muse/cache';
 import { parse } from '@muse/parser';
-import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, resolveTvdbClient, syncEpisodes, syncTvdbOrderings, verifyTmdbDeletionSafe } from './library.ts';
+import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, resolveTvdbClient, runMuseIdLinkTick, syncEpisodes, syncTvdbOrderings, verifyTmdbDeletionSafe } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
 import { syncMediaServers } from './routes-mediaserver.ts';
 import { importServerHistory, refreshPlays } from './plays.ts';
@@ -351,6 +351,19 @@ export function coreHandlers(
       // Return rescheduleAfterMs so runOne atomically requeues the running schedule:backfill-metadata row instead of
       // letting ON CONFLICT hit the running row and immediately mark it done.
       if (res.needsContinue) return { rescheduleAfterMs: 3000 };
+    },
+    'link-muse-ids': async (payload) => {
+      const expectedSweepId = typeof payload?.sweepId === 'string' ? payload.sweepId : undefined;
+      const res = await runMuseIdLinkTick(db, agg, {
+        resumeOnly: true,
+        expectedSweepId,
+        workBatches: 25,
+        episodeBatches: 30,
+        pauseMs: 25,
+      });
+      if (res.skipped || !res.state?.running) return;
+      if (res.transientAborted) return { rescheduleAfterMs: 15_000 };
+      return { rescheduleAfterMs: 250 };
     },
     'refresh-metadata': async ({ workId, force }) => {
       const tvdbClient = await resolveTvdbClient(db, agg, f);
