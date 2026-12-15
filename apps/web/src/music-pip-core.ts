@@ -43,11 +43,93 @@ export function isVideoPipSupported(doc: unknown = typeof document !== 'undefine
   return d.pictureInPictureEnabled === true;
 }
 
+export type BrowserAutoPipStatusCode =
+  | 'desktop'
+  | 'disabled'
+  | 'unsupported'
+  | 'requires-https'
+  | 'ready';
+
+export type BrowserAutoPipStatus = {
+  code: BrowserAutoPipStatusCode;
+  eligible: boolean;
+  hint: string;
+};
+
 export function isAnyBrowserPipSupported(
   win: unknown = typeof window !== 'undefined' ? window : undefined,
   doc: unknown = typeof document !== 'undefined' ? document : undefined,
 ): boolean {
   return isDocumentPipSupported(win) || isVideoPipSupported(doc);
+}
+
+/**
+ * Determines whether the page should register a Media Session `enterpictureinpicture`
+ * action handler. Registering eagerly while Auto-PiP is enabled (even before a track
+ * starts) ensures Chrome exposes "Automatic picture-in-picture" in Page Info / Site
+ * Settings and keeps its tab-switch observer active across track transitions.
+ */
+export function shouldRegisterEnterPipHandler(opts: {
+  isDesktop: boolean;
+  browserSupported: boolean;
+  autoPip: boolean;
+}): boolean {
+  return !opts.isDesktop && opts.browserSupported && opts.autoPip;
+}
+
+/**
+ * Evaluates whether Chrome Automatic Picture-in-Picture can trigger on tab switch
+ * in the current browsing context (Chrome's AutoPictureInPictureTabHelper requires
+ * an `https:` or `file:` URL plus Media Session `enterpictureinpicture` support).
+ */
+export function getBrowserAutoPipStatus(opts: {
+  isDesktop: boolean;
+  browserSupported: boolean;
+  autoPip: boolean;
+  protocol?: string | null;
+  enterPipActionSupported?: boolean | null;
+}): BrowserAutoPipStatus {
+  if (opts.isDesktop) {
+    return {
+      code: 'desktop',
+      eligible: false,
+      hint: 'Muse Desktop uses the native floating Mini Player when minimized.',
+    };
+  }
+  if (!opts.autoPip) {
+    return {
+      code: 'disabled',
+      eligible: false,
+      hint: 'Auto Picture-in-Picture on tab switch is off.',
+    };
+  }
+  if (!opts.browserSupported) {
+    return {
+      code: 'unsupported',
+      eligible: false,
+      hint: 'Picture-in-Picture is not supported in this browser.',
+    };
+  }
+  if (opts.enterPipActionSupported === false) {
+    return {
+      code: 'unsupported',
+      eligible: false,
+      hint: 'This browser does not support automatic Picture-in-Picture on tab switch (use the PiP button or press P).',
+    };
+  }
+  const proto = (opts.protocol ?? '').toLowerCase();
+  if (proto && proto !== 'https:' && proto !== 'file:') {
+    return {
+      code: 'requires-https',
+      eligible: false,
+      hint: 'Chrome requires HTTPS for automatic Picture-in-Picture on tab switch (manual PiP button or P still works).',
+    };
+  }
+  return {
+    code: 'ready',
+    eligible: true,
+    hint: 'Auto-opens on tab switch in Chrome. If it does not appear on a newer site, click the site icon left of Chrome’s address bar → Site settings → Automatic picture-in-picture → Allow.',
+  };
 }
 
 export function shouldAutoEnterBrowserPip(opts: {

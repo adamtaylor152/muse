@@ -21,7 +21,15 @@ import {
 import { generatePlayId, getOfflineStreamUrl, isBrowserOnline, isTrackOfflineCached, queueOfflineScrobble, useMusicOffline } from './music-offline.ts';
 import { desktopBridge } from './desktop.ts';
 import { MusicCarModeOverlay } from './music-car-mode.tsx';
-import { PlayerGlyph, useMusicMiniPlayer, type MusicPipTrackSnapshot } from './music-pip.tsx';
+import {
+  getBrowserAutoPipStatus,
+  getCachedEnterPipActionSupported,
+  isAnyBrowserPipSupported,
+  PlayerGlyph,
+  useEnterPipActionSupported,
+  useMusicMiniPlayer,
+  type MusicPipTrackSnapshot,
+} from './music-pip.tsx';
 import { Icon, Shelf } from './ui.tsx';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
 
@@ -381,7 +389,21 @@ export const setPlayerAutoPip = (autoPip: boolean) => savePrefs({ autoPip });
 export const togglePlayerAutoPip = () => {
   const next = !playerPrefs.autoPip;
   savePrefs({ autoPip: next });
-  toast(next ? 'Auto Picture-in-Picture enabled when switching tabs.' : 'Auto Picture-in-Picture disabled.');
+  if (!next) {
+    toast('Auto Picture-in-Picture disabled.');
+    return;
+  }
+  const desktop = desktopBridge();
+  const status = getBrowserAutoPipStatus({
+    isDesktop: Boolean(desktop?.syncMusicState && desktop?.toggleMiniPlayer),
+    browserSupported: isAnyBrowserPipSupported(),
+    autoPip: true,
+    protocol: typeof window !== 'undefined' ? window.location.protocol : null,
+    enterPipActionSupported: getCachedEnterPipActionSupported(),
+  });
+  toast(status.code === 'requires-https' || status.code === 'unsupported'
+    ? status.hint
+    : 'Auto Picture-in-Picture enabled when switching tabs (ensure Chrome Site Settings → Automatic picture-in-picture is set to Allow if needed).');
 };
 
 export function musicStreamUrl(fileId: string, profile: StreamProfile = playerPrefs.streamProfile): string {
@@ -708,6 +730,11 @@ let crossfadeTriedSrc = '';
 let lastPresenceAt = 0;
 let lastPresenceSig = '';
 let mediaSessionBound = false;
+let lastMediaSessionMetaSig = '';
+let lastMediaSessionPlaybackState: MediaSessionPlaybackState | '' = '';
+let lastMediaSessionPosAt = 0;
+let lastMediaSessionPosSec = -1;
+let lastMediaSessionDurSec = -1;
 const previewSubs = new Set<() => void>();
 const emitPreview = () => previewSubs.forEach((s) => s());
 
@@ -801,6 +828,11 @@ function syncMediaSession(state: PlayerState | null) {
   if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
   const ms = navigator.mediaSession;
   if (!state) {
+    lastMediaSessionMetaSig = '';
+    lastMediaSessionPlaybackState = 'none';
+    lastMediaSessionPosAt = 0;
+    lastMediaSessionPosSec = -1;
+    lastMediaSessionDurSec = -1;
     try {
       ms.metadata = null;
       ms.playbackState = 'none';
@@ -808,7 +840,9 @@ function syncMediaSession(state: PlayerState | null) {
     return;
   }
   try {
-    if (typeof MediaMetadata !== 'undefined') {
+    const metaSig = `${state.title}\u0000${state.artist}\u0000${state.album ?? ''}\u0000${state.coverUrl ?? ''}`;
+    if (typeof MediaMetadata !== 'undefined' && metaSig !== lastMediaSessionMetaSig) {
+      lastMediaSessionMetaSig = metaSig;
       const artFor = (w: number) => state.coverUrl && typeof window !== 'undefined'
         ? new URL(img(state.coverUrl, { w }), window.location.href).href
         : null;
@@ -827,13 +861,28 @@ function syncMediaSession(state: PlayerState | null) {
         artwork,
       });
     }
-    ms.playbackState = state.playing ? 'playing' : 'paused';
+    const nextPlaybackState: MediaSessionPlaybackState = state.playing ? 'playing' : 'paused';
+    const playbackChanged = nextPlaybackState !== lastMediaSessionPlaybackState;
+    if (playbackChanged) {
+      lastMediaSessionPlaybackState = nextPlaybackState;
+      ms.playbackState = nextPlaybackState;
+    }
     if (typeof ms.setPositionState === 'function' && Number.isFinite(state.durationSec) && state.durationSec > 0) {
-      ms.setPositionState({
-        duration: state.durationSec,
-        playbackRate: 1,
-        position: Math.max(0, Math.min(state.durationSec, state.currentTimeSec)),
-      });
+      const clampedPos = Math.max(0, Math.min(state.durationSec, state.currentTimeSec));
+      const now = Date.now();
+      const durChanged = Math.abs(state.durationSec - lastMediaSessionDurSec) > 0.25;
+      const jumped = lastMediaSessionPosSec < 0 || Math.abs(clampedPos - lastMediaSessionPosSec) > 2;
+      const pausedPosChanged = !state.playing && Math.abs(clampedPos - lastMediaSessionPosSec) > 0.05;
+      if (playbackChanged || durChanged || jumped || pausedPosChanged || now - lastMediaSessionPosAt >= 1000) {
+        lastMediaSessionPosAt = now;
+        lastMediaSessionPosSec = clampedPos;
+        lastMediaSessionDurSec = state.durationSec;
+        ms.setPositionState({
+          duration: state.durationSec,
+          playbackRate: 1,
+          position: clampedPos,
+        });
+      }
     }
   } catch { /* ignore mediaSession errors */ }
   if (!mediaSessionBound) {
@@ -1413,6 +1462,7 @@ export function seekMusicPlayer(sec: number) {
   const dur = Number.isFinite(activeDeckEl.duration) && activeDeckEl.duration > 0 ? activeDeckEl.duration : previewState.durationSec;
   const clamped = Math.max(0, Math.min(dur || sec, sec));
   activeDeckEl.currentTime = clamped;
+  lastMediaSessionPosAt = 0;
   setPreview({ ...previewState, currentTimeSec: clamped, progress: dur > 0 ? clamped / dur : 0 });
 }
 
@@ -2503,6 +2553,14 @@ function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: Player
   const lufs = cur.audioMeta?.analysis?.trackLufs;
   const desktop = desktopBridge();
   const isDesktopMiniSupported = Boolean(desktop?.syncMusicState && desktop?.updateSettings);
+  const enterPipActionSupported = useEnterPipActionSupported();
+  const autoPipStatus = getBrowserAutoPipStatus({
+    isDesktop: isDesktopMiniSupported,
+    browserSupported: isAnyBrowserPipSupported(),
+    autoPip: cur.autoPip,
+    protocol: typeof window !== 'undefined' ? window.location.protocol : null,
+    enterPipActionSupported,
+  });
   const [desktopAutoMini, setDesktopAutoMini] = useState<boolean>(true);
   useEffect(() => {
     if (!isDesktopMiniSupported || !desktop) return;
@@ -2606,13 +2664,20 @@ function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: Player
               type="button"
               className={`pill ${cur.autoPip ? 'pill-white' : 'pill-glass'} pill-sm`}
               aria-pressed={cur.autoPip}
-              title="Automatically open Chrome Picture-in-Picture mini player when switching away from the playing tab"
+              title={autoPipStatus.hint}
               onClick={togglePlayerAutoPip}
             >
-              Auto PiP: {cur.autoPip ? 'On' : 'Off'}
+              {cur.autoPip && autoPipStatus.code === 'requires-https'
+                ? 'Auto PiP: HTTPS required'
+                : `Auto PiP: ${cur.autoPip ? 'On' : 'Off'}`}
             </button>
           )}
         </div>
+        {!isDesktopMiniSupported && cur.autoPip && (
+          <p className="muted" style={{ fontSize: 11.5, margin: '4px 0 0', lineHeight: 1.4 }}>
+            {autoPipStatus.hint}
+          </p>
+        )}
       </div>
       <div className="eq-bands eq-bands-10">
         {EQ_LABELS.map((lbl, idx) => (
@@ -3425,7 +3490,9 @@ export function MusicPreviewBar() {
                   className="player-btn"
                   aria-pressed={miniPlayer.isOpen}
                   aria-label={miniPlayer.isDesktop ? 'Toggle Desktop Mini Player (P)' : 'Toggle Picture-in-Picture Mini Player (P)'}
-                  title={miniPlayer.isDesktop ? 'Desktop Mini Player (P · auto-opens when minimized)' : 'Picture-in-Picture Mini Player (P · auto-opens when switching tabs)'}
+                  title={miniPlayer.isDesktop
+                    ? 'Desktop Mini Player (P · auto-opens when minimized)'
+                    : `Picture-in-Picture Mini Player (P) · ${miniPlayer.autoPipStatus.hint}`}
                   onClick={() => void miniPlayer.toggleMiniPlayer()}
                 >
                   <PlayerGlyph name="pip" />
