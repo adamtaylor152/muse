@@ -148,7 +148,7 @@ export function buildApp({
     if (status === 429 && e.retryAfterSec) reply.header('retry-after', String(Math.ceil(e.retryAfterSec)));
     if (status >= 500) {
       app.log.error(err);
-      const routePath = (req.url ?? '').split('?')[0] || '';
+      const routePath = req.routeOptions?.url || '';
       const prefix = routePath ? `${req.method} ${routePath}: ` : '';
       recordLog('error', 'http', `${prefix}${e.message || 'Internal server error'}`);
     }

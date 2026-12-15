@@ -116,7 +116,11 @@ export function cachedJson<T>(
       throw err;
     }
     if (body === null && hit && hit.body !== null) return hit.body;
-    await db.query(`insert into api_cache (key, body) values ($1, $2) on conflict (key) do update set body = excluded.body, fetched_at = now()`, [key, JSON.stringify(body)]);
+    try {
+      await db.query(`insert into api_cache (key, body) values ($1, $2) on conflict (key) do update set body = excluded.body, fetched_at = now()`, [key, JSON.stringify(body)]);
+    } catch {
+      // Cache persistence is best-effort; never fail a successful upstream fetch if api_cache write fails.
+    }
     return body;
   });
 }

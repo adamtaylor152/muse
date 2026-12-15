@@ -164,8 +164,15 @@ test('music search caches results in api_cache, serves stale on 503, and returns
   assert.equal(second.statusCode, 200);
   assert.equal(calls, 1);
 
-  // When upstream fails with 503 on an uncached query, server returns a music-specific error (not TMDB).
+  // When the cached entry expires and upstream fails with 503, stale cached results are served.
+  await db.query(`update api_cache set fetched_at = now() - interval '7 hours' where key like 'musicbrainz:/search/artist%'`);
   fail = true;
+  const staleRes = await app.inject({ url: '/api/music/search?q=cached+harbour&type=artist' });
+  assert.equal(staleRes.statusCode, 200);
+  assert.equal(calls, 2);
+  assert.equal(staleRes.json()[0].name, 'Glass Harbour');
+
+  // When upstream fails with 503 on an uncached query, server returns a music-specific error (not TMDB).
   const errRes = await app.inject({ url: '/api/music/search?q=Uncached+Artist&type=artist' });
   assert.equal(errRes.statusCode, 502);
   assert.match(errRes.json().error, /Music metadata/i);
