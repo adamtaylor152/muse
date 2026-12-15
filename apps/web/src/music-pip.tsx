@@ -410,6 +410,34 @@ export type UseMusicMiniPlayerResult = {
   portal: ReturnType<typeof createPortal> | null;
 };
 
+let cachedEnterPipActionSupported: boolean | null = null;
+const enterPipSupportListeners = new Set<() => void>();
+
+function setCachedEnterPipActionSupported(value: boolean | null) {
+  if (cachedEnterPipActionSupported === value) return;
+  cachedEnterPipActionSupported = value;
+  enterPipSupportListeners.forEach((fn) => fn());
+}
+
+/** Returns the last runtime result of registering `navigator.mediaSession.setActionHandler('enterpictureinpicture', ...)`. */
+export function getCachedEnterPipActionSupported(): boolean | null {
+  if (cachedEnterPipActionSupported !== null) return cachedEnterPipActionSupported;
+  if (typeof navigator !== 'undefined' && !('mediaSession' in navigator)) return false;
+  return null;
+}
+
+/** Subscribes to runtime `enterpictureinpicture` Media Session registration support updates. */
+export function useEnterPipActionSupported(): boolean | null {
+  const [supported, setSupported] = useState<boolean | null>(getCachedEnterPipActionSupported);
+  useEffect(() => {
+    setSupported(getCachedEnterPipActionSupported());
+    const onChange = () => setSupported(getCachedEnterPipActionSupported());
+    enterPipSupportListeners.add(onChange);
+    return () => { enterPipSupportListeners.delete(onChange); };
+  }, []);
+  return supported;
+}
+
 /**
  * Coordinates both:
  * 1) Browser Automatic Picture-in-Picture (Chrome `enterpictureinpicture` + Document PiP, with Canvas Video PiP fallback), and
@@ -428,7 +456,7 @@ export function useMusicMiniPlayer(
   const [pipWindow, setPipWindow] = useState<Window | null>(null);
   const [videoPipOpen, setVideoPipOpen] = useState(false);
   const [desktopMiniOpen, setDesktopMiniOpen] = useState(false);
-  const [enterPipActionSupported, setEnterPipActionSupported] = useState<boolean | null>(null);
+  const enterPipActionSupported = useEnterPipActionSupported();
 
   const snapRef = useRef<MusicPipTrackSnapshot | null>(snap);
   snapRef.current = snap;
@@ -687,7 +715,11 @@ export function useMusicMiniPlayer(
   // exposes "Automatic picture-in-picture" in Page Info / Site Settings and attaches tab observers.
   const shouldRegisterEnterPip = shouldRegisterEnterPipHandler({ isDesktop, browserSupported, autoPip });
   useEffect(() => {
-    if (isDesktop || typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (isDesktop || typeof navigator === 'undefined') return;
+    if (!('mediaSession' in navigator)) {
+      setCachedEnterPipActionSupported(false);
+      return;
+    }
     const ms = navigator.mediaSession;
     const setEnterPipHandler = (handler: ((details: EnterPipActionDetails) => void) | null): boolean => {
       try {
@@ -719,7 +751,7 @@ export function useMusicMiniPlayer(
       const source: Exclude<PipOpenSource, null> = reason === 'useraction' ? 'manual' : 'auto';
       void openBrowserPip(source);
     });
-    setEnterPipActionSupported(ok);
+    setCachedEnterPipActionSupported(ok);
 
     return () => {
       setEnterPipHandler(null);

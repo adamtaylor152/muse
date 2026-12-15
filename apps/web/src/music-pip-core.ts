@@ -103,7 +103,14 @@ export function getBrowserAutoPipStatus(opts: {
       hint: 'Auto Picture-in-Picture on tab switch is off.',
     };
   }
-  if (!opts.browserSupported || opts.enterPipActionSupported === false) {
+  if (!opts.browserSupported) {
+    return {
+      code: 'unsupported',
+      eligible: false,
+      hint: 'Picture-in-Picture is not supported in this browser.',
+    };
+  }
+  if (opts.enterPipActionSupported === false) {
     return {
       code: 'unsupported',
       eligible: false,

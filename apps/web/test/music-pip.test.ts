@@ -210,6 +210,7 @@ describe('Muse Music Picture-in-Picture & Desktop Mini Player helpers', () => {
     const unsupportedBrowser = getBrowserAutoPipStatus({ isDesktop: false, browserSupported: false, autoPip: true, protocol: 'https:' });
     assert.equal(unsupportedBrowser.code, 'unsupported');
     assert.equal(unsupportedBrowser.eligible, false);
+    assert.doesNotMatch(unsupportedBrowser.hint, /PiP button|press P/i);
 
     const unsupportedAction = getBrowserAutoPipStatus({
       isDesktop: false,
@@ -220,6 +221,7 @@ describe('Muse Music Picture-in-Picture & Desktop Mini Player helpers', () => {
     });
     assert.equal(unsupportedAction.code, 'unsupported');
     assert.equal(unsupportedAction.eligible, false);
+    assert.match(unsupportedAction.hint, /PiP button|press P/i);
 
     const httpLan = getBrowserAutoPipStatus({ isDesktop: false, browserSupported: true, autoPip: true, protocol: 'http:' });
     assert.equal(httpLan.code, 'requires-https');

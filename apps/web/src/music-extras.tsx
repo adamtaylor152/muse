@@ -23,8 +23,10 @@ import { desktopBridge } from './desktop.ts';
 import { MusicCarModeOverlay } from './music-car-mode.tsx';
 import {
   getBrowserAutoPipStatus,
+  getCachedEnterPipActionSupported,
   isAnyBrowserPipSupported,
   PlayerGlyph,
+  useEnterPipActionSupported,
   useMusicMiniPlayer,
   type MusicPipTrackSnapshot,
 } from './music-pip.tsx';
@@ -397,6 +399,7 @@ export const togglePlayerAutoPip = () => {
     browserSupported: isAnyBrowserPipSupported(),
     autoPip: true,
     protocol: typeof window !== 'undefined' ? window.location.protocol : null,
+    enterPipActionSupported: getCachedEnterPipActionSupported(),
   });
   toast(status.code === 'requires-https' || status.code === 'unsupported'
     ? status.hint
@@ -869,7 +872,8 @@ function syncMediaSession(state: PlayerState | null) {
       const now = Date.now();
       const durChanged = Math.abs(state.durationSec - lastMediaSessionDurSec) > 0.25;
       const jumped = lastMediaSessionPosSec < 0 || Math.abs(clampedPos - lastMediaSessionPosSec) > 2;
-      if (playbackChanged || durChanged || jumped || now - lastMediaSessionPosAt >= 1000) {
+      const pausedPosChanged = !state.playing && Math.abs(clampedPos - lastMediaSessionPosSec) > 0.05;
+      if (playbackChanged || durChanged || jumped || pausedPosChanged || now - lastMediaSessionPosAt >= 1000) {
         lastMediaSessionPosAt = now;
         lastMediaSessionPosSec = clampedPos;
         lastMediaSessionDurSec = state.durationSec;
@@ -1458,6 +1462,7 @@ export function seekMusicPlayer(sec: number) {
   const dur = Number.isFinite(activeDeckEl.duration) && activeDeckEl.duration > 0 ? activeDeckEl.duration : previewState.durationSec;
   const clamped = Math.max(0, Math.min(dur || sec, sec));
   activeDeckEl.currentTime = clamped;
+  lastMediaSessionPosAt = 0;
   setPreview({ ...previewState, currentTimeSec: clamped, progress: dur > 0 ? clamped / dur : 0 });
 }
 
@@ -2548,11 +2553,13 @@ function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: Player
   const lufs = cur.audioMeta?.analysis?.trackLufs;
   const desktop = desktopBridge();
   const isDesktopMiniSupported = Boolean(desktop?.syncMusicState && desktop?.updateSettings);
+  const enterPipActionSupported = useEnterPipActionSupported();
   const autoPipStatus = getBrowserAutoPipStatus({
     isDesktop: isDesktopMiniSupported,
     browserSupported: isAnyBrowserPipSupported(),
     autoPip: cur.autoPip,
     protocol: typeof window !== 'undefined' ? window.location.protocol : null,
+    enterPipActionSupported,
   });
   const [desktopAutoMini, setDesktopAutoMini] = useState<boolean>(true);
   useEffect(() => {
