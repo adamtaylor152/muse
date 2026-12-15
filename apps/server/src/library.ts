@@ -134,7 +134,7 @@ const SELECT = `
          w.metadata->>'artistName' as artist_name,
          w.metadata->>'albumTitle' as album_title,
          w.metadata->>'albumMbid' as album_mbid,
-         (w.metadata->>'lengthMs')::int as length_ms,
+         case when coalesce(w.metadata->>'lengthMs', '') ~ '^\\d+$' then (w.metadata->>'lengthMs')::int end as length_ms,
          w.metadata->>'parentWorkId' as parent_work_id,
          coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
          coalesce(
@@ -256,6 +256,7 @@ export type LibraryQuery = {
 
 const SORTS = { added: 'added_at', title: 'lower(title)', year: 'year', size: 'size' } as const;
 const AVAILABLE = `(files > 0 and coalesce(total, 0) = coalesce(have, 0))`;
+const likePattern = (s: string) => `%${s.replace(/[\\%_]/g, '\\$&')}%`;
 
 /** One page of a library tab, filtered and sorted in Postgres, with the total and the decades and genres present. */
 export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = null) {
@@ -265,10 +266,10 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   const where = ['w.added_at is not null', `w.status = 'active'`, 'w.kind = any ($1)'];
   const text = q.q?.trim();
   if (text) {
-    const p = arg(text);
+    const p = arg(likePattern(text));
     where.push(q.type === 'music' && (q.kind === 'album' || q.kind === 'track')
-      ? `(strpos(lower(w.title), lower(${p})) > 0 or strpos(lower(coalesce(w.metadata->>'artistName', '')), lower(${p})) > 0 or strpos(lower(coalesce(w.metadata->>'albumTitle', '')), lower(${p})) > 0)`
-      : `strpos(lower(w.title), lower(${p})) > 0`);
+      ? `(w.title ilike ${p} escape '\\' or coalesce(w.metadata->>'artistName', '') ilike ${p} escape '\\' or coalesce(w.metadata->>'albumTitle', '') ilike ${p} escape '\\')`
+      : `w.title ilike ${p} escape '\\'`);
   }
   if (q.decade) where.push(`w.year between ${arg(q.decade)} and ${arg(q.decade + 9)}`);
   if (q.genre) where.push(`w.genres @> array[${arg(q.genre)}::text]`); // @>, not = any: only @> uses the GIN index
@@ -351,9 +352,9 @@ export async function librarySearch(db: Db, q: string | undefined, limit: number
   const text = q?.trim().toLowerCase();
   const { rows } = text
     ? await db.query<{ id: string }>(
-        `select id from work w where added_at is not null and status = 'active' and strpos(lower(title), $1) > 0 and ${withinAllowed('$3')}
+        `select id from work w where added_at is not null and status = 'active' and title ilike $4 escape '\\' and ${withinAllowed('$3')}
          order by case when lower(title) = $1 then 0 when starts_with(lower(title), $1) then 1 else 2 end, added_at desc limit $2`,
-        [text, limit, allowed],
+        [text, limit, allowed, likePattern(text)],
       )
     : await db.query<{ id: string }>(`select id from work w where added_at is not null and status = 'active' and kind <> 'album' and ${withinAllowed('$2')} order by added_at desc limit $1`, [limit, allowed]);
   const entries = await entriesFor(db, rows.map((r) => r.id), allowed);
@@ -2258,6 +2259,7 @@ async function upsertUnit(
   provider: 'tmdb' | 'tvdb' = 'tmdb',
 ): Promise<string> {
   const ns = kind === 'season' ? 'season' : 'episode';
+  const airDate = typeof u.airDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(u.airDate.trim()) ? u.airDate.trim() : null;
   const existing = await db.query<{ unit_id: string }>(
     `select unit_id from external_id where provider = $1 and namespace = $2 and value = $3`,
     [provider, ns, providerKey],
@@ -2288,7 +2290,7 @@ async function upsertUnit(
       if (cand) {
         const corroborated = !cand.has_other_provider
           || (Boolean(normEpisodeTitle(cand.title)) && normEpisodeTitle(cand.title) === normEpisodeTitle(u.title))
-          || airDatesClose(cand.air_date, u.airDate);
+          || airDatesClose(cand.air_date, airDate);
         if (corroborated) id = cand.id;
       }
     }
@@ -2302,7 +2304,7 @@ async function upsertUnit(
               numbering = numbering || $4::jsonb, metadata = coalesce(metadata, '{}'::jsonb) || $5::jsonb,
               status = 'active', updated_at = now()
        where id = $1`,
-      [id, u.title, u.airDate, u.numbering, cleanMeta, parentId],
+      [id, u.title, airDate, u.numbering, cleanMeta, parentId],
     );
     await db.query(
       `insert into external_id (provider, namespace, value, unit_id) values ($1, $2, $3, $4) on conflict do nothing`,
@@ -2312,7 +2314,7 @@ async function upsertUnit(
   }
   const ins = await db.query<{ id: string }>(
     `insert into unit (work_id, parent_id, kind, title, air_date, numbering, monitored, metadata) values ($1, $2, $3, $4, $5, $6, $7, $8) returning id`,
-    [workId, parentId, kind, u.title, u.airDate, u.numbering, u.monitored, u.metadata ?? {}],
+    [workId, parentId, kind, u.title, airDate, u.numbering, u.monitored, u.metadata ?? {}],
   );
   await db.query(
     `insert into external_id (provider, namespace, value, unit_id) values ($1, $2, $3, $4) on conflict do nothing`,

@@ -423,6 +423,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [remote, setRemote] = useState<Item[]>([]);
   const [remoteErr, setRemoteErr] = useState<string | null>(null);
   const [remoteMusic, setRemoteMusic] = useState<Item[]>([]);
+  const [remoteMusicErr, setRemoteMusicErr] = useState<string | null>(null);
   const [mine, setMine] = useState<Item[]>([]);
   const [tags, setTags] = useState<{ tag: string; count: number; primaryType?: 'movie' | 'tv' | 'music' }[]>([]);
   const [active, setActive] = useState(0);
@@ -435,6 +436,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       setRemote([]);
       setRemoteErr(null);
       setRemoteMusic([]);
+      setRemoteMusicErr(null);
       setMine([]);
       setActive(0);
       d.showModal();
@@ -447,22 +449,24 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     const term = q.trim();
     if (!term || term.startsWith('#')) return setMine([]);
     let live = true;
+    const ctrl = new AbortController();
     const t = setTimeout(() => {
-      api<Entry[]>(`/library/search?q=${encodeURIComponent(term)}&limit=8`)
+      api<Entry[]>(`/library/search?q=${encodeURIComponent(term)}&limit=8`, { signal: ctrl.signal })
         .then((list) => { remember(list); if (live) setMine(list.map(entryToItem)); })
         .catch(() => live && setMine([]));
     }, 120);
-    return () => { live = false; clearTimeout(t); };
+    return () => { live = false; ctrl.abort(); clearTimeout(t); };
   }, [q]);
 
   useEffect(() => {
     const term = q.trim();
-    if (!catalog?.live || term.length < 2 || term.startsWith('#')) {
+    if (term.length < 2 || term.startsWith('#')) {
       setRemote([]);
       setRemoteErr(null);
       return;
     }
     let live = true;
+    const ctrl = new AbortController();
     const t = setTimeout(() => {
       setRemoteErr(null);
       type TmdbRow = Parameters<typeof fromTmdb>[0] & { media_type?: string; release_date?: string; first_air_date?: string; popularity?: number };
@@ -491,14 +495,14 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
           : null;
 
       if (!hasYear && !altNumQuery) {
-        tmdb<R>(`/search/multi?query=${encodeURIComponent(term)}`)
+        tmdb<R>(`/search/multi?query=${encodeURIComponent(term)}`, { signal: ctrl.signal })
           .then((r) => {
             if (!live) return;
-            setRemote(r.results.filter((x) => x.media_type === 'movie' || x.media_type === 'tv').slice(0, 6).map((x) => fromTmdb(x, x.media_type as 'movie' | 'tv')));
+            setRemote((r.results ?? []).filter((x) => x.media_type === 'movie' || x.media_type === 'tv').slice(0, 6).map((x) => fromTmdb(x, x.media_type as 'movie' | 'tv')));
             setRemoteErr(null);
           })
           .catch((err: Error) => {
-            if (!live) return;
+            if (!live || ctrl.signal.aborted) return;
             setRemote([]);
             setRemoteErr(err.message || 'Online movie & TV search is temporarily unavailable.');
           });
@@ -506,13 +510,13 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       }
 
       const reqs: (Promise<R> | null)[] = [
-        hasYear ? tmdb<R>(`/search/movie?query=${encodeURIComponent(cleanQ)}&year=${yNum}`) : null,
-        hasYear ? tmdb<R>(`/search/tv?query=${encodeURIComponent(cleanQ)}&first_air_date_year=${yNum}`) : null,
-        tmdb<R>(`/search/multi?query=${encodeURIComponent(baseQuery)}`),
-        altNumQuery ? tmdb<R>(`/search/multi?query=${encodeURIComponent(altNumQuery)}`) : null,
+        hasYear ? tmdb<R>(`/search/movie?query=${encodeURIComponent(cleanQ)}&year=${yNum}`, { signal: ctrl.signal }) : null,
+        hasYear ? tmdb<R>(`/search/tv?query=${encodeURIComponent(cleanQ)}&first_air_date_year=${yNum}`, { signal: ctrl.signal }) : null,
+        tmdb<R>(`/search/multi?query=${encodeURIComponent(baseQuery)}`, { signal: ctrl.signal }),
+        altNumQuery ? tmdb<R>(`/search/multi?query=${encodeURIComponent(altNumQuery)}`, { signal: ctrl.signal }) : null,
       ];
       void Promise.allSettled(reqs.map((p) => p ?? Promise.resolve<R | null>(null))).then((settled) => {
-        if (!live) return;
+        if (!live || ctrl.signal.aborted) return;
         const active = settled.filter((_, i) => reqs[i] !== null);
         if (active.length > 0 && active.every((s) => s.status === 'rejected')) {
           const firstErr = active.find((s): s is PromiseRejectedResult => s.status === 'rejected')?.reason as Error | undefined;
@@ -549,21 +553,36 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
         setRemoteErr(null);
       });
     }, 250);
-    return () => { live = false; clearTimeout(t); };
-  }, [q, catalog?.live]);
+    return () => { live = false; ctrl.abort(); clearTimeout(t); };
+  }, [q]);
 
   useEffect(() => {
     const term = q.trim();
-    if (term.length < 2) return setRemoteMusic([]);
+    if (term.length < 2 || term.startsWith('#')) {
+      setRemoteMusic([]);
+      setRemoteMusicErr(null);
+      return;
+    }
     let live = true;
+    const ctrl = new AbortController();
     const t = setTimeout(() => {
+      setRemoteMusicErr(null);
       type MbHit = { mbid: string; name: string; artistName?: string | null; albumTitle?: string | null; albumMbid?: string | null; lengthMs?: number | null; year?: number | null; coverUrl?: string; inLibrary?: boolean; workId?: string | null; status?: 'none' | 'available' | 'wanted' | 'skipped' };
-      void Promise.all([
-        api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=artist`).catch(() => []),
-        api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=album`).catch(() => []),
-        api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=track`).catch(() => []),
-      ]).then(async ([artists, albums, tracks]) => {
-        if (!live) return;
+      void Promise.allSettled([
+        api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=artist`, { signal: ctrl.signal }),
+        api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=album`, { signal: ctrl.signal }),
+        api<MbHit[]>(`/music/search?q=${encodeURIComponent(term)}&type=track`, { signal: ctrl.signal }),
+      ]).then(async (settled) => {
+        if (!live || ctrl.signal.aborted) return;
+        if (settled.every((s) => s.status === 'rejected')) {
+          const firstErr = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected')?.reason as Error | undefined;
+          setRemoteMusic([]);
+          setRemoteMusicErr(firstErr?.message || 'Online music search is temporarily unavailable.');
+          return;
+        }
+        const artists = settled[0].status === 'fulfilled' ? settled[0].value : [];
+        const albums = settled[1].status === 'fulfilled' ? settled[1].value : [];
+        const tracks = settled[2].status === 'fulfilled' ? settled[2].value : [];
         const topArtists = artists.slice(0, 2);
         const topAlbums = albums.slice(0, 2);
         const topTracks = tracks.slice(0, 3);
@@ -573,9 +592,9 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
         for (const a of topAlbums) if (!a.status && (a.inLibrary || a.workId)) toLookup.push(lookupKey('album', a));
         for (const tr of topTracks) if (!tr.status && (tr.inLibrary || tr.workId)) toLookup.push(lookupKey('track', tr));
         const looked = toLookup.length
-          ? await api<Record<string, Entry>>('/library/lookup', { json: { keys: toLookup } }).catch(() => ({} as Record<string, Entry>))
+          ? await api<Record<string, Entry>>('/library/lookup', { json: { keys: toLookup }, signal: ctrl.signal }).catch(() => ({} as Record<string, Entry>))
           : ({} as Record<string, Entry>);
-        if (!live) return;
+        if (!live || ctrl.signal.aborted) return;
         const entries = Object.values(looked);
         if (entries.length) remember(entries);
         const statusFor = (kind: 'artist' | 'album' | 'track', hit: MbHit) =>
@@ -598,9 +617,10 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
           })),
         ];
         setRemoteMusic(hits);
+        setRemoteMusicErr(null);
       });
     }, 320);
-    return () => { live = false; clearTimeout(t); };
+    return () => { live = false; ctrl.abort(); clearTimeout(t); };
   }, [q]);
 
   const needle = q.trim().toLowerCase();
@@ -752,7 +772,10 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
             )}
             {discoverMusic.length > 0 && <li role="presentation" className="spotlight-group">Discover music</li>}
             {discoverMusic.map((h, i) => renderItem(h, discoverMusicOffset + i))}
-            {!rows.length && !remoteErr && <li className="spotlight-empty">No matches for “{q}”. Try a title, #tag, setting, or task name.</li>}
+            {remoteMusicErr && !discoverMusic.length && (
+              <li role="status" className="spotlight-empty">{remoteMusicErr}</li>
+            )}
+            {!rows.length && !remoteErr && !remoteMusicErr && <li className="spotlight-empty">No matches for “{q}”. Try a title, #tag, setting, or task name.</li>}
           </>
         )}
       </ul>

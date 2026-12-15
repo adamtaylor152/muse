@@ -1887,11 +1887,18 @@ export function MusicAlbumPage() {
               </a>
             ))}
             {!lib ? (
-              (admin || canDo(me, 'request')) && (
-                <button className="pill pill-white pill-lg" disabled={busy} onClick={() => void addOrRequest()}>
-                  <Icon.plus /> {busy ? 'Working…' : admin ? 'Add album' : canDo(me, 'auto_approve') ? 'Add album' : 'Ask for album'}
-                </button>
-              )
+              <>
+                {(admin || canDo(me, 'request')) && (
+                  <button className="pill pill-white pill-lg" disabled={busy} onClick={() => void addOrRequest()}>
+                    <Icon.plus /> {busy ? 'Working…' : admin ? 'Add album' : canDo(me, 'auto_approve') ? 'Add album' : 'Ask for album'}
+                  </button>
+                )}
+                {admin && (
+                  <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>
+                    <Icon.search /> Interactive search
+                  </button>
+                )}
+              </>
             ) : admin ? (
               <>
                 <button className={`pill ${albumPlayQueue.length > 0 ? 'pill-glass' : 'pill-white'} pill-lg`} onClick={() => void triggerWorkSearch(lib.workId, data.title)}><Icon.search /> Search now</button>
@@ -1917,7 +1924,20 @@ export function MusicAlbumPage() {
         </div>
       </div>
 
-      {choosing && lib && <ReleaseSearch workId={lib.workId} label={`${data.artistName} – ${data.title}`} onClose={() => setChoosing(false)} />}
+      {choosing && (
+        <ReleaseSearch
+          workId={lib?.workId}
+          preview={!lib ? {
+            type: 'album',
+            mbid: data.mbid,
+            title: data.title,
+            artist: data.artistName ?? null,
+            year: data.year ?? null,
+          } : undefined}
+          label={`${data.artistName} – ${data.title}`}
+          onClose={() => { setChoosing(false); reload(); }}
+        />
+      )}
       {editionOpen && lib && <EditionPicker workId={lib.workId} onClose={() => { setEditionOpen(false); reload(); }} />}
 
       {!lib && (
@@ -2259,17 +2279,28 @@ export function MusicSongPage() {
               </a>
             ))}
             {!lib ? (
-              (admin || canDo(me, 'request')) && (
-                <button className="pill pill-white pill-lg" disabled={busy} onClick={() => void addOrRequest()}>
-                  <Icon.plus /> {busy ? 'Working…' : admin ? 'Add song' : canDo(me, 'auto_approve') ? 'Add song' : 'Ask for song'}
-                </button>
-              )
+              <>
+                {(admin || canDo(me, 'request')) && (
+                  <button className="pill pill-white pill-lg" disabled={busy} onClick={() => void addOrRequest()}>
+                    <Icon.plus /> {busy ? 'Working…' : admin ? 'Add song' : canDo(me, 'auto_approve') ? 'Add song' : 'Ask for song'}
+                  </button>
+                )}
+                {admin && (
+                  <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>
+                    <Icon.search /> Interactive search
+                  </button>
+                )}
+              </>
             ) : standaloneWorkId && admin ? (
               <>
                 <button className="pill pill-white pill-lg" onClick={() => void triggerWorkSearch(standaloneWorkId, data.title)}><Icon.search /> Search now</button>
                 <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Interactive search</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeSong()}>Remove</button>
               </>
+            ) : admin ? (
+              <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>
+                <Icon.search /> Interactive search
+              </button>
             ) : null}
             <PreviewButton
               trackKey={`song-${data.mbid}`}
@@ -2340,7 +2371,24 @@ export function MusicSongPage() {
         </div>
       </div>
 
-      {choosing && standaloneWorkId && <ReleaseSearch workId={standaloneWorkId} label={`${data.artistName} – ${data.title}`} onClose={() => setChoosing(false)} />}
+      {choosing && (
+        <ReleaseSearch
+          workId={standaloneWorkId ?? undefined}
+          preview={!standaloneWorkId ? {
+            type: 'track',
+            mbid: data.mbid,
+            title: data.title,
+            artist: data.artistName ?? null,
+            artistMbid: data.artistMbid ?? null,
+            albumTitle: data.albumTitle ?? null,
+            albumMbid: data.albumMbid ?? null,
+            year: data.year ?? null,
+            lengthMs: data.lengthMs ?? null,
+          } : undefined}
+          label={`${data.artistName} – ${data.title}`}
+          onClose={() => { setChoosing(false); reload(); }}
+        />
+      )}
 
       <SongLyricsAndCredits
         artistName={data.artistName}

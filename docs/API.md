@@ -246,8 +246,8 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/me/listenbrainz/scrobble` | Submit finished Plexamp / Jellyfin track plays to the signed-in user's ListenBrainz account immediately. |
 | GET | `/api/stats/music` | `?days=365`: music library totals, lossless vs. lossy quality breakdown, top artists/albums/tracks, and largest unplayed albums. |
 | POST | `/api/music/artists` | `{ mbid, monitor? }`: add an artist (with genres, bio, portrait, links) and their studio albums/EPs. |
-| POST | `/api/music/albums` | `{ mbid }`: add and monitor a single album (release group) from MusicBrainz. |
-| POST | `/api/music/tracks` | `{ mbid, title?, artistName?, artistMbid?, albumTitle?, albumMbid?, year?, lengthMs? }`: add and monitor an individual song (MusicBrainz recording) as a standalone `track` work without adding its full album. |
+| POST | `/api/music/albums` | `{ mbid, search? }`: add and monitor a single album (release group) from MusicBrainz (`search: false` suppresses the automatic search job, e.g. before a manual grab). |
+| POST | `/api/music/tracks` | `{ mbid, title?, artistName?, artistMbid?, albumTitle?, albumMbid?, year?, lengthMs?, search? }`: add and monitor an individual song (MusicBrainz recording) as a standalone `track` work without adding its full album (`search: false` suppresses the automatic search job). |
 | GET | `/api/music/artists/:id` | An artist's library albums with track progress. |
 | PATCH | `/api/music/artists/:id/monitor` | Admin. `{ monitorAlbums: all \| future \| latest \| missing \| none, applyToExisting? }`: change an artist's album monitoring strategy. |
 | POST | `/api/music/artists/:id/refresh` | Admin. Refresh an artist's MusicBrainz metadata, bio, genres, portrait, and discography. |
@@ -287,7 +287,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | POST | `/api/quality/targets/:id/make-default` | Admin. Set an existing target as the default for its media kind (`video` or `music`) independently without overwriting its saved config. |
 | POST | `/api/quality/test` | `{ config, sampleTitles? }`: try a target against default or custom pasted release names. |
 | GET | `/api/works/:id/releases` | `?season&episode&scope=all&version&q&fresh`: interactive release search across connected indexers, ranked against the work's Quality Target with acceptance/rejection reasons (returns both matches and non-matching releases; `scope=all` searches across all seasons of a TV show; plus parsed `music` metadata for audio releases). |
-| GET | `/api/releases/search` | Admin. `?type=movie\|tv&tmdbId&title?&year?&imdbId?&tvdbId?&season?&episode?&q?&fresh?`: interactive release search for any TMDB movie or TV show (including titles not yet added to the library, without mutating the library until a release is grabbed). |
+| GET | `/api/releases/search` | Admin. `?type=movie\|tv\|album\|track&tmdbId?&mbid?&artist?&title?&year?&imdbId?&tvdbId?&season?&episode?&q?&fresh?`: interactive release search for any movie, TV show, music album, or song (including items not yet added to the library, without mutating the library until a release is grabbed). `movie`/`tv` require `tmdbId`; `album`/`track` require a nonblank `title` or `q` (even when `mbid` is provided). |
 | POST | `/api/works/:id/grab` | `{ release, unitIds? \| season+episodes?, verdict?, version? }`: download a release. |
 | POST | `/api/works/:id/blocklist` | Admin. `{ title, indexer? }`: blocklist a release directly from Interactive Search without grabbing it. |
 | POST | `/api/works/:id/season/:season/search` | Admin. Queue an automatic search and grab for a single TV season. |

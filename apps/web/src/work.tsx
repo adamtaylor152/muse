@@ -756,14 +756,26 @@ export type SearchSeason = {
   episodes?: { number: number; title?: string | null }[];
 };
 
-export type PreviewTarget = {
-  type: 'movie' | 'tv';
-  tmdbId: number;
-  title: string;
-  year?: number | null;
-  imdbId?: string | null;
-  tvdbId?: number | null;
-};
+export type PreviewTarget =
+  | {
+      type: 'movie' | 'tv';
+      tmdbId: number;
+      title: string;
+      year?: number | null;
+      imdbId?: string | null;
+      tvdbId?: number | null;
+    }
+  | {
+      type: 'album' | 'track';
+      mbid: string;
+      title: string;
+      artist?: string | null;
+      artistMbid?: string | null;
+      albumTitle?: string | null;
+      albumMbid?: string | null;
+      year?: number | null;
+      lengthMs?: number | null;
+    };
 
 /**
  * Interactive search across every connected indexer (Prowlarr / Jackett) for a movie, TV series, season, or episode.
@@ -819,11 +831,16 @@ export function ReleaseSearch({
     if (fresh) params.set('fresh', String(fresh));
   } else if (preview) {
     params.set('type', preview.type);
-    params.set('tmdbId', String(preview.tmdbId));
-    if (preview.title) params.set('title', preview.title);
-    if (preview.year) params.set('year', String(preview.year));
-    if (preview.imdbId) params.set('imdbId', preview.imdbId);
-    if (preview.tvdbId) params.set('tvdbId', String(preview.tvdbId));
+    if (preview.type === 'movie' || preview.type === 'tv') {
+      params.set('tmdbId', String(preview.tmdbId));
+      if (preview.imdbId && /^tt\d{4,12}$/.test(preview.imdbId.trim())) params.set('imdbId', preview.imdbId.trim());
+      if (preview.tvdbId && Number.isInteger(preview.tvdbId) && preview.tvdbId > 0) params.set('tvdbId', String(preview.tvdbId));
+    } else if (preview.type === 'album' || preview.type === 'track') {
+      if (preview.mbid && /^[0-9a-f-]{36}$/i.test(preview.mbid)) params.set('mbid', preview.mbid);
+      if (preview.artist?.trim()) params.set('artist', preview.artist.trim());
+    }
+    if (preview.title?.trim()) params.set('title', preview.title.trim());
+    if (preview.year && Number.isInteger(preview.year) && preview.year >= 1000 && preview.year <= 9999) params.set('year', String(preview.year));
     if (pickedSeason !== undefined) params.set('season', String(pickedSeason));
     if (pickedEpisode !== undefined) params.set('episode', String(pickedEpisode));
     if (query) params.set('q', query);
@@ -868,9 +885,29 @@ export function ReleaseSearch({
     try {
       let targetWorkId = workId;
       if (!targetWorkId && preview) {
-        const added = await api<Entry>('/library', { json: { type: preview.type, tmdbId: preview.tmdbId, search: false } });
-        remember([added]);
-        targetWorkId = added.id;
+        if (preview.type === 'movie' || preview.type === 'tv') {
+          const added = await api<Entry>('/library', { json: { type: preview.type, tmdbId: preview.tmdbId, search: false } });
+          remember([added]);
+          targetWorkId = added.id;
+        } else if (preview.type === 'album') {
+          const added = await api<{ id: string }>('/music/albums', { json: { mbid: preview.mbid, search: false } });
+          targetWorkId = added.id;
+        } else if (preview.type === 'track') {
+          const added = await api<{ id: string }>('/music/tracks', {
+            json: {
+              mbid: preview.mbid,
+              title: preview.title,
+              artistName: preview.artist ?? null,
+              artistMbid: preview.artistMbid ?? null,
+              albumTitle: preview.albumTitle ?? null,
+              albumMbid: preview.albumMbid ?? null,
+              year: preview.year ?? null,
+              lengthMs: preview.lengthMs ?? null,
+              search: false,
+            },
+          });
+          targetWorkId = added.id;
+        }
       }
       if (!targetWorkId) throw new Error('Could not resolve library title to grab release');
       const o = override[d.release.guid];

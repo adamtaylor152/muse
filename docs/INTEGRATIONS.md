@@ -162,6 +162,7 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | Variable | Used for |
 |---|---|
 | `DATABASE_URL` | Postgres (required) |
+| `MUSE_PG_PARALLEL_WORKERS` | PostgreSQL `max_parallel_workers_per_gather` session setting (default `0`, accepted integer range `0`–`16`; invalid values fall back to `0` so default 64 MB `/dev/shm` Docker/Unraid containers avoid DSM exhaustion) |
 | `PORT`, `HOST` | Server port (default 4000) and listen address (default `127.0.0.1`; `0.0.0.0` in Docker) |
 | `WEB_DIR` | Folder of the built web app to serve, when it isn't in the default place |
 | `MUSE_PUBLIC_URL`, `MUSE_LAN_URL` | The address clients should use to reach this server (remote access, mobile pairing, speaker streams, smart-home webhooks) when it can't be worked out from the request |

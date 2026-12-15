@@ -135,3 +135,47 @@ test('MusicBrainz merges: an artist and an album asked for by old MBIDs follow t
   assert.equal(albums.length, 1, 'one album card');
   assert.equal(albums[0].files, 1, 'the file followed the merge');
 });
+
+test('music search caches results in api_cache, serves stale on 503, and returns accurate music errors on uncached 503', { skip }, async () => {
+  let fail = false;
+  let calls = 0;
+  const flakyMb = (async (input: string | URL) => {
+    calls++;
+    if (fail) {
+      return new Response(JSON.stringify({ error: 'Music metadata service is temporarily unavailable via the aggregator.' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json', 'x-muse-no-retry': '1', 'x-muse-routed-url': 'https://api.ajtaylor.net/v1/music/mb/artist?query=fail&fmt=json' },
+      });
+    }
+    const u = new URL(String(input));
+    if (u.pathname === '/ws/2/artist') return Response.json({ artists: [{ id: ARTIST, name: 'Glass Harbour', score: 100 }] });
+    return Response.json({ 'release-groups': [], recordings: [] });
+  }) as unknown as typeof fetch;
+
+  const app = buildApp({ db, fetch: flakyMb });
+  // First search populates api_cache.
+  const first = await app.inject({ url: '/api/music/search?q=Cached+Harbour&type=artist' });
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.json()[0].name, 'Glass Harbour');
+  assert.equal(calls, 1);
+
+  // Second search (different case/spacing) hits local api_cache without calling upstream.
+  const second = await app.inject({ url: '/api/music/search?q=cached+harbour&type=artist' });
+  assert.equal(second.statusCode, 200);
+  assert.equal(calls, 1);
+
+  // When the cached entry expires and upstream fails with 503, stale cached results are served.
+  await db.query(`update api_cache set fetched_at = now() - interval '7 hours' where key like 'musicbrainz:/search/artist%'`);
+  fail = true;
+  const staleRes = await app.inject({ url: '/api/music/search?q=cached+harbour&type=artist' });
+  assert.equal(staleRes.statusCode, 200);
+  assert.equal(calls, 2);
+  assert.equal(staleRes.json()[0].name, 'Glass Harbour');
+
+  // When upstream fails with 503 on an uncached query, server returns a music-specific error (not TMDB).
+  const errRes = await app.inject({ url: '/api/music/search?q=Uncached+Artist&type=artist' });
+  assert.equal(errRes.statusCode, 502);
+  assert.match(errRes.json().error, /Music metadata/i);
+  assert.doesNotMatch(errRes.json().error, /TMDB/i);
+  await app.close();
+});

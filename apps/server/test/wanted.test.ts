@@ -10,6 +10,7 @@ import { parse } from '@muse/parser';
 import type pg from 'pg';
 import { availableFrom, considerRelease, guessMapping, importDownload, mapPath, searchWork } from '../src/acquire.ts';
 import { buildApp } from '../src/app.ts';
+import { forgetWanted } from '../src/routes-wanted.ts';
 import { runOne } from '../src/jobs.ts';
 import { coreHandlers } from '../src/worker.ts';
 import { skip, testDb, url } from './db.ts';
@@ -291,5 +292,18 @@ test('import files from a folder: each file gets a proposed title with how sure 
   assert.deepEqual((await readdir(join(src, 'Harbour.S01.1080p.WEB-DL.DDP5.1.H.264-GRP'))), [], 'moved, not copied');
   const mapped = (await db.query(`select count(*)::int as n from file where $1 = any (unit_ids) or $2 = any (unit_ids)`, [s.units['1:1'], s.units['1:2']])).rows[0].n;
   assert.equal(mapped, 2, 'both files belong to their episodes');
+  await app.close();
+});
+
+test('wanted missing list tolerates movies with empty release_date in source_record', { skip }, async () => {
+  forgetWanted();
+  const { rows: [m] } = await db.query<{ id: string }>(`insert into work (kind, title, added_at, monitored) values ('movie', 'Undated Film', now(), true) returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id, status) values ('tmdb', 'movie', '777777', $1, 'current')`, [m!.id]);
+  await db.query(`insert into source_record (provider, namespace, value, payload) values ('tmdb', 'movie', '777777', '{"title":"Undated Film","release_date":""}') on conflict (provider, namespace, value) do update set payload = excluded.payload`);
+  const app = buildApp({ db });
+  const res = await app.inject({ url: '/api/wanted?tab=missing' });
+  assert.equal(res.statusCode, 200);
+  const body = res.json() as { rows: { workId: string; title: string }[] };
+  assert.ok(body.rows.some((i) => i.workId === m!.id && i.title === 'Undated Film'));
   await app.close();
 });

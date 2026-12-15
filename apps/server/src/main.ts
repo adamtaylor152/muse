@@ -24,8 +24,15 @@ import { resolveServerAsset } from './paths.ts';
 
 // "Today" (what has aired, what's on the calendar) is the day where MUSE runs, not in the database's time zone.
 // Set TZ in containers, e.g. TZ=America/Chicago.
+// Disable per-gather parallel workers by default so Postgres never exhausts the 64 MB /dev/shm default in
+// Docker/Unraid containers ("could not resize shared memory segment ... No space left on device").
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL, options: `-c TimeZone=${timeZone}` });
+const parsedParallel = process.env.MUSE_PG_PARALLEL_WORKERS !== undefined ? Number(process.env.MUSE_PG_PARALLEL_WORKERS) : 0;
+const parallelWorkers = Number.isInteger(parsedParallel) && parsedParallel >= 0 && parsedParallel <= 16 ? parsedParallel : 0;
+const db = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+  options: `-c TimeZone=${timeZone} -c max_parallel_workers_per_gather=${parallelWorkers}`,
+});
 const client = await db.connect();
 try {
   await migrate(client);

@@ -700,21 +700,23 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return body;
   });
 
-  /** Admin: interactive release search for any TMDB movie or TV show (even before adding it to the library). */
+  /** Admin: interactive release search for any movie, TV show, music album, or song (even before adding it to the library). */
   app.get<{
-    Querystring: { type: 'movie' | 'tv'; tmdbId: string; title?: string; year?: string; imdbId?: string; tvdbId?: string; season?: string; episode?: string; q?: string; fresh?: string };
+    Querystring: { type: 'movie' | 'tv' | 'album' | 'track'; tmdbId?: string; mbid?: string; artist?: string; title?: string; year?: string; imdbId?: string; tvdbId?: string; season?: string; episode?: string; q?: string; fresh?: string };
   }>('/api/releases/search', {
     schema: {
       querystring: {
         type: 'object',
-        required: ['type', 'tmdbId'],
+        required: ['type'],
         additionalProperties: false,
         properties: {
-          type: { enum: ['movie', 'tv'] },
+          type: { enum: ['movie', 'tv', 'album', 'track'] },
           tmdbId: { type: 'string', pattern: '^[1-9]\\d*$' },
+          mbid: { type: 'string', pattern: '^[0-9a-fA-F-]{36}$' },
+          artist: { type: 'string', maxLength: 300 },
           title: { type: 'string', maxLength: 300 },
           year: { type: 'string', pattern: '^\\d{4}$' },
-          imdbId: { type: 'string', pattern: '^tt\\d{5,12}$' },
+          imdbId: { type: 'string', pattern: '^tt\\d{4,12}$' },
           tvdbId: { type: 'string', pattern: '^[1-9]\\d*$' },
           season: { type: 'string', pattern: '^\\d+$' },
           episode: { type: 'string', pattern: '^\\d+$' },
@@ -725,12 +727,17 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     },
   }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can search indexers' });
-    const key = JSON.stringify(['preview', req.query.type, req.query.tmdbId, req.query.season, req.query.episode, req.query.q?.trim()]);
+    const isMusic = req.query.type === 'album' || req.query.type === 'track';
+    if (!isMusic && !req.query.tmdbId) return reply.code(400).send({ error: 'tmdbId is required for movie and TV release searches' });
+    if (isMusic && !req.query.title?.trim() && !req.query.q?.trim()) return reply.code(400).send({ error: 'title or q is required for music release searches' });
+    const key = JSON.stringify(['preview', req.query.type, isMusic ? req.query.mbid?.trim().toLowerCase() : req.query.tmdbId, req.query.title?.trim(), req.query.artist?.trim(), req.query.season, req.query.episode, req.query.q?.trim()]);
     const hit = recent.get(key);
     if (hit && !req.query.fresh && Date.now() - hit.at < 5 * 60_000) return hit.body;
     const res = await findPreviewReleases(db, {
       type: req.query.type,
-      tmdbId: Number(req.query.tmdbId),
+      tmdbId: req.query.tmdbId ? Number(req.query.tmdbId) : undefined,
+      mbid: req.query.mbid,
+      artist: req.query.artist,
       title: req.query.title,
       year: req.query.year ? Number(req.query.year) : undefined,
       imdbId: req.query.imdbId,
@@ -1521,12 +1528,15 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
      where w.added_at is not null and u.kind = 'episode' and u.air_date between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
      union all
-     select w.id, w.id, 'movie'::text, w.title, null, null::text, (s.payload->>'release_date')::date, '{}'::jsonb, w.monitored, e.value as "tmdbId", null::text, exists (select 1 from file where work_id = w.id),
+     select w.id, w.id, 'movie'::text, w.title, null, null::text,
+            case when coalesce(s.payload->>'release_date', '') ~ '^\\d{4}-\\d{2}-\\d{2}$' then (s.payload->>'release_date')::date end,
+            '{}'::jsonb, w.monitored, e.value as "tmdbId", null::text, exists (select 1 from file where work_id = w.id),
             (select max(imported_at) from file where work_id = w.id), exists (select 1 from grab where work_id = w.id and status in ('grabbed', 'downloading', 'importing')),
             s.payload->>'poster_path', s.payload->>'backdrop_path'
      from work w join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.namespace = 'movie' and e.status = 'current'
      join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = e.value
-     where w.added_at is not null and (s.payload->>'release_date')::date between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
+     where w.added_at is not null
+       and (case when coalesce(s.payload->>'release_date', '') ~ '^\\d{4}-\\d{2}-\\d{2}$' then (s.payload->>'release_date')::date end) between coalesce($1::date, current_date - 7) and coalesce($2::date, current_date + 30)
      union all
      select w.id, w.id, 'album'::text, coalesce(w.metadata->>'artistName', 'Music'), w.title, w.metadata->>'artistName',
             case when coalesce(w.metadata->>'releaseDate', '') ~ '^\\d{4}-\\d{2}-\\d{2}$' then (w.metadata->>'releaseDate')::date end,
@@ -1553,12 +1563,13 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     // Also include watchlisted upcoming movies not yet in the library.
     const existingMovieTmdb = new Set(keep.filter((r) => !r.numbering?.aired && r.tmdbId).map((r) => r.tmdbId!));
     const { rows: wlOnly } = await db.query<{ tmdbId: number; title: string; airDate: string; posterPath: string | null; backdropPath: string | null; payload: Record<string, unknown> }>(
-      `select wi.tmdb_id as "tmdbId", wi.title, (s.payload->>'release_date')::date::text as "airDate",
+      `select wi.tmdb_id as "tmdbId", wi.title,
+              (case when coalesce(s.payload->>'release_date', '') ~ '^\\d{4}-\\d{2}-\\d{2}$' then (s.payload->>'release_date')::date end)::text as "airDate",
               s.payload->>'poster_path' as "posterPath", s.payload->>'backdrop_path' as "backdropPath", s.payload
        from watchlist_item wi
        join source_record s on s.provider = 'tmdb' and s.namespace = 'movie' and s.value = wi.tmdb_id::text
        where wi.user_id = $1 and wi.removed_at is null and wi.type = 'movie'
-         and (s.payload->>'release_date')::date between coalesce($2::date, current_date - 7) and coalesce($3::date, current_date + 30)`,
+         and (case when coalesce(s.payload->>'release_date', '') ~ '^\\d{4}-\\d{2}-\\d{2}$' then (s.payload->>'release_date')::date end) between coalesce($2::date, current_date - 7) and coalesce($3::date, current_date + 30)`,
       [userId, from, to],
     );
     for (const m of wlOnly) {
@@ -1584,11 +1595,15 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     return keep.sort((a, b) => (a.airDate ?? '').localeCompare(b.airDate ?? ''));
   };
 
+  const parseIsoDate = (raw?: string) => (raw && /^\d{4}-\d{2}-\d{2}$/.test(raw.trim()) ? raw.trim() : null);
+
   app.get<{ Querystring: { from?: string; to?: string; mine?: string } }>('/api/calendar', async (req) => {
-    const raw = await calendar(req.query.from ?? null, req.query.to ?? null);
+    const from = parseIsoDate(req.query.from);
+    const to = parseIsoDate(req.query.to);
+    const raw = await calendar(from, to);
     const seen = await visibleWorks(db, [...new Set(raw.map((r) => r.workId))], allowedRatings(req.user?.ratingCap));
     const rows = raw.filter((r) => seen.has(r.workId));
-    if (req.query.mine === 'true' && req.user) return filterForUser(rows, req.user.id, req.query.from ?? null, req.query.to ?? null, req.user.ratingCap);
+    if (req.query.mine === 'true' && req.user) return filterForUser(rows, req.user.id, from, to, req.user.ratingCap);
     return rows;
   });
 
