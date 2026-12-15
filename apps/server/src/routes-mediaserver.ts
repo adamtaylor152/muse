@@ -120,7 +120,7 @@ export function suggestMappings(roots: string[], locations: string[], maps: Fold
 /** Media servers name TMDB TV IDs under "series"; MUSE keeps them under "tv" like the TMDB API does. */
 export const normalizeAliases = (aliases: MsAlias[]): Alias[] =>
   aliases
-    .filter((a) => ['tmdb', 'tvdb', 'imdb', 'musicbrainz'].includes(a.provider) && !('season' in a))
+    .filter((a) => ['muse', 'tmdb', 'tvdb', 'imdb', 'musicbrainz'].includes(a.provider) && !('season' in a))
     .map((a) => ({ provider: a.provider, namespace: a.provider === 'tmdb' && a.namespace === 'series' ? 'tv' : a.namespace, value: String(a.value) }));
 
 type SyncItem = {

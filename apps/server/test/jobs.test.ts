@@ -327,8 +327,16 @@ test('backfill-metadata and hydratePageArtwork keep sweeping zero-quota cacheOnl
   assert.equal(epUnits.length, 2);
   assert.equal(epUnits[0]!.title, 'Pilot');
   assert.equal(epUnits[0]!.still, 'https://artworks.thetvdb.com/banners/ep1.jpg');
-  assert.deepEqual(epUnits[0]!.numbering.dvd, { season: 1, episode: 1 });
   assert.equal(epUnits[0]!.numbering.absolute, 1);
+
+  // When a show opts into DVD ordering, syncEpisodes fetches DVD order too.
+  await db.query(`update work set metadata = metadata || '{"ordering":"dvd"}'::jsonb where id = $1`, [show!.id]);
+  await syncEpisodes(db, neverCalledTmdb, show!.id, { tvdb: tvdbMock });
+  const { rows: dvdUnits } = await db.query<{ numbering: { dvd?: { season: number; episode: number } } }>(
+    `select numbering from unit where work_id = $1 and kind = 'episode' order by (numbering->'aired'->>'episode')::int`,
+    [show!.id],
+  );
+  assert.deepEqual(dvdUnits[0]!.numbering.dvd, { season: 1, episode: 1 });
 
   // 4. TVDB series fallback in refreshMetadata: hydrates poster, overview, and resolves TMDB/IMDb IDs when TMDB is unavailable!
   const { rows: [tvdbOnlyShow] } = await db.query<{ id: string }>(

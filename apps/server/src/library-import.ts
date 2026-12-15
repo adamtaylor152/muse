@@ -512,7 +512,13 @@ export async function readMediaTags(filePath: string, kind: ImportKind, runner: 
 
 // ---------- ID extraction (folder names, file names, .nfo files) ----------
 
-/** Extracts TMDB, TVDB, IMDb, and MusicBrainz IDs embedded in folder or file names. */
+/** Normalizes a MuseID to canonical casing (lowercase prefix + uppercase 26-char Crockford Base32 ULID suffix). */
+function normalizeMuseId(raw: string): string {
+  const m = /^(ms_(?:m|s|ar|al|tr|se|e|d|tk)_)([0-9A-HJKMNP-TV-Z]{26})$/i.exec(raw.trim());
+  return m ? `${m[1]!.toLowerCase()}${m[2]!.toUpperCase()}` : raw.trim();
+}
+
+/** Extracts MuseID, TMDB, TVDB, IMDb, and MusicBrainz IDs embedded in folder or file names. */
 export function extractEmbeddedIds(name: string, kind: ImportKind): Alias[] {
   const out: Alias[] = [];
   const seen = new Set<string>();
@@ -522,6 +528,12 @@ export function extractEmbeddedIds(name: string, kind: ImportKind): Alias[] {
     seen.add(k);
     out.push({ provider, namespace, value });
   };
+
+  const museTag = name.match(/[{\[\(]muse(?:id)?[-_:=](ms_(?:m|s|ar|al|tr)_[0-9A-HJKMNP-TV-Z]{26})[}\]\)]/i);
+  if (museTag) {
+    const museNs = kind === 'movie' ? 'movie' : kind === 'series' ? 'series' : 'artist';
+    add('muse', museNs, normalizeMuseId(museTag[1]!));
+  }
 
   if (kind === 'music') {
     const mb = name.match(new RegExp(`[{\\[\\(](?:mb|mbid|musicbrainz)[-_:=]?(${UUID_RE})[}\\]\\)]`, 'i'));
@@ -569,7 +581,8 @@ export function parseNfoContent(content: string, kind: ImportKind): NfoFacts {
   for (const m of content.matchAll(/<uniqueid\b[^>]*type=["']([^"']+)["'][^>]*>\s*([^<]+?)\s*<\/uniqueid>/gi)) {
     const type = m[1]!.toLowerCase();
     const val = m[2]!.trim();
-    if (type === 'tmdb' && /^\d+$/.test(val)) add('tmdb', tmdbNs, val);
+    if ((type === 'muse' || type === 'museid') && /^ms_(?:m|s|ar|al|tr)_[0-9A-HJKMNP-TV-Z]{26}$/i.test(val)) add('muse', ns, normalizeMuseId(val));
+    else if (type === 'tmdb' && /^\d+$/.test(val)) add('tmdb', tmdbNs, val);
     else if (type === 'tvdb' && /^\d+$/.test(val)) add('tvdb', ns, val);
     else if (type === 'imdb' && /^tt\d{6,10}$/i.test(val)) add('imdb', ns, val);
   }
@@ -1517,11 +1530,61 @@ export async function matchVideoItem(
   const msHint = !item.embeddedAliases.length ? opts.mediaServerHint : undefined;
   const stage1Aliases = item.embeddedAliases.length ? item.embeddedAliases : (msHint?.aliases ?? []);
   if (stage1Aliases.length) {
+    const museAlias = stage1Aliases.find((a) => a.provider === 'muse');
     const tmdbAlias = stage1Aliases.find((a) => a.provider === 'tmdb');
     const imdbAlias = stage1Aliases.find((a) => a.provider === 'imdb');
     const tvdbAlias = stage1Aliases.find((a) => a.provider === 'tvdb');
     const msLabel = msHint ? `Matched via ${msHint.serverName || msHint.serverKind}` : '';
     const srcLabel = msHint ? msLabel : _fromContainerRescue ? 'Container ID' : item.nfoSource ? 'NFO ID' : 'Embedded ID';
+
+    // Prefer canonical MuseID when embedded in folder name, NFO, or Plex/Jellyfin metadata.
+    if (museAlias) {
+      let museEntity = opts.agg && typeof opts.agg.museEntity === 'function'
+        ? await opts.agg.museEntity(museAlias.value).catch(() => undefined)
+        : undefined;
+      if (!museEntity && cache.db) {
+        const saved = (await cache.db.query<{ payload: Record<string, unknown> }>(
+          `select payload from source_record where provider = 'muse' and value = $1 limit 1`,
+          [museAlias.value],
+        ).catch(() => ({ rows: [] as { payload: Record<string, unknown> }[] }))).rows[0]?.payload;
+        if (saved && typeof saved.title === 'string') {
+          museEntity = {
+            museId: museAlias.value,
+            kind: item.kind,
+            title: saved.title,
+            year: typeof saved.year === 'number' ? saved.year : null,
+            status: 'active',
+            mergedInto: null,
+            revision: 1,
+            canonical: saved as unknown as import('@muse/cache').MuseEntityCanonical,
+          };
+        }
+      }
+      if (museEntity) {
+        const c = museEntity.canonical;
+        const resolvedAliases: Alias[] = [{ provider: 'muse', namespace: item.kind, value: museEntity.museId }];
+        if (c.ids?.tmdb) resolvedAliases.push({ provider: 'tmdb', namespace: type, value: String(c.ids.tmdb) });
+        if (c.ids?.tvdb) resolvedAliases.push({ provider: 'tvdb', namespace: item.kind, value: String(c.ids.tvdb) });
+        if (c.ids?.imdb) resolvedAliases.push({ provider: 'imdb', namespace: item.kind, value: c.ids.imdb.toLowerCase() });
+        return {
+          confidence: 'exact',
+          match: {
+            provider: 'tmdb',
+            id: c.ids?.tmdb ? String(c.ids.tmdb) : `muse:${museEntity.museId}`,
+            title: c.title || museEntity.title,
+            year: c.year ?? museEntity.year ?? item.parsedYear ?? item.nfoYear ?? null,
+            posterPath: c.posterPath ?? null,
+            overview: c.overview ?? null,
+            rating: typeof c.voteAverage === 'number' ? c.voteAverage : null,
+            score: 100,
+            aliases: mergeAliases(resolvedAliases, stage1Aliases),
+          },
+          alternatives: [],
+          signals: [srcLabel, `MuseID ${museEntity.museId}`],
+          reason: '',
+        };
+      }
+    }
 
     const tmdbCoolingDown = Boolean(cache.db && metadataCooldownRemainingMs(cache.db) > 0);
     if (tmdb && tmdbAlias && !tmdbCoolingDown) {
@@ -1567,12 +1630,12 @@ export async function matchVideoItem(
         }
       }
     }
-    const primary = tmdbAlias ?? tvdbAlias ?? imdbAlias!;
+    const primary = museAlias ?? tmdbAlias ?? tvdbAlias ?? imdbAlias ?? stage1Aliases[0]!;
     return {
       confidence: 'exact',
       match: {
         provider: 'tmdb',
-        // Keep non-TMDB fallback IDs clearly prefixed so naming/dedupe never mistake a TVDB or IMDb ID for a TMDB ID.
+        // Keep non-TMDB fallback IDs clearly prefixed so naming/dedupe never mistake a MuseID, TVDB, or IMDb ID for a TMDB ID.
         id: tmdbAlias?.value ?? `${primary.provider}:${primary.value}`,
         title: msHint?.title || item.nfoTitle || item.parsedTitle,
         year: msHint?.year ?? item.parsedYear ?? item.nfoYear ?? null,

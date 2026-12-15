@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Muse 360 (MuseID)</title>
+</head>
+<body>
+    <div id="MuseConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button">
+        <div data-role="content">
+            <div class="content-primary">
+                <form id="MuseConfigForm">
+                    <div class="sectionTitleContainer flex align-items-center">
+                        <h2 class="sectionTitle">Muse 360 (MuseID) Metadata Provider</h2>
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="AggregatorUrl">Aggregator URL</label>
+                        <input id="AggregatorUrl" name="AggregatorUrl" type="url" is="emby-input" placeholder="https://api.ajtaylor.net" />
+                        <div class="fieldDescription">Base URL of your Muse 360 metadata aggregator (default: https://api.ajtaylor.net).</div>
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="AccessToken">Access Token (optional)</label>
+                        <input id="AccessToken" name="AccessToken" type="password" is="emby-input" />
+                        <div class="fieldDescription">Optional install or static bearer token if your aggregator requires authentication.</div>
+                    </div>
+                    <div>
+                        <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+                            <span>Save</span>
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+        <script type="text/javascript">
+            var MuseConfig = {
+                pluginUniqueId: '7e5a4d2c-8c1b-4c6e-9f3a-2b5c8d7e1a09'
+            };
+
+            document.querySelector('#MuseConfigPage').addEventListener('pageshow', function () {
+                Dashboard.showLoadingMsg();
+                ApiClient.getPluginConfiguration(MuseConfig.pluginUniqueId).then(function (config) {
+                    document.querySelector('#AggregatorUrl').value = config.AggregatorUrl || 'https://api.ajtaylor.net';
+                    document.querySelector('#AccessToken').value = config.AccessToken || '';
+                    Dashboard.hideLoadingMsg();
+                });
+            });
+
+            document.querySelector('#MuseConfigForm').addEventListener('submit', function (e) {
+                e.preventDefault();
+                Dashboard.showLoadingMsg();
+                ApiClient.getPluginConfiguration(MuseConfig.pluginUniqueId).then(function (config) {
+                    config.AggregatorUrl = (document.querySelector('#AggregatorUrl').value || '').trim() || 'https://api.ajtaylor.net';
+                    config.AccessToken = (document.querySelector('#AccessToken').value || '').trim();
+                    ApiClient.updatePluginConfiguration(MuseConfig.pluginUniqueId, config).then(function (result) {
+                        Dashboard.processPluginConfigurationUpdateResult(result);
+                    });
+                });
+                return false;
+            });
+        </script>
+    </div>
+</body>
+</html>

@@ -35,8 +35,15 @@ export function parseGuid(guid: string, itemType?: string): Alias | null {
   const rest = m[2]!;
   const ns = namespaceForPlexType(itemType);
 
-  // Modern agent ids: imdb://tt.., tmdb://.., tvdb://.., mbid://..
+  // Modern agent ids: imdb://tt.., tmdb://.., tvdb://.., mbid://.., muse://..
   if (scheme === 'imdb' || scheme === 'tmdb' || scheme === 'tvdb') return { provider: scheme, namespace: ns, value: rest };
+  if (scheme === 'muse') {
+    const parts = rest.split('/');
+    if (parts.length >= 2 && parts[0] && parts[1]) {
+      return { provider: 'muse', namespace: namespaceForPlexType(parts[0]), value: parts[1] };
+    }
+    return { provider: 'muse', namespace: ns, value: rest };
+  }
   if (scheme === 'mbid') {
     const mbNs = ns === 'artist' ? 'artist' : ns === 'track' ? 'recording' : ns === 'album' ? 'release' : ns;
     return { provider: 'musicbrainz', namespace: mbNs, value: rest.toLowerCase() };
@@ -102,7 +109,7 @@ const JELLYFIN_TYPE_NAMESPACE: Record<string, string> = {
   Audio: 'track',
 };
 
-const JELLYFIN_PROVIDERS: Record<string, string> = { tmdb: 'tmdb', imdb: 'imdb', tvdb: 'tvdb', anidb: 'anidb' };
+const JELLYFIN_PROVIDERS: Record<string, string> = { muse: 'muse', museid: 'muse', tmdb: 'tmdb', imdb: 'imdb', tvdb: 'tvdb', anidb: 'anidb' };
 
 const JELLYFIN_MB_PROVIDERS: Record<string, { namespace: string; allowedTypes?: Set<string> }> = {
   musicbrainzartist: { namespace: 'artist', allowedTypes: new Set(['MusicArtist']) },
