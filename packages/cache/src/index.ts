@@ -472,6 +472,91 @@ async function isRouteMissing(res: Response): Promise<boolean> {
   }
 }
 
+export type MuseEntityKind = 'movie' | 'series' | 'artist' | 'album' | 'track';
+
+export type MuseEntityCanonical = {
+  museId: string;
+  kind: MuseEntityKind;
+  title: string;
+  originalTitle?: string | null;
+  year: number | null;
+  releaseDate?: string | null;
+  firstAirDate?: string | null;
+  overview?: string | null;
+  runtime?: number | null;
+  status?: string | null;
+  inProduction?: boolean | null;
+  network?: string | null;
+  certification?: string | null;
+  genres?: string[];
+  posterPath?: string | null;
+  backdropPath?: string | null;
+  clearLogo?: string | null;
+  coverUrl?: string | null;
+  voteAverage?: number | null;
+  scores?: Record<string, number>;
+  ids: {
+    muse: string;
+    tmdb?: number | null;
+    tvdb?: number | null;
+    imdb?: string | null;
+    tvmaze?: number | null;
+    wikidata?: string | null;
+    musicbrainz?: string | null;
+  };
+  seasons?: { season_number: number; name?: string; air_date?: string | null; episode_count?: number; poster_path?: string | null; overview?: string }[];
+  revision: number;
+};
+
+export type MuseEntityRecord = {
+  museId: string;
+  kind: MuseEntityKind;
+  title: string;
+  year: number | null;
+  status: 'active' | 'merged' | 'deleted';
+  mergedInto: string | null;
+  canonical: MuseEntityCanonical;
+  revision: number;
+};
+
+export type MuseUnitRecord = {
+  museId: string;
+  entityMuseId: string;
+  parentMuseId: string | null;
+  kind: 'season' | 'episode' | 'disc' | 'track';
+  title: string | null;
+  airDate: string | null;
+  numbering: Record<string, unknown>;
+  canonical: Record<string, unknown>;
+  status: 'active' | 'orphaned' | 'merged';
+  revision: number;
+};
+
+/** Parses Retry-After + cooldownUntil metadata from an aggregator 429/403 response into a typed Error. */
+async function buildAggregatorRateLimitError(res: Response, url: string, label: string): Promise<Error> {
+  const after = Number(res.headers.get('retry-after'));
+  const bodyText = await res.text().catch(() => '');
+  const coolMatch = /cooling down until\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))/i.exec(bodyText)
+    ?? /"cooldownUntil"\s*:\s*"(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))"/i.exec(bodyText);
+  const parsedUntil = coolMatch ? Date.parse(coolMatch[1]!) : NaN;
+  const cooldownUntilMs = Number.isFinite(parsedUntil) && parsedUntil > Date.now()
+    ? Math.min(parsedUntil, Date.now() + 24 * 60 * 60_000)
+    : undefined;
+  const headerRetryAfter = Number.isFinite(after) && after > 0 ? after : undefined;
+  const retryAfterSec = cooldownUntilMs !== undefined
+    ? Math.max(headerRetryAfter ?? 0, Math.ceil((cooldownUntilMs - Date.now()) / 1000))
+    : headerRetryAfter;
+  const detail = bodyText.trim() ? `: ${bodyText.slice(0, 200)}` : '';
+  return Object.assign(
+    new Error(`${label} (${url})${detail}`),
+    {
+      statusCode: res.status,
+      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+      ...(cooldownUntilMs !== undefined ? { cooldownUntilMs } : {}),
+    },
+  );
+}
+
 /**
  * MUSE's shared cloud cache (the aggregator). Calls time out quickly so a slow or missing aggregator costs little;
  * callers then go to the provider themselves, and for a minute after a failure don't wait on it at all.
@@ -614,18 +699,23 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
      * away or hasn't deployed that music endpoint yet (without tripping the main circuit breaker), so the caller
      * falls back cleanly to `musicFetch` + local Postgres cache.
      */
-    async musicJson<T>(path: string): Promise<T | undefined> {
+    async musicJson<T>(path: string, musicOpts?: { throwOnRateLimit?: boolean }): Promise<T | undefined> {
       const key = endpointKey(path);
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
-      const res = await ask(`${root}${path}`, undefined, {
+      const url = `${root}${path}`;
+      const res = await ask(url, undefined, {
         allow501: true,
         timeoutMs: Math.max(opts.timeoutMs ?? 8000, 20_000),
         tripBreaker: false,
         tripOnTimeout: false,
         tripOn429: false,
         tripOn403: false,
+        return429: Boolean(musicOpts?.throwOnRateLimit),
       });
       if (!res) return undefined;
+      if (res.status === 429 && musicOpts?.throwOnRateLimit) {
+        throw await buildAggregatorRateLimitError(res, url, 'Music metadata endpoint is temporarily rate limited');
+      }
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
         return undefined;
@@ -654,11 +744,126 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (!res.ok) return undefined;
       return (await res.json()) as T;
     },
-    /** Fetches TVDB v4 episode orderings through the aggregator's TVDB key (no local TVDB_API_KEY needed). */
+    /** Fetches TVDB v4 series record through the aggregator's TVDB key & permanent per-provider store. */
+    async tvdbSeries(seriesId: number): Promise<Record<string, unknown> | undefined> {
+      const key = '/v1/tvdb/series';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const url = `${root}/v1/tvdb/series/${seriesId}`;
+      const res = await ask(url, undefined, {
+        allow501: true,
+        tripBreaker: false,
+        tripOnTimeout: false,
+        tripOn429: false,
+        tripOn403: false,
+        return429: true,
+      });
+      if (!res) return undefined;
+      if (res.status === 429) throw await buildAggregatorRateLimitError(res, url, 'TVDB series lookup is temporarily rate limited');
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as Record<string, unknown>;
+    },
+    /** Fetches TVDB v4 episode orderings through the aggregator's TVDB key without ever tripping the shared circuit breaker. */
     async tvdbEpisodes(seriesId: number, order = 'default', page = 0): Promise<{ episodes: Record<string, unknown>[]; hasMore: boolean } | undefined> {
-      const res = await ask(`${root}/v1/tvdb/series/${seriesId}/episodes/${encodeURIComponent(order)}?page=${page}`);
-      if (!res || !res.ok) return undefined;
+      const url = `${root}/v1/tvdb/series/${seriesId}/episodes/${encodeURIComponent(order)}?page=${page}`;
+      const res = await ask(url, undefined, {
+        allow501: true,
+        tripBreaker: false,
+        tripOnTimeout: false,
+        tripOn429: false,
+        tripOn403: false,
+        return429: true,
+      });
+      if (!res) return undefined;
+      if (res.status === 429) throw await buildAggregatorRateLimitError(res, url, 'TVDB episode lookup is temporarily rate limited');
+      if (!res.ok) return undefined;
       return (await res.json()) as { episodes: Record<string, unknown>[]; hasMore: boolean };
+    },
+    /** Batch-resolves up to 50 external IDs (TMDB/TVDB/IMDb/MBID/MuseID) into canonical MuseID entities in 1 call. */
+    async museResolve(
+      items: { provider: string; namespace?: string; value: string; kind?: MuseEntityKind }[],
+      resolveOpts: { cacheOnly?: boolean; throwOnRateLimit?: boolean; headers?: Record<string, string> } = {},
+    ): Promise<{ requested: number; hydrated: number; cacheHits: number; items: Record<string, MuseEntityRecord | null> } | undefined> {
+      const key = '/v1/muse/resolve';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const url = `${root}${key}`;
+      const res = await ask(url, { items: items.slice(0, 50), cacheOnly: Boolean(resolveOpts.cacheOnly) }, {
+        allow501: true,
+        timeoutMs: Math.max(opts.timeoutMs ?? 8000, 20_000),
+        headers: resolveOpts.headers,
+        tripBreaker: false,
+        tripOn429: false,
+        tripOn403: false,
+        return429: true,
+        return403: true,
+      });
+      if (!res) return undefined;
+      if (res.status === 429 || res.status === 403) {
+        if (resolveOpts.throwOnRateLimit) throw await buildAggregatorRateLimitError(res, url, 'MuseID batch resolution is temporarily rate limited');
+        return undefined;
+      }
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      const raw = (await res.json()) as { requested?: number; hydrated?: number; cacheHits?: number; items?: Record<string, MuseEntityRecord | null> };
+      if (!raw || typeof raw !== 'object' || !raw.items) return undefined;
+      return {
+        requested: typeof raw.requested === 'number' ? raw.requested : items.length,
+        hydrated: typeof raw.hydrated === 'number' ? raw.hydrated : 0,
+        cacheHits: typeof raw.cacheHits === 'number' ? raw.cacheHits : 0,
+        items: raw.items,
+      };
+    },
+    /** Fetches a single canonical MuseID entity (follows merges automatically). */
+    async museEntity(museId: string, entityOpts: { units?: boolean; hydrateUnits?: boolean } = {}): Promise<(MuseEntityRecord & { units?: MuseUnitRecord[] }) | undefined> {
+      const key = '/v1/muse';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const qs = new URLSearchParams();
+      if (entityOpts.units) qs.set('units', '1');
+      if (entityOpts.hydrateUnits) qs.set('hydrateUnits', '1');
+      const res = await ask(`${root}/v1/muse/${encodeURIComponent(museId)}${qs.size ? `?${qs}` : ''}`, undefined, {
+        allow501: true,
+        tripBreaker: false,
+        tripOn429: false,
+        tripOn403: false,
+      });
+      if (!res) return undefined;
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as MuseEntityRecord & { units?: MuseUnitRecord[] };
+    },
+    /** Fetches canonical child units (seasons/episodes or tracks) for a MuseID. */
+    async museUnits(museId: string, unitOpts: { hydrate?: boolean; cacheOnly?: boolean; force?: boolean } = {}): Promise<{ museId: string; kind: MuseEntityKind; count: number; units: MuseUnitRecord[] } | undefined> {
+      const key = '/v1/muse/units';
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      const qs = new URLSearchParams();
+      if (unitOpts.hydrate === false) qs.set('hydrate', '0');
+      if (unitOpts.cacheOnly) qs.set('cacheOnly', '1');
+      if (unitOpts.force) qs.set('force', '1');
+      const url = `${root}/v1/muse/${encodeURIComponent(museId)}/units${qs.size ? `?${qs}` : ''}`;
+      const res = await ask(url, undefined, {
+        allow501: true,
+        tripBreaker: false,
+        tripOn429: false,
+        tripOn403: false,
+        return429: true,
+      });
+      if (!res) return undefined;
+      if (res.status === 429) throw await buildAggregatorRateLimitError(res, url, 'MuseID unit lookup is temporarily rate limited');
+      if (await isRouteMissing(res)) {
+        endpointUnsupportedUntil.set(key, Date.now() + 300_000);
+        return undefined;
+      }
+      if (!res.ok) return undefined;
+      return (await res.json()) as { museId: string; kind: MuseEntityKind; count: number; units: MuseUnitRecord[] };
     },
     /** Searches TheTVDB v4 through the aggregator's TVDB key & shared cache (no local TVDB_API_KEY needed). */
     async tvdbSearch(
@@ -815,8 +1020,12 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
           if (!entry || typeof entry !== 'object') continue;
           const kind = (entry as { kind?: unknown }).kind;
           const id = (entry as { id?: unknown }).id;
+          const requestedId = (entry as { requestedId?: unknown }).requestedId;
           if ((kind === 'movie' || kind === 'tv') && typeof id === 'number' && Number.isFinite(id)) {
             normalized[`${kind}:${id}`] = entry;
+          }
+          if ((kind === 'movie' || kind === 'tv') && typeof requestedId === 'number' && Number.isFinite(requestedId)) {
+            normalized[`${kind}:${requestedId}`] = entry;
           }
         }
       } else if (typeof raw.items === 'object') {

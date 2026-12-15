@@ -33,6 +33,7 @@ const MUSIC_METADATA_JOB_KINDS = ['identify-artist', 'sync-album-tracks', 'sync-
 const MUSIC_METADATA_JOB_SET = new Set<string>(MUSIC_METADATA_JOB_KINDS);
 const ALL_METADATA_JOB_SET = new Set<string>([...METADATA_JOB_KINDS, ...MUSIC_METADATA_JOB_KINDS]);
 const metadataCooldownByDb = new WeakMap<pg.Pool, number>();
+const tvdbCooldownByDb = new WeakMap<pg.Pool, number>();
 const musicCooldownByDb = new WeakMap<pg.Pool, number>();
 const metadataStreakByDb = new WeakMap<pg.Pool, number>();
 const musicStreakByDb = new WeakMap<pg.Pool, number>();
@@ -53,6 +54,21 @@ export function metadataCooldownRemainingMs(db: pg.Pool): number {
 export function clearMetadataCooldown(db: pg.Pool) {
   metadataCooldownByDb.delete(db);
   metadataStreakByDb.delete(db);
+}
+
+export function setTvdbCooldown(db: pg.Pool, waitMs: number) {
+  const until = Date.now() + Math.max(1000, Math.min(waitMs, MAX_EXPLICIT_COOLDOWN_MS));
+  const cur = tvdbCooldownByDb.get(db) ?? 0;
+  if (until > cur) tvdbCooldownByDb.set(db, until);
+}
+
+export function tvdbCooldownRemainingMs(db: pg.Pool): number {
+  const until = tvdbCooldownByDb.get(db) ?? 0;
+  return Math.max(0, until - Date.now());
+}
+
+export function clearTvdbCooldown(db: pg.Pool) {
+  tvdbCooldownByDb.delete(db);
 }
 
 export function setMusicMetadataCooldown(db: pg.Pool, waitMs: number) {

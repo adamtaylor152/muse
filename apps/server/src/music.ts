@@ -9,7 +9,7 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { resolveBin } from './bins.ts';
 import { enqueue, logActivity } from './jobs.ts';
-import { upsertWork } from './library.ts';
+import { attachAliases, upsertWork } from './library.ts';
 
 export const COVER = (rg: string) => `https://coverartarchive.org/release-group/${rg}/front-500`;
 export const CAA_RELEASE_COVER = (releaseMbid: string, caaId?: number | null) =>
@@ -366,7 +366,23 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string,
   // Prefer 1-call assembled artist+discography record from the shared aggregator cache before separate MB lookups.
   let aggArtist: AggArtist | undefined;
   if (agg) {
-    aggArtist = await agg.musicJson<AggArtist>(`/v1/music/artist/${encodeURIComponent(a.mbid.toLowerCase())}`).catch(() => undefined);
+    aggArtist = await agg.musicJson<AggArtist>(`/v1/music/artist/${encodeURIComponent(a.mbid.toLowerCase())}`, { throwOnRateLimit: true }).catch((err) => {
+      const s = (err as { statusCode?: number; status?: number }).statusCode ?? (err as { status?: number }).status;
+      if (s === 429) throw err;
+      return undefined;
+    });
+    // Best-effort canonical MuseID linkage for the artist work.
+    if (typeof agg.museResolve === 'function') {
+      void agg.museResolve([{ provider: 'musicbrainz', namespace: 'artist', value: a.mbid.toLowerCase(), kind: 'artist' }], { cacheOnly: true })
+        .then(async (r) => {
+          const hit = r?.items?.[`musicbrainz:artist:${a.mbid.toLowerCase()}`];
+          if (hit?.museId) {
+            await db.query(`update work set muse_id = coalesce(muse_id, $2) where id = $1`, [artistId, hit.museId]);
+            await attachAliases(db, artistId, [{ provider: 'muse', namespace: 'artist', value: hit.museId }]);
+          }
+        })
+        .catch(() => undefined);
+    }
   }
 
   let current: {
@@ -546,10 +562,102 @@ async function followRedirect(db: pg.Pool, namespace: string, from: string, to: 
   return w?.work_id ?? undefined;
 }
 
-/** Track list from the most common edition (official, most tracks win ties). Tracks are units; files map to them by track number. */
-export async function syncAlbumTracks(db: pg.Pool, mb: MusicBrainz, albumId: string) {
+/** Track list from the most common edition (official, most tracks win ties). Prefers 1-call assembled aggregator album before raw MusicBrainz lookups. */
+export async function syncAlbumTracks(db: pg.Pool, mb: MusicBrainz, albumId: string, agg?: Aggregator) {
   const { rows: [rg] } = await db.query<{ value: string }>(`select value from external_id where work_id = $1 and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current'`, [albumId]);
   if (!rg) return;
+
+  const { rows: [{ pinned } = { pinned: null }] } = await db.query<{ pinned: string | null }>(`select metadata->'edition'->>'mbid' as pinned from work where id = $1 and (metadata->'edition'->>'pinned')::boolean`, [albumId]);
+
+  type AggAlbum = {
+    mbid?: string;
+    title?: string;
+    artistName?: string | null;
+    firstReleaseDate?: string | null;
+    primaryType?: string | null;
+    secondaryTypes?: string[];
+    genres?: string[];
+    rating?: number | null;
+    relations?: MbRelation[];
+    tracks?: { disc?: number; position?: number; title?: string; lengthMs?: number | null; recordingMbid?: string | null }[];
+  };
+  // Skip aggregator shortcut if the user pinned a specific MusicBrainz release edition.
+  // Propagate aggregator 429 cleanly so we never fall through to 2 raw MusicBrainz calls while rate-limited.
+  const aggAlbum = agg && !pinned
+    ? await agg.musicJson<AggAlbum>(`/v1/music/album/${encodeURIComponent(rg.value.toLowerCase())}`, { throwOnRateLimit: true }).catch((err) => {
+        const s = (err as { statusCode?: number; status?: number }).statusCode ?? (err as { status?: number }).status;
+        if (s === 429) throw err;
+        return undefined;
+      })
+    : undefined;
+
+  if (agg && typeof agg.museResolve === 'function') {
+    void agg.museResolve([{ provider: 'musicbrainz', namespace: 'release_group', value: rg.value.toLowerCase(), kind: 'album' }], { cacheOnly: true })
+      .then(async (r) => {
+        const hit = r?.items?.[`musicbrainz:release_group:${rg.value.toLowerCase()}`];
+        if (hit?.museId) {
+          await db.query(`update work set muse_id = coalesce(muse_id, $2) where id = $1`, [albumId, hit.museId]);
+          await attachAliases(db, albumId, [{ provider: 'muse', namespace: 'album', value: hit.museId }]);
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  if (aggAlbum && aggAlbum.title && Array.isArray(aggAlbum.tracks) && aggAlbum.tracks.length > 0) {
+    const year = aggAlbum.firstReleaseDate ? Number(aggAlbum.firstReleaseDate.slice(0, 4)) || null : null;
+    const genres = cleanGenres(aggAlbum.genres);
+    const links = extractMusicLinks(aggAlbum.relations, 'release-group', aggAlbum.mbid ?? rg.value);
+    await db.query(
+      `update work set title = $2, year = coalesce($3, year),
+         metadata = metadata || $4::jsonb || case when coalesce((metadata->>'customCover')::boolean, false) then '{}'::jsonb else jsonb_build_object('poster_path', $5::text) end,
+         updated_at = now()
+       where id = $1`,
+      [
+        albumId,
+        aggAlbum.title,
+        year,
+        {
+          ...(aggAlbum.artistName ? { artistName: aggAlbum.artistName } : {}),
+          ...(aggAlbum.firstReleaseDate ? { releaseDate: aggAlbum.firstReleaseDate } : {}),
+          ...(aggAlbum.primaryType ? { primaryType: aggAlbum.primaryType } : {}),
+          ...(aggAlbum.secondaryTypes?.length ? { secondaryTypes: aggAlbum.secondaryTypes } : {}),
+          ...(genres.length ? { genres } : {}),
+          ...(aggAlbum.rating != null ? { rating: Number(aggAlbum.rating.toFixed(1)) } : {}),
+          links,
+        },
+        COVER(aggAlbum.mbid ?? rg.value),
+      ],
+    );
+    for (const t of aggAlbum.tracks) {
+      if (!t.title) continue;
+      const disc = typeof t.disc === 'number' && t.disc > 0 ? t.disc : 1;
+      const pos = typeof t.position === 'number' && t.position > 0 ? t.position : 1;
+      // Scope aggregated track keys per album (release_group + disc + track) so compilations/deluxe editions
+      // sharing the same MusicBrainz recording MBID never collide or skip tracks.
+      const trackKey = `agg:${rg.value.toLowerCase()}:${disc}:${pos}`;
+      const known = await db.query<{ unit_id: string }>(
+        `select unit_id from external_id where provider = 'musicbrainz' and namespace = 'track' and value = $1`,
+        [trackKey],
+      );
+      if (known.rows[0]) continue;
+      const byPos = await db.query<{ id: string }>(
+        `select id from unit where work_id = $1 and kind = 'track' and (numbering->>'disc')::int = $2 and (numbering->>'track')::int = $3 limit 1`,
+        [albumId, disc, pos],
+      );
+      if (byPos.rows[0]) {
+        await db.query(`insert into external_id (provider, namespace, value, unit_id) values ('musicbrainz', 'track', $1, $2) on conflict do nothing`, [trackKey, byPos.rows[0].id]);
+        continue;
+      }
+      const { rows: [u] } = await db.query<{ id: string }>(
+        `insert into unit (work_id, kind, title, numbering, metadata) values ($1, 'track', $2, $3, $4) returning id`,
+        [albumId, t.title, { disc, track: pos }, { lengthMs: t.lengthMs ?? null, recordingMbid: t.recordingMbid ?? null }],
+      );
+      await db.query(`insert into external_id (provider, namespace, value, unit_id) values ('musicbrainz', 'track', $1, $2) on conflict do nothing`, [trackKey, u!.id]);
+    }
+    await mapMusicFiles(db, albumId);
+    return;
+  }
+
   const rgInfo = await mb.releaseGroup(rg.value, { inc: ['artist-credits', 'genres', 'tags', 'ratings', 'url-rels'] }).catch(() => undefined);
   if (rgInfo) {
     const year = rgInfo.firstReleaseDate ? Number(rgInfo.firstReleaseDate.slice(0, 4)) || null : null;
@@ -577,7 +685,6 @@ export async function syncAlbumTracks(db: pg.Pool, mb: MusicBrainz, albumId: str
       ],
     );
   }
-  const { rows: [{ pinned } = { pinned: null }] } = await db.query<{ pinned: string | null }>(`select metadata->'edition'->>'mbid' as pinned from work where id = $1 and (metadata->'edition'->>'pinned')::boolean`, [albumId]);
   const all = await mb.releases(rg.value);
   const editions = all.filter((e) => e.status === 'Official' || !e.status);
   // A chosen edition wins; otherwise the earliest official one.

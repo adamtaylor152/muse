@@ -422,7 +422,7 @@ export function coreHandlers(
       await syncAlbums(db, mb, String(workId), agg);
       await mapMusicFiles(db, String(workId));
     },
-    'sync-album-tracks': async ({ workId }) => syncAlbumTracks(db, musicBrainz(musicF), String(workId)),
+    'sync-album-tracks': async ({ workId }) => syncAlbumTracks(db, musicBrainz(musicF), String(workId), agg),
     'sync-artists': async () => {
       const mb = musicBrainz(musicF);
       // Only refresh monitored artists stale for 7+ days (capped per daily run) so huge libraries never flood MusicBrainz.
