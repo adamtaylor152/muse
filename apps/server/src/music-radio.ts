@@ -175,10 +175,11 @@ export async function relayRemoteAudioStream(
   }
 }
 
-const RADIO_BROWSER_MIRRORS = [
+export const RADIO_BROWSER_MIRRORS = [
   'https://de1.api.radio-browser.info',
-  'https://at1.api.radio-browser.info',
-  'https://nl1.api.radio-browser.info',
+  'https://de2.api.radio-browser.info',
+  'https://fi1.api.radio-browser.info',
+  'https://all.api.radio-browser.info',
 ];
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -277,51 +278,123 @@ function serializeSavedStation(r: SavedStationRow) {
 
 export function musicRadioRoutes(
   app: FastifyInstance,
-  { db, fetch: fetchImpl, agg, allowLoopbackSpeakers = false }: {
+  { db, fetch: fetchImpl, directFetch, agg, allowLoopbackSpeakers = false }: {
     db: pg.Pool;
     fetch?: typeof fetch;
+    directFetch?: typeof fetch;
     agg?: Aggregator;
     allowLoopbackSpeakers?: boolean;
   },
 ) {
   const f = fetchImpl ?? fetch;
+  const direct = directFetch ?? f;
   const cache = new Map<string, { expiresAt: number; data: RadioBrowserStation[] }>();
 
+  function getCached(cacheKey: string): RadioBrowserStation[] | null {
+    const cached = cache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.data;
+    if (cached) cache.delete(cacheKey);
+    return null;
+  }
+
+  function setCached(cacheKey: string, data: RadioBrowserStation[]) {
+    if (cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest) cache.delete(oldest);
+    }
+    cache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, data });
+  }
+
+  function normalizeStations(rows: unknown[]): RadioBrowserStation[] {
+    const normalized: RadioBrowserStation[] = [];
+    const seen = new Set<string>();
+    for (const item of rows) {
+      if (!item || typeof item !== 'object') continue;
+      const st = normalizeRadioBrowserStation(item as Record<string, unknown>);
+      if (!st || seen.has(st.streamUrl)) continue;
+      seen.add(st.streamUrl);
+      normalized.push(st);
+    }
+    return normalized;
+  }
+
+  async function queryAggregatorDirectory(params: {
+    q?: string;
+    tag?: string;
+    country?: string;
+    limit: number;
+  }): Promise<RadioBrowserStation[] | null> {
+    if (!agg) return null;
+    try {
+      const fromAgg = await agg.musicRadioDirectory<{ stations?: unknown[] }>(params);
+      if (Array.isArray(fromAgg?.stations) && fromAgg.stations.length > 0) {
+        const stations = normalizeStations(fromAgg.stations);
+        if (stations.length) return stations;
+      }
+    } catch {
+      // Fall through to direct Radio Browser mirrors on aggregator failure or malformed payload
+    }
+    return null;
+  }
+
+  async function fetchMirror(
+    fetcher: typeof fetch,
+    mirror: string,
+    pathAndQuery: string,
+  ): Promise<{ stations?: RadioBrowserStation[]; err?: Error; fromAggregator?: boolean }> {
+    try {
+      const res = await fetcher(`${mirror}${pathAndQuery}`, {
+        headers: { 'user-agent': 'Muse360/1.0 (https://github.com/adamtaylor152/muse)', accept: 'application/json' },
+        signal: AbortSignal.timeout(6000),
+      });
+      const fromAgg = res.headers.has('x-muse-routed-url') || res.headers.has('x-muse-aggregator');
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        return {
+          err: new Error(`Radio Browser mirror returned HTTP ${res.status}`),
+          fromAggregator: fromAgg,
+        };
+      }
+      const rows = (await res.json()) as unknown;
+      if (!Array.isArray(rows)) {
+        return {
+          err: new Error('Radio Browser returned an unexpected response'),
+          fromAggregator: fromAgg,
+        };
+      }
+      return { stations: normalizeStations(rows) };
+    } catch (err) {
+      return {
+        err: err instanceof Error ? err : new Error('Radio Browser unreachable'),
+        fromAggregator: fetcher !== direct,
+      };
+    }
+  }
+
   async function queryRadioBrowser(pathAndQuery: string): Promise<RadioBrowserStation[]> {
-    const now = Date.now();
-    const cached = cache.get(pathAndQuery);
-    if (cached && cached.expiresAt > now) return cached.data;
+    const cached = getCached(pathAndQuery);
+    if (cached) return cached;
 
     let lastErr: Error | null = null;
-    for (const mirror of RADIO_BROWSER_MIRRORS) {
-      try {
-        const res = await f(`${mirror}${pathAndQuery}`, {
-          headers: { 'user-agent': 'Muse360/1.0 (https://github.com/adamtaylor152/muse)', accept: 'application/json' },
-          signal: AbortSignal.timeout(6000),
-        });
-        if (!res.ok) {
-          lastErr = new Error(`Radio Browser mirror returned HTTP ${res.status}`);
-          continue;
+    for (let i = 0; i < RADIO_BROWSER_MIRRORS.length; i++) {
+      const mirror = RADIO_BROWSER_MIRRORS[i]!;
+      // Only try the aggregator-wrapped fetch on the first mirror; if it fails (including
+      // aggregator 429/403/5xx or timeout), fall back to direct Radio Browser mirrors so we
+      // never stall or loop against a degraded aggregator.
+      const primaryFetcher = i === 0 ? f : direct;
+      const first = await fetchMirror(primaryFetcher, mirror, pathAndQuery);
+      if (first.stations) {
+        setCached(pathAndQuery, first.stations);
+        return first.stations;
+      }
+      if (first.err) lastErr = first.err;
+      if (i === 0 && primaryFetcher !== direct && first.fromAggregator) {
+        const fallback = await fetchMirror(direct, mirror, pathAndQuery);
+        if (fallback.stations) {
+          setCached(pathAndQuery, fallback.stations);
+          return fallback.stations;
         }
-        const rows = (await res.json()) as unknown;
-        if (!Array.isArray(rows)) continue;
-        const normalized: RadioBrowserStation[] = [];
-        const seen = new Set<string>();
-        for (const item of rows) {
-          if (!item || typeof item !== 'object') continue;
-          const st = normalizeRadioBrowserStation(item as Record<string, unknown>);
-          if (!st || seen.has(st.streamUrl)) continue;
-          seen.add(st.streamUrl);
-          normalized.push(st);
-        }
-        if (cache.size >= MAX_CACHE_ENTRIES) {
-          const oldest = cache.keys().next().value;
-          if (oldest) cache.delete(oldest);
-        }
-        cache.set(pathAndQuery, { expiresAt: now + CACHE_TTL_MS, data: normalized });
-        return normalized;
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error('Radio Browser unreachable');
+        if (fallback.err) lastErr = fallback.err;
       }
     }
     throw lastErr ?? new Error('Radio Browser directory unavailable');
@@ -343,42 +416,30 @@ export function musicRadioRoutes(
     },
   }, async (req, reply) => {
     const limit = Math.max(1, Math.min(50, Number(req.query.limit || 24)));
-    // Prefer the shared Muse Aggregator Radio Browser cache when available
-    if (agg) {
-      try {
-        const fromAgg = await agg.musicRadioDirectory<{ stations?: unknown[] }>({
-          q: req.query.q?.trim(),
-          tag: req.query.tag?.trim().toLowerCase(),
-          country: req.query.country?.trim(),
-          limit,
-        });
-        if (Array.isArray(fromAgg?.stations) && fromAgg.stations.length > 0) {
-          const seen = new Set<string>();
-          const stations: RadioBrowserStation[] = [];
-          for (const raw of fromAgg.stations) {
-            if (!raw || typeof raw !== 'object') continue;
-            const st = normalizeRadioBrowserStation(raw as Record<string, unknown>);
-            if (!st || seen.has(st.streamUrl)) continue;
-            seen.add(st.streamUrl);
-            stations.push(st);
-          }
-          if (stations.length) return { stations };
-        }
-      } catch {
-        // Fall through to direct Radio Browser mirrors on aggregator failure or malformed payload
-      }
-    }
+    const q = req.query.q?.trim();
+    const tag = req.query.tag?.trim().toLowerCase();
+    const country = req.query.country?.trim();
     const qs = new URLSearchParams({
       hidebroken: 'true',
       order: 'clickcount',
       reverse: 'true',
       limit: String(limit),
     });
-    if (req.query.q?.trim()) qs.set('name', req.query.q.trim());
-    if (req.query.tag?.trim()) qs.set('tag', req.query.tag.trim().toLowerCase());
-    if (req.query.country?.trim()) qs.set('country', req.query.country.trim());
+    if (q) qs.set('name', q);
+    if (tag) qs.set('tag', tag);
+    if (country) qs.set('country', country);
+    const pathAndQuery = `/json/stations/search?${qs.toString()}`;
+    const cached = getCached(pathAndQuery);
+    if (cached) return { stations: cached };
+
+    // Prefer the shared Muse Aggregator Radio Browser cache when available
+    const fromAgg = await queryAggregatorDirectory({ q, tag, country, limit });
+    if (fromAgg) {
+      setCached(pathAndQuery, fromAgg);
+      return { stations: fromAgg };
+    }
     try {
-      const stations = await queryRadioBrowser(`/json/stations/search?${qs.toString()}`);
+      const stations = await queryRadioBrowser(pathAndQuery);
       return { stations };
     } catch (err) {
       return reply.code(502).send({ error: (err as Error).message });
@@ -394,8 +455,17 @@ export function musicRadioRoutes(
     },
   }, async (req, reply) => {
     const limit = Math.max(1, Math.min(50, Number(req.query.limit || 24)));
+    const pathAndQuery = `/json/stations/topclick/${limit}`;
+    const cached = getCached(pathAndQuery);
+    if (cached) return { stations: cached };
+
+    const fromAgg = await queryAggregatorDirectory({ limit });
+    if (fromAgg) {
+      setCached(pathAndQuery, fromAgg);
+      return { stations: fromAgg };
+    }
     try {
-      const stations = await queryRadioBrowser(`/json/stations/topclick/${limit}`);
+      const stations = await queryRadioBrowser(pathAndQuery);
       return { stations };
     } catch (err) {
       return reply.code(502).send({ error: (err as Error).message });

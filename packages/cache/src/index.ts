@@ -326,6 +326,7 @@ export type TokenStore = { get(): Promise<string | null | undefined>; set(token:
 
 const RADIO_BROWSER_HOSTS = new Set([
   'de1.api.radio-browser.info',
+  'de2.api.radio-browser.info',
   'nl1.api.radio-browser.info',
   'fi1.api.radio-browser.info',
   'at1.api.radio-browser.info',
@@ -1275,6 +1276,7 @@ export const PROVIDER_RATES: Record<string, number> = {
   'assets.fanart.tv': 10,
   's4.anilist.co': 10,
   'de1.api.radio-browser.info': 5,
+  'de2.api.radio-browser.info': 5,
   'nl1.api.radio-browser.info': 5,
   'fi1.api.radio-browser.info': 5,
   'at1.api.radio-browser.info': 5,
