@@ -237,7 +237,7 @@ export function buildApp({
   libraryImportRoutes(app, { db, tmdb, agg, fetch: fetchImpl, musicFetch });
   acquireRoutes(app, { db, fetch: fetchImpl });
   wantedRoutes(app, { db, fetch: fetchImpl });
-  peopleRoutes(app, { db, tmdb, fetch: fetchImpl, musicFetch });
+  peopleRoutes(app, { db, tmdb, agg, fetch: fetchImpl, musicFetch });
   // Trakt for each person (sign-in goes through the aggregator), their watchlist kept in step, and lists.
   const t = trakt(db, agg, fetchImpl);
   traktRoutes(app, { db, t });
@@ -249,7 +249,7 @@ export function buildApp({
   collectionRoutes(app, { db, fetch: fetchImpl });
   watchedRoutes(app, { db, fetch: fetchImpl });
   ratingsRoutes(app, { db, fetch: fetchImpl });
-  musicRoutes(app, { db, fetch: musicFetch });
+  musicRoutes(app, { db, fetch: musicFetch, agg });
   musicDiscoverRoutes(app, { db, fetch: musicFetch, agg });
   musicListRoutes(app, { db, fetch: musicFetch, agg });
   musicPowerRoutes(app, { db, fetch: musicFetch, agg });
@@ -515,7 +515,7 @@ export function buildApp({
         type: 'object',
         properties: {
           kind: { enum: ['movie', 'tv', 'artist', 'album'] },
-          id: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[0-9a-fA-F-]+$' },
+          id: { type: 'string', minLength: 1, maxLength: 64, pattern: '^([0-9a-fA-F-]+|ms_[a-z]{1,2}_[0-9A-Za-z]{26})$' },
         },
       },
       querystring: {

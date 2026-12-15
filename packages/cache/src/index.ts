@@ -488,6 +488,9 @@ export type MuseEntityCanonical = {
   inProduction?: boolean | null;
   network?: string | null;
   certification?: string | null;
+  originalLanguage?: string | null;
+  collection?: { id?: number; name: string; posterPath?: string | null; backdropPath?: string | null } | null;
+  credits?: unknown;
   genres?: string[];
   posterPath?: string | null;
   backdropPath?: string | null;
@@ -758,7 +761,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         return429: true,
       });
       if (!res) return undefined;
-      if (res.status === 429) throw await buildAggregatorRateLimitError(res, url, 'TVDB series lookup is temporarily rate limited');
+      if (res.status === 429) throw Object.assign(await buildAggregatorRateLimitError(res, url, 'TVDB series lookup is temporarily rate limited'), { provider: 'tvdb' });
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
         return undefined;
@@ -778,7 +781,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         return429: true,
       });
       if (!res) return undefined;
-      if (res.status === 429) throw await buildAggregatorRateLimitError(res, url, 'TVDB episode lookup is temporarily rate limited');
+      if (res.status === 429) throw Object.assign(await buildAggregatorRateLimitError(res, url, 'TVDB episode lookup is temporarily rate limited'), { provider: 'tvdb' });
       if (!res.ok) return undefined;
       return (await res.json()) as { episodes: Record<string, unknown>[]; hasMore: boolean };
     },
@@ -820,19 +823,31 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       };
     },
     /** Fetches a single canonical MuseID entity (follows merges automatically). */
-    async museEntity(museId: string, entityOpts: { units?: boolean; hydrateUnits?: boolean } = {}): Promise<(MuseEntityRecord & { units?: MuseUnitRecord[] }) | undefined> {
+    async museEntity(museId: string, entityOpts: { units?: boolean; hydrateUnits?: boolean; throwOnRateLimit?: boolean } = {}): Promise<(MuseEntityRecord & { units?: MuseUnitRecord[] }) | undefined> {
       const key = '/v1/muse';
       if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
       const qs = new URLSearchParams();
       if (entityOpts.units) qs.set('units', '1');
       if (entityOpts.hydrateUnits) qs.set('hydrateUnits', '1');
-      const res = await ask(`${root}/v1/muse/${encodeURIComponent(museId)}${qs.size ? `?${qs}` : ''}`, undefined, {
+      const url = `${root}/v1/muse/${encodeURIComponent(museId)}${qs.size ? `?${qs}` : ''}`;
+      const res = await ask(url, undefined, {
         allow501: true,
         tripBreaker: false,
         tripOn429: false,
         tripOn403: false,
+        return429: true,
+        return403: true,
       });
       if (!res) return undefined;
+      if (res.status === 429 || res.status === 403) {
+        if (entityOpts.throwOnRateLimit !== false && res.status === 429) {
+          throw await buildAggregatorRateLimitError(res, url, 'MuseID entity lookup is temporarily rate limited');
+        }
+        if (entityOpts.throwOnRateLimit && res.status === 403) {
+          throw await buildAggregatorRateLimitError(res, url, 'MuseID entity lookup is temporarily blocked');
+        }
+        return undefined;
+      }
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
         return undefined;
@@ -969,6 +984,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         allow501: true,
         timeoutMs: Math.max(opts.timeoutMs ?? 8000, 20_000),
         headers,
+        tripBreaker: false,
         tripOn429: false,
         tripOn403: false,
         return429: true,

@@ -7,6 +7,7 @@ import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { cachedJson, type Aggregator } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import { defaultTemplates, EVENT_TYPES, generateVapidKeys, notify, preview, sampleEvent, testChannel, type ChannelConfig, type EventType, type NotifyEvent, type Template } from '@muse/notify';
 import type { FastifyInstance } from 'fastify';
@@ -16,7 +17,7 @@ import { parse } from '@muse/parser';
 import { can, USER_COLS, type User } from './auth.ts';
 import { resolveBin } from './bins.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
-import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
+import { enqueue, getSetting, logActivity, metadataCooldownRemainingMs, raise, setSetting } from './jobs.ts';
 import { plexClientId, userPlexToken } from './identity.ts';
 import { isPublicIp } from './music-power.ts';
 import { sanitizeErrorMessage, sealFields } from './secrets.ts';
@@ -106,12 +107,15 @@ export async function sendNotification(db: pg.Pool, e: NotifyPayload, f?: Fetch)
 const RATINGS = ['G', 'PG', 'PG-13', 'R', 'NC-17'];
 const TV_RATINGS = ['TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'];
 
-/** US certification from TMDB details (movies: release_dates, TV: content_ratings). */
+/** US certification from TMDB or canonical MuseID details (movies: release_dates, TV: content_ratings, MuseID: certification / muse.certification). */
 export function certification(payload: Record<string, unknown>): string | undefined {
   const rd = (payload.release_dates as { results?: { iso_3166_1: string; release_dates: { certification: string }[] }[] } | undefined)?.results;
   const movie = rd?.find((r) => r.iso_3166_1 === 'US')?.release_dates.find((d) => d.certification)?.certification;
   const tv = (payload.content_ratings as { results?: { iso_3166_1: string; rating: string }[] } | undefined)?.results?.find((r) => r.iso_3166_1 === 'US')?.rating;
-  return movie || tv || undefined;
+  const direct = typeof payload.certification === 'string' && payload.certification.trim() ? payload.certification.trim() : undefined;
+  const museObj = payload.muse as { certification?: unknown } | undefined;
+  const fromMuse = typeof museObj?.certification === 'string' && museObj.certification.trim() ? museObj.certification.trim() : undefined;
+  return movie || tv || direct || fromMuse || undefined;
 }
 
 export function overCap(cert: string | undefined, cap: string | null): boolean {
@@ -238,13 +242,79 @@ function normalizeEpisodes(raw?: Record<string, number[]>): Record<string, numbe
 }
 
 /** One click: auto-approvers get it added straight away; everyone else creates a pending request. Shared by the API and watchlist sync. */
-export async function createRequest(db: pg.Pool, tmdb: Tmdb | undefined, f: Fetch | undefined, u: User | undefined, body: RequestBody): Promise<{ code: number; body: unknown }> {
-  if (!tmdb) return out(503, { error: 'TMDB key not configured: set TMDB_API_KEY in .env' });
+export async function createRequest(
+  db: pg.Pool,
+  tmdb: Tmdb | undefined,
+  f: Fetch | undefined,
+  u: User | undefined,
+  body: RequestBody,
+  opts: { agg?: Aggregator } = {},
+): Promise<{ code: number; body: unknown }> {
+  if (!tmdb && !opts.agg) return out(503, { error: 'TMDB key not configured: set TMDB_API_KEY in .env' });
   const { type, tmdbId } = body;
   if (u && !can(u, 'request') && !can(u, `request_${type === 'movie' ? 'movie' : 'tv'}`)) return out(403, { error: 'Your account can’t make requests' });
   if (body.is4k && u && !can(u, 'request_4k')) return out(403, { error: 'Your account can’t request 4K' });
-  const details = (type === 'movie' ? await tmdb.get<Record<string, unknown> & { id: number; title?: string; release_date?: string }>(`/movie/${tmdbId}`, { append_to_response: 'external_ids,release_dates' })
-    : await tmdb.get<Record<string, unknown> & { id: number; name?: string; first_air_date?: string }>(`/tv/${tmdbId}`, { append_to_response: 'external_ids,content_ratings' }));
+  const path = type === 'movie' ? `/movie/${tmdbId}` : `/tv/${tmdbId}`;
+  const query = { append_to_response: type === 'movie' ? 'external_ids,release_dates' : 'external_ids,content_ratings' };
+  let details: (Record<string, unknown> & { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string }) | undefined =
+    (await db.query<{ payload: Record<string, unknown> & { id?: number } }>(
+      `select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2`,
+      [type, String(tmdbId)],
+    ).catch(() => ({ rows: [] as { payload: Record<string, unknown> & { id?: number } }[] }))).rows[0]?.payload as (Record<string, unknown> & { id: number }) | undefined;
+  let resolvedMuseId: string | null = typeof details?.museId === 'string'
+    ? details.museId
+    : typeof (details?.muse as { museId?: unknown } | undefined)?.museId === 'string'
+      ? String((details!.muse as { museId: string }).museId)
+      : null;
+
+  if ((!details || typeof details.id !== 'number') && opts.agg && typeof opts.agg.museResolve === 'function') {
+    const mres = await opts.agg.museResolve(
+      [{ provider: 'tmdb', namespace: type, value: String(tmdbId), kind: type === 'movie' ? 'movie' : 'series' }],
+      { cacheOnly: true },
+    ).catch(() => undefined);
+    const hit = mres?.items?.[`tmdb:${type}:${tmdbId}`];
+    if (hit?.museId) {
+      resolvedMuseId = hit.museId;
+      const c = hit.canonical;
+      details = {
+        id: c.ids.tmdb ?? tmdbId,
+        museId: hit.museId,
+        ...(type === 'movie' ? { title: c.title } : { name: c.title }),
+        ...(c.releaseDate ? { release_date: c.releaseDate } : {}),
+        ...(c.firstAirDate ? { first_air_date: c.firstAirDate } : {}),
+        ...(c.originalLanguage ? { original_language: c.originalLanguage } : {}),
+        ...(c.genres?.length ? { genres: c.genres.map((name) => ({ name })) } : {}),
+        ...(c.certification ? { certification: c.certification } : {}),
+        external_ids: { imdb_id: c.ids.imdb ?? undefined, tvdb_id: c.ids.tvdb ?? undefined },
+        muse: { museId: hit.museId, certification: c.certification ?? undefined },
+      };
+    }
+  }
+  if (!details || typeof details.id !== 'number') {
+    const coolingDown = metadataCooldownRemainingMs(db) > 0;
+    if (coolingDown) {
+      const cacheKey = `tmdb:${path}?${new URLSearchParams(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)))}`;
+      const { rows: [hit] } = await db.query<{ body: Record<string, unknown> & { id?: number } }>(
+        `select body from api_cache where key = $1 limit 1`,
+        [cacheKey],
+      ).catch(() => ({ rows: [] as { body: Record<string, unknown> & { id?: number } }[] }));
+      if (hit?.body && typeof hit.body.id === 'number') {
+        details = hit.body as Record<string, unknown> & { id: number };
+      } else {
+        return out(503, { error: 'Metadata service is temporarily cooling down. Please try again in a moment.' });
+      }
+    } else if (tmdb) {
+      details = await cachedJson<Record<string, unknown> & { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string }>(
+        db,
+        path,
+        query,
+        () => tmdb.get(path, query),
+        'tmdb',
+      );
+    } else {
+      return out(503, { error: 'TMDB key not configured: set TMDB_API_KEY in .env' });
+    }
+  }
   if (u && overCap(certification(details), u.ratingCap)) return out(403, { error: `This is rated ${certification(details)}, above your limit of ${u.ratingCap}` });
   const d = details as { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string; original_language?: string; genres?: { name: string }[]; external_ids?: { imdb_id?: string; tvdb_id?: number } };
   const rule = await matchRequestRule(db, {
@@ -258,7 +328,12 @@ export async function createRequest(db: pg.Pool, tmdb: Tmdb | undefined, f: Fetc
   const auto = rule?.autoApprove !== null && rule?.autoApprove !== undefined ? (can(u, 'admin') || rule.autoApprove) : baseAuto;
   const date = d.release_date || d.first_air_date;
   const ns = type === 'movie' ? 'movie' : 'series';
-  const aliases = [{ provider: 'tmdb', namespace: type, value: String(d.id) }, ...(d.external_ids?.imdb_id ? [{ provider: 'imdb', namespace: ns, value: d.external_ids.imdb_id }] : []), ...(d.external_ids?.tvdb_id ? [{ provider: 'tvdb', namespace: ns, value: String(d.external_ids.tvdb_id) }] : [])];
+  const aliases = [
+    { provider: 'tmdb', namespace: type, value: String(d.id) },
+    ...(resolvedMuseId ? [{ provider: 'muse', namespace: ns, value: resolvedMuseId }] : []),
+    ...(d.external_ids?.imdb_id ? [{ provider: 'imdb', namespace: ns, value: d.external_ids.imdb_id }] : []),
+    ...(d.external_ids?.tvdb_id ? [{ provider: 'tvdb', namespace: ns, value: String(d.external_ids.tvdb_id) }] : []),
+  ];
   const { id: workId } = await upsertWork(db, { kind: ns, title: d.title ?? d.name ?? 'Untitled', year: date ? Number(date.slice(0, 4)) : null, aliases, inLibrary: false });
   await saveTmdbRecord(db, type, details as Parameters<typeof saveTmdbRecord>[2]);
   const dupe = await db.query(`select id from request where work_id = $1 and status in ('pending', 'approved') and is_4k = $2`, [workId, Boolean(body.is4k)]);
@@ -480,7 +555,7 @@ export async function createMusicRequest(db: pg.Pool, f: Fetch | undefined, u: U
   return out(201, (await db.query(`${REQ_SELECT} where r.id = $1`, [r!.id])).rows[0]);
 }
 
-export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f, musicFetch }: { db: pg.Pool; tmdb?: Tmdb; fetch?: Fetch; musicFetch?: Fetch }) {
+export function peopleRoutes(app: FastifyInstance, { db, tmdb, agg, fetch: f, musicFetch }: { db: pg.Pool; tmdb?: Tmdb; agg?: Aggregator; fetch?: Fetch; musicFetch?: Fetch }) {
   const mf = musicFetch ?? f;
   notifyHook.send = (d, e) => sendNotification(d, e, f);
 
@@ -827,7 +902,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, fetch: f, musicFe
       },
     },
   }, async (req, reply) => {
-    const r = await createRequest(db, tmdb, f, req.user, req.body);
+    const r = await createRequest(db, tmdb, f, req.user, req.body, { agg });
     return reply.code(r.code).send(r.body);
   });
 

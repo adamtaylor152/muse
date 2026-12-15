@@ -24,7 +24,7 @@ import { getConfig, type Config } from './config.ts';
 import { enqueue, getSetting, logActivity, metadataCooldownRemainingMs, publish, resolve as resolveAttention, setSetting } from './jobs.ts';
 import { applyMonitorPreset, upsertWork, type Alias, type MonitorPreset } from './library.ts';
 import { ffprobeAvailable, probeFile, type MediaInfo } from './mediainfo.ts';
-import { mapMusicFiles, musicBrainz, syncAlbums } from './music.ts';
+import { mapMusicFiles, musicBrainz } from './music.ts';
 import { isAbsoluteCrossPlatform, sanitizeFilenameSegment } from './paths.ts';
 import { fromServerPath, normalizeAliases, type FolderMapping } from './routes-mediaserver.ts';
 
@@ -186,7 +186,7 @@ export type ApplyItemInput = {
   loosePaths?: string[];
   flatAlbumDirs?: string[];
   match: {
-    provider: 'tmdb' | 'musicbrainz';
+    provider: 'tmdb' | 'musicbrainz' | 'muse';
     id: string;
     title: string;
     year?: number | null;
@@ -478,6 +478,10 @@ export async function readMediaTags(filePath: string, kind: ImportKind, runner: 
   };
 
   if (kind === 'music') {
+    for (const key of ['muse', 'museid', 'muse_id', 'muse id']) {
+      const m = tags[key]?.match(/ms_(?:ar|al|tr)_[0-9A-HJKMNP-TV-Z]{26}/i);
+      if (m) add('muse', m[0]!.toLowerCase().startsWith('ms_al_') ? 'album' : 'artist', normalizeMuseId(m[0]!));
+    }
     for (const key of ['musicbrainz_albumartistid', 'musicbrainz album artist id', 'musicbrainz_artistid', 'musicbrainz artist id']) {
       const m = tags[key]?.match(new RegExp(UUID_RE, 'i'));
       if (m) add('musicbrainz', 'artist', m[0]!);
@@ -492,6 +496,10 @@ export async function readMediaTags(filePath: string, kind: ImportKind, runner: 
 
   const ns = kind === 'movie' ? 'movie' : 'series';
   const tmdbNs = kind === 'movie' ? 'movie' : 'tv';
+  for (const key of ['muse', 'museid', 'muse_id', 'muse id']) {
+    const m = tags[key]?.match(/ms_(?:m|s)_[0-9A-HJKMNP-TV-Z]{26}/i);
+    if (m) add('muse', ns, normalizeMuseId(m[0]!));
+  }
   if (tags.tmdb && /^\d+$/.test(tags.tmdb)) add('tmdb', tmdbNs, tags.tmdb);
   if (tags.imdb && /^tt\d{6,10}$/i.test(tags.imdb)) add('imdb', ns, tags.imdb);
   if (tags.tvdb && /^\d+$/.test(tags.tvdb)) add('tvdb', ns, tags.tvdb);
@@ -568,6 +576,18 @@ export function parseNfoContent(content: string, kind: ImportKind): NfoFacts {
   };
 
   if (kind === 'music') {
+    for (const m of content.matchAll(/<uniqueid\b[^>]*type=["']([^"']+)["'][^>]*>\s*([^<]+?)\s*<\/uniqueid>/gi)) {
+      const type = m[1]!.toLowerCase();
+      const val = m[2]!.trim();
+      if ((type === 'muse' || type === 'museid') && /^ms_(?:ar|al|tr)_[0-9A-HJKMNP-TV-Z]{26}$/i.test(val)) {
+        add('muse', val.toLowerCase().startsWith('ms_al_') ? 'album' : 'artist', normalizeMuseId(val));
+      }
+    }
+    const musicMuseTag = content.match(/<museid>\s*(ms_(?:ar|al|tr)_[0-9A-HJKMNP-TV-Z]{26})\s*<\/museid>/i);
+    if (musicMuseTag) {
+      const norm = normalizeMuseId(musicMuseTag[1]!);
+      add('muse', norm.startsWith('ms_al_') ? 'album' : 'artist', norm);
+    }
     const mbid = content.match(new RegExp(`<musicbrainzartistid>\\s*(${UUID_RE})\\s*</musicbrainzartistid>`, 'i'))
       ?? content.match(new RegExp(`musicbrainz\\.org/artist/(${UUID_RE})`, 'i'));
     if (mbid) add('musicbrainz', 'artist', mbid[1]!);
@@ -586,6 +606,8 @@ export function parseNfoContent(content: string, kind: ImportKind): NfoFacts {
     else if (type === 'tvdb' && /^\d+$/.test(val)) add('tvdb', ns, val);
     else if (type === 'imdb' && /^tt\d{6,10}$/i.test(val)) add('imdb', ns, val);
   }
+  const museTag = content.match(/<museid>\s*(ms_(?:m|s)_[0-9A-HJKMNP-TV-Z]{26})\s*<\/museid>/i);
+  if (museTag) add('muse', ns, normalizeMuseId(museTag[1]!));
   const tmdbTag = content.match(/<tmdbid>\s*(\d+)\s*<\/tmdbid>/i)
     ?? content.match(/themoviedb\.org\/(?:movie|tv)\/(\d+)/i);
   if (tmdbTag) add('tmdb', tmdbNs, tmdbTag[1]!);
@@ -2001,7 +2023,7 @@ export async function matchVideoItem(
  */
 export async function matchMusicItem(
   item: Pick<DiscoveredItem, 'parsedTitle' | 'embeddedAliases' | 'nfoSource' | 'nfoTitle' | 'primaryFile' | 'albumFolders' | 'isCompilation'>,
-  opts: { fetch?: typeof fetch; tagRunner?: TagRunner; mediaServerHint?: MediaServerHint } = {},
+  opts: { fetch?: typeof fetch; agg?: Aggregator; db?: pg.Pool; tagRunner?: TagRunner; mediaServerHint?: MediaServerHint } = {},
 ): Promise<MatchOutcome> {
   const mb = musicBrainz(opts.fetch);
 
@@ -2024,7 +2046,7 @@ export async function matchMusicItem(
     };
   }
 
-  // Check audio file tags for deterministic MBID or cleaner album_artist tag.
+  // Check audio file tags for deterministic MuseID/MBID or cleaner album_artist tag.
   let audioTags: MediaTagInfo | null = null;
   if (!item.embeddedAliases.length && !opts.mediaServerHint?.aliases.length && item.primaryFile) {
     audioTags = await readMediaTags(item.primaryFile, 'music', opts.tagRunner);
@@ -2034,6 +2056,70 @@ export async function matchMusicItem(
     mergeAliases(item.embeddedAliases, opts.mediaServerHint?.aliases ?? []),
     audioTags?.aliases ?? [],
   );
+  const museAlias = allAliases.find((a) => a.provider === 'muse');
+  if (museAlias) {
+    const normMuseId = normalizeMuseId(museAlias.value);
+    let museEntity = opts.agg && typeof opts.agg.museEntity === 'function'
+      ? await opts.agg.museEntity(normMuseId).catch(() => undefined)
+      : undefined;
+    if (!museEntity && opts.db) {
+      const { rows: [sr] } = await opts.db.query<{ payload: Record<string, unknown> }>(
+        `select payload from source_record where provider = 'muse' and value = $1 limit 1`,
+        [normMuseId],
+      ).catch(() => ({ rows: [] as { payload: Record<string, unknown> }[] }));
+      if (sr?.payload) {
+        const c = sr.payload as { title?: string; year?: number | null; ids?: { musicbrainz?: string | null }; coverUrl?: string | null; posterPath?: string | null; overview?: string | null };
+        museEntity = {
+          museId: normMuseId,
+          kind: 'artist',
+          title: c.title ?? item.parsedTitle,
+          year: c.year ?? null,
+          status: 'active',
+          mergedInto: null,
+          revision: 1,
+          canonical: {
+            museId: normMuseId,
+            kind: 'artist',
+            title: c.title ?? item.parsedTitle,
+            year: c.year ?? null,
+            posterPath: c.posterPath ?? c.coverUrl ?? null,
+            overview: c.overview ?? null,
+            ids: { muse: normMuseId, musicbrainz: c.ids?.musicbrainz ?? null },
+            revision: 1,
+          },
+        };
+      }
+    }
+    const mbid = museEntity?.canonical?.ids?.musicbrainz?.toLowerCase() ?? allAliases.find((a) => a.provider === 'musicbrainz')?.value.toLowerCase();
+    const resolvedAliases = mergeAliases(
+      [
+        { provider: 'muse', namespace: 'artist', value: museEntity?.museId ?? normMuseId },
+        ...(mbid ? [{ provider: 'musicbrainz', namespace: 'artist', value: mbid }] : []),
+      ],
+      allAliases,
+    );
+    const sig = item.embeddedAliases.length
+      ? (item.nfoSource ? 'NFO MuseID' : 'Embedded MuseID')
+      : opts.mediaServerHint?.aliases.length
+        ? `Matched via ${opts.mediaServerHint.serverName || opts.mediaServerHint.serverKind}`
+        : 'Audio tag MuseID';
+    return {
+      confidence: 'exact',
+      match: {
+        provider: 'musicbrainz',
+        id: mbid ?? `muse:${museEntity?.museId ?? normMuseId}`,
+        title: museEntity?.canonical?.title || museEntity?.title || opts.mediaServerHint?.title || item.nfoTitle || audioTags?.albumArtist || item.parsedTitle,
+        year: museEntity?.canonical?.year ?? museEntity?.year ?? null,
+        posterPath: museEntity?.canonical?.posterPath ?? museEntity?.canonical?.coverUrl ?? null,
+        overview: museEntity?.canonical?.overview ?? null,
+        score: 100,
+        aliases: resolvedAliases,
+      },
+      alternatives: [],
+      signals: [sig, `MuseID ${museEntity?.museId ?? normMuseId}`],
+      reason: '',
+    };
+  }
   const mbAlias = allAliases.find((a) => a.provider === 'musicbrainz');
   if (mbAlias) {
     const artist = await mb.artist(mbAlias.value).catch(() => null);
@@ -3743,7 +3829,7 @@ async function runScanSession(
         } else {
           const mediaServerHint = lookupMediaServerHint(msIndex, item);
           outcome = session.kind === 'music'
-            ? await matchMusicItem(item, { fetch: opts.fetch, tagRunner: opts.tagRunner, mediaServerHint })
+            ? await matchMusicItem(item, { fetch: opts.fetch, agg: opts.agg, db, tagRunner: opts.tagRunner, mediaServerHint })
             : await matchVideoItem(tmdb, { ...item, kind: session.kind }, {
                 cache,
                 tvdb: opts.tvdb,
@@ -3793,9 +3879,76 @@ export async function searchCandidates(
   rawQuery: string,
   fetchImpl?: typeof fetch,
   db?: pg.Pool,
+  agg?: Aggregator,
 ): Promise<MatchCandidate[]> {
   const q = rawQuery.trim();
   if (!q) return [];
+
+  // Direct pasted MuseID lookup (e.g. ms_m_..., ms_s_..., ms_ar_..., muse:ms_...): works across movie, TV, and music!
+  const pastedMuse = q.match(/^(?:muse[:#-])?(ms_(?:m|s|ar|al|tr)_[0-9A-HJKMNP-TV-Z]{26})$/i)?.[1];
+  if (pastedMuse) {
+    const normMuseId = normalizeMuseId(pastedMuse);
+    let entity = agg && typeof agg.museEntity === 'function'
+      ? await agg.museEntity(normMuseId).catch(() => undefined)
+      : undefined;
+    if (!entity && db) {
+      const { rows: [sr] } = await db.query<{ namespace: string; payload: Record<string, unknown> }>(
+        `select namespace, payload from source_record where provider = 'muse' and value = $1 limit 1`,
+        [normMuseId],
+      ).catch(() => ({ rows: [] as { namespace: string; payload: Record<string, unknown> }[] }));
+      if (sr?.payload) {
+        const c = sr.payload as { title?: string; year?: number | null; posterPath?: string | null; coverUrl?: string | null; overview?: string | null; voteAverage?: number | null; ids?: { tmdb?: number | null; tvdb?: number | null; imdb?: string | null; musicbrainz?: string | null } };
+        const entKind = (sr.namespace === 'movie' || sr.namespace === 'series' || sr.namespace === 'artist' || sr.namespace === 'album' || sr.namespace === 'track')
+          ? sr.namespace
+          : (kind === 'music' ? 'artist' : kind);
+        entity = {
+          museId: normMuseId,
+          kind: entKind,
+          title: c.title ?? normMuseId,
+          year: c.year ?? null,
+          status: 'active',
+          mergedInto: null,
+          revision: 1,
+          canonical: {
+            museId: normMuseId,
+            kind: entKind,
+            title: c.title ?? normMuseId,
+            year: c.year ?? null,
+            posterPath: c.posterPath ?? c.coverUrl ?? null,
+            overview: c.overview ?? null,
+            voteAverage: c.voteAverage ?? null,
+            ids: { muse: normMuseId, ...(c.ids ?? {}) },
+            revision: 1,
+          },
+        };
+      }
+    }
+    if (entity) {
+      const c = entity.canonical;
+      const isMusic = kind === 'music' || entity.kind === 'artist' || entity.kind === 'album' || entity.kind === 'track';
+      const ns = isMusic ? (entity.kind === 'album' ? 'album' : 'artist') : kind === 'movie' ? 'movie' : 'series';
+      const aliases: Alias[] = [{ provider: 'muse', namespace: ns, value: entity.museId }];
+      if (isMusic) {
+        if (c.ids.musicbrainz) aliases.push({ provider: 'musicbrainz', namespace: entity.kind === 'album' ? 'release_group' : 'artist', value: c.ids.musicbrainz.toLowerCase() });
+      } else {
+        if (c.ids.tmdb) aliases.push({ provider: 'tmdb', namespace: kind === 'movie' ? 'movie' : 'tv', value: String(c.ids.tmdb) });
+        if (c.ids.tvdb) aliases.push({ provider: 'tvdb', namespace: ns, value: String(c.ids.tvdb) });
+        if (c.ids.imdb) aliases.push({ provider: 'imdb', namespace: ns, value: c.ids.imdb.toLowerCase() });
+      }
+      return [{
+        provider: isMusic ? 'musicbrainz' : 'tmdb',
+        id: isMusic ? (c.ids.musicbrainz ?? `muse:${entity.museId}`) : (c.ids.tmdb ? String(c.ids.tmdb) : `muse:${entity.museId}`),
+        title: c.title || entity.title,
+        year: c.year ?? entity.year ?? null,
+        posterPath: c.posterPath ?? c.coverUrl ?? null,
+        overview: c.overview ?? null,
+        rating: typeof c.voteAverage === 'number' ? c.voteAverage : null,
+        score: 100,
+        aliases,
+      }];
+    }
+    return [];
+  }
 
   if (kind === 'music') {
     const mb = musicBrainz(fetchImpl);
@@ -4095,6 +4248,7 @@ async function computeNamingTargetPath(
     tmdbId: idOf('tmdb'),
     tvdbId: idOf('tvdb'),
     imdbId: idOf('imdb'),
+    museId: idOf('muse'),
   };
 
   if (kind === 'movie') {
@@ -4117,7 +4271,7 @@ async function computeNamingTargetPath(
   }
 
   // Music: keep album subfolder & filename under formatted artist folder.
-  const artistDir = join(rootPath, formatName(naming.artistFolder ?? '{artist}', { artist: match.title, title: match.title }, colons) || sanitizeFolder(match.title));
+  const artistDir = join(rootPath, formatName(naming.artistFolder ?? '{artist}', { artist: match.title, title: match.title, museId: idOf('muse') }, colons) || sanitizeFolder(match.title));
   const albumName = basename(dirname(filePath));
   return { dir: artistDir, filePath: join(artistDir, albumName, basename(filePath)) };
 }
@@ -4287,7 +4441,7 @@ const normalizeImportTags = (lists: (string[] | undefined)[]): string[] =>
 export async function applyLibraryImport(
   db: pg.Pool,
   input: ApplyLibraryInput,
-  opts: { watchRoots?: () => void; fetch?: typeof fetch } = {},
+  opts: { watchRoots?: () => void; fetch?: typeof fetch; agg?: Aggregator } = {},
 ) {
   const rootPath = input.rootPath.replace(/\/+$/, '') || '/';
   const session = input.sessionId ? await getLibraryScan(db, input.sessionId) : undefined;
@@ -4324,7 +4478,6 @@ export async function applyLibraryImport(
   const failed: string[] = [];
   const workKind = input.kind === 'music' ? 'artist' : input.kind;
   const mediaRe = input.kind === 'music' ? AUDIO_RE : VIDEO_RE;
-  const mb = input.kind === 'music' ? musicBrainz(opts.fetch) : undefined;
 
   let lastEmit = 0;
   for (let i = 0; i < input.items.length; i++) {
@@ -4397,13 +4550,21 @@ export async function applyLibraryImport(
         }))).filter((x): x is { path: string; size: number; mtime: Date } => Boolean(x));
       }
 
+      const rawId = String(it.match.id);
+      const isMuseMatchId = it.match.provider === 'muse' || /^muse:ms_/i.test(rawId) || /^ms_(?:m|s|ar|al|tr)_/i.test(rawId);
       const aliases: Alias[] = it.match.aliases?.length
         ? it.match.aliases
-        : [{
-          provider: it.match.provider,
-          namespace: it.match.provider === 'musicbrainz' ? 'artist' : input.kind === 'movie' ? 'movie' : 'tv',
-          value: String(it.match.id),
-        }];
+        : isMuseMatchId
+          ? [{
+              provider: 'muse',
+              namespace: workKind,
+              value: normalizeMuseId(rawId.replace(/^muse:/i, '')),
+            }]
+          : [{
+              provider: it.match.provider,
+              namespace: it.match.provider === 'musicbrainz' ? 'artist' : input.kind === 'movie' ? 'movie' : 'tv',
+              value: rawId,
+            }];
 
       const isExtraVersion = it.duplicateMode === 'version';
       if (isExtraVersion) workPath = null;
@@ -4489,8 +4650,8 @@ export async function applyLibraryImport(
         if (!hasTmdbId || input.items.length <= 50) {
           await enqueue(db, 'refresh-metadata', { workId }, { dedupeKey: `refresh-metadata:${workId}` });
         }
-      } else if (input.kind === 'music' && mb) {
-        await syncAlbums(db, mb, workId).catch(() => 0);
+      } else if (input.kind === 'music') {
+        await enqueue(db, 'sync-albums', { workId }, { dedupeKey: `sync-albums:${workId}` });
         await mapMusicFiles(db, workId).catch(() => undefined);
       }
 

@@ -30,11 +30,16 @@ export async function mergeWorks(db: pg.Pool, fromId: string, intoId: string, re
       `update external_id set work_id = $2 where work_id = $1 returning provider, namespace, value`, [fromId, intoId],
     );
     // The survivor joins the library only if the duplicate was in it (RETURNING would see the already-cleared added_at).
-    const { rows: [src] } = await client.query<{ added: boolean }>(`select added_at is not null as added from work where id = $1`, [fromId]);
+    const { rows: [src] } = await client.query<{ added: boolean; muse_id: string | null }>(`select added_at is not null as added, muse_id from work where id = $1`, [fromId]);
     const { rows: [w] } = await client.query<{ title: string }>(
-      `update work set status = 'merged', merged_into = $2, added_at = null, updated_at = now() where id = $1 returning title`, [fromId, intoId],
+      `update work set status = 'merged', merged_into = $2, added_at = null, muse_id = null, updated_at = now() where id = $1 returning title`, [fromId, intoId],
     );
-    if (src?.added) await client.query(`update work set added_at = coalesce(added_at, now()) where id = $1`, [intoId]);
+    if (src?.added || src?.muse_id) {
+      await client.query(
+        `update work set added_at = case when $2 then coalesce(added_at, now()) else added_at end, muse_id = coalesce(muse_id, $3), updated_at = now() where id = $1`,
+        [intoId, Boolean(src?.added), src?.muse_id ?? null],
+      );
+    }
     await client.query('commit');
     await logActivity(db, { kind: 'merged', workId: intoId, message: `Merged a duplicate of ${w?.title ?? 'a title'} (${reason})`, undo: { action: 'unmerge', from: fromId, into: intoId, moved, aliases } });
   } catch (err) {
@@ -77,16 +82,25 @@ export async function applyChanges(db: pg.Pool, events: ChangeEvent[], opts: { m
     } else if (e.kind === 'reordered' && owner.work_id) {
       await enqueue(db, 'sync-episodes', { workId: owner.work_id, force: true }, { dedupeKey: `sync-episodes:${owner.work_id}` });
     } else if (e.kind === 'redirected' || e.kind === 'merged') {
-      const { rows: [target] } = await db.query<{ work_id: string | null }>(
-        `select work_id from external_id where provider = $1 and namespace = $2 and value = $3`, [e.provider, e.namespace, e.redirectTo],
+      const { rows: [target] } = await db.query<{ work_id: string | null; unit_id: string | null }>(
+        `select work_id, unit_id from external_id where provider = $1 and namespace = $2 and value = $3`, [e.provider, e.namespace, e.redirectTo],
       );
       await db.query(`update external_id set status = 'redirected', redirect_to = $4, last_seen = now() where provider = $1 and namespace = $2 and value = $3`, [e.provider, e.namespace, e.value, e.redirectTo]);
       if (owner.work_id && target?.work_id && target.work_id !== owner.work_id) {
         // Both records are in the library: one card, merged history (undoable).
         await mergeWorks(db, owner.work_id, target.work_id, `${e.provider} merged ${e.value} into ${e.redirectTo}`);
+        if (e.provider === 'muse' && e.redirectTo) {
+          await db.query(`update work set muse_id = $2, updated_at = now() where id = $1`, [target.work_id, e.redirectTo]);
+        }
       } else if (owner.work_id && !target) {
         await db.query(`insert into external_id (provider, namespace, value, work_id) values ($1, $2, $3, $4) on conflict do nothing`, [e.provider, e.namespace, e.redirectTo, owner.work_id]);
+        if (e.provider === 'muse' && e.redirectTo) {
+          await db.query(`update work set muse_id = $2, updated_at = now() where id = $1`, [owner.work_id, e.redirectTo]);
+        }
         await enqueue(db, 'refresh-metadata', { workId: owner.work_id }, { dedupeKey: `refresh-metadata:${owner.work_id}` });
+      } else if (owner.unit_id && e.provider === 'muse' && e.redirectTo) {
+        await db.query(`insert into external_id (provider, namespace, value, unit_id) values ($1, $2, $3, $4) on conflict do nothing`, [e.provider, e.namespace, e.redirectTo, owner.unit_id]);
+        await db.query(`update unit set muse_id = $2, updated_at = now() where id = $1`, [owner.unit_id, e.redirectTo]);
       }
     } else if (e.kind === 'deleted') {
       await db.query(`update external_id set status = 'deleted', last_seen = now() where provider = $1 and namespace = $2 and value = $3`, [e.provider, e.namespace, e.value]);

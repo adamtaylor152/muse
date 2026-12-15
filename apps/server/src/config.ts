@@ -24,6 +24,8 @@ export const CONFIG = {
     deleteEmptyFolders: true,
     /** Propers and repacks: replace a file with one of the same quality, only rank them higher, or ignore them. */
     propers: 'preferAndUpgrade' as 'preferAndUpgrade' | 'doNotUpgrade' | 'doNotPrefer',
+    /** Write Kodi / Jellyfin .nfo sidecar files (with canonical MuseID + TMDB/TVDB/IMDb/MBID) alongside media. */
+    nfoSidecars: false,
   },
   downloads: {
     /** Import finished downloads automatically. Off leaves them in the client for a manual import. */

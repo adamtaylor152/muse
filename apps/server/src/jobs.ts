@@ -19,7 +19,7 @@ export const logHook: { record?: (level: 'info' | 'warn' | 'error', source: stri
 /** Higher runs first. Urgent: what a person is waiting on (downloads, imports). Bulk: work that can take hours after a big import. */
 const PRIORITY: Record<string, number> = {
   'check-queue': 10, 'import-download': 10, 'apply-import': 10, 'scan-folder': 10,
-  'backfill-metadata': -4, 'refresh-metadata': -5, 'identify-artist': -10, 'sync-episodes': -11, 'sync-album-tracks': -11,
+  'backfill-metadata': -4, 'refresh-metadata': -5, 'identify-artist': -10, 'sync-albums': -10, 'sync-episodes': -11, 'sync-album-tracks': -11,
   'probe-work': -15, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
 };
 
@@ -29,7 +29,7 @@ const METADATA_JOB_KINDS = ['backfill-metadata', 'refresh-metadata', 'sync-episo
 const LIVE_METADATA_JOB_KINDS = ['refresh-metadata'] as const;
 const METADATA_JOB_SET = new Set<string>(METADATA_JOB_KINDS);
 /** Music metadata job kinds that share a dedicated MusicBrainz/music cooldown and run serially (1 at a time) so large music libraries never flood upstream. */
-const MUSIC_METADATA_JOB_KINDS = ['identify-artist', 'sync-album-tracks', 'sync-artists'] as const;
+const MUSIC_METADATA_JOB_KINDS = ['identify-artist', 'sync-albums', 'sync-album-tracks', 'sync-artists'] as const;
 const MUSIC_METADATA_JOB_SET = new Set<string>(MUSIC_METADATA_JOB_KINDS);
 const ALL_METADATA_JOB_SET = new Set<string>([...METADATA_JOB_KINDS, ...MUSIC_METADATA_JOB_KINDS]);
 const metadataCooldownByDb = new WeakMap<pg.Pool, number>();
@@ -85,6 +85,15 @@ export function musicMetadataCooldownRemainingMs(db: pg.Pool): number {
 export function clearMusicMetadataCooldown(db: pg.Pool) {
   musicCooldownByDb.delete(db);
   musicStreakByDb.delete(db);
+}
+
+/** Recognizes TVDB-specific rate-limit / cooldown errors so TVDB throttling never pauses TMDB metadata jobs. */
+export function isTvdbRateLimitError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { provider?: unknown; url?: unknown; message?: unknown; body?: unknown };
+  if (e.provider === 'tvdb') return true;
+  const text = `${typeof e.url === 'string' ? e.url : ''} ${typeof e.message === 'string' ? e.message : ''} ${typeof e.body === 'string' ? e.body : ''}`;
+  return /\btvdb\b|thetvdb\.com|\/v1\/tvdb\//i.test(text);
 }
 
 /** Recognizes transient upstream rate-limit / unavailable errors that should pause & re-queue rather than permanently failing metadata jobs. */
@@ -191,8 +200,9 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
       // When the upstream gave an explicit long cooldownUntil (> 15 min), honor it directly; otherwise apply exponential backoff across consecutive failures.
       const isMusicMeta = MUSIC_METADATA_JOB_SET.has(job.kind);
       const isVideoMeta = METADATA_JOB_SET.has(job.kind);
+      const isTvdbOnly = job.kind === 'sync-episodes' && isTvdbRateLimitError(err);
       let rateDelaySec = baseDelaySec;
-      if (baseDelaySec <= MAX_TRANSIENT_BACKOFF_SEC && (isMusicMeta || isVideoMeta)) {
+      if (baseDelaySec <= MAX_TRANSIENT_BACKOFF_SEC && (isMusicMeta || isVideoMeta) && !isTvdbOnly) {
         const streaks = isMusicMeta ? musicStreakByDb : metadataStreakByDb;
         const streak = (streaks.get(db) ?? 0) + 1;
         streaks.set(db, streak);
@@ -201,8 +211,9 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
       const untilLabel = rateDelaySec >= 3600
         ? `until ${new Date(Date.now() + rateDelaySec * 1000).toISOString()} (${rateDelaySec}s)`
         : `for ${rateDelaySec}s`;
-      logHook.record?.('warn', `job:${job.kind}`, `${msg} (pausing ${isMusicMeta ? 'music metadata' : 'metadata'} retries ${untilLabel})`);
+      logHook.record?.('warn', `job:${job.kind}`, `${msg} (pausing ${isMusicMeta ? 'music metadata' : isTvdbOnly ? 'TVDB metadata' : 'metadata'} retries ${untilLabel})`);
       if (isMusicMeta) setMusicMetadataCooldown(db, rateDelaySec * 1000);
+      else if (isTvdbOnly) setTvdbCooldown(db, rateDelaySec * 1000);
       else if (isVideoMeta) setMetadataCooldown(db, rateDelaySec * 1000);
       await db.query(
         `update job set status = 'queued', attempts = greatest(0, attempts - 1), error = $2, run_after = now() + make_interval(secs => $3) where id = $1`,
@@ -258,7 +269,7 @@ export function startWorker(
        from (
          select distinct on (coalesce(dedupe_key, id::text)) id
          from job f
-         where f.status = 'failed' and f.kind in ('refresh-metadata', 'sync-episodes', 'identify-artist', 'sync-album-tracks')
+         where f.status = 'failed' and f.kind in ('refresh-metadata', 'sync-episodes', 'identify-artist', 'sync-albums', 'sync-album-tracks')
            and (f.error ~* '429|502|503|403|rate limit|unavailable|currently busy|timeout|timed out|fetch failed|ECONNRESET|ETIMEDOUT')
            and (f.dedupe_key is null or not exists (
              select 1 from job q where q.dedupe_key = f.dedupe_key and q.status in ('queued', 'running')

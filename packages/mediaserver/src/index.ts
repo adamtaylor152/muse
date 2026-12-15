@@ -1,5 +1,5 @@
 export { HttpError, type Fetch } from './http.ts';
-export { parseGuid, parseGuids, providerIdsToAliases, type Alias } from './guids.ts';
+export { normalizeMuseId, parseGuid, parseGuids, providerIdsToAliases, type Alias } from './guids.ts';
 export {
   createPin,
   checkPin,

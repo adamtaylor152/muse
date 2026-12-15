@@ -41,6 +41,8 @@
                     document.querySelector('#AggregatorUrl').value = config.AggregatorUrl || 'https://api.ajtaylor.net';
                     document.querySelector('#AccessToken').value = config.AccessToken || '';
                     Dashboard.hideLoadingMsg();
+                }).catch(function () {
+                    Dashboard.hideLoadingMsg();
                 });
             });
 
@@ -50,9 +52,12 @@
                 ApiClient.getPluginConfiguration(MuseConfig.pluginUniqueId).then(function (config) {
                     config.AggregatorUrl = (document.querySelector('#AggregatorUrl').value || '').trim() || 'https://api.ajtaylor.net';
                     config.AccessToken = (document.querySelector('#AccessToken').value || '').trim();
-                    ApiClient.updatePluginConfiguration(MuseConfig.pluginUniqueId, config).then(function (result) {
+                    return ApiClient.updatePluginConfiguration(MuseConfig.pluginUniqueId, config).then(function (result) {
                         Dashboard.processPluginConfigurationUpdateResult(result);
                     });
+                }).catch(function () {
+                    Dashboard.hideLoadingMsg();
+                    Dashboard.alert('Failed to save Muse 360 plugin configuration.');
                 });
                 return false;
             });

@@ -6,13 +6,23 @@ using System.Text.Json.Serialization;
 namespace Jellyfin.Plugin.Muse;
 
 /// <summary>
-/// Lightweight HTTP client for the MuseID Aggregator API (`/v1/muse/*`).
+/// Thread-safe singleton HTTP client for the MuseID Aggregator API (`/v1/muse/*`).
 /// </summary>
 public sealed class MuseApiClient
 {
+    /// <summary>
+    /// Named HTTP client key registered via <see cref="PluginServiceRegistrator"/>.
+    /// </summary>
+    public const string HttpClientName = "MuseIdProvider";
+
     private const string DefaultAggregatorUrl = "https://api.ajtaylor.net";
     private static readonly TimeSpan UnitsCacheTtl = TimeSpan.FromMinutes(10);
-    private static readonly ConcurrentDictionary<string, (DateTimeOffset ExpiresAt, IReadOnlyList<MuseUnitDto> Units)> UnitsCache = new();
+
+    private sealed record UnitsCacheEntry(
+        DateTimeOffset ExpiresAt,
+        Lazy<Task<IReadOnlyList<MuseUnitDto>>> Loader);
+
+    private readonly ConcurrentDictionary<string, UnitsCacheEntry> _unitsCache = new(StringComparer.Ordinal);
     private readonly IHttpClientFactory _httpClientFactory;
 
     /// <summary>
@@ -34,18 +44,63 @@ public sealed class MuseApiClient
         return trimmed[..(idx + 1)].ToLowerInvariant() + trimmed[(idx + 1)..].ToUpperInvariant();
     }
 
-    private HttpClient CreateClient()
+    /// <summary>
+    /// Resolves and validates the configured aggregator base URI, falling back to the default catalog URL if invalid.
+    /// </summary>
+    public static Uri ResolveAggregatorBaseUri()
+    {
+        var rawUrl = Plugin.Instance?.Configuration?.AggregatorUrl;
+        var candidate = string.IsNullOrWhiteSpace(rawUrl) ? DefaultAggregatorUrl : rawUrl.Trim();
+        if (!candidate.EndsWith('/')) candidate += "/";
+        if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp))
+        {
+            return uri;
+        }
+
+        return new Uri(DefaultAggregatorUrl + "/");
+    }
+
+    /// <summary>
+    /// Creates an <see cref="HttpClient"/> pointed at the configured Muse Aggregator with optional Bearer authentication.
+    /// </summary>
+    public HttpClient CreateClient()
     {
         var cfg = Plugin.Instance?.Configuration;
-        var rawUrl = cfg?.AggregatorUrl;
-        var baseUrl = (string.IsNullOrWhiteSpace(rawUrl) ? DefaultAggregatorUrl : rawUrl.Trim()).TrimEnd('/');
-        var client = _httpClientFactory.CreateClient("MuseIdProvider");
-        client.BaseAddress = new Uri(baseUrl + "/");
+        var client = _httpClientFactory.CreateClient(HttpClientName);
+        client.BaseAddress = ResolveAggregatorBaseUri();
         if (!string.IsNullOrWhiteSpace(cfg?.AccessToken))
         {
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", cfg.AccessToken.Trim());
         }
+
         return client;
+    }
+
+    /// <summary>
+    /// Downloads an image URL, preserving Bearer authentication only when targeting the configured Muse Aggregator origin.
+    /// </summary>
+    public async Task<HttpResponseMessage> GetImageResponseAsync(string url, CancellationToken ct)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var targetUri)
+            || (targetUri.Scheme != Uri.UriSchemeHttps && targetUri.Scheme != Uri.UriSchemeHttp))
+        {
+            throw new ArgumentException("Invalid image URL.", nameof(url));
+        }
+
+        var client = _httpClientFactory.CreateClient(HttpClientName);
+        using var req = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        var baseUri = ResolveAggregatorBaseUri();
+        var token = Plugin.Instance?.Configuration?.AccessToken;
+        if (!string.IsNullOrWhiteSpace(token)
+            && string.Equals(targetUri.Scheme, baseUri.Scheme, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(targetUri.Host, baseUri.Host, StringComparison.OrdinalIgnoreCase)
+            && targetUri.Port == baseUri.Port)
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
+        }
+
+        return await client.SendAsync(req, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -73,7 +128,7 @@ public sealed class MuseApiClient
     }
 
     /// <summary>
-    /// Resolves an external provider ID (TMDB, TVDB, IMDb, or MuseID) into a canonical MuseID entity.
+    /// Resolves an external provider ID (TMDB, TVDB, IMDb, MusicBrainz, or MuseID) into a canonical MuseID entity.
     /// </summary>
     public async Task<MuseEntityDto?> ResolveAsync(string provider, string ns, string value, string kind, CancellationToken ct)
     {
@@ -104,27 +159,73 @@ public sealed class MuseApiClient
     }
 
     /// <summary>
-    /// Fetches canonical season &amp; episode units for a series MuseID (cached in-memory for 10 minutes to avoid N+1 per-episode calls).
+    /// Fetches canonical season &amp; episode units for a series MuseID using single-flight deduplication and TTL caching
+    /// (with automatic fault/empty eviction so failed requests are never cached permanently).
     /// </summary>
     public async Task<IReadOnlyList<MuseUnitDto>> GetUnitsAsync(string seriesMuseId, CancellationToken ct)
     {
         var id = NormalizeMuseId(seriesMuseId);
         var now = DateTimeOffset.UtcNow;
-        if (UnitsCache.TryGetValue(id, out var cached) && cached.ExpiresAt > now)
+
+        if (_unitsCache.TryGetValue(id, out var existing))
         {
-            return cached.Units;
+            var staleOrFailed = existing.ExpiresAt <= now
+                || (existing.Loader.IsValueCreated && (existing.Loader.Value.IsFaulted || existing.Loader.Value.IsCanceled));
+            if (staleOrFailed)
+            {
+                _unitsCache.TryRemove(new KeyValuePair<string, UnitsCacheEntry>(id, existing));
+            }
         }
+
+        if (_unitsCache.Count > 500)
+        {
+            foreach (var kv in _unitsCache)
+            {
+                if (kv.Value.ExpiresAt <= now)
+                {
+                    _unitsCache.TryRemove(kv);
+                }
+            }
+        }
+
+        UnitsCacheEntry? createdEntry = null;
+        var entry = _unitsCache.GetOrAdd(id, key =>
+        {
+            createdEntry = new UnitsCacheEntry(
+                now + UnitsCacheTtl,
+                new Lazy<Task<IReadOnlyList<MuseUnitDto>>>(() => FetchUnitsCoreAsync(key), LazyThreadSafetyMode.ExecutionAndPublication));
+            return createdEntry;
+        });
+
+        try
+        {
+            var units = await entry.Loader.Value.WaitAsync(ct).ConfigureAwait(false);
+            if (units.Count == 0)
+            {
+                _unitsCache.TryRemove(new KeyValuePair<string, UnitsCacheEntry>(id, entry));
+            }
+
+            return units;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Caller canceled; do not evict a healthy shared in-flight request unless it actually faulted.
+            throw;
+        }
+        catch
+        {
+            _unitsCache.TryRemove(new KeyValuePair<string, UnitsCacheEntry>(id, entry));
+            return Array.Empty<MuseUnitDto>();
+        }
+    }
+
+    private async Task<IReadOnlyList<MuseUnitDto>> FetchUnitsCoreAsync(string normalizedSeriesMuseId)
+    {
         using var client = CreateClient();
-        using var res = await client.GetAsync($"v1/muse/{Uri.EscapeDataString(id)}/units?hydrate=1", ct).ConfigureAwait(false);
+        using var res = await client.GetAsync($"v1/muse/{Uri.EscapeDataString(normalizedSeriesMuseId)}/units?hydrate=1").ConfigureAwait(false);
         if (!res.IsSuccessStatusCode) return Array.Empty<MuseUnitDto>();
-        var parsed = await res.Content.ReadFromJsonAsync<MuseUnitsResponseDto>(cancellationToken: ct).ConfigureAwait(false);
-        IReadOnlyList<MuseUnitDto> units = parsed?.Units ?? Array.Empty<MuseUnitDto>();
-        if (units.Count > 0)
-        {
-            if (UnitsCache.Count > 500) UnitsCache.Clear();
-            UnitsCache[id] = (now + UnitsCacheTtl, units);
-        }
-        return units;
+        var parsed = await res.Content.ReadFromJsonAsync<MuseUnitsResponseDto>().ConfigureAwait(false);
+        return parsed?.Units ?? Array.Empty<MuseUnitDto>();
     }
 }
 
@@ -187,11 +288,20 @@ public sealed class MuseCanonicalDto
     [JsonPropertyName("runtime")]
     public int? Runtime { get; set; }
 
+    [JsonPropertyName("status")]
+    public string? Status { get; set; }
+
+    [JsonPropertyName("network")]
+    public string? Network { get; set; }
+
     [JsonPropertyName("certification")]
     public string? Certification { get; set; }
 
     [JsonPropertyName("posterPath")]
     public string? PosterPath { get; set; }
+
+    [JsonPropertyName("coverUrl")]
+    public string? CoverUrl { get; set; }
 
     [JsonPropertyName("backdropPath")]
     public string? BackdropPath { get; set; }
@@ -222,6 +332,9 @@ public sealed class MuseIdsDto
 
     [JsonPropertyName("imdb")]
     public string? Imdb { get; set; }
+
+    [JsonPropertyName("musicbrainz")]
+    public string? MusicBrainz { get; set; }
 }
 
 public sealed class MuseUnitDto
@@ -270,4 +383,28 @@ public sealed class MuseUnitCanonicalDto
 
     [JsonPropertyName("stillPath")]
     public string? StillPath { get; set; }
+
+    [JsonPropertyName("posterPath")]
+    public string? PosterPath { get; set; }
+
+    [JsonPropertyName("poster")]
+    public string? Poster { get; set; }
+
+    [JsonPropertyName("ids")]
+    public MuseUnitIdsDto? Ids { get; set; }
+}
+
+public sealed class MuseUnitIdsDto
+{
+    [JsonPropertyName("muse")]
+    public string? Muse { get; set; }
+
+    [JsonPropertyName("tvdb")]
+    public int? Tvdb { get; set; }
+
+    [JsonPropertyName("tmdb")]
+    public int? Tmdb { get; set; }
+
+    [JsonPropertyName("imdb")]
+    public string? Imdb { get; set; }
 }

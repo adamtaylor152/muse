@@ -134,7 +134,7 @@ export async function fetchWikiInfo(db: pg.Pool, relations: MbRelation[] | undef
 export type MonitorAlbums = 'all' | 'future' | 'latest' | 'missing' | 'none';
 
 /** Adds an artist from MusicBrainz with its studio albums and EPs as album works, plus bio, genres, and artwork. */
-export async function addArtist(db: pg.Pool, mb: MusicBrainz, mbid: string, monitor: MonitorAlbums = 'all', rootFolderId?: string | null, f?: Fetch) {
+export async function addArtist(db: pg.Pool, mb: MusicBrainz, mbid: string, monitor: MonitorAlbums = 'all', rootFolderId?: string | null, f?: Fetch, agg?: Aggregator) {
   const artist = await mb.artist(mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] });
   const { id: artistId } = await upsertWork(db, { kind: 'artist', title: artist.name, aliases: [{ provider: 'musicbrainz', namespace: 'artist', value: artist.mbid }], rootFolderId: rootFolderId ?? null });
   const genres = cleanGenres(artist.genres);
@@ -160,13 +160,13 @@ export async function addArtist(db: pg.Pool, mb: MusicBrainz, mbid: string, moni
       links,
     },
   ]);
-  await syncAlbums(db, mb, artistId);
+  await syncAlbums(db, mb, artistId, agg);
   await logActivity(db, { kind: 'added', workId: artistId, message: `Added ${artist.name} to the library` });
   return artistId;
 }
 
 /** Refreshes an existing library artist's MusicBrainz metadata, bio, genres, artwork, and discography. */
-export async function refreshArtist(db: pg.Pool, mb: MusicBrainz, artistId: string, f?: Fetch): Promise<number> {
+export async function refreshArtist(db: pg.Pool, mb: MusicBrainz, artistId: string, f?: Fetch, agg?: Aggregator): Promise<number> {
   const { rows: [a] } = await db.query<{ mbid: string }>(`select value as mbid from external_id where work_id = $1 and provider = 'musicbrainz' and namespace = 'artist' and status = 'current'`, [artistId]);
   if (!a) return 0;
   const artist = await mb.artist(a.mbid, { inc: ['genres', 'tags', 'ratings', 'url-rels'] });
@@ -196,7 +196,7 @@ export async function refreshArtist(db: pg.Pool, mb: MusicBrainz, artistId: stri
       },
     ],
   );
-  return syncAlbums(db, mb, artistId);
+  return syncAlbums(db, mb, artistId, agg);
 }
 
 /** Adds a single album (release group) from MusicBrainz, monitors it, and queues its track list and download search. */
@@ -371,17 +371,14 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string,
       if (s === 429) throw err;
       return undefined;
     });
-    // Best-effort canonical MuseID linkage for the artist work.
+    // Best-effort canonical MuseID linkage for the artist work (awaited cleanly — no detached promises).
     if (typeof agg.museResolve === 'function') {
-      void agg.museResolve([{ provider: 'musicbrainz', namespace: 'artist', value: a.mbid.toLowerCase(), kind: 'artist' }], { cacheOnly: true })
-        .then(async (r) => {
-          const hit = r?.items?.[`musicbrainz:artist:${a.mbid.toLowerCase()}`];
-          if (hit?.museId) {
-            await db.query(`update work set muse_id = coalesce(muse_id, $2) where id = $1`, [artistId, hit.museId]);
-            await attachAliases(db, artistId, [{ provider: 'muse', namespace: 'artist', value: hit.museId }]);
-          }
-        })
-        .catch(() => undefined);
+      const r = await agg.museResolve([{ provider: 'musicbrainz', namespace: 'artist', value: a.mbid.toLowerCase(), kind: 'artist' }], { cacheOnly: true }).catch(() => undefined);
+      const hit = r?.items?.[`musicbrainz:artist:${a.mbid.toLowerCase()}`];
+      if (hit?.museId) {
+        await db.query(`update work set muse_id = coalesce(muse_id, $2) where id = $1`, [artistId, hit.museId]);
+        await attachAliases(db, artistId, [{ provider: 'muse', namespace: 'artist', value: hit.museId }]);
+      }
     }
   }
 
@@ -515,6 +512,7 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string,
     : null;
   let n = 0;
   const seen = new Set<string>(allGroups.map((rg) => rg.mbid));
+  const syncedAlbums: { id: string; mbid: string }[] = [];
   for (const rg of studio) {
     const year = rg.firstReleaseDate ? Number(rg.firstReleaseDate.slice(0, 4)) : null;
     const monitored = a.monitor === 'none' ? false
@@ -537,15 +535,41 @@ export async function syncAlbums(db: pg.Pool, mb: MusicBrainz, artistId: string,
         COVER(rg.mbid),
       ],
     );
+    syncedAlbums.push({ id, mbid: rg.mbid.toLowerCase() });
     if (created && monitored) await enqueue(db, 'sync-album-tracks', { workId: id }, { dedupeKey: `sync-album-tracks:${id}` });
     n++;
   }
+  // Batch-link newly created / synced studio albums to canonical MuseIDs at zero upstream quota cost.
+  if (agg && syncedAlbums.length && typeof agg.museResolve === 'function') {
+    for (let i = 0; i < syncedAlbums.length; i += 50) {
+      const slice = syncedAlbums.slice(i, i + 50);
+      const r = await agg.museResolve(
+        slice.map((s) => ({ provider: 'musicbrainz', namespace: 'release_group', value: s.mbid, kind: 'album' as const })),
+        { cacheOnly: true },
+      ).catch(() => undefined);
+      if (!r?.items) break;
+      for (const s of slice) {
+        const hit = r.items[`musicbrainz:release_group:${s.mbid}`];
+        if (hit?.museId) {
+          await db.query(`update work set muse_id = coalesce(muse_id, $2) where id = $1`, [s.id, hit.museId]);
+          await attachAliases(db, s.id, [{ provider: 'muse', namespace: 'album', value: hit.museId }]);
+        }
+      }
+    }
+  }
   // Albums no longer in the discography under their MBID may have been merged into one that is.
+  // Skip non-studio/non-Album secondary types and cap/cache checks so large discographies never trigger N+1 MB calls.
   const { rows: missing } = await db.query<{ value: string }>(
     `select e.value from work w join external_id e on e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current'
-     where w.kind = 'album' and w.status = 'active' and w.metadata->>'parentWorkId' = $1 and not (e.value = any ($2::text[]))`, [artistId, [...seen]]);
+     where w.kind = 'album' and w.status = 'active' and w.metadata->>'parentWorkId' = $1
+       and not (e.value = any ($2::text[]))
+       and (w.metadata->>'primaryType' is null or w.metadata->>'primaryType' in ('Album', 'EP'))
+       and not (coalesce(w.metadata->'secondaryTypes', '[]'::jsonb) ?| array['Live', 'Compilation', 'Remix', 'DJ-mix', 'Demo', 'Soundtrack'])
+     limit 10`,
+    [artistId, [...seen]],
+  );
   for (const { value } of missing) {
-    const rg = await mb.releaseGroup(value).catch(() => undefined);
+    const rg = await cachedJson(db, `/release-group/${value}`, {}, () => mb.releaseGroup(value), 'musicbrainz').catch(() => undefined);
     if (rg && rg.mbid !== value) {
       const into = await followRedirect(db, 'release_group', value, rg.mbid);
       if (into) await enqueue(db, 'sync-album-tracks', { workId: into }, { dedupeKey: `sync-album-tracks:${into}` });
@@ -592,15 +616,12 @@ export async function syncAlbumTracks(db: pg.Pool, mb: MusicBrainz, albumId: str
     : undefined;
 
   if (agg && typeof agg.museResolve === 'function') {
-    void agg.museResolve([{ provider: 'musicbrainz', namespace: 'release_group', value: rg.value.toLowerCase(), kind: 'album' }], { cacheOnly: true })
-      .then(async (r) => {
-        const hit = r?.items?.[`musicbrainz:release_group:${rg.value.toLowerCase()}`];
-        if (hit?.museId) {
-          await db.query(`update work set muse_id = coalesce(muse_id, $2) where id = $1`, [albumId, hit.museId]);
-          await attachAliases(db, albumId, [{ provider: 'muse', namespace: 'album', value: hit.museId }]);
-        }
-      })
-      .catch(() => undefined);
+    const r = await agg.museResolve([{ provider: 'musicbrainz', namespace: 'release_group', value: rg.value.toLowerCase(), kind: 'album' }], { cacheOnly: true }).catch(() => undefined);
+    const hit = r?.items?.[`musicbrainz:release_group:${rg.value.toLowerCase()}`];
+    if (hit?.museId) {
+      await db.query(`update work set muse_id = coalesce(muse_id, $2) where id = $1`, [albumId, hit.museId]);
+      await attachAliases(db, albumId, [{ provider: 'muse', namespace: 'album', value: hit.museId }]);
+    }
   }
 
   if (aggAlbum && aggAlbum.title && Array.isArray(aggAlbum.tracks) && aggAlbum.tracks.length > 0) {
@@ -915,7 +936,7 @@ async function fingerprintFiles(db: pg.Pool, albumId: string, fingerprint: Finge
   }
 }
 
-export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
+export function musicRoutes(app: FastifyInstance, { db, fetch: f, agg }: { db: pg.Pool; fetch?: Fetch; agg?: Aggregator }) {
   const mb = musicBrainz(f);
   app.get<{ Querystring: { q: string; type?: 'artist' | 'album' | 'track' } }>('/api/music/search', {
     schema: { querystring: { type: 'object', required: ['q'], properties: { q: { type: 'string', minLength: 1 }, type: { enum: ['artist', 'album', 'track'] } } } },
@@ -1014,7 +1035,7 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     schema: { body: { type: 'object', required: ['mbid'], additionalProperties: false, properties: { mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' }, monitor: { enum: ['all', 'future', 'latest', 'missing', 'none'] } } } },
   }, async (req, reply) => {
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
-    const id = await addArtist(db, mb, req.body.mbid, req.body.monitor ?? 'all', root?.id, f);
+    const id = await addArtist(db, mb, req.body.mbid, req.body.monitor ?? 'all', root?.id, f, agg);
     return reply.code(201).send({ id });
   });
 
@@ -1137,7 +1158,7 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
       }
       coverResult = { coverUrl: nextCover, customCover, writtenToDisk };
     }
-    await syncAlbumTracks(db, mb, req.params.id);
+    await syncAlbumTracks(db, mb, req.params.id, agg);
     if (coverResult) return coverResult;
     return reply.code(204).send();
   });
@@ -1189,10 +1210,10 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
 
   /** Artist page: albums with have/total tracks. */
   app.get<{ Params: { id: string } }>('/api/music/artists/:id', async (req, reply) => {
-    const { rows: [artist] } = await db.query(`select id, title, metadata from work where id = $1 and kind = 'artist'`, [req.params.id]);
+    const { rows: [artist] } = await db.query(`select id, muse_id as "museId", title, metadata from work where id = $1 and kind = 'artist'`, [req.params.id]);
     if (!artist) return reply.code(404).send({ error: 'Artist not found' });
     const { rows: albums } = await db.query(
-      `select w.id, w.title, w.year, w.monitored, w.metadata->>'poster_path' as cover, w.metadata->>'primaryType' as type,
+      `select w.id, w.muse_id as "museId", w.title, w.year, w.monitored, w.metadata->>'poster_path' as cover, w.metadata->>'primaryType' as type,
               (select count(*) from unit u where u.work_id = w.id and u.kind = 'track')::int as tracks,
               (select count(distinct u.id) from unit u join file f on f.work_id = w.id and u.id = any (f.unit_ids) where u.work_id = w.id)::int as have,
               (select count(*) from file f where f.work_id = w.id)::int as files
@@ -1241,7 +1262,7 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can refresh artists' });
-    const albums = await refreshArtist(db, mb, req.params.id, f);
+    const albums = await refreshArtist(db, mb, req.params.id, f, agg);
     return { ok: true, albums };
   });
 

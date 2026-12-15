@@ -422,6 +422,10 @@ export function coreHandlers(
       await syncAlbums(db, mb, String(workId), agg);
       await mapMusicFiles(db, String(workId));
     },
+    'sync-albums': async ({ workId }) => {
+      await syncAlbums(db, musicBrainz(musicF), String(workId), agg);
+      await mapMusicFiles(db, String(workId));
+    },
     'sync-album-tracks': async ({ workId }) => syncAlbumTracks(db, musicBrainz(musicF), String(workId), agg),
     'sync-artists': async () => {
       const mb = musicBrainz(musicF);

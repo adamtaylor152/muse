@@ -1,10 +1,11 @@
 // Personalized "For You" Discovery + Household Movie Night / Watch-Together Picker:
 // Uses real Plex/Jellyfin play history + library metadata + multi-user rating caps to deliver
 // personalized taste shelves and collaborative household watch picks with direct Play links.
+import { cachedJson } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { publish } from './jobs.ts';
+import { metadataCooldownRemainingMs, publish } from './jobs.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
 import { allowedRatings, capTop, certification, withinCap } from './routes-people.ts';
 
@@ -192,9 +193,17 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
 
     if (seed?.tmdbId && tmdb) {
       const tmdbType = seed.kind === 'movie' ? 'movie' : 'tv';
-      const recs = await tmdb.get<{
+      const coolingDown = metadataCooldownRemainingMs(db) > 0;
+      const recPath = `/${tmdbType}/${seed.tmdbId}/recommendations`;
+      let recs: {
         results?: { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string; poster_path?: string | null; vote_average?: number }[];
-      }>(`/${tmdbType}/${seed.tmdbId}/recommendations`).catch(() => ({ results: [] }));
+      } = { results: [] };
+      if (coolingDown) {
+        const { rows: [hit] } = await db.query<{ body: typeof recs }>(`select body from api_cache where key = $1 limit 1`, [`tmdb:${recPath}?`]).catch(() => ({ rows: [] as { body: typeof recs }[] }));
+        if (hit?.body) recs = hit.body;
+      } else {
+        recs = await cachedJson<typeof recs>(db, recPath, {}, () => tmdb.get(recPath), 'tmdb', { preferStale: coolingDown }).catch(() => ({ results: [] }));
+      }
       const raw = (recs.results ?? []).slice(0, 14);
       const tmdbIds = raw.map((r) => String(r.id));
       const { rows: existing } = tmdbIds.length
@@ -215,12 +224,23 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
         if (viewerCap) {
           let cert = hit?.cert ?? undefined;
           if (!cert) {
-            const detail = await tmdb
-              .get<Record<string, unknown>>(`/${tmdbType}/${r.id}`, {
-                append_to_response: tmdbType === 'movie' ? 'release_dates' : 'content_ratings',
-              })
-              .catch(() => null);
-            cert = detail ? certification(detail) : undefined;
+            const { rows: [sr] } = await db.query<{ payload: Record<string, unknown> }>(
+              `select payload from source_record where provider = 'tmdb' and namespace = $1 and value = $2 limit 1`,
+              [tmdbType, String(r.id)],
+            ).catch(() => ({ rows: [] as { payload: Record<string, unknown> }[] }));
+            if (sr?.payload) {
+              cert = certification(sr.payload);
+            } else if (!coolingDown) {
+              const q = { append_to_response: tmdbType === 'movie' ? 'release_dates' : 'content_ratings' };
+              const detail = await cachedJson<Record<string, unknown>>(
+                db,
+                `/${tmdbType}/${r.id}`,
+                q,
+                () => tmdb.get<Record<string, unknown>>(`/${tmdbType}/${r.id}`, q),
+                'tmdb',
+              ).catch(() => null);
+              cert = detail ? certification(detail) : undefined;
+            }
           }
           if (!withinCap(cert, viewerCap)) continue;
         }

@@ -857,6 +857,8 @@ export function SystemHealthPanel() {
         </div>
       </Panel>
 
+      <MuseIdCoveragePanel />
+
       <AggregatorOpsPanel />
     </>
   );
@@ -924,6 +926,91 @@ type AggStatsPayload = {
     jobs: Record<string, { lastRunAt: string; error?: string }>;
   };
 };
+
+type MuseIdBucket = { total: number; linked: number; percent: number };
+type MuseIdStatsPayload = {
+  movies: MuseIdBucket;
+  series: MuseIdBucket;
+  episodes: MuseIdBucket;
+  artists: MuseIdBucket;
+  albums: MuseIdBucket;
+  overall: MuseIdBucket;
+};
+
+function MuseIdCoveragePanel() {
+  const { data, reload } = useApi<MuseIdStatsPayload>('/system/muse-id/stats', ['activity']);
+  const [busy, setBusy] = useState<'link' | 'nfo' | null>(null);
+  if (!data) return null;
+
+  const linkAll = async () => {
+    setBusy('link');
+    try {
+      const res = await api<{ linked: number; remaining: number }>('/system/muse-id/backfill', { method: 'POST', json: {} });
+      toast(res.linked > 0 ? `Linked ${res.linked.toLocaleString()} titles to canonical MuseIDs (zero upstream quota).` : 'All cached MuseID matches are already linked.');
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const exportNfo = async () => {
+    setBusy('nfo');
+    try {
+      const res = await api<{ works: number; filesWritten: number }>('/library/export-nfo', { method: 'POST', json: {} });
+      toast(`Wrote ${res.filesWritten.toLocaleString()} .nfo sidecars across ${res.works.toLocaleString()} titles.`);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const rows: { key: string; label: string; stat: MuseIdBucket }[] = [
+    { key: 'movies', label: 'Movies', stat: data.movies },
+    { key: 'series', label: 'TV shows', stat: data.series },
+    { key: 'episodes', label: 'Episodes', stat: data.episodes },
+    { key: 'artists', label: 'Artists', stat: data.artists },
+    { key: 'albums', label: 'Albums', stat: data.albums },
+  ];
+
+  const tone = data.overall.total === 0 ? 'muted' : data.overall.percent >= 90 ? 'ok' : data.overall.percent >= 50 ? 'info' : 'warn';
+
+  return (
+    <Panel
+      title="Canonical MuseID coverage"
+      lede="Permanent provider-independent IDs shared across Muse 360, Jellyfin, Plex, and .nfo sidecars. Linking uses zero upstream API quota."
+      badge={<StatusPill tone={tone}>{data.overall.total > 0 ? `${data.overall.percent}% linked (${data.overall.linked.toLocaleString()} / ${data.overall.total.toLocaleString()})` : 'No items yet'}</StatusPill>}
+      actions={
+        <div className="toolbar">
+          <button type="button" className="pill pill-white" disabled={busy !== null} onClick={() => void linkAll()}>
+            {busy === 'link' ? 'Linking…' : 'Link library (zero-quota)'}
+          </button>
+          <button type="button" className="pill pill-glass" disabled={busy !== null} onClick={() => void exportNfo()}>
+            {busy === 'nfo' ? 'Exporting…' : 'Export .nfo sidecars'}
+          </button>
+        </div>
+      }
+    >
+      <div className="settings-stack">
+        {rows.map(({ key, label, stat }) => (
+          <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', fontSize: '0.88rem' }}>
+              <span>{label}</span>
+              <span className="muted" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                {stat.total > 0 ? `${stat.linked.toLocaleString()} / ${stat.total.toLocaleString()} (${stat.percent}%)` : '—'}
+              </span>
+            </div>
+            <div className="meter">
+              <span style={{ width: `${stat.total > 0 ? Math.min(100, stat.percent) : 0}%` }} />
+            </div>
+          </div>
+        ))}
+      </div>
+    </Panel>
+  );
+}
 
 function AggregatorOpsPanel() {
   const { data, error, reload } = useApi<AggStatsPayload>('/system/aggregator');

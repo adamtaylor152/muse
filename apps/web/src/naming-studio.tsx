@@ -200,7 +200,7 @@ export function NamingStudio() {
   return (
     <Panel
       title="Naming"
-      lede="Pick a Plex, Jellyfin, or MediaInfo preset or customize any pattern. Embed {tmdb-{tmdbId}} or [tmdbid-{tmdbId}] for zero-ambiguity matching."
+      lede="Pick a Muse 360, Plex, Jellyfin, or MediaInfo preset or customize any pattern. Embed {muse-{museId}}, {tmdb-{tmdbId}}, or [tmdbid-{tmdbId}] for zero-ambiguity matching."
       badge={dirty ? <StatusPill tone="warn">Unsaved</StatusPill> : activePresetId ? <StatusPill tone="info">{meta?.presets.find((p) => p.id === activePresetId)?.label.split(' (')[0]}</StatusPill> : <StatusPill tone="muted">Custom</StatusPill>}
       actions={
         <button type="button" className="pill pill-glass" disabled={renaming || saving} onClick={() => void loadLibraryPlan()}>
