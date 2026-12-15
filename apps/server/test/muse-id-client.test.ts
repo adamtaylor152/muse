@@ -24,8 +24,10 @@ import {
   libraryIndex,
   libraryLookup,
   librarySearch,
+  linkEpisodeMuseIds,
   linkLibraryMuseIds,
   museIdCoverageStats,
+  runMuseIdLinkTick,
   syncEpisodes,
   upsertWork,
 } from '../src/library.ts';
@@ -690,4 +692,133 @@ test('MUSE-119 P0 #1-#6 + P1 #8-#9: stranded MuseID hydration, addToLibrary, mat
   // linkLibraryMuseIds direct call returns clean coverage summary
   const linkAgain = await linkLibraryMuseIds(db, agg, { maxBatches: 1, pauseMs: 0 });
   assert.equal(typeof linkAgain.remaining, 'number');
+});
+
+test('MUSE-121: cursor-paginated work linking, multi-ID fallback, batch episode linking & background sweep', { skip }, async () => {
+  const showMuseId = 'ms_s_01KCH8A2B3C4D5E6F7G8H9J1Z1';
+  const movieMuseId = 'ms_m_01KCH8A2B3C4D5E6F7G8H9J1Z2';
+  const ep1MuseId = 'ms_e_01KCH8A2B3C4D5E6F7G8H9J1Z3';
+  const ep2MuseId = 'ms_e_01KCH8A2B3C4D5E6F7G8H9J1Z4';
+
+  // Create uncached recent albums that previously starved movies/series at the top of added_at desc.
+  for (let i = 0; i < 15; i++) {
+    await upsertWork(db, {
+      kind: 'album',
+      title: `Uncached Album ${i}`,
+      year: 2024,
+      aliases: [{ provider: 'musicbrainz', namespace: 'release_group', value: `00000000-0000-4000-8000-${String(100000000000 + i)}` }],
+      monitored: false,
+    });
+  }
+  // Create a movie & a show where the show's primary TMDB ID misses but its fallback TVDB ID hits!
+  const { id: mvId } = await upsertWork(db, {
+    kind: 'movie',
+    title: 'Cursor Movie',
+    year: 2021,
+    aliases: [{ provider: 'tmdb', namespace: 'movie', value: '991234' }],
+    monitored: false,
+  });
+  const { id: tvId } = await upsertWork(db, {
+    kind: 'series',
+    title: 'Fallback TVDB Show',
+    year: 2022,
+    aliases: [
+      { provider: 'tmdb', namespace: 'tv', value: '9999991' },
+      { provider: 'tvdb', namespace: 'series', value: '888123' },
+    ],
+    monitored: false,
+  });
+  // Add 2 unlinked episodes (1 matched by TVDB episode ID, 1 matched by aired season/episode).
+  const { rows: [ep1] } = await db.query<{ id: string }>(
+    `insert into unit (work_id, kind, title, numbering) values ($1, 'episode', 'Ep 1', '{"aired":{"season":1,"episode":1}}'::jsonb) returning id`,
+    [tvId],
+  );
+  await db.query(
+    `insert into external_id (provider, namespace, value, unit_id, status) values ('tvdb', 'episode', '771101', $1, 'current')`,
+    [ep1!.id],
+  );
+  const { rows: [ep2] } = await db.query<{ id: string }>(
+    `insert into unit (work_id, kind, title, numbering) values ($1, 'episode', 'Ep 2', '{"aired":{"season":1,"episode":2}}'::jsonb) returning id`,
+    [tvId],
+  );
+
+  const mockAgg = aggregator('https://agg.test', {
+    fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/v1/muse/resolve')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { items: { provider: string; namespace?: string; value: string }[]; cacheOnly?: boolean };
+        assert.equal(body.cacheOnly, true);
+        const items: Record<string, unknown> = {};
+        for (const it of body.items) {
+          const k = `${it.provider}:${it.namespace}:${it.value}`;
+          if (k === 'tmdb:movie:991234') {
+            items[k] = {
+              museId: movieMuseId,
+              kind: 'movie',
+              title: 'Cursor Movie',
+              year: 2021,
+              status: 'active',
+              mergedInto: null,
+              revision: 1,
+              canonical: { museId: movieMuseId, kind: 'movie', title: 'Cursor Movie', year: 2021, ids: { muse: movieMuseId, tmdb: 991234 }, revision: 1 },
+            };
+          } else if (k === 'tvdb:series:888123') {
+            items[k] = {
+              museId: showMuseId,
+              kind: 'series',
+              title: 'Fallback TVDB Show',
+              year: 2022,
+              status: 'active',
+              mergedInto: null,
+              revision: 1,
+              canonical: { museId: showMuseId, kind: 'series', title: 'Fallback TVDB Show', year: 2022, ids: { muse: showMuseId, tvdb: 888123 }, revision: 1 },
+            };
+          } else {
+            items[k] = null;
+          }
+        }
+        return new Response(JSON.stringify({ requested: body.items.length, hydrated: 2, cacheHits: 2, items }), {
+          status: 200,
+          headers: { [AGGREGATOR_HEADER]: '1', 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/v1/muse/units/batch')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { museIds: string[]; kind?: string };
+        const items: Record<string, unknown[]> = {};
+        for (const id of body.museIds) {
+          items[id] = id === showMuseId
+            ? [
+                { museId: ep1MuseId, parentMuseId: null, kind: 'episode', title: 'Ep 1', airDate: null, season: 1, episode: 1, disc: null, track: null, tvdbId: 771101, tmdbId: null },
+                { museId: ep2MuseId, parentMuseId: null, kind: 'episode', title: 'Ep 2', airDate: null, season: 1, episode: 2, disc: null, track: null, tvdbId: null, tmdbId: null },
+              ]
+            : [];
+        }
+        return new Response(JSON.stringify({ requested: body.museIds.length, matchedEntities: 1, items }), {
+          status: 200,
+          headers: { [AGGREGATOR_HEADER]: '1', 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404, headers: { [AGGREGATOR_HEADER]: '1' } });
+    }) as unknown as typeof fetch,
+  });
+
+  // Run persisted tick loop until complete (should link movie, show via TVDB fallback, AND both episodes!).
+  let lastState = (await runMuseIdLinkTick(db, mockAgg, { reset: true, workBatches: 2, episodeBatches: 2, pauseMs: 0 })).state;
+  for (let guard = 0; guard < 20 && lastState.running; guard++) {
+    lastState = (await runMuseIdLinkTick(db, mockAgg, { workBatches: 2, episodeBatches: 2, pauseMs: 0 })).state;
+  }
+  assert.equal(lastState.running, false);
+  assert.equal(lastState.phase, 'done');
+
+  const { rows: [mvRow] } = await db.query<{ muse_id: string | null }>(`select muse_id from work where id = $1`, [mvId]);
+  const { rows: [tvRow] } = await db.query<{ muse_id: string | null }>(`select muse_id from work where id = $1`, [tvId]);
+  const { rows: epRows } = await db.query<{ id: string; muse_id: string | null }>(`select id, muse_id from unit where id = any ($1::uuid[])`, [[ep1!.id, ep2!.id]]);
+  assert.equal(mvRow?.muse_id, movieMuseId, 'movie linked despite newer uncached albums');
+  assert.equal(tvRow?.muse_id, showMuseId, 'series linked via fallback TVDB ID when TMDB ID missed');
+  assert.equal(epRows.find((e) => e.id === ep1!.id)?.muse_id, ep1MuseId, 'episode 1 linked via TVDB episode ID');
+  assert.equal(epRows.find((e) => e.id === ep2!.id)?.muse_id, ep2MuseId, 'episode 2 linked via aired season/episode');
+
+  // Verify linkEpisodeMuseIds reports done with 0 remaining for this series.
+  const epAgain = await linkEpisodeMuseIds(db, mockAgg, { maxBatches: 1, pauseMs: 0 });
+  assert.equal(epAgain.episodesLinked, 0);
 });

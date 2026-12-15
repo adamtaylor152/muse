@@ -10,7 +10,7 @@ import { applyLibraryRename, currentFileFromRow, refreshHook, removeEmptyFolders
 import { authEvents, can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
-import { entryById, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, upsertWork } from './library.ts';
+import { entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, runMuseIdLinkTick, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { exportLibraryNfoSidecars, writeWorkNfoSidecars } from './nfo.ts';
 import { isAbsoluteCrossPlatform, isRunningInContainer, normalizeRootPath } from './paths.ts';
@@ -1055,10 +1055,11 @@ export function coreRoutes(
   /** Canonical MuseID coverage percentages across Movies, Series, Episodes, Artists, and Albums. */
   app.get('/api/system/muse-id/stats', async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view MuseID stats' });
-    return museIdCoverageStats(db);
+    const [stats, linkJob] = await Promise.all([museIdCoverageStats(db), getMuseIdLinkState(db)]);
+    return { ...stats, linkJob };
   });
 
-  /** Admin: run a zero-quota cacheOnly MuseID linkage pass across existing library works. */
+  /** Admin: run a zero-quota cacheOnly MuseID linkage sweep across existing library works and episodes. */
   app.post<{ Body?: { maxBatches?: number; kinds?: ('movie' | 'series' | 'artist' | 'album')[] } }>('/api/system/muse-id/backfill', {
     schema: {
       body: {
@@ -1072,15 +1073,39 @@ export function coreRoutes(
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can link library MuseIDs' });
-    const result = await linkLibraryMuseIds(db, agg, {
-      maxBatches: req.body?.maxBatches ?? 40,
-      kinds: req.body?.kinds,
-    });
-    const stats = await museIdCoverageStats(db);
-    if (result.linked > 0) {
-      await logActivity(db, { kind: 'muse-id', message: `Linked ${result.linked.toLocaleString()} titles to canonical MuseIDs (zero upstream quota)` });
+    if (req.body?.kinds?.length || req.body?.maxBatches !== undefined) {
+      const result = await linkLibraryMuseIds(db, agg, {
+        maxBatches: req.body?.maxBatches ?? 40,
+        kinds: req.body?.kinds,
+      });
+      const stats = await museIdCoverageStats(db);
+      if (result.linked > 0) {
+        await logActivity(db, { kind: 'muse-id', message: `Linked ${result.linked.toLocaleString()} titles to canonical MuseIDs (zero upstream quota)` });
+      }
+      return { ...result, stats };
     }
-    return { ...result, stats };
+    const tick = await runMuseIdLinkTick(db, agg, {
+      reset: true,
+      workBatches: 10,
+      episodeBatches: 10,
+      pauseMs: 15,
+    });
+    let backgroundQueued = false;
+    if (tick.state.running) {
+      await enqueue(db, 'link-muse-ids', {}, { dedupeKey: 'link-muse-ids', priority: 5 });
+      backgroundQueued = true;
+    }
+    const stats = await museIdCoverageStats(db);
+    return {
+      checked: tick.tickWorksChecked,
+      linked: tick.tickWorksLinked,
+      episodesLinked: tick.tickEpisodesLinked,
+      remaining: Math.max(0, (stats.movies.total - stats.movies.linked) + (stats.series.total - stats.series.linked) + (stats.artists.total - stats.artists.linked) + (stats.albums.total - stats.albums.linked)),
+      byKind: tick.tickByKind,
+      backgroundQueued,
+      linkJob: tick.state,
+      stats,
+    };
   });
 
   // ---------- Activity, attention, live events ----------

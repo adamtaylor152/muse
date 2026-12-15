@@ -713,8 +713,8 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 ### Cloud Metadata Cache & Direct Edge CDN Ops (`app.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/system/muse-id/stats` | Admin. Canonical MuseID linkage counts and coverage percentages across Movies, Series, Episodes, Artists, Albums, and Overall. |
-| POST | `/api/system/muse-id/backfill` | Admin. `{ maxBatches?, kinds? }`: run a zero-quota `cacheOnly` MuseID linkage sweep across existing library works and return `{ checked, linked, remaining, byKind, stats }`. |
+| GET | `/api/system/muse-id/stats` | Admin. Canonical MuseID linkage counts, coverage percentages across Movies, Series, Episodes, Artists, Albums, and Overall, plus active background `linkJob` sweep progress. |
+| POST | `/api/system/muse-id/backfill` | Admin. `{ maxBatches?, kinds? }`: starts a zero-quota `cacheOnly` cursor-paginated MuseID linkage sweep across all library works and episodes (enqueueing background `link-muse-ids` continuation when more remain) and returns `{ checked, linked, episodesLinked, remaining, byKind, backgroundQueued, linkJob, stats }`. |
 | GET | `/api/system/aggregator` | Admin. Live MUSE Aggregator health, cache coverage, upstream quota telemetry, Cloudflare R2 mirrored image count, and `directImages` toggle status. |
 | PUT | `/api/system/aggregator/settings` | Admin. `{ directImages: boolean }`: enable or disable direct browser delivery of Cloudflare R2 edge artwork URLs (`img.ajtaylor.net` / `api.ajtaylor.net/v1/img`). |
 | POST | `/api/system/aggregator/refresh` | Admin (requires `MUSE_AGGREGATOR_ADMIN_TOKEN`). `{ target }`: trigger an Aggregator maintenance/refresh job (`all`, `music`, `lists`, `anime`, `imdb`, `packs`, `hygiene`, `r2`, `art`, `evict`, `digest`). |
