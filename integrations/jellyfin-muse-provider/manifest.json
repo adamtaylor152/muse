@@ -1,0 +1,20 @@
+[
+  {
+    "guid": "7e5a4d2c-8c1b-4c6e-9f3a-2b5c8d7e1a09",
+    "name": "Muse 360 (MuseID)",
+    "description": "Matches movies, TV shows, seasons, episodes, music artists, and albums directly against the canonical MuseID catalog while keeping TMDB, TVDB, IMDb, and MusicBrainz IDs in sync.",
+    "overview": "Canonical MuseID metadata and artwork provider for Jellyfin.",
+    "owner": "adamtaylor152",
+    "category": "Metadata",
+    "versions": [
+      {
+        "version": "1.1.0.0",
+        "changelog": "Added Season, Artist, and Album providers; single-flight unit caching with fault eviction; DI service registration; TVDB /banners/ artwork resolution; IExternalUrlProvider for Jellyfin 10.10/10.11+.",
+        "targetAbi": "10.9.0.0",
+        "sourceUrl": "https://github.com/adamtaylor152/muse/releases/latest/download/jellyfin-plugin-muse_1.1.0.0.zip",
+        "checksum": "",
+        "timestamp": "2026-12-15T00:00:00Z"
+      }
+    ]
+  }
+]

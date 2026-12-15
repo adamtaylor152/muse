@@ -524,13 +524,17 @@ export async function applySeerrData(
     await opts.onProgress?.({ processedItems: processed, totalItems, users: usersCount, requests: requestsCount, issues: issuesCount, watchlist: watchlistCount });
   }
 
+  const bulkDefer = plan.requests.length > 20;
   for (let i = 0; i < plan.requests.length; i += 100) {
     const stop = (await opts.shouldStop?.()) ?? false;
     if (stop) return { users: usersCount, requests: requestsCount, issues: issuesCount, watchlist: watchlistCount, stopped: stop };
     const slice = plan.requests.slice(i, i + 100);
     for (const r of slice) {
       const { id } = await upsertWork(db, { kind: r.kind, title: 'Untitled', aliases: r.aliases, addedAt: r.createdAt ?? null, inLibrary: r.status === 'approved' || r.status === 'available' || r.status === 'failed' });
-      await enqueue(db, 'refresh-metadata', { workId: id }, { dedupeKey: `refresh-metadata:${id}` });
+      const hasBatchableId = r.aliases.some((a) => (a.provider === 'tmdb' || a.provider === 'tvdb' || a.provider === 'imdb' || a.provider === 'muse') && Boolean(a.value));
+      if (!bulkDefer || !hasBatchableId) {
+        await enqueue(db, 'refresh-metadata', { workId: id }, { dedupeKey: `refresh-metadata:${id}` });
+      }
       await db.query(
         `insert into request (work_id, user_id, status, seasons, is_4k, created_at) select $1, $2, $3, $4, $5, coalesce($6::timestamptz, now())
          where not exists (select 1 from request where work_id = $1 and user_id is not distinct from $2 and is_4k = $5)`,
@@ -540,6 +544,9 @@ export async function applySeerrData(
       processed++;
     }
     await opts.onProgress?.({ processedItems: processed, totalItems, users: usersCount, requests: requestsCount, issues: issuesCount, watchlist: watchlistCount });
+  }
+  if (bulkDefer && requestsCount > 0) {
+    await enqueue(db, 'backfill-metadata', {}, { dedupeKey: 'schedule:backfill-metadata' });
   }
 
   for (let i = 0; i < plan.issues.length; i += 100) {

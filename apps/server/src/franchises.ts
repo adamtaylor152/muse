@@ -120,12 +120,26 @@ export async function listFranchises(db: pg.Pool, tmdb?: Tmdb): Promise<Franchis
 
   const ids = [...groups.keys()];
   const payloadById = new Map<number, TmdbCollectionPayload | null>();
-  // Bounded concurrency (4 at a time) so large libraries never fire 1,000+ collection lookups simultaneously.
+  // Read all cached collections in one Postgres query first, then cap live uncached fetches per request
+  // so large libraries never trigger hundreds of TMDB calls on page load.
+  const MAX_UNCACHED_COLLECTION_FETCHES = 8;
+  const cacheKeys = ids.map((id) => `list:/collection/${id}?`);
+  const { rows: cachedRows } = cacheKeys.length
+    ? await db.query<{ key: string; body: TmdbCollectionPayload }>(`select key, body from api_cache where key = any ($1::text[])`, [cacheKeys])
+    : { rows: [] };
+  const cachedByKey = new Map(cachedRows.map((r) => [r.key, r.body]));
+  const uncachedIds: number[] = [];
+  for (const id of ids) {
+    const hit = cachedByKey.get(`list:/collection/${id}?`);
+    if (hit) payloadById.set(id, hit);
+    else uncachedIds.push(id);
+  }
+  const toFetch = metadataCooldownRemainingMs(db) > 0 ? [] : uncachedIds.slice(0, MAX_UNCACHED_COLLECTION_FETCHES);
   let colIdx = 0;
   await Promise.all(
-    Array.from({ length: Math.min(4, ids.length) }, async () => {
-      while (colIdx < ids.length) {
-        const id = ids[colIdx++]!;
+    Array.from({ length: Math.min(4, toFetch.length) }, async () => {
+      while (colIdx < toFetch.length) {
+        const id = toFetch[colIdx++]!;
         payloadById.set(id, await fetchCollection(db, tmdb, id));
       }
     }),
@@ -273,7 +287,8 @@ export async function syncMonitoredFranchises(db: pg.Pool, tmdb?: Tmdb): Promise
   );
   let added = 0;
   for (const mon of monitored) {
-    const remote = await fetchCollection(db, tmdb, mon.tmdb_collection_id, { fresh: true });
+    const coolingDown = metadataCooldownRemainingMs(db) > 0;
+    const remote = await fetchCollection(db, tmdb, mon.tmdb_collection_id, { fresh: !coolingDown });
     if (!remote?.parts?.length) continue;
     let addedHere = 0;
     for (const part of remote.parts) {

@@ -38,7 +38,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     /// <inheritdoc />
     public override string Description =>
-        "Matches movies, TV shows, seasons, and episodes directly against the canonical MuseID catalog while keeping TMDB, TVDB, and IMDb IDs in sync.";
+        "Matches movies, TV shows, seasons, episodes, music artists, and albums directly against the canonical MuseID catalog while keeping TMDB, TVDB, IMDb, and MusicBrainz IDs in sync.";
 
     /// <inheritdoc />
     public IEnumerable<PluginPageInfo> GetPages() =>

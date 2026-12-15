@@ -14,7 +14,7 @@ import { PlexWorkTab } from './plex-panel.tsx';
 import { SubtitlesTab } from './subtitles-panel.tsx';
 import { SceneMappingsTab } from './power-intelligence-panels.tsx';
 
-type Unit = { id: string; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } }; poster?: string | null; still?: string | null; overview?: string | null; runtime?: number | null };
+type Unit = { id: string; museId?: string | null; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } }; poster?: string | null; still?: string | null; overview?: string | null; runtime?: number | null };
 /** One person's watching of one episode (GET /works/:id/episode-watchers). */
 type EpisodeWatch = { unitId: string; account: string; userId: string | null; name: string; avatar: string | null; finished: boolean; lastAt: string };
 type Season = Unit & { episodes: Unit[] };
@@ -25,9 +25,17 @@ type MediaInfoFacts = {
   audioBitDepth?: number; audioSampleRateKhz?: number; musicFormat?: string; probedAt?: string;
 };
 type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string; mediaInfo?: MediaInfoFacts }; importedAt: string | null };
-type TrackRow = { id: string; title: string | null; disc: number; track: number; lengthMs: number | null; recordingMbid: string | null; monitored: boolean; status: string; hasFile: boolean };
+type TrackRow = { id: string; museId?: string | null; title: string | null; disc: number; track: number; lengthMs: number | null; recordingMbid: string | null; monitored: boolean; status: string; hasFile: boolean };
+export type WorkExternalIds = {
+  muse?: string | null;
+  tmdb?: string | null;
+  tvdb?: string | null;
+  imdb?: string | null;
+  musicbrainz?: string | null;
+};
 export type WorkDetail = {
   entry: Entry;
+  externalIds?: WorkExternalIds;
   files: FileRow[];
   seasons: Season[];
   tracks?: TrackRow[];
@@ -41,6 +49,162 @@ export type WorkDetail = {
   upgradeStatus?: { wanted: boolean; summary: string } | null;
 };
 type Target = { id: string; name: string; isDefault: boolean };
+
+function MuseIdPill({
+  workId,
+  museId,
+  externalIds,
+  admin,
+  onUpdated,
+}: {
+  workId: string;
+  museId?: string | null;
+  externalIds?: WorkExternalIds;
+  admin: boolean;
+  onUpdated: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState<'nfo' | 'refresh' | null>(null);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocClick = (ev: MouseEvent) => {
+      if (ref.current && !ref.current.contains(ev.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [open]);
+
+  const canonicalId = museId ?? externalIds?.muse ?? null;
+  const rows: { label: string; value: string }[] = [
+    ...(canonicalId ? [{ label: 'MuseID', value: canonicalId }] : []),
+    ...(externalIds?.tmdb ? [{ label: 'TMDB', value: externalIds.tmdb }] : []),
+    ...(externalIds?.tvdb ? [{ label: 'TVDB', value: externalIds.tvdb }] : []),
+    ...(externalIds?.imdb ? [{ label: 'IMDb', value: externalIds.imdb }] : []),
+    ...(externalIds?.musicbrainz ? [{ label: 'MusicBrainz', value: externalIds.musicbrainz }] : []),
+  ];
+  if (!canonicalId && !rows.length && !admin) return null;
+
+  const copyId = async (label: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast(`Copied ${label}: ${value}`);
+    } catch {
+      toast(value);
+    }
+  };
+
+  const writeNfo = async () => {
+    setBusy('nfo');
+    try {
+      const r = await api<{ written: string[]; skipped: string[] }>(`/works/${workId}/nfo`, { method: 'POST' });
+      toast(r.written.length > 0 ? `Wrote ${r.written.length} .nfo sidecar${r.written.length === 1 ? '' : 's'}.` : 'No local media folder available for .nfo export.');
+    } catch (err) {
+      toast((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const refreshFromMuse = async () => {
+    setBusy('refresh');
+    try {
+      await api(`/works/${workId}/refresh`, { method: 'POST' });
+      toast('Refreshed metadata from canonical MuseID.');
+      onUpdated();
+    } catch (err) {
+      toast((err as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const shortId = canonicalId ? `${canonicalId.slice(0, 11)}…${canonicalId.slice(-4)}` : 'IDs';
+
+  return (
+    <div ref={ref} style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+      <button
+        type="button"
+        className="pill pill-glass pill-sm"
+        title={canonicalId ? `Canonical MuseID: ${canonicalId}` : 'View external ID crosswalk'}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        style={{ fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: '0.78rem', gap: '0.35rem' }}
+      >
+        <span>{shortId}</span>
+      </button>
+      {open && (
+        <div
+          role="dialog"
+          aria-label="Canonical MuseID crosswalk"
+          style={{
+            position: 'absolute',
+            top: 'calc(100% + 0.45rem)',
+            left: 0,
+            zIndex: 40,
+            minWidth: '18.5rem',
+            maxWidth: '24rem',
+            padding: '0.85rem',
+            borderRadius: '0.75rem',
+            background: 'var(--bg-elevated, #181a20)',
+            border: '1px solid var(--line, rgba(255,255,255,0.12))',
+            boxShadow: '0 14px 36px rgba(0,0,0,0.42)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.55rem',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: '0.84rem' }}>Canonical ID crosswalk</strong>
+            <button type="button" className="link-btn small" onClick={() => setOpen(false)}>Close</button>
+          </div>
+          {rows.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+              {rows.map((row) => (
+                <button
+                  key={`${row.label}:${row.value}`}
+                  type="button"
+                  onClick={() => void copyId(row.label, row.value)}
+                  title={`Click to copy ${row.label}`}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '0.6rem',
+                    width: '100%',
+                    padding: '0.35rem 0.5rem',
+                    borderRadius: '0.45rem',
+                    border: '1px solid var(--line, rgba(255,255,255,0.08))',
+                    background: 'rgba(255,255,255,0.03)',
+                    color: 'inherit',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                  }}
+                >
+                  <span className="muted" style={{ fontSize: '0.74rem', flexShrink: 0 }}>{row.label}</span>
+                  <code style={{ fontSize: '0.74rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{row.value}</code>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <small className="muted">No canonical MuseID linked yet.</small>
+          )}
+          {admin && (
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', paddingTop: '0.25rem', borderTop: '1px solid var(--line, rgba(255,255,255,0.08))' }}>
+              <button type="button" className="pill pill-glass pill-sm" disabled={busy !== null} onClick={() => void refreshFromMuse()}>
+                {busy === 'refresh' ? 'Refreshing…' : 'Refresh from MuseID'}
+              </button>
+              <button type="button" className="pill pill-glass pill-sm" disabled={busy !== null} onClick={() => void writeNfo()}>
+                {busy === 'nfo' ? 'Writing…' : 'Write .nfo'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** /work/:id: library titles from TMDB or MusicBrainz open their discovery page; unmatched titles get a plain header. */
 export function WorkPage() {
@@ -351,7 +515,10 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
       <section className={standalone ? 'library-hub' : 'title-band library-hub'} aria-label="Your copy">
         <div className="band-head">
           <div className="band-title-group">
-            <h2>{standalone ? 'Files & activity' : 'Your copy'}</h2>
+            <div className="band-title-row" style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+              <h2>{standalone ? 'Files & activity' : 'Your copy'}</h2>
+              <MuseIdPill workId={workId} museId={e.museId} externalIds={data.externalIds} admin={admin} onUpdated={reload} />
+            </div>
           </div>
           <div className="hub-actions">
             {admin && standalone && <button className="pill pill-glass hub-btn" onClick={searchNow}>Search now</button>}

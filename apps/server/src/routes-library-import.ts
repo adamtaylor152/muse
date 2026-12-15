@@ -66,7 +66,7 @@ const ITEM_SCHEMA = {
       required: ['provider', 'id', 'title'],
       additionalProperties: false,
       properties: {
-        provider: { enum: ['tmdb', 'musicbrainz'] },
+        provider: { enum: ['tmdb', 'musicbrainz', 'muse'] },
         id: { type: 'string', minLength: 1 },
         title: { type: 'string', minLength: 1 },
         year: { type: ['integer', 'null'] },
@@ -142,7 +142,7 @@ export function libraryImportRoutes(
     },
   }, async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    return searchCandidates(tmdb, req.query.kind, req.query.q, req.query.kind === 'music' ? mf : fetchImpl, db);
+    return searchCandidates(tmdb, req.query.kind, req.query.q, req.query.kind === 'music' ? mf : fetchImpl, db, agg);
   });
 
   /** Lists recent persisted scan sessions so admins can resume a large review after refreshing. */
@@ -326,10 +326,10 @@ export function libraryImportRoutes(
       items: built.items,
     };
     if (runAsync) {
-      void applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: payload.kind === 'music' ? mf : fetchImpl });
+      void applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: payload.kind === 'music' ? mf : fetchImpl, agg });
       return reply.code(202).send({ started: true, sessionId: built.session.id, total: built.items.length });
     }
-    const result = await applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: payload.kind === 'music' ? mf : fetchImpl });
+    const result = await applyLibraryImport(db, payload, { watchRoots: app.watchRoots, fetch: payload.kind === 'music' ? mf : fetchImpl, agg });
     return reply.code(200).send(result);
   });
 
@@ -461,10 +461,10 @@ export function libraryImportRoutes(
     if (!requireAdmin(req, reply)) return;
     const { async: runAsync, ...body } = req.body;
     if (runAsync && body.sessionId && (await getLibraryScan(db, body.sessionId))) {
-      void applyLibraryImport(db, body, { watchRoots: app.watchRoots, fetch: body.kind === 'music' ? mf : fetchImpl });
+      void applyLibraryImport(db, body, { watchRoots: app.watchRoots, fetch: body.kind === 'music' ? mf : fetchImpl, agg });
       return reply.code(202).send({ started: true, sessionId: body.sessionId });
     }
-    const result = await applyLibraryImport(db, body, { watchRoots: app.watchRoots, fetch: body.kind === 'music' ? mf : fetchImpl });
+    const result = await applyLibraryImport(db, body, { watchRoots: app.watchRoots, fetch: body.kind === 'music' ? mf : fetchImpl, agg });
     return reply.code(200).send(result);
   });
 }

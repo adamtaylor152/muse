@@ -6,6 +6,7 @@ import { api, onLive } from './api.ts';
 /** Slim library entry from /library/index: enough for status badges, quick search and posters. */
 export type IndexEntry = {
   id: string;
+  museId?: string | null;
   type: 'movie' | 'tv' | 'music';
   kind: string;
   tmdbId: number | null;

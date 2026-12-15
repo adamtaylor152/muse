@@ -1421,9 +1421,9 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   app.get('/api/naming/presets', async () => ({
     presets: Object.entries(NAMING_PRESETS).map(([id, p]) => ({ id, ...p })),
     tokens: {
-      movie: ['{title}', '{year}', '{quality}', '{resolution}', '{source}', '{hdr}', '{videoCodec}', '{audioCodec}', '{audioChannels}', '{edition}', '{releaseGroup}', '{tmdbId}', '{imdbId}'],
-      series: ['{title}', '{year}', '{season:00}', '{episode:00}', '{episodeTitle}', '{quality}', '{resolution}', '{source}', '{hdr}', '{videoCodec}', '{audioCodec}', '{audioChannels}', '{releaseGroup}', '{tvdbId}', '{tmdbId}', '{imdbId}'],
-      music: ['{artist}', '{album}', '{year}', '{track:00}', '{trackTitle}', '{audioFormat}'],
+      movie: ['{title}', '{year}', '{quality}', '{resolution}', '{source}', '{hdr}', '{videoCodec}', '{audioCodec}', '{audioChannels}', '{edition}', '{releaseGroup}', '{museId}', '{tmdbId}', '{imdbId}'],
+      series: ['{title}', '{year}', '{season:00}', '{episode:00}', '{episodeTitle}', '{quality}', '{resolution}', '{source}', '{hdr}', '{videoCodec}', '{audioCodec}', '{audioChannels}', '{releaseGroup}', '{museId}', '{tvdbId}', '{tmdbId}', '{imdbId}'],
+      music: ['{artist}', '{album}', '{year}', '{track:00}', '{trackTitle}', '{audioFormat}', '{museId}'],
     },
   }));
 

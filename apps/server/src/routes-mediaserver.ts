@@ -138,12 +138,28 @@ const JF_TYPE: Record<string, SyncItem['type']> = {
   Audio: 'track',
 };
 
-/** Episodes follow their show: same work, and the library episode with the same season and episode number. */
+/** Episodes follow their show: same work, matching canonical MuseID first then season and episode number. */
 export async function matchEpisodes(db: pg.Pool, serverId: string, showKey?: string) {
   await db.query(
     `update media_item e set work_id = s.work_id,
-       unit_id = (select u.id from unit u where u.work_id = s.work_id and u.kind = 'episode'
-                  and (u.numbering->'aired'->>'season')::int = e.season and (u.numbering->'aired'->>'episode')::int = e.episode limit 1)
+       unit_id = coalesce(
+         (select u.id from unit u
+          where u.work_id = s.work_id and u.kind = 'episode'
+            and (
+              (u.muse_id is not null and exists (
+                select 1 from jsonb_array_elements(coalesce(e.guids, '[]'::jsonb)) g
+                where g->>'provider' = 'muse' and lower(g->>'value') = lower(u.muse_id)
+              ))
+              or exists (
+                select 1 from external_id ex, jsonb_array_elements(coalesce(e.guids, '[]'::jsonb)) g
+                where ex.unit_id = u.id and ex.provider = 'muse'
+                  and g->>'provider' = 'muse' and lower(g->>'value') = lower(ex.value)
+              )
+            )
+          limit 1),
+         (select u.id from unit u where u.work_id = s.work_id and u.kind = 'episode'
+            and (u.numbering->'aired'->>'season')::int = e.season and (u.numbering->'aired'->>'episode')::int = e.episode limit 1)
+       )
      from media_item s
      where e.server_id = $1 and e.type = 'episode' and s.server_id = e.server_id and s.key = e.parent_key and ($2::text is null or e.parent_key = $2)`,
     [serverId, showKey ?? null],
@@ -151,44 +167,62 @@ export async function matchEpisodes(db: pg.Pool, serverId: string, showKey?: str
   await db.query(`update media_item set match = case when unit_id is null then 'unmatched' else 'matched' end where server_id = $1 and type = 'episode' and ($2::text is null or parent_key = $2)`, [serverId, showKey ?? null]);
 }
 
-/** Tracks follow their album: same album work, and the library track with the same disc/track number (or title). */
+/** Tracks follow their album: same album work, matching canonical MuseID first then disc/track number (or title). */
 export async function matchTracks(db: pg.Pool, serverId: string, albumKey?: string) {
   await db.query(
     `update media_item t set work_id = a.work_id,
-       unit_id = (
-         select u.id from unit u
-         cross join lateral (
-           select
-             coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) as track_no,
-             coalesce(case when jsonb_typeof(u.numbering->'disc') = 'number' then (u.numbering->>'disc')::int end, (u.numbering->'disc'->>'number')::int, (u.numbering->'track'->>'disc')::int) as disc_no
-         ) n
-         where u.work_id = a.work_id and u.kind = 'track'
-           and (
-             (n.track_no = t.episode and (t.season is null or n.disc_no is null or n.disc_no = t.season))
-             or lower(u.title) = lower(t.title)
-           )
-         order by
-           case
-             when n.track_no = t.episode and t.season is not null and n.disc_no is not null and n.disc_no = t.season then 0
-             when n.track_no = t.episode and (t.season is null or n.disc_no is null) and lower(u.title) = lower(t.title) then 1
-             when n.track_no = t.episode and (t.season is null or n.disc_no is null) then 2
-             else 3
-           end,
-           n.disc_no nulls last,
-           n.track_no nulls last
-         limit 1
+       unit_id = coalesce(
+         (select u.id from unit u
+          where u.work_id = a.work_id and u.kind = 'track'
+            and (
+              (u.muse_id is not null and exists (
+                select 1 from jsonb_array_elements(coalesce(t.guids, '[]'::jsonb)) g
+                where g->>'provider' = 'muse' and lower(g->>'value') = lower(u.muse_id)
+              ))
+              or exists (
+                select 1 from external_id ex, jsonb_array_elements(coalesce(t.guids, '[]'::jsonb)) g
+                where ex.unit_id = u.id and ex.provider = 'muse'
+                  and g->>'provider' = 'muse' and lower(g->>'value') = lower(ex.value)
+              )
+            )
+          limit 1),
+         (select u.id from unit u
+          cross join lateral (
+            select
+              coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, (u.numbering->'track'->>'number')::int) as track_no,
+              coalesce(case when jsonb_typeof(u.numbering->'disc') = 'number' then (u.numbering->>'disc')::int end, (u.numbering->'disc'->>'number')::int, (u.numbering->'track'->>'disc')::int) as disc_no
+          ) n
+          where u.work_id = a.work_id and u.kind = 'track'
+            and (
+              (n.track_no = t.episode and (t.season is null or n.disc_no is null or n.disc_no = t.season))
+              or lower(u.title) = lower(t.title)
+            )
+          order by
+            case
+              when n.track_no = t.episode and t.season is not null and n.disc_no is not null and n.disc_no = t.season then 0
+              when n.track_no = t.episode and (t.season is null or n.disc_no is null) and lower(u.title) = lower(t.title) then 1
+              when n.track_no = t.episode and (t.season is null or n.disc_no is null) then 2
+              else 3
+            end,
+            n.disc_no nulls last,
+            n.track_no nulls last
+          limit 1)
        )
      from media_item a
      where t.server_id = $1 and t.type = 'track' and a.server_id = t.server_id and a.key = t.parent_key and ($2::text is null or t.parent_key = $2)`,
     [serverId, albumKey ?? null],
   );
-  // Tracks whose album isn't in the library can still match a standalone track work by recording MBID or title + artist/album.
+  // Tracks whose album isn't in the library can still match a standalone track work by MuseID, recording MBID, or title + artist/album.
   await db.query(
     `update media_item t set work_id = (
        select w.id from work w
        where w.kind = 'track' and w.added_at is not null and w.status = 'active'
          and (
-           exists (
+           (w.muse_id is not null and exists (
+             select 1 from jsonb_array_elements(coalesce(t.guids, '[]'::jsonb)) g
+             where g->>'provider' = 'muse' and lower(g->>'value') = lower(w.muse_id)
+           ))
+           or exists (
              select 1 from external_id e, jsonb_array_elements(t.guids) g
              where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'recording' and e.status = 'current'
                and g->>'provider' = 'musicbrainz' and lower(g->>'value') = lower(e.value)

@@ -10,8 +10,9 @@ import { applyLibraryRename, currentFileFromRow, refreshHook, removeEmptyFolders
 import { authEvents, can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
-import { entryById, hydratePageArtwork, hydrateSeriesEpisodes, upsertWork } from './library.ts';
+import { entryById, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
+import { exportLibraryNfoSidecars, writeWorkNfoSidecars } from './nfo.ts';
 import { isAbsoluteCrossPlatform, isRunningInContainer, normalizeRootPath } from './paths.ts';
 import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
@@ -301,10 +302,10 @@ export function coreRoutes(
     const canManageRequests = can(req.user, 'manage_requests');
     const canManageIssues = can(req.user, 'manage_issues');
     const uid = req.user?.id ?? null;
-    const [files, units, activity, requests, issues, origLang, workMeta] = await Promise.all([
+    const [files, units, activity, requests, issues, origLang, workMeta, extIds] = await Promise.all([
       db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
       db.query(
-        `select u.id, u.parent_id as "parentId", u.kind, u.title, u.air_date as "airDate", u.numbering, u.monitored, u.status,
+        `select u.id, u.parent_id as "parentId", u.muse_id as "museId", u.kind, u.title, u.air_date as "airDate", u.numbering, u.monitored, u.status,
                 u.metadata->>'poster' as poster, u.metadata->>'still' as still, u.metadata->>'overview' as overview, (u.metadata->>'runtime')::int as runtime,
                 (u.metadata->>'lengthMs')::int as "lengthMs", u.metadata->>'recordingMbid' as "recordingMbid",
                 exists (select 1 from file f where f.work_id = u.work_id and u.id = any (f.unit_ids)) as "hasFile"
@@ -336,6 +337,10 @@ export function coreRoutes(
          from work w where w.id = $1`,
         [id],
       ),
+      db.query<{ provider: string; namespace: string; value: string }>(
+        `select provider, namespace, value from external_id where work_id = $1 and status = 'current'`,
+        [id],
+      ),
     ]);
     const seasons = units.rows.filter((u) => u.kind === 'season').map((s) => ({
       ...s,
@@ -346,6 +351,7 @@ export function coreRoutes(
       .filter((u) => u.kind === 'track')
       .map((t) => ({
         id: t.id,
+        museId: t.museId ?? null,
         title: t.title,
         disc: Number(t.numbering?.disc ?? 1),
         track: Number(t.numbering?.track ?? 0),
@@ -356,6 +362,14 @@ export function coreRoutes(
         hasFile: t.hasFile,
       }))
       .sort((a, b) => a.disc - b.disc || a.track - b.track);
+    const idOf = (p: string) => extIds.rows.find((r) => r.provider === p)?.value ?? null;
+    const externalIds = {
+      muse: entry.museId ?? idOf('muse'),
+      tmdb: idOf('tmdb') ?? (entry.tmdbId ? String(entry.tmdbId) : null),
+      tvdb: idOf('tvdb'),
+      imdb: idOf('imdb'),
+      musicbrainz: idOf('musicbrainz') ?? entry.mbid ?? null,
+    };
     const wm = workMeta.rows[0];
     const music = entry.type === 'music' && wm ? {
       mbid: entry.mbid,
@@ -395,7 +409,7 @@ export function coreRoutes(
     const visibleFiles = isAdmin
       ? files.rows
       : files.rows.map((f) => ({ id: f.id, size: f.size, facts: f.facts, unitIds: f.unitIds, importedAt: f.importedAt }));
-    return { entry, files: visibleFiles, seasons, tracks, music, activity: activity.rows, requests: requests.rows, issues: issues.rows, upgradeStatus };
+    return { entry, externalIds, files: visibleFiles, seasons, tracks, music, activity: activity.rows, requests: requests.rows, issues: issues.rows, upgradeStatus };
   });
 
   app.patch<{ Params: { id: string }; Body: { monitored?: boolean; targetId?: string | null; ordering?: 'aired' | 'dvd' | 'absolute'; versions?: string[]; tags?: string[] } }>('/api/works/:id', {
@@ -837,8 +851,8 @@ export function coreRoutes(
     return reply.code(204).send();
   });
 
-  /** Identify a title by hand with a TMDB ID or MusicBrainz ID (search results in the UI supply it). */
-  app.post<{ Params: { id: string }; Body: { type: 'movie' | 'tv' | 'artist' | 'album'; tmdbId?: number; mbid?: string } }>('/api/works/:id/match', {
+  /** Identify a title by hand with a TMDB ID, MusicBrainz ID, or canonical MuseID (search results in the UI supply it). */
+  app.post<{ Params: { id: string }; Body: { type: 'movie' | 'tv' | 'artist' | 'album'; tmdbId?: number; mbid?: string; museId?: string } }>('/api/works/:id/match', {
     schema: {
       params: uuidParam,
       body: {
@@ -848,41 +862,70 @@ export function coreRoutes(
         properties: {
           type: { enum: ['movie', 'tv', 'artist', 'album'] },
           tmdbId: { type: 'integer' },
-          mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' },
+          mbid: { type: 'string', pattern: '^[0-9a-fA-F-]{36}$' },
+          museId: { type: 'string', pattern: '^ms_(m|s|ar|al|tr)_[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$' },
         },
       },
     },
   }, async (req, reply) => {
+    const rawMuseId = req.body.museId?.trim();
+    const normMuseId = rawMuseId
+      ? rawMuseId.replace(/^(ms_(?:m|s|ar|al|tr)_)([0-9A-HJKMNP-TV-Z]{26})$/i, (_m, p: string, u: string) => `${p.toLowerCase()}${u.toUpperCase()}`)
+      : null;
+
     if (req.body.type === 'artist' || req.body.type === 'album') {
-      if (!req.body.mbid) return reply.code(400).send({ error: 'Pick a MusicBrainz match first' });
+      if (!req.body.mbid && !normMuseId) return reply.code(400).send({ error: 'Pick a MusicBrainz or MuseID match first' });
       const ns = req.body.type === 'artist' ? 'artist' : 'release_group';
-      const mbid = req.body.mbid.toLowerCase();
+      const museNs = req.body.type;
+      const mbid = req.body.mbid?.toLowerCase();
       const client = await db.connect();
       try {
         await client.query('begin');
         const { rows: [work] } = await client.query<{ id: string }>(`select id from work where id = $1 for update`, [req.params.id]);
         if (!work) { await client.query('rollback'); return reply.code(404).send({ error: 'Not found' }); }
-        const { rows: [owner] } = await client.query<{ work_id: string | null; value: string }>(
-          `select work_id, value from external_id where provider = 'musicbrainz' and namespace = $1 and lower(value) = $2 for update`,
-          [ns, mbid],
-        );
-        if (owner?.work_id && owner.work_id !== req.params.id) {
-          await client.query('rollback');
-          return reply.code(409).send({ error: 'Another item in your library already has that MusicBrainz match. Merge the two under Library health.' });
-        }
-        await client.query(
-          `delete from external_id where work_id = $1 and provider = 'musicbrainz' and namespace = $2 and status = 'current' and lower(value) <> $3`,
-          [req.params.id, ns, mbid],
-        );
-        if (owner) {
-          await client.query(
-            `update external_id set work_id = $1, status = 'current', redirect_to = null where provider = 'musicbrainz' and namespace = $2 and value = $3`,
-            [req.params.id, ns, owner.value],
+        if (normMuseId) {
+          const { rows: [mOwner] } = await client.query<{ id: string }>(
+            `select id from work where lower(muse_id) = lower($1) and id <> $2 and status <> 'merged' limit 1`,
+            [normMuseId, req.params.id],
           );
-        } else {
+          if (mOwner) {
+            await client.query('rollback');
+            return reply.code(409).send({ error: 'Another item in your library already has that MuseID match. Merge the two under Library health.' });
+          }
+        }
+        if (mbid) {
+          const { rows: [owner] } = await client.query<{ work_id: string | null; value: string }>(
+            `select work_id, value from external_id where provider = 'musicbrainz' and namespace = $1 and lower(value) = $2 for update`,
+            [ns, mbid],
+          );
+          if (owner?.work_id && owner.work_id !== req.params.id) {
+            await client.query('rollback');
+            return reply.code(409).send({ error: 'Another item in your library already has that MusicBrainz match. Merge the two under Library health.' });
+          }
           await client.query(
-            `insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', $1, $2, $3) on conflict do nothing`,
-            [ns, mbid, req.params.id],
+            `delete from external_id where work_id = $1 and provider = 'musicbrainz' and namespace = $2 and status = 'current' and lower(value) <> $3`,
+            [req.params.id, ns, mbid],
+          );
+          if (owner) {
+            await client.query(
+              `update external_id set work_id = $1, status = 'current', redirect_to = null where provider = 'musicbrainz' and namespace = $2 and value = $3`,
+              [req.params.id, ns, owner.value],
+            );
+          } else {
+            await client.query(
+              `insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', $1, $2, $3) on conflict do nothing`,
+              [ns, mbid, req.params.id],
+            );
+          }
+        }
+        // Clear any stale MuseID binding on re-match; attach the new MuseID only if explicitly provided.
+        await client.query(`delete from external_id where work_id = $1 and provider = 'muse'`, [req.params.id]);
+        await client.query(`update work set muse_id = $2, updated_at = now() where id = $1`, [req.params.id, normMuseId]);
+        if (normMuseId) {
+          await client.query(
+            `insert into external_id (provider, namespace, value, work_id) values ('muse', $1, $2, $3)
+             on conflict (provider, namespace, value) do update set work_id = excluded.work_id, status = 'current', redirect_to = null`,
+            [museNs, normMuseId, req.params.id],
           );
         }
         await client.query('commit');
@@ -892,17 +935,152 @@ export function coreRoutes(
       } finally {
         client.release();
       }
-      if (req.body.type === 'artist') await enqueue(db, 'sync-artists', {}, { dedupeKey: 'sync-artists' });
+      if (req.body.type === 'artist') await enqueue(db, 'sync-albums', { workId: req.params.id }, { dedupeKey: `sync-albums:${req.params.id}` });
       else await enqueue(db, 'sync-album-tracks', { workId: req.params.id }, { dedupeKey: `sync-album-tracks:${req.params.id}` });
       return reply.code(202).send({ queued: true });
     }
-    if (!req.body.tmdbId) return reply.code(400).send({ error: 'Pick a TMDB match first' });
-    const { rows: [owner] } = await db.query<{ work_id: string | null }>(`select work_id from external_id where provider = 'tmdb' and namespace = $1 and value = $2`, [req.body.type, String(req.body.tmdbId)]);
-    if (owner?.work_id && owner.work_id !== req.params.id) return reply.code(409).send({ error: 'Another title in your library already has that match. Merge the two under Library health.' });
-    await db.query(`insert into external_id (provider, namespace, value, work_id) values ('tmdb', $1, $2, $3) on conflict do nothing`, [req.body.type, String(req.body.tmdbId), req.params.id]);
-    await enqueue(db, 'refresh-metadata', { workId: req.params.id }, { dedupeKey: `refresh-metadata:${req.params.id}` });
-    if (req.body.type === 'tv') await enqueue(db, 'sync-episodes', { workId: req.params.id }, { dedupeKey: `sync-episodes:${req.params.id}` });
+
+    if (!req.body.tmdbId && !normMuseId) return reply.code(400).send({ error: 'Pick a TMDB or MuseID match first' });
+    const museNs = req.body.type === 'movie' ? 'movie' : 'series';
+    const client = await db.connect();
+    try {
+      await client.query('begin');
+      const { rows: [work] } = await client.query<{ id: string }>(`select id from work where id = $1 for update`, [req.params.id]);
+      if (!work) { await client.query('rollback'); return reply.code(404).send({ error: 'Not found' }); }
+      if (normMuseId) {
+        const { rows: [mOwner] } = await client.query<{ id: string }>(
+          `select id from work where lower(muse_id) = lower($1) and id <> $2 and status <> 'merged' limit 1`,
+          [normMuseId, req.params.id],
+        );
+        if (mOwner) {
+          await client.query('rollback');
+          return reply.code(409).send({ error: 'Another title in your library already has that MuseID match. Merge the two under Library health.' });
+        }
+      }
+      if (req.body.tmdbId) {
+        const tmdbVal = String(req.body.tmdbId);
+        const { rows: [owner] } = await client.query<{ work_id: string | null }>(
+          `select work_id from external_id where provider = 'tmdb' and namespace in ($1, $2) and value = $3 for update`,
+          [req.body.type, museNs, tmdbVal],
+        );
+        if (owner?.work_id && owner.work_id !== req.params.id) {
+          await client.query('rollback');
+          return reply.code(409).send({ error: 'Another title in your library already has that match. Merge the two under Library health.' });
+        }
+        // Remove stale TMDB bindings for this work so the new match takes effect cleanly.
+        await client.query(
+          `delete from external_id where work_id = $1 and provider = 'tmdb' and value <> $2`,
+          [req.params.id, tmdbVal],
+        );
+        await client.query(
+          `insert into external_id (provider, namespace, value, work_id, status) values ('tmdb', $1, $2, $3, 'current')
+           on conflict (provider, namespace, value) do update set work_id = excluded.work_id, status = 'current', redirect_to = null`,
+          [req.body.type, tmdbVal, req.params.id],
+        );
+      }
+      // Clear stale MuseID so re-match never stays pinned to the previous title's MuseID.
+      await client.query(`delete from external_id where work_id = $1 and provider = 'muse'`, [req.params.id]);
+      await client.query(`update work set muse_id = $2, updated_at = now() where id = $1`, [req.params.id, normMuseId]);
+      if (normMuseId) {
+        await client.query(
+          `insert into external_id (provider, namespace, value, work_id, status) values ('muse', $1, $2, $3, 'current')
+           on conflict (provider, namespace, value) do update set work_id = excluded.work_id, status = 'current', redirect_to = null`,
+          [museNs, normMuseId, req.params.id],
+        );
+      }
+      await client.query('commit');
+    } catch (err) {
+      await client.query('rollback');
+      throw err;
+    } finally {
+      client.release();
+    }
+    await enqueue(db, 'refresh-metadata', { workId: req.params.id, force: true }, { dedupeKey: `refresh-metadata:${req.params.id}` });
+    if (req.body.type === 'tv') await enqueue(db, 'sync-episodes', { workId: req.params.id, force: true }, { dedupeKey: `sync-episodes:${req.params.id}` });
     return reply.code(202).send({ queued: true });
+  });
+
+  /** Admin: force-refresh a single work's metadata directly from canonical MuseID / TMDB / MusicBrainz. */
+  app.post<{ Params: { id: string } }>('/api/works/:id/refresh', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can refresh work metadata' });
+    const { rows: [w] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [req.params.id]);
+    if (!w) throw notFound('Title');
+    if (w.kind === 'movie' || w.kind === 'series') {
+      await refreshMetadata(db, tmdb, req.params.id, agg, { hasDirectTmdbKey, fetch: fetchImpl, force: true });
+      const refreshed = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
+      return { ok: true, entry: refreshed ?? null };
+    }
+    if (w.kind === 'artist') {
+      await enqueue(db, 'sync-albums', { workId: req.params.id }, { dedupeKey: `sync-albums:${req.params.id}` });
+      return reply.code(202).send({ ok: true, queued: true });
+    }
+    if (w.kind === 'album') {
+      await enqueue(db, 'sync-album-tracks', { workId: req.params.id }, { dedupeKey: `sync-album-tracks:${req.params.id}` });
+      return reply.code(202).send({ ok: true, queued: true });
+    }
+    return { ok: true };
+  });
+
+  /** Admin: write Kodi / Jellyfin .nfo sidecar file(s) with canonical MuseID + crosswalk IDs for a single work. */
+  app.post<{ Params: { id: string } }>('/api/works/:id/nfo', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can write .nfo sidecars' });
+    const res = await writeWorkNfoSidecars(db, req.params.id);
+    if (res.written.length > 0) {
+      await logActivity(db, { kind: 'nfo', workId: req.params.id, message: `Wrote ${res.written.length} .nfo sidecar${res.written.length === 1 ? '' : 's'}` });
+    }
+    return res;
+  });
+
+  /** Admin: bulk export Kodi / Jellyfin .nfo sidecars across library works with local folders/files. */
+  app.post<{ Body?: { kind?: 'movie' | 'series' | 'artist' | 'album'; limit?: number } }>('/api/library/export-nfo', {
+    schema: {
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: {
+          kind: { enum: ['movie', 'series', 'artist', 'album'] },
+          limit: { type: 'integer', minimum: 1, maximum: 25000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can export .nfo sidecars' });
+    const res = await exportLibraryNfoSidecars(db, req.body ?? {});
+    if (res.filesWritten > 0) {
+      await logActivity(db, { kind: 'nfo', message: `Exported ${res.filesWritten} .nfo sidecars across ${res.works} titles` });
+    }
+    return res;
+  });
+
+  /** Canonical MuseID coverage percentages across Movies, Series, Episodes, Artists, and Albums. */
+  app.get('/api/system/muse-id/stats', async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view MuseID stats' });
+    return museIdCoverageStats(db);
+  });
+
+  /** Admin: run a zero-quota cacheOnly MuseID linkage pass across existing library works. */
+  app.post<{ Body?: { maxBatches?: number; kinds?: ('movie' | 'series' | 'artist' | 'album')[] } }>('/api/system/muse-id/backfill', {
+    schema: {
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: {
+          maxBatches: { type: 'integer', minimum: 1, maximum: 200 },
+          kinds: { type: 'array', items: { enum: ['movie', 'series', 'artist', 'album'] }, maxItems: 4 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can link library MuseIDs' });
+    const result = await linkLibraryMuseIds(db, agg, {
+      maxBatches: req.body?.maxBatches ?? 40,
+      kinds: req.body?.kinds,
+    });
+    const stats = await museIdCoverageStats(db);
+    if (result.linked > 0) {
+      await logActivity(db, { kind: 'muse-id', message: `Linked ${result.linked.toLocaleString()} titles to canonical MuseIDs (zero upstream quota)` });
+    }
+    return { ...result, stats };
   });
 
   // ---------- Activity, attention, live events ----------

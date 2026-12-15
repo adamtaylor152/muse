@@ -2460,6 +2460,20 @@ export const NAMING_PRESETS: Record<string, { label: string; description: string
       trackFile: '{track:00} - {trackTitle}',
     },
   },
+  muse: {
+    label: 'Muse 360 + Jellyfin / Plex ({muse-id})',
+    description: 'Embeds canonical {muse-{museId}} tags for permanent, zero-ambiguity identification across Muse 360, Jellyfin, and Plex.',
+    format: {
+      movieFolder: '{title} ({year}) {muse-{museId}}',
+      movieFile: '{title} ({year}) {muse-{museId}} [{quality}]',
+      seriesFolder: '{title} ({year}) {muse-{museId}}',
+      seasonFolder: 'Season {season:00}',
+      episodeFile: '{title} ({year}) - S{season:00}E{episode:00} - {episodeTitle} [{quality}]',
+      artistFolder: '{artist} {muse-{museId}}',
+      albumFolder: '{album} ({year})',
+      trackFile: '{track:00} - {trackTitle}',
+    },
+  },
   mediainfo: {
     label: 'Full MediaInfo & release group',
     description: 'Includes resolution, HDR, video/audio codecs, channels, edition, and release group (TRaSH style).',
@@ -2484,8 +2498,8 @@ export function formatName(fmt: string, v: Record<string, string | number | unde
   });
   return unsafe(
     replaceColons(out, colons)
-      .replace(/\{(?:tmdb|tvdb|imdb|edition)-\s*\}/gi, '')
-      .replace(/\[(?:tmdbid|tvdbid|imdbid)-\s*\]/gi, '')
+      .replace(/\{(?:muse|tmdb|tvdb|imdb|edition)-\s*\}/gi, '')
+      .replace(/\[(?:museid|tmdbid|tvdbid|imdbid)-\s*\]/gi, '')
       .replace(/\(\s*\)|\[\s*\]|\{\s*\}/g, ''),
   )
     .replace(/(\s*-\s*)+$/g, '')
@@ -2500,17 +2514,17 @@ export function previewNaming(input: Partial<NamingFormat>, colons: Config['medi
   const movieVars = {
     title: 'Dune: Part Two', year: 2024, quality: '2160p WEB-DL Dolby Vision', resolution: '2160p', source: 'WEB-DL',
     hdr: 'Dolby Vision', videoCodec: 'H.265', audioCodec: 'Atmos', audioChannels: '5.1', edition: 'IMAX',
-    releaseGroup: 'FLUX', tmdbId: '693134', imdbId: 'tt15239678',
+    releaseGroup: 'FLUX', tmdbId: '693134', imdbId: 'tt15239678', museId: 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0K1',
   };
   const tvVars = {
     title: 'Severance', year: 2022, season: 2, episode: 1, episodeTitle: 'Hello, Ms. Cobel',
     quality: '2160p WEB-DL HDR10', resolution: '2160p', source: 'WEB-DL', hdr: 'HDR10',
     videoCodec: 'H.265', audioCodec: 'DD+', audioChannels: '5.1', releaseGroup: 'NTb',
-    tmdbId: '95396', tvdbId: '371980', imdbId: 'tt11280740',
+    tmdbId: '95396', tvdbId: '371980', imdbId: 'tt11280740', museId: 'ms_s_01KCH8A2B3C4D5E6F7G8H9J0K2',
   };
   const musicVars = {
     artist: 'Radiohead', album: 'In Rainbows', title: 'In Rainbows', year: 2007,
-    track: 1, trackTitle: '15 Step', audioFormat: 'FLAC 24-bit',
+    track: 1, trackTitle: '15 Step', audioFormat: 'FLAC 24-bit', museId: 'ms_ar_01KCH8A2B3C4D5E6F7G8H9J0K3',
   };
   return {
     movie: `${formatName(n.movieFolder, movieVars, colons)}/${formatName(n.movieFile, movieVars, colons)}.mkv`,
@@ -2527,11 +2541,15 @@ export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; ti
   const naming = { ...DEFAULT_NAMING, ...(await getSetting<Partial<NamingFormat>>(db, 'naming')) };
   const media = await getConfig(db, 'media');
   const name = (fmt: string, v: Record<string, string | number | undefined>) => formatName(fmt, v, media.colonReplacement);
-  const { rows: aliasRows } = await db.query<{ provider: string; value: string }>(
-    `select provider, value from external_id where work_id = $1 and status = 'current'`,
-    [w.id],
-  );
+  const [{ rows: aliasRows }, { rows: [workMuse] }] = await Promise.all([
+    db.query<{ provider: string; value: string }>(
+      `select provider, value from external_id where work_id = $1 and status = 'current'`,
+      [w.id],
+    ),
+    db.query<{ muse_id: string | null }>(`select muse_id from work where id = $1`, [w.id]),
+  ]);
   const idOf = (p: string) => aliasRows.find((a) => a.provider === p)?.value;
+  const museId = workMuse?.muse_id ?? idOf('muse');
   const quality = qualityLabel(facts);
   const commonVars = {
     title: w.title,
@@ -2548,6 +2566,7 @@ export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; ti
     tmdbId: idOf('tmdb'),
     tvdbId: idOf('tvdb'),
     imdbId: idOf('imdb'),
+    museId,
   };
 
   let folder = w.path;
@@ -2564,11 +2583,11 @@ export async function plannedPath(db: pg.Pool, w: { id: string; kind: string; ti
     const artist = m.artist ?? 'Unknown artist';
     const audioFormat = facts.mediaInfo?.musicFormat ? label(facts.mediaInfo.musicFormat) : undefined;
     const sub = w.kind === 'track'
-      ? (m.album ? name(naming.albumFolder ?? '{album} ({year})', { album: m.album, title: m.album, year: w.year ?? undefined, artist, audioFormat }) : 'Singles')
-      : name(naming.albumFolder ?? '{album} ({year})', { album: w.title, title: w.title, year: w.year ?? undefined, artist, audioFormat });
+      ? (m.album ? name(naming.albumFolder ?? '{album} ({year})', { album: m.album, title: m.album, year: w.year ?? undefined, artist, audioFormat, museId }) : 'Singles')
+      : name(naming.albumFolder ?? '{album} ({year})', { album: w.title, title: w.title, year: w.year ?? undefined, artist, audioFormat, museId });
     folder = join(
       m.path,
-      name(naming.artistFolder ?? '{artist}', { artist, title: artist }),
+      name(naming.artistFolder ?? '{artist}', { artist, title: artist, museId }),
       sub,
     );
     if (w.kind === 'album') {

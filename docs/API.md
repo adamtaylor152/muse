@@ -87,13 +87,14 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/library` | Every library entry (movies, shows, artists, albums). For someone with a rating cap, this and the other library reads (`index`, `search`, `page` and its `total`, `/api/works/:id` (404), `/api/calendar`) leave out films and shows whose US rating isn't within it, unrated ones included; music always shows. |
-| GET | `/api/library/index` | Compact index of the whole library, for big libraries. |
-| POST | `/api/library/lookup` | `{ keys: string[] }`: which of these titles (`movie-<tmdbId>`, `tv-<tmdbId>`, `artist-<mbid>`, `album-<mbid>`, `track-<mbid>`, or work UUIDs) are in the library. |
-| GET | `/api/library/search` | `?q&limit`: search the library. |
+| GET | `/api/library/index` | Compact index of the whole library, for big libraries (includes `museId` when linked). |
+| POST | `/api/library/lookup` | `{ keys: string[] }`: which of these titles (`movie-<tmdbId>`, `tv-<tmdbId>`, `artist-<mbid>`, `album-<mbid>`, `track-<mbid>`, `ms_<type>_<ulid>`, `muse-<museId>`, or work UUIDs) are in the library. |
+| GET | `/api/library/search` | `?q&limit`: search the library by title or exact pasted MuseID (`ms_*`). |
 | GET | `/api/library/page` | One page of the library with filters and sorting: `type`, `kind` (`artist\|album\|track` for music), `q`, `status`, `decade`, `genre`, `tag`, `monitored`, `sort`, `dir`, `offset`, `limit`. `status`: `available` (on disk), `wanted` (missing, downloading) or `skipped` (missing, not downloading); each entry carries the same `status`, plus optional `museId`, `rating`, `contentRating`, and `scores` (`imdb`, `rottenTomatoes`, `metacritic`) when available. Returns `{ total, items, decades, genres, tags }`; genres come from canonical MuseID / TMDB, MusicBrainz, or imported metadata, kept in the indexed `work.genres` column. |
 | GET | `/api/library/health` | Library problems (missing folders, duplicates and so on). |
 | GET | `/api/library/duplicates` | Cleanup: `{ groups, freeableBytes }`. Each group is one movie or episode (same version and edition) held more than once, in MUSE's files or in Plex/Jellyfin's (mapped back through folder mappings, only files MUSE can reach): `{ id, workId, title, year, label, keep, remove[] }`, each copy `{ path, size, quality, servers, inLibrary }`, removals with `why`. The title's Quality Target picks the kept copy; ties keep the one in the title's folder, then the larger. Files holding different episodes are never grouped. |
 | POST | `/api/library/duplicates/clean` | `{ paths? }` (admin): moves the extra copies (all, or just these paths; kept copies are never moved) to the recycle folder and rescans the media servers. Returns `{ removed, freedBytes }`. One undoable Activity entry (`cleanup`) per title. |
+| POST | `/api/library/export-nfo` | `{ kind?, limit? }` (admin): atomically writes Kodi/Jellyfin `.nfo` sidecar files (`movie.nfo`, `tvshow.nfo`, `<ep>.nfo`, `artist.nfo`, `album.nfo`) with `<uniqueid type="muse" default="true">` alongside TMDB/TVDB/IMDb/MusicBrainz IDs across active library works on disk. |
 | GET | `/api/tmdb/*` | TMDB passthrough (through the cache and aggregator). Read-only areas only. For someone with a rating cap (a kid's Plex Home profile, or set by an admin), lists of titles keep only those with a US rating within the cap; unrated titles are left out. A single title above the cap (`movie/<id>`, `tv/<id>` and anything under them) is 403. |
 | GET | `/api/title/:kind/:id` | A whole title page: TMDB plus ratings, links, where to watch. 403 when it's rated above the viewer's cap. |
 | GET | `/api/artwork/:kind/:id` | Transparent ClearLogos, Fanart.tv backdrops/banners, and HD artist portraits (`kind`: `movie \| tv \| artist \| album`, optional `?tmdb=` fallback for TV), cached locally from the shared aggregator. |
@@ -133,7 +134,9 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | GET | `/api/works/:id/subtitles/search` | Admin. `?language&season&episode`: search OpenSubtitles candidates for interactive download. |
 | POST | `/api/works/:id/subtitles/download` | Admin. `{ targetFileId, fileId, language? }`: download a chosen OpenSubtitles `.srt` next to a video file. |
 | POST | `/api/works/:id/merge` | `{ from }`: fold another entry into this one. |
-| POST | `/api/works/:id/match` | `{ type, tmdbId }` (movie/tv) or `{ type, mbid }` (artist/album): identify a title MUSE couldn't match. |
+| POST | `/api/works/:id/match` | `{ type, tmdbId?, mbid?, museId? }`: identify or re-match a title by TMDB ID, MusicBrainz ID, or canonical MuseID (atomically clears stale `muse_id` and replaced provider aliases before refreshing). |
+| POST | `/api/works/:id/refresh` | Admin. Force-refresh a work's metadata directly from canonical MuseID / TMDB / MusicBrainz. |
+| POST | `/api/works/:id/nfo` | Admin. Write Kodi/Jellyfin `.nfo` sidecar file(s) (`movie.nfo`, `tvshow.nfo` + episode `.nfo`s, `artist.nfo`, or `album.nfo`) with canonical MuseID and crosswalk IDs for a single work. |
 | PATCH | `/api/files/:id` | `{ unitIds }`: match a file to episodes by hand. |
 | GET, POST | `/api/root-folders` | List (with live `exists`, `readable`, `writable`, `status`, `error`, and `suggestedPath` diagnostics for unmounted/unwritable folders); add `{ path, kind: movie/series/music }` (validates readability with permission, broken-symlink, and case-mismatch diagnostics). |
 | POST | `/api/root-folders/:id/remap` | Admin. `{ path }`: atomically remap a root folder (e.g. from Radarr/Sonarr `/media/media/movies` to Muse `/data/media/movies`), rewriting `work.path`, `work.root_folder_id`, and `file.path` prefixes (merging cleanly if the destination root already exists), unblocking stuck `EACCES`/`library-path-error` downloads, and returning `{ id, path, kind, writable, worksUpdated, filesUpdated, retriedDownloads, merged }`. |
@@ -710,6 +713,8 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 ### Cloud Metadata Cache & Direct Edge CDN Ops (`app.ts`)
 | Method | Path | What it does |
 |---|---|---|
+| GET | `/api/system/muse-id/stats` | Admin. Canonical MuseID linkage counts and coverage percentages across Movies, Series, Episodes, Artists, Albums, and Overall. |
+| POST | `/api/system/muse-id/backfill` | Admin. `{ maxBatches?, kinds? }`: run a zero-quota `cacheOnly` MuseID linkage sweep across existing library works and return `{ checked, linked, remaining, byKind, stats }`. |
 | GET | `/api/system/aggregator` | Admin. Live MUSE Aggregator health, cache coverage, upstream quota telemetry, Cloudflare R2 mirrored image count, and `directImages` toggle status. |
 | PUT | `/api/system/aggregator/settings` | Admin. `{ directImages: boolean }`: enable or disable direct browser delivery of Cloudflare R2 edge artwork URLs (`img.ajtaylor.net` / `api.ajtaylor.net/v1/img`). |
 | POST | `/api/system/aggregator/refresh` | Admin (requires `MUSE_AGGREGATOR_ADMIN_TOKEN`). `{ target }`: trigger an Aggregator maintenance/refresh job (`all`, `music`, `lists`, `anime`, `imdb`, `packs`, `hygiene`, `r2`, `art`, `evict`, `digest`). |

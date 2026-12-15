@@ -1,14 +1,39 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { aggregator, AGGREGATOR_HEADER } from '@muse/cache';
 import { parseGuid, providerIdsToAliases } from '@muse/mediaserver';
 import type { MusicBrainz, Tmdb } from '@muse/metadata';
 import pg from 'pg';
-import { clearTvdbCooldown, tvdbCooldownRemainingMs } from '../src/jobs.ts';
-import { applyMuseEntity, backfillMetadata, syncEpisodes, upsertWork } from '../src/library.ts';
-import { extractEmbeddedIds, matchVideoItem, parseNfoContent } from '../src/library-import.ts';
+import { formatName, NAMING_PRESETS, previewNaming } from '../src/acquire.ts';
+import { buildApp } from '../src/app.ts';
+import {
+  clearMetadataCooldown,
+  clearTvdbCooldown,
+  enqueue,
+  metadataCooldownRemainingMs,
+  runOne,
+  tvdbCooldownRemainingMs,
+} from '../src/jobs.ts';
+import {
+  addToLibrary,
+  applyMuseEntity,
+  backfillMetadata,
+  libraryIndex,
+  libraryLookup,
+  librarySearch,
+  linkLibraryMuseIds,
+  museIdCoverageStats,
+  syncEpisodes,
+  upsertWork,
+} from '../src/library.ts';
+import { extractEmbeddedIds, matchVideoItem, parseNfoContent, readMediaTags } from '../src/library-import.ts';
 import { migrate } from '../src/migrate.ts';
 import { syncAlbumTracks } from '../src/music.ts';
+import { buildAlbumNfo, buildArtistNfo, buildEpisodeNfo, buildMovieNfo, buildShowNfo, writeWorkNfoSidecars } from '../src/nfo.ts';
+import { certification } from '../src/routes-people.ts';
 
 const url = process.env.DATABASE_URL;
 const skip = !url && 'DATABASE_URL not set';
@@ -333,4 +358,336 @@ test('syncAlbumTracks uses single assembled /v1/music/album/:mbid endpoint inste
   });
   await assert.rejects(() => syncAlbumTracks(db, fakeMb, albumId, agg429), (err: { statusCode?: number }) => err.statusCode === 429);
   assert.equal(rawMbCalls, 0, '429 from aggregator must not fall back to raw MusicBrainz');
+});
+
+test('MUSE-119 P0/P1: guids casing normalization, muse://tv/, NFO XML builders, and Naming Studio {museId}', () => {
+  const showMuseId = 'ms_s_01KCH8A2B3C4D5E6F7G8H9J0T1';
+  const movieMuseId = 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0T2';
+  const artistMuseId = 'ms_ar_01KCH8A2B3C4D5E6F7G8H9J0T3';
+
+  // guids.ts: lowercase Crockford Base32 suffix normalizes to uppercase, and muse://tv/ maps to series
+  assert.deepEqual(parseGuid(`muse://tv/${showMuseId.toLowerCase()}`, 'show'), {
+    provider: 'muse',
+    namespace: 'series',
+    value: showMuseId,
+  });
+  const jfAliases = providerIdsToAliases({ Muse: movieMuseId.toLowerCase() }, 'Movie');
+  assert.deepEqual(jfAliases, [{ provider: 'muse', namespace: 'movie', value: movieMuseId }]);
+
+  // parseNfoContent: <museid> in both video and music NFOs
+  const videoNfo = parseNfoContent(`<movie><title>Heat</title><museid>${movieMuseId.toLowerCase()}</museid></movie>`, 'movie');
+  assert.ok(videoNfo.aliases.some((a) => a.provider === 'muse' && a.namespace === 'movie' && a.value === movieMuseId));
+  const musicNfo = parseNfoContent(`<artist><name>Radiohead</name><museid>${artistMuseId.toLowerCase()}</museid></artist>`, 'music');
+  assert.ok(musicNfo.aliases.some((a) => a.provider === 'muse' && a.namespace === 'artist' && a.value === artistMuseId));
+
+  // Naming Studio {museId} formatting + empty tag stripping + Muse preset
+  assert.ok(NAMING_PRESETS.muse, 'Muse 360 naming preset exists');
+  assert.equal(
+    formatName('{title} ({year}) {muse-{museId}}', { title: 'Heat', year: 1995, museId: movieMuseId }),
+    `Heat (1995) {muse-${movieMuseId}}`,
+  );
+  assert.equal(
+    formatName('{title} ({year}) {muse-{museId}} [museid-{museId}]', { title: 'Heat', year: 1995 }),
+    'Heat (1995)',
+    'empty {muse-} and [museid-] tags are stripped cleanly',
+  );
+  const prev = previewNaming(NAMING_PRESETS.muse.format);
+  assert.ok(prev.movie.includes('{muse-ms_m_'));
+  assert.ok(prev.episode.includes('{muse-ms_s_'));
+  assert.ok(prev.album.includes('{muse-ms_ar_'));
+
+  // NFO builders emit <uniqueid type="muse" default="true"> and escape XML safely
+  const mXml = buildMovieNfo({ title: 'Tom & Jerry', year: 1999, museId: movieMuseId, tmdbId: 550, imdbId: 'tt0137523', certification: 'R', genres: ['Drama'] });
+  assert.ok(mXml.includes('<title>Tom &amp; Jerry</title>'));
+  assert.ok(mXml.includes(`<uniqueid type="muse" default="true">${movieMuseId}</uniqueid>`));
+  assert.ok(mXml.includes('<uniqueid type="tmdb">550</uniqueid>'));
+
+  const sXml = buildShowNfo({ title: 'Severance', year: 2022, museId: showMuseId, tvdbId: 371980, tmdbId: 95396 });
+  assert.ok(sXml.includes(`<uniqueid type="muse" default="true">${showMuseId}</uniqueid>`));
+  assert.ok(sXml.includes('<tvdbid>371980</tvdbid>'));
+
+  const eXml = buildEpisodeNfo({ title: 'Good News About Hell', season: 1, episode: 1, museId: 'ms_e_01KCH8A2B3C4D5E6F7G8H9J0T4', tvdbId: 99999 });
+  assert.ok(eXml.includes('<episodedetails>'));
+  assert.ok(eXml.includes('<uniqueid type="muse" default="true">ms_e_01KCH8A2B3C4D5E6F7G8H9J0T4</uniqueid>'));
+
+  const arXml = buildArtistNfo({ name: 'Radiohead', museId: artistMuseId, musicbrainzArtistId: 'a74b1b7f-71a5-4011-9441-d0b5e4122711' });
+  assert.ok(arXml.includes(`<uniqueid type="muse" default="true">${artistMuseId}</uniqueid>`));
+  assert.ok(arXml.includes('<musicbrainzartistid>a74b1b7f-71a5-4011-9441-d0b5e4122711</musicbrainzartistid>'));
+
+  const alXml = buildAlbumNfo({ title: 'In Rainbows', artist: 'Radiohead', year: 2007, museId: 'ms_al_01KCH8A2B3C4D5E6F7G8H9J0T5', musicbrainzReleaseGroupId: '6e335887-60ba-38f0-95af-fae7774336bf' });
+  assert.ok(alXml.includes('<uniqueid type="muse" default="true">ms_al_01KCH8A2B3C4D5E6F7G8H9J0T5</uniqueid>'));
+});
+
+test('MUSE-119 P0 #1-#6 + P1 #8-#9: stranded MuseID hydration, addToLibrary, match clear, zero-quota link, upsertUnit hygiene, TVDB cooldown isolation, tmdbCompat, and .nfo write', { skip }, async () => {
+  // P0 #1: Stranded MuseID import (work.muse_id set from folder tag, NO source_record yet) MUST be hydrated by backfillMetadata!
+  const strandedMuseId = 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0P1';
+  const { id: strandedId } = await upsertWork(db, {
+    kind: 'movie',
+    title: 'Stranded Folder Movie',
+    year: 1995,
+    aliases: [{ provider: 'muse', namespace: 'movie', value: strandedMuseId }],
+    monitored: true,
+  });
+
+  // P0 #4: Existing hydrated library movie + artist with muse_id = null for zero-quota linkLibraryMuseIds
+  const existingMovieMuseId = 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0P2';
+  const existingArtistMuseId = 'ms_ar_01KCH8A2B3C4D5E6F7G8H9J0P3';
+  const { id: existingMovieId } = await upsertWork(db, {
+    kind: 'movie',
+    title: 'Already Hydrated Movie',
+    year: 2010,
+    aliases: [{ provider: 'tmdb', namespace: 'movie', value: '27205' }],
+    monitored: true,
+  });
+  await db.query(
+    `insert into source_record (provider, namespace, value, payload) values ('tmdb', 'movie', '27205', '{"id":27205,"title":"Inception"}'::jsonb) on conflict do nothing`,
+  );
+  const artistMbid = 'a74b1b7f-71a5-4011-9441-d0b5e4122711';
+  const { id: existingArtistId } = await upsertWork(db, {
+    kind: 'artist',
+    title: 'Radiohead',
+    aliases: [{ provider: 'musicbrainz', namespace: 'artist', value: artistMbid }],
+    monitored: true,
+  });
+
+  const agg = aggregator('https://agg.test', {
+    fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = String(input);
+      if (u.endsWith('/v1/muse/resolve')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { items?: { provider: string; namespace?: string; value: string }[]; cacheOnly?: boolean };
+        const items: Record<string, unknown> = {};
+        for (const it of body.items ?? []) {
+          const key = it.provider === 'muse' ? `muse:${it.value}` : `${it.provider}:${it.namespace}:${it.value}`;
+          if (it.value === strandedMuseId) {
+            items[key] = {
+              museId: strandedMuseId,
+              kind: 'movie',
+              title: 'Heat',
+              year: 1995,
+              status: 'active',
+              mergedInto: null,
+              revision: 1,
+              canonical: {
+                museId: strandedMuseId,
+                kind: 'movie',
+                title: 'Heat',
+                year: 1995,
+                releaseDate: '1995-12-15',
+                overview: 'Master criminal vs detective',
+                posterPath: '/heat.jpg',
+                certification: 'R',
+                originalLanguage: 'en',
+                collection: { id: 9001, name: 'Crime Classics' },
+                ids: { muse: strandedMuseId, tmdb: 949, imdb: 'tt0113277' },
+                revision: 1,
+              },
+            };
+          } else if (it.provider === 'tmdb' && it.value === '27205') {
+            items[key] = {
+              museId: existingMovieMuseId,
+              kind: 'movie',
+              title: 'Inception',
+              year: 2010,
+              status: 'active',
+              mergedInto: null,
+              revision: 1,
+              canonical: {
+                museId: existingMovieMuseId,
+                kind: 'movie',
+                title: 'Inception',
+                year: 2010,
+                ids: { muse: existingMovieMuseId, tmdb: 27205, imdb: 'tt1375666' },
+                revision: 1,
+              },
+            };
+          } else if (it.provider === 'musicbrainz' && it.value === artistMbid) {
+            items[key] = {
+              museId: existingArtistMuseId,
+              kind: 'artist',
+              title: 'Radiohead',
+              year: 1985,
+              status: 'active',
+              mergedInto: null,
+              revision: 1,
+              canonical: {
+                museId: existingArtistMuseId,
+                kind: 'artist',
+                title: 'Radiohead',
+                year: 1985,
+                ids: { muse: existingArtistMuseId, musicbrainz: artistMbid },
+                revision: 1,
+              },
+            };
+          } else if (it.provider === 'tmdb' && it.value === '603') {
+            items[key] = {
+              museId: 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0P4',
+              kind: 'movie',
+              title: 'The Matrix',
+              year: 1999,
+              status: 'active',
+              mergedInto: null,
+              revision: 1,
+              canonical: {
+                museId: 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0P4',
+                kind: 'movie',
+                title: 'The Matrix',
+                year: 1999,
+                releaseDate: '1999-03-31',
+                certification: 'R',
+                ids: { muse: 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0P4', tmdb: 603, imdb: 'tt0133093' },
+                revision: 1,
+              },
+            };
+          }
+        }
+        return new Response(JSON.stringify({ requested: body.items?.length ?? 0, hydrated: Object.keys(items).length, cacheHits: Object.keys(items).length, items }), {
+          status: 200,
+          headers: { [AGGREGATOR_HEADER]: '1', 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404, headers: { [AGGREGATOR_HEADER]: '1' } });
+    }) as unknown as typeof fetch,
+  });
+
+  // Backfill hydrates the stranded MuseID movie AND runs zero-quota MuseID linkage for existing works!
+  const bf = await backfillMetadata(db, undefined, agg, { maxReverifyBatches: 0, maxCacheBatches: 2, maxLiveBatches: 0, maxDirect: 0, cachePauseMs: 0, reschedule: false });
+  assert.ok(bf.cacheHydrated >= 1, 'stranded MuseID import was hydrated');
+  assert.ok(bf.museLinked >= 2, 'zero-quota MuseID linkage linked existing movie + artist');
+
+  // Verify P0 #6: applyMuseEntity populated tmdbCompat with release_dates (certification), original_language, belongs_to_collection
+  const { rows: [heatSr] } = await db.query<{ payload: Record<string, unknown> }>(
+    `select payload from source_record where provider = 'tmdb' and namespace = 'movie' and value = '949'`,
+  );
+  assert.equal(certification(heatSr!.payload), 'R');
+  assert.equal(heatSr!.payload.original_language, 'en');
+  assert.deepEqual((heatSr!.payload.belongs_to_collection as { name?: string })?.name, 'Crime Classics');
+
+  // Verify P0 #4: linkLibraryMuseIds linked both movie and artist, and museIdCoverageStats reflects it
+  const { rows: linkedCheck } = await db.query<{ id: string; muse_id: string | null }>(
+    `select id, muse_id from work where id = any ($1::uuid[])`,
+    [[existingMovieId, existingArtistId]],
+  );
+  assert.equal(linkedCheck.find((r) => r.id === existingMovieId)?.muse_id, existingMovieMuseId);
+  assert.equal(linkedCheck.find((r) => r.id === existingArtistId)?.muse_id, existingArtistMuseId);
+  const stats = await museIdCoverageStats(db);
+  assert.ok(stats.movies.linked >= 2);
+  assert.ok(stats.artists.linked >= 1);
+
+  // Verify P0 #2: addToLibrary persists work.muse_id + external_id('muse')
+  const fakeTmdb = { movie: async () => ({ id: 603, title: 'The Matrix', release_date: '1999-03-31' }) } as unknown as Tmdb;
+  const added = await addToLibrary(db, fakeTmdb, 'movie', 603, { agg, search: false });
+  assert.equal(added.museId, 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0P4');
+
+  // Verify P1 #9: libraryLookup (ms_* & muse-*), librarySearch (pasted ms_*), libraryIndex (museId)
+  const looked = await libraryLookup(db, [strandedMuseId.toLowerCase(), `muse-${existingMovieMuseId}`]);
+  assert.equal(looked[strandedMuseId.toLowerCase()]?.id, strandedId);
+  assert.equal(looked[`muse-${existingMovieMuseId}`]?.id, existingMovieId);
+  const searched = await librarySearch(db, strandedMuseId, 5);
+  assert.equal(searched[0]?.id, strandedId);
+  const idx = await libraryIndex(db);
+  assert.ok(idx.some((x) => x.id === strandedId && x.museId === strandedMuseId));
+
+  // Verify P0 #5: upsertUnit never pollutes provider='tvdb' with ms_se_*/ms_e_* & guards bySeason.size === 0
+  const showMuse = 'ms_s_01KCH8A2B3C4D5E6F7G8H9J0P5';
+  const seMuse = 'ms_se_01KCH8A2B3C4D5E6F7G8H9J0P6';
+  const epMuseNoTvdb = 'ms_e_01KCH8A2B3C4D5E6F7G8H9J0P7';
+  const { id: showId } = await upsertWork(db, {
+    kind: 'series',
+    title: 'Muse Only Show',
+    year: 2024,
+    aliases: [{ provider: 'muse', namespace: 'series', value: showMuse }],
+    monitored: true,
+  });
+  let unitsMode: 'valid' | 'missing-aired' = 'valid';
+  const showAgg = aggregator('https://agg.test', {
+    fetch: (async (input: string | URL | Request) => {
+      if (String(input).includes(`/v1/muse/${showMuse}/units`)) {
+        const units = unitsMode === 'valid'
+          ? [
+              { museId: seMuse, entityMuseId: showMuse, parentMuseId: null, kind: 'season', title: 'Season 1', airDate: '2024-01-01', numbering: { aired: { season: 1 } }, canonical: { posterPath: '/s1.jpg', overview: 'First season' }, status: 'active', revision: 1 },
+              { museId: epMuseNoTvdb, entityMuseId: showMuse, parentMuseId: seMuse, kind: 'episode', title: 'Episode One', airDate: '2024-01-01', numbering: { aired: { season: 1, episode: 1 } }, canonical: { overview: 'Opening' }, status: 'active', revision: 1 },
+            ]
+          : [
+              // Missing numbering.aired -> bySeason.size === 0 MUST NOT orphan existing episodes!
+              { museId: epMuseNoTvdb, entityMuseId: showMuse, parentMuseId: seMuse, kind: 'episode', title: 'Episode One', airDate: '2024-01-01', numbering: {}, canonical: {}, status: 'active', revision: 1 },
+            ];
+        return new Response(JSON.stringify({ museId: showMuse, kind: 'series', count: units.length, units }), {
+          status: 200,
+          headers: { [AGGREGATOR_HEADER]: '1', 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404, headers: { [AGGREGATOR_HEADER]: '1' } });
+    }) as unknown as typeof fetch,
+  });
+
+  await syncEpisodes(db, undefined, showId, { agg: showAgg });
+  const { rows: badTvdb } = await db.query<{ value: string }>(`select value from external_id where provider = 'tvdb' and value like 'ms_%'`);
+  assert.equal(badTvdb.length, 0, 'never writes MuseIDs under provider = tvdb');
+  const { rows: [seasonRow] } = await db.query<{ poster: string | null; overview: string | null }>(
+    `select metadata->>'poster' as poster, metadata->>'overview' as overview from unit where work_id = $1 and kind = 'season'`,
+    [showId],
+  );
+  assert.equal(seasonRow?.poster, '/s1.jpg');
+  assert.equal(seasonRow?.overview, 'First season');
+
+  // Re-sync with missing numbering.aired: existing episodes must remain active (NOT orphaned!)
+  unitsMode = 'missing-aired';
+  await syncEpisodes(db, undefined, showId, { agg: showAgg, force: true });
+  const { rows: [activeEp] } = await db.query<{ status: string }>(`select status from unit where work_id = $1 and kind = 'episode'`, [showId]);
+  assert.equal(activeEp?.status, 'active', 'missing numbering.aired must not mass-orphan episodes');
+
+  // Verify P0 #5 (jobs.ts): TVDB cooldown on sync-episodes must NOT poison TMDB metadataCooldownRemainingMs!
+  clearMetadataCooldown(db);
+  clearTvdbCooldown(db);
+  await enqueue(db, 'sync-episodes', { workId: showId });
+  await runOne(db, {
+    'sync-episodes': async () => {
+      throw Object.assign(new Error('TVDB episode lookup is temporarily rate limited'), { statusCode: 429, provider: 'tvdb', retryAfterSec: 180 });
+    },
+  });
+  assert.ok(tvdbCooldownRemainingMs(db) > 0, 'TVDB cooldown recorded');
+  assert.equal(metadataCooldownRemainingMs(db), 0, 'TMDB metadata cooldown MUST stay 0 on TVDB 429');
+  clearTvdbCooldown(db);
+
+  // Verify P0 #3: POST /api/works/:id/match clears stale work.muse_id and external_id('muse')
+  const app = buildApp({ db, aggregator: agg });
+  const matchRes = await app.inject({
+    method: 'POST',
+    url: `/api/works/${strandedId}/match`,
+    payload: { type: 'movie', tmdbId: 551 },
+  });
+  assert.equal(matchRes.statusCode, 202);
+  const { rows: [afterMatch] } = await db.query<{ muse_id: string | null }>(`select muse_id from work where id = $1`, [strandedId]);
+  assert.equal(afterMatch?.muse_id, null, 're-matching by new TMDB ID clears stale work.muse_id');
+  const { rows: staleMuseExt } = await db.query(`select 1 from external_id where work_id = $1 and provider = 'muse'`, [strandedId]);
+  assert.equal(staleMuseExt.length, 0, 're-matching clears stale muse external_id');
+
+  // Verify admin MuseID stats endpoint + writeWorkNfoSidecars atomic write
+  const statsRes = await app.inject({ method: 'GET', url: '/api/system/muse-id/stats' });
+  assert.equal(statsRes.statusCode, 200);
+  const statsBody = statsRes.json() as { movies: { linked: number } };
+  assert.ok(statsBody.movies.linked >= 1);
+
+  const dir = await mkdtemp(join(tmpdir(), 'muse-nfo-'));
+  try {
+    await db.query(`update work set path = $2 where id = $1`, [existingMovieId, dir]);
+    const nfoRes = await writeWorkNfoSidecars(db, existingMovieId);
+    assert.equal(nfoRes.written.length, 1);
+    const writtenXml = await readFile(join(dir, 'movie.nfo'), 'utf8');
+    assert.ok(writtenXml.includes(`<uniqueid type="muse" default="true">${existingMovieMuseId}</uniqueid>`));
+    assert.ok(writtenXml.includes('<tmdbid>27205</tmdbid>'));
+
+    // readMediaTags inspects tags.muse / tags.museid
+    const mediaFile = join(dir, 'movie.mkv');
+    await writeFile(mediaFile, '');
+    const tags = await readMediaTags(mediaFile, 'movie', async () => ({ museid: existingMovieMuseId.toLowerCase(), title: 'Inception' }));
+    assert.ok(tags?.aliases.some((a) => a.provider === 'muse' && a.value === existingMovieMuseId));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+  await app.close();
+
+  // linkLibraryMuseIds direct call returns clean coverage summary
+  const linkAgain = await linkLibraryMuseIds(db, agg, { maxBatches: 1, pauseMs: 0 });
+  assert.equal(typeof linkAgain.remaining, 'number');
 });

@@ -10,12 +10,21 @@ export interface Alias {
 const PLEX_TYPE_NAMESPACE: Record<string, string> = {
   movie: 'movie',
   show: 'series',
+  tv: 'series',
+  series: 'series',
   season: 'season',
   episode: 'episode',
   artist: 'artist',
   album: 'album',
   track: 'track',
 };
+
+/** Normalizes a MuseID to canonical casing (lowercase prefix + uppercase 26-char Crockford Base32 ULID suffix). */
+export function normalizeMuseId(raw: string): string {
+  const trimmed = raw.trim();
+  const m = /^(ms_(?:m|s|ar|al|tr|se|e|d|tk)_)([0-9A-HJKMNP-TV-Z]{26})$/i.exec(trimmed);
+  return m ? `${m[1]!.toLowerCase()}${m[2]!.toUpperCase()}` : trimmed;
+}
 
 export const namespaceForPlexType = (type: string | undefined) => PLEX_TYPE_NAMESPACE[type ?? ''] ?? type ?? 'unknown';
 
@@ -40,9 +49,9 @@ export function parseGuid(guid: string, itemType?: string): Alias | null {
   if (scheme === 'muse') {
     const parts = rest.split('/');
     if (parts.length >= 2 && parts[0] && parts[1]) {
-      return { provider: 'muse', namespace: namespaceForPlexType(parts[0]), value: parts[1] };
+      return { provider: 'muse', namespace: namespaceForPlexType(parts[0].toLowerCase()), value: normalizeMuseId(parts[1]) };
     }
-    return { provider: 'muse', namespace: ns, value: rest };
+    return { provider: 'muse', namespace: ns, value: normalizeMuseId(rest) };
   }
   if (scheme === 'mbid') {
     const mbNs = ns === 'artist' ? 'artist' : ns === 'track' ? 'recording' : ns === 'album' ? 'release' : ns;
@@ -136,7 +145,9 @@ export function providerIdsToAliases(providerIds: Record<string, string | null |
     const low = key.toLowerCase();
     const provider = JELLYFIN_PROVIDERS[low];
     if (provider) {
-      add({ provider, namespace, value: String(value) });
+      const rawVal = String(value).trim();
+      if (!rawVal) continue;
+      add({ provider, namespace, value: provider === 'muse' ? normalizeMuseId(rawVal) : rawVal });
       continue;
     }
     const mb = JELLYFIN_MB_PROVIDERS[low];
