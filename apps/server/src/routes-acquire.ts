@@ -730,7 +730,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const isMusic = req.query.type === 'album' || req.query.type === 'track';
     if (!isMusic && !req.query.tmdbId) return reply.code(400).send({ error: 'tmdbId is required for movie and TV release searches' });
     if (isMusic && !req.query.title?.trim() && !req.query.q?.trim()) return reply.code(400).send({ error: 'title or q is required for music release searches' });
-    const key = JSON.stringify(['preview', req.query.type, req.query.tmdbId ?? req.query.mbid, req.query.title?.trim(), req.query.artist?.trim(), req.query.season, req.query.episode, req.query.q?.trim()]);
+    const key = JSON.stringify(['preview', req.query.type, isMusic ? req.query.mbid?.trim().toLowerCase() : req.query.tmdbId, req.query.title?.trim(), req.query.artist?.trim(), req.query.season, req.query.episode, req.query.q?.trim()]);
     const hit = recent.get(key);
     if (hit && !req.query.fresh && Date.now() - hit.at < 5 * 60_000) return hit.body;
     const res = await findPreviewReleases(db, {
