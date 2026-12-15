@@ -2,6 +2,7 @@ name: muse
 services:
   db:
     image: postgres:17-alpine
+    shm_size: 256mb
     environment:
       POSTGRES_USER: muse
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-muse} # dev default: set POSTGRES_PASSWORD in .env before the first start if anything is exposed

@@ -1022,8 +1022,8 @@ export function Title() {
             tmdbId: Number(tmdbId),
             title: item.title,
             year: item.year ?? null,
-            imdbId: details?.external_ids?.imdb_id ?? null,
-            tvdbId: details?.external_ids?.tvdb_id ?? null,
+            imdbId: details?.external_ids?.imdb_id ?? details?.muse?.ids?.imdb ?? null,
+            tvdbId: details?.external_ids?.tvdb_id ?? details?.muse?.ids?.tvdb ?? null,
           } : undefined}
           seasons={!entry && type === 'tv'
             ? (details?.seasons ?? [])

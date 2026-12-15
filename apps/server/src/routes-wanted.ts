@@ -47,7 +47,11 @@ async function missing(db: pg.Pool): Promise<Base[]> {
   const { rows } = await db.query<Base>(
     `with eps as (select work_id, count(*)::int as n, max(air_date) as latest from (${MISSING_EPISODES}) m group by work_id)
      select w.id as "workId", w.title, w.year, w.kind, coalesce(eps.n, 1) as count, w.last_search_at as "lastSearchAt",
-            coalesce(eps.latest, (s.payload->>'release_date')::date, w.added_at::date)::text as latest
+            coalesce(
+              eps.latest,
+              case when coalesce(s.payload->>'release_date', '') ~ '^\\d{4}-\\d{2}-\\d{2}$' then (s.payload->>'release_date')::date end,
+              w.added_at::date
+            )::text as latest
      from work w left join eps on eps.work_id = w.id ${TMDB_JOIN}
      where w.added_at is not null and w.monitored and w.status = 'active'
        and ((w.kind in ('movie', 'album', 'track') and not exists (select 1 from file f where f.work_id = w.id and ${MAIN_COPY})) or (w.kind = 'series' and eps.n > 0))`,

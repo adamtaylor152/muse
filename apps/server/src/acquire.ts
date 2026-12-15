@@ -1264,12 +1264,14 @@ export async function findReleases(db: pg.Pool, workId: string, want?: Want, f?:
   return { work: w, want: wnt, decisions, target };
 }
 
-/** Interactive preview search for a TMDB movie or TV show that may not be in the library yet. */
+/** Interactive preview search for a movie, TV show, music album, or song that may not be in the library yet. */
 export async function findPreviewReleases(
   db: pg.Pool,
   input: {
-    type: 'movie' | 'tv';
-    tmdbId: number;
+    type: 'movie' | 'tv' | 'album' | 'track';
+    tmdbId?: number;
+    mbid?: string;
+    artist?: string;
     title?: string;
     year?: number;
     imdbId?: string;
@@ -1280,9 +1282,54 @@ export async function findPreviewReleases(
   },
   f?: Fetch,
 ): Promise<{ workId: string | null; unitIds: string[]; decisions: Decision[]; target: QualityTarget }> {
+  if (input.type === 'album' || input.type === 'track') {
+    const mbid = input.mbid?.trim().toLowerCase();
+    if (mbid) {
+      const ns = input.type === 'album' ? 'release_group' : 'recording';
+      const { rows: [existing] } = await db.query<{ work_id: string }>(
+        `select work_id from external_id where provider = 'musicbrainz' and namespace = $1 and lower(value) = $2 and status = 'current' and work_id is not null limit 1`,
+        [ns, mbid],
+      );
+      if (existing) {
+        const want: Want = { unitIds: [], label: input.title?.trim() || '' };
+        const res = await findReleases(db, existing.work_id, want, f, null, 'interactive', input.text ? { text: input.text, anyTitle: true } : {});
+        return { workId: existing.work_id, unitIds: [], decisions: res.decisions, target: res.target };
+      }
+    }
+    const resolvedTitle = (input.title?.trim() || '').trim();
+    if (!resolvedTitle && !input.text?.trim()) {
+      throw Object.assign(new Error('Title is required to search releases for an unadded item'), { statusCode: 400 });
+    }
+    const synthetic: WorkInfo = {
+      id: '',
+      kind: input.type,
+      title: resolvedTitle || input.text!.trim(),
+      year: input.year ?? null,
+      path: null,
+      root_folder_id: null,
+      artist: input.artist?.trim() || null,
+      aliases: mbid ? [{ provider: 'musicbrainz', value: mbid }] : [],
+      runtime: null,
+      original_language: null,
+      alt_titles: [],
+      release: null,
+    };
+    const wnt: Want = { unitIds: [], label: synthetic.title };
+    const target = (await defaultQualityTargets(db)).music.config;
+    const raw = await searchIndexers(db, synthetic, wnt, 'interactive', f, input.text?.trim() || undefined, []);
+    const decisions = await rankRawReleases(db, synthetic, wnt, target, raw, {
+      anyTitle: Boolean(input.text?.trim()),
+    });
+    return { workId: null, unitIds: [], decisions, target };
+  }
+
+  if (!input.tmdbId || !Number.isInteger(input.tmdbId) || input.tmdbId < 1) {
+    throw Object.assign(new Error('tmdbId is required for movie and TV release searches'), { statusCode: 400 });
+  }
+  const namespaces = input.type === 'tv' ? ['tv', 'series'] : ['movie'];
   const { rows: [existing] } = await db.query<{ work_id: string }>(
-    `select work_id from external_id where provider = 'tmdb' and namespace = $1 and value = $2 and status = 'current' limit 1`,
-    [input.type, String(input.tmdbId)],
+    `select work_id from external_id where provider = 'tmdb' and namespace = any ($1::text[]) and value = $2 and status = 'current' and work_id is not null limit 1`,
+    [namespaces, String(input.tmdbId)],
   );
   if (existing) {
     const unitIds = input.season !== undefined
@@ -1295,7 +1342,7 @@ export async function findPreviewReleases(
     return { workId: existing.work_id, unitIds, decisions: res.decisions, target: res.target };
   }
 
-  const { rows: [cached] } = await db.query<{
+  type CachedMeta = {
     title: string | null;
     year: number | null;
     runtime: number | null;
@@ -1303,19 +1350,44 @@ export async function findPreviewReleases(
     alt_titles: string[];
     imdb_id: string | null;
     tvdb_id: string | null;
-  }>(
-    `select coalesce(s.payload->>'title', s.payload->>'name') as title,
-            nullif(left(coalesce(s.payload->>'release_date', s.payload->>'first_air_date', ''), 4), '')::int as year,
-            coalesce((s.payload->>'runtime')::int, (s.payload->'episode_run_time'->>0)::int) as runtime,
-            s.payload->>'original_language' as original_language,
+  };
+  const { rows: [sourceHit] } = await db.query<CachedMeta>(
+    `select coalesce(nullif(s.payload->>'title', ''), nullif(s.payload->>'name', '')) as title,
+            case when left(coalesce(nullif(s.payload->>'release_date', ''), nullif(s.payload->>'first_air_date', ''), ''), 4) ~ '^\\d{4}$'
+                 then left(coalesce(nullif(s.payload->>'release_date', ''), nullif(s.payload->>'first_air_date', '')), 4)::int end as year,
+            coalesce(
+              case when coalesce(s.payload->>'runtime', '') ~ '^\\d+$' then (s.payload->>'runtime')::int end,
+              case when coalesce(s.payload->'episode_run_time'->>0, '') ~ '^\\d+$' then (s.payload->'episode_run_time'->>0)::int end
+            ) as runtime,
+            nullif(s.payload->>'original_language', '') as original_language,
             ${ALT_TITLES_SQL} as alt_titles,
-            coalesce(s.payload->>'imdb_id', s.payload->'external_ids'->>'imdb_id') as imdb_id,
-            s.payload->'external_ids'->>'tvdb_id' as tvdb_id
+            coalesce(nullif(s.payload->>'imdb_id', ''), nullif(s.payload->'external_ids'->>'imdb_id', ''), nullif(s.payload->'muse'->'ids'->>'imdb', '')) as imdb_id,
+            coalesce(nullif(s.payload->'external_ids'->>'tvdb_id', ''), nullif(s.payload->'muse'->'ids'->>'tvdb', '')) as tvdb_id
      from source_record s
-     where s.provider = 'tmdb' and s.namespace = $1 and s.value = $2
+     where s.provider = 'tmdb' and s.namespace = any ($1::text[]) and s.value = $2
      limit 1`,
-    [input.type, String(input.tmdbId)],
+    [namespaces, String(input.tmdbId)],
   );
+  // Unadded titles are cached in api_cache (`title:/tv/<id>?...`) rather than source_record.
+  const cached = sourceHit ?? (await db.query<CachedMeta>(
+    `select coalesce(nullif(s.body->>'title', ''), nullif(s.body->>'name', '')) as title,
+            case when left(coalesce(nullif(s.body->>'release_date', ''), nullif(s.body->>'first_air_date', ''), ''), 4) ~ '^\\d{4}$'
+                 then left(coalesce(nullif(s.body->>'release_date', ''), nullif(s.body->>'first_air_date', '')), 4)::int end as year,
+            coalesce(
+              case when coalesce(s.body->>'runtime', '') ~ '^\\d+$' then (s.body->>'runtime')::int end,
+              case when coalesce(s.body->'episode_run_time'->>0, '') ~ '^\\d+$' then (s.body->'episode_run_time'->>0)::int end
+            ) as runtime,
+            nullif(s.body->>'original_language', '') as original_language,
+            array(select t->>'title' from jsonb_array_elements(coalesce(s.body->'alternative_titles'->'titles', s.body->'alternative_titles'->'results', '[]')) t)
+              || array_remove(array[s.body->>'original_title', s.body->>'original_name'], null) as alt_titles,
+            coalesce(nullif(s.body->>'imdb_id', ''), nullif(s.body->'external_ids'->>'imdb_id', ''), nullif(s.body->'muse'->'ids'->>'imdb', '')) as imdb_id,
+            coalesce(nullif(s.body->'external_ids'->>'tvdb_id', ''), nullif(s.body->'muse'->'ids'->>'tvdb', '')) as tvdb_id
+     from api_cache s
+     where s.key like $1
+     order by s.fetched_at desc
+     limit 1`,
+    [`title:/${input.type}/${input.tmdbId}?%`],
+  )).rows[0];
 
   const resolvedTitle = (input.title?.trim() || cached?.title || '').trim();
   if (!resolvedTitle && !input.text?.trim()) {

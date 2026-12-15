@@ -182,7 +182,13 @@ test('interactive search supports unadded movies & TV shows, season/episode scop
     const u = new URL(req.url);
     if (u.host === 'indexer') {
       if (u.searchParams.get('t') === 'caps') {
-        return new Response(`<caps><searching><movie-search available="yes" supportedParams="q,imdbid,tmdbid"/><tv-search available="yes" supportedParams="q,tvdbid,imdbid,season,ep"/></searching><categories/></caps>`);
+        return new Response(`<caps><searching><movie-search available="yes" supportedParams="q,imdbid,tmdbid"/><tv-search available="yes" supportedParams="q,tvdbid,imdbid,season,ep"/><music-search available="yes" supportedParams="q,artist,album"/></searching><categories/></caps>`);
+      }
+      if (u.searchParams.get('t') === 'music') {
+        return new Response(`<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+          ${item('Radiohead - In Rainbows (2007) [FLAC]', '6'.repeat(40), 4e8, 30)}
+          ${item('Radiohead - Weird Fishes (2007) [FLAC]', '7'.repeat(40), 4e7, 15)}
+        </channel></rss>`);
       }
       if (u.searchParams.get('t') === 'movie') {
         return new Response(`<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
@@ -218,12 +224,26 @@ test('interactive search supports unadded movies & TV shows, season/episode scop
   assert.equal(movieDecisions.some((d: { accepted: boolean; rejections: string[] }) => !d.accepted && d.rejections.length > 0), true);
   assert.equal((await db.query(`select count(*)::int as n from work`)).rows[0].n, 0, 'preview search does not mutate library');
 
-  // 2. Preview interactive search for an unadded TV season returns both season packs and single episodes in that season.
+  // 2. Preview interactive search for an unadded TV season returns both season packs and single episodes in that season,
+  // and handles cached api_cache payloads with empty release_date strings safely.
+  await db.query(
+    `insert into api_cache (key, body) values ('title:/tv/95396?language=en-US', $1::jsonb) on conflict (key) do update set body = excluded.body`,
+    [JSON.stringify({ name: 'Severance', release_date: '', first_air_date: '2022-02-18', episode_run_time: [55], muse: { ids: { tvdb: 371980, imdb: 'tt11280740' } } })],
+  );
   const previewSeason = await app.inject({ method: 'GET', url: '/api/releases/search?type=tv&tmdbId=95396&title=Severance&season=1' });
   assert.equal(previewSeason.statusCode, 200);
   const seasonTitles = previewSeason.json().map((d: { release: { title: string } }) => d.release.title);
   assert.ok(seasonTitles.includes('Severance.S01.1080p.WEB-DL.DDP5.1.H.265-GRP'));
   assert.ok(seasonTitles.includes('Severance.S01E03.1080p.WEB-DL.DDP5.1.H.265-GRP'));
+
+  // 2b. Preview interactive search for unadded music album and track works without mutating the library.
+  const previewAlbum = await app.inject({ method: 'GET', url: '/api/releases/search?type=album&mbid=22222222-2222-2222-2222-222222222222&title=In+Rainbows&artist=Radiohead&year=2007' });
+  assert.equal(previewAlbum.statusCode, 200);
+  assert.ok(previewAlbum.json().some((d: { release: { title: string }; accepted: boolean }) => d.release.title.includes('In Rainbows') && d.accepted));
+  const previewTrack = await app.inject({ method: 'GET', url: '/api/releases/search?type=track&mbid=33333333-3333-3333-3333-333333333333&title=Weird+Fishes&artist=Radiohead&year=2007' });
+  assert.equal(previewTrack.statusCode, 200);
+  assert.ok(previewTrack.json().some((d: { release: { title: string }; accepted: boolean }) => d.release.title.includes('Weird Fishes') && d.accepted));
+  assert.equal((await db.query(`select count(*)::int as n from work`)).rows[0].n, 0, 'music preview search does not mutate library');
 
   // 3. In-library TV show: scope=all returns all releases, season=1 returns packs + singles, episode=3 filters to E03 + S01 pack,
   // and grabbing a rejected (non-matching) release succeeds cleanly as an explicit override.

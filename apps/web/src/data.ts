@@ -181,9 +181,12 @@ export function fromTmdb(r: TmdbResult, type: 'movie' | 'tv'): Item {
   };
 }
 
-export async function tmdb<T>(path: string): Promise<T> {
-  const res = await fetch(`api/tmdb${path}${path.includes('?') ? '&' : '?'}language=en-US`);
-  if (!res.ok) throw new Error(`TMDB ${res.status}`);
+export async function tmdb<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`api/tmdb${path}${path.includes('?') ? '&' : '?'}language=en-US`, init);
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    throw new Error(body.error ?? body.message ?? `TMDB ${res.status}`);
+  }
   return res.json() as Promise<T>;
 }
 

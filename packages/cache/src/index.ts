@@ -80,7 +80,7 @@ export const ttlFor = (path: string, body?: unknown) => {
 /** Drops list copies long past their 6 hours (run daily). Title, season, person, collection, and find records are kept forever. */
 export const pruneApiCache = (db: SqlClient) =>
   db.query(`delete from api_cache where fetched_at < now() - interval '1 day'
-            and (key ~ '^tmdb:/(trending|discover|search)/' or key ~ '/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)\\?')`);
+            and (key ~ '^(tmdb|musicbrainz):/(trending|discover|search)/' or key ~ '/(popular|upcoming|now_playing|top_rated|airing_today|on_the_air)\\?')`);
 
 // Concurrent asks for the same thing share one upstream request (per database: a MUSE and an aggregator in one process stay apart).
 const dbIds = new WeakMap<object, number>();

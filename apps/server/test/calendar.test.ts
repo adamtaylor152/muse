@@ -54,3 +54,20 @@ test('the calendar says what is downloaded, downloading or still to come', { ski
   assert.ok(!by.Three!.hasFile && !by.Three!.downloading && !by.Three!.downloadedAt, 'still to come');
   await app.close();
 });
+
+test('calendar tolerates empty release_date strings in source_record and empty query params', { skip }, async () => {
+  const app = buildApp({ db });
+  const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'owner', password: 'correct horse' } });
+  const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+  const { rows: [m] } = await db.query<{ id: string }>(`insert into work (kind, title, added_at, monitored) values ('movie', 'Undated Movie', now(), true) returning id`);
+  await db.query(`insert into external_id (provider, namespace, value, work_id, status) values ('tmdb', 'movie', '999999', $1, 'current')`, [m!.id]);
+  await db.query(`insert into source_record (provider, namespace, value, payload) values ('tmdb', 'movie', '999999', '{"title":"Undated Movie","release_date":""}') on conflict (provider, namespace, value) do update set payload = excluded.payload`);
+
+  const res = await app.inject({ url: '/api/calendar?from=&to=', headers: { cookie } });
+  assert.equal(res.statusCode, 200, 'empty release_date and empty from/to do not trigger Postgres date cast error');
+  assert.ok(Array.isArray(res.json()));
+
+  const mineRes = await app.inject({ url: '/api/calendar?mine=true&from=&to=', headers: { cookie } });
+  assert.equal(mineRes.statusCode, 200, 'mine=true calendar tolerates empty release_date');
+  await app.close();
+});

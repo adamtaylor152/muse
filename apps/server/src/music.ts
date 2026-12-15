@@ -812,8 +812,11 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
   app.get<{ Querystring: { q: string; type?: 'artist' | 'album' | 'track' } }>('/api/music/search', {
     schema: { querystring: { type: 'object', required: ['q'], properties: { q: { type: 'string', minLength: 1 }, type: { enum: ['artist', 'album', 'track'] } } } },
   }, async (req) => {
+    const rawQ = req.query.q.trim();
+    if (!rawQ) return [];
+    const cacheQ = rawQ.toLowerCase();
     if (req.query.type === 'track') {
-      const recs = await mb.searchRecordings(req.query.q, { limit: 15 });
+      const recs = await cachedJson(db, '/search/recording', { q: cacheQ, limit: '15' }, () => mb.searchRecordings(rawQ, { limit: 15 }), 'musicbrainz');
       const mbids = recs.map((r) => r.mbid.toLowerCase());
       const [standalone, albumTracks] = mbids.length
         ? await Promise.all([
@@ -861,19 +864,22 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
       });
     }
     if (req.query.type === 'album') {
-      const albums = await mb.searchReleaseGroups(req.query.q, { limit: 15 });
-      const owned = new Map((await db.query<{ value: string; id: string }>(
-        `select e.value, w.id from external_id e join work w on w.id = e.work_id
-         where e.provider = 'musicbrainz' and e.namespace = 'release_group' and w.added_at is not null and e.value = any ($1)`,
-        [albums.map((a) => a.mbid)],
-      )).rows.map((r) => [r.value, r.id]));
+      const albums = await cachedJson(db, '/search/release-group', { q: cacheQ, limit: '15' }, () => mb.searchReleaseGroups(rawQ, { limit: 15 }), 'musicbrainz');
+      const albumMbids = albums.map((a) => a.mbid);
+      const owned = albumMbids.length
+        ? new Map((await db.query<{ value: string; id: string }>(
+            `select e.value, w.id from external_id e join work w on w.id = e.work_id
+             where e.provider = 'musicbrainz' and e.namespace = 'release_group' and w.added_at is not null and e.value = any ($1)`,
+            [albumMbids],
+          )).rows.map((r) => [r.value, r.id]))
+        : new Map<string, string>();
       return albums.map((a) => ({
         mbid: a.mbid,
         name: a.title,
         title: a.title,
         artistName: a.artistCredit,
         artistMbid: a.artistMbid ?? null,
-        year: a.firstReleaseDate ? Number(a.firstReleaseDate.slice(0, 4)) : null,
+        year: a.firstReleaseDate ? Number(a.firstReleaseDate.slice(0, 4)) || null : null,
         primaryType: a.primaryType,
         disambiguation: a.disambiguation,
         coverUrl: COVER(a.mbid),
@@ -881,12 +887,15 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
         workId: owned.get(a.mbid) ?? null,
       }));
     }
-    const artists = await mb.searchArtists(req.query.q, { limit: 10 });
-    const owned = new Map((await db.query<{ value: string; id: string }>(
-      `select e.value, w.id from external_id e join work w on w.id = e.work_id
-       where e.provider = 'musicbrainz' and e.namespace = 'artist' and w.added_at is not null and e.value = any ($1)`,
-      [artists.map((a) => a.mbid)],
-    )).rows.map((r) => [r.value, r.id]));
+    const artists = await cachedJson(db, '/search/artist', { q: cacheQ, limit: '10' }, () => mb.searchArtists(rawQ, { limit: 10 }), 'musicbrainz');
+    const artistMbids = artists.map((a) => a.mbid);
+    const owned = artistMbids.length
+      ? new Map((await db.query<{ value: string; id: string }>(
+          `select e.value, w.id from external_id e join work w on w.id = e.work_id
+           where e.provider = 'musicbrainz' and e.namespace = 'artist' and w.added_at is not null and e.value = any ($1)`,
+          [artistMbids],
+        )).rows.map((r) => [r.value, r.id]))
+      : new Map<string, string>();
     return artists.map((a) => ({
       mbid: a.mbid, name: a.name, disambiguation: a.disambiguation, country: a.country, type: a.type,
       inLibrary: owned.has(a.mbid), workId: owned.get(a.mbid) ?? null,

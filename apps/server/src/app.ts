@@ -115,25 +115,32 @@ export function buildApp({
     return zip(payload, { level: 5 });
   });
 
-  app.setErrorHandler((err, _req, reply) => {
+  app.setErrorHandler((err, req, reply) => {
     if (err instanceof HttpError) {
-      // Upstream 404 means the title is gone from TMDB; 429/403 surface clear actionable feedback.
-      if (err.status === 404) return reply.code(404).send({ error: 'Not found on TMDB' });
+      const isMusic = /\/v1\/music\/|musicbrainz\.org|listenbrainz\.org|lrclib\.net|coverartarchive\.org/i.test(err.url);
+      // Upstream 404 means the title is gone from TMDB/MusicBrainz; 429/403 surface clear actionable feedback.
+      if (err.status === 404) return reply.code(404).send({ error: isMusic ? 'Not found in music metadata' : 'Not found on TMDB' });
       if (err.status === 429) {
         if (err.retryAfterSec) reply.header('retry-after', String(Math.ceil(err.retryAfterSec)));
         return reply.code(429).send({
-          error: 'Metadata search is temporarily rate limited. Please wait a moment and try again, or add your own TMDB API key in Settings → Media.',
+          error: isMusic
+            ? 'Music metadata search is temporarily rate limited. Please wait a moment and try again.'
+            : 'Metadata search is temporarily rate limited. Please wait a moment and try again, or add your own TMDB API key in Settings → Media.',
         });
       }
       if (err.status === 403) {
         return reply.code(403).send({
-          error: 'Metadata service access is temporarily blocked. Check System → Aggregator or add your own TMDB API key in Settings → Media.',
+          error: isMusic
+            ? 'Music metadata access is temporarily blocked. Check System → Aggregator.'
+            : 'Metadata service access is temporarily blocked. Check System → Aggregator or add your own TMDB API key in Settings → Media.',
         });
       }
       return reply.code(502).send({
         error: err.status === 503
-          ? 'Metadata service is temporarily unavailable. Try again shortly or add your own TMDB API key in Settings → Media.'
-          : 'TMDB request failed',
+          ? (isMusic
+              ? 'Music metadata service is temporarily unavailable. Try again shortly.'
+              : 'Metadata service is temporarily unavailable. Try again shortly or add your own TMDB API key in Settings → Media.')
+          : (isMusic ? 'Music metadata request failed' : 'TMDB request failed'),
       });
     }
     const e = err as { statusCode?: number; retryAfterSec?: number; message?: string };
@@ -141,7 +148,9 @@ export function buildApp({
     if (status === 429 && e.retryAfterSec) reply.header('retry-after', String(Math.ceil(e.retryAfterSec)));
     if (status >= 500) {
       app.log.error(err);
-      recordLog('error', 'http', e.message || 'Internal server error');
+      const routePath = (req.url ?? '').split('?')[0] || '';
+      const prefix = routePath ? `${req.method} ${routePath}: ` : '';
+      recordLog('error', 'http', `${prefix}${e.message || 'Internal server error'}`);
     }
     return reply.code(status).send({ error: status >= 500 ? 'Internal error' : (e.message || 'Request failed') });
   });
