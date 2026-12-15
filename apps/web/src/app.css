@@ -4829,6 +4829,36 @@ html.desktop .studio-rail { max-height: calc(100vh - var(--studio-top) - 12px); 
 .studio-quick-tile:hover .studio-quick-play,
 .studio-quick-tile:focus-within .studio-quick-play { opacity: 1; transform: translateY(0); }
 
+.music-card-wrap {
+  position: relative;
+}
+.music-card-play {
+  position: absolute;
+  right: 10px;
+  top: calc(100% - 92px);
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--brand-grad);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  box-shadow: 0 8px 22px rgb(0 0 0 / 0.55);
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.18s, transform 0.18s;
+  z-index: 3;
+}
+.music-card-wrap:hover .music-card-play,
+.music-card-wrap:focus-within .music-card-play {
+  opacity: 1;
+  transform: translateY(0);
+}
+@media (hover: none) {
+  .music-card-play { opacity: 0.94; transform: none; }
+}
+
 /* Hero (Liked Songs / Inline Playlist) */
 .studio-hero {
   display: flex;

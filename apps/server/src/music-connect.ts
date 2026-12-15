@@ -594,7 +594,7 @@ export function musicConnectRoutes(
     }
     const { rows: [fileRow] } = await db.query<{ id: string; path: string }>(
       `select f.id, f.path from file f join work w on w.id = f.work_id
-        where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+        where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [track.fileId],
     );
     if (!fileRow) throw new Error('Audio file not found in library');
@@ -1376,7 +1376,7 @@ export function musicConnectRoutes(
     }
     const { rows: [fRow] } = await db.query<{ id: string; path: string }>(
       `select f.id, f.path from file f join work w on w.id = f.work_id
-        where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+        where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [entry.fileId],
     );
     if (!fRow) {

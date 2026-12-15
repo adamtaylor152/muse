@@ -1346,7 +1346,23 @@ async function startQueueIndex(
     return true;
   } catch {
     if (seq !== previewSeq) return false;
-    handleFailure(isFullTrack ? `Couldn’t stream “${track.title}”.` : `Couldn’t load preview for “${track.title}”.`);
+    let detail: string | null = null;
+    if (isFullTrack && track.fileId && !track.offlineStreamUrl) {
+      try {
+        const probeUrl = musicStreamUrl(track.fileId);
+        const res = await fetch(probeUrl, { headers: { range: 'bytes=0-0' } });
+        if (seq !== previewSeq) return false;
+        if (!res.ok) {
+          const body = (await res.json().catch(() => null)) as { error?: string } | null;
+          if (res.status === 404 && body?.error?.toLowerCase().includes('missing on disk')) {
+            detail = `Audio file for “${track.title}” is missing on disk — check your music folder mount or remap paths in Settings.`;
+          } else if (body?.error) {
+            detail = `Couldn’t stream “${track.title}”: ${body.error}`;
+          }
+        }
+      } catch { /* fall through to default message */ }
+    }
+    handleFailure(detail ?? (isFullTrack ? `Couldn’t stream “${track.title}”.` : `Couldn’t load preview for “${track.title}”.`));
     return false;
   }
 }

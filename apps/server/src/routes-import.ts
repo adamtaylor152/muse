@@ -439,9 +439,13 @@ export async function applyWorkBatch(
     const files = w.files ?? [];
     for (let i = 0; i < files.length; i += FILE_INSERT_CHUNK) {
       const slice = files.slice(i, i + FILE_INSERT_CHUNK);
+      // When importing an album (e.g. from Lidarr), heal any file at that path previously stranded on a parent artist work.
+      const onConflictSql = w.kind === 'album'
+        ? `on conflict (path) do update set work_id = excluded.work_id where exists (select 1 from work ow where ow.id = file.work_id and ow.kind = 'artist')`
+        : `on conflict (path) do nothing`;
       await db.query(
         `insert into file (work_id, path, size, release_title, facts, imported_at)
-         select $1, p, s, r, f::jsonb, coalesce(d, now()) from unnest($2::text[], $3::bigint[], $4::text[], $5::text[], $6::timestamptz[]) as t(p, s, r, f, d) on conflict (path) do nothing`,
+         select $1, p, s, r, f::jsonb, coalesce(d, now()) from unnest($2::text[], $3::bigint[], $4::text[], $5::text[], $6::timestamptz[]) as t(p, s, r, f, d) ${onConflictSql}`,
         [
           upserted.id,
           slice.map((f) => remapImportPath(f.path, ctx.rootFolderMap)),

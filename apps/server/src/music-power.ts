@@ -54,7 +54,7 @@ export async function readLocalLrcForFile(
   fileId: string,
 ): Promise<{ found: true; source: 'local'; syncedLyrics: string | null; plainLyrics: string | null; raw: string; instrumental: false } | null> {
   const { rows: [fRow] } = await db.query<{ path: string }>(
-    `select f.path from file f join work w on w.id = f.work_id where f.id = $1 and w.kind in ('album', 'track')`,
+    `select f.path from file f join work w on w.id = f.work_id where f.id = $1 and w.kind in ('artist', 'album', 'track')`,
     [fileId],
   );
   if (!fRow?.path) return null;
@@ -1673,7 +1673,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
   }, async (req, reply) => {
     const { rows: [row] } = await db.query<{ id: string; path: string }>(
       `select f.id, f.path from file f join work w on w.id = f.work_id
-       where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+       where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [req.params.fileId],
     );
     if (!row) return reply.code(404).send({ error: 'Audio file not found' });
@@ -1780,13 +1780,13 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
     }>(
       `select f.id as file_id, w.id as work_id, u.id as unit_id,
               coalesce(u.title, case when w.kind = 'track' then w.title end, regexp_replace(regexp_replace(f.path, '^.*/', ''), '\\.[^.]+$', '')) as title,
-              coalesce(nullif(w.metadata->>'artistName', ''), '') as artist_name,
+              case when w.kind = 'artist' then w.title else coalesce(nullif(w.metadata->>'artistName', ''), '') end as artist_name,
               case when w.kind = 'album' then w.title else w.metadata->>'albumTitle' end as album_title,
-              coalesce((u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as length_ms
+              coalesce(case when (u.metadata->>'lengthMs') ~ '^\\d+$' then (u.metadata->>'lengthMs')::int end, case when (w.metadata->>'lengthMs') ~ '^\\d+$' then (w.metadata->>'lengthMs')::int end) as length_ms
        from file f
        join work w on w.id = f.work_id
        left join unit u on u.id = f.unit_ids[1]
-       where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+       where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [req.body.fileId],
     );
     if (!row) return reply.code(404).send({ error: 'Audio file not found' });
@@ -1868,7 +1868,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can edit local .lrc sidecar files' });
     const { rows: [fRow] } = await db.query<{ path: string; work_id: string }>(
-      `select f.path, f.work_id from file f join work w on w.id = f.work_id where f.id = $1 and w.kind in ('album', 'track')`,
+      `select f.path, f.work_id from file f join work w on w.id = f.work_id where f.id = $1 and w.kind in ('artist', 'album', 'track')`,
       [req.params.fileId],
     );
     if (!fRow?.path) return reply.code(404).send({ error: 'Audio file not found in library' });
@@ -2309,8 +2309,8 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
            (select count(*)::int from work where kind = 'artist' and added_at is not null and status = 'active') as artists,
            (select count(*)::int from work where kind = 'album' and added_at is not null and status = 'active') as albums,
            (select count(*)::int from work where kind = 'track' and added_at is not null and status = 'active') as songs,
-           (select count(*)::int from file f join work w on w.id = f.work_id where w.kind in ('album', 'track')) as files,
-           (select coalesce(sum(f.size), 0)::float8 from file f join work w on w.id = f.work_id where w.kind in ('album', 'track')) as bytes`,
+           (select count(*)::int from file f join work w on w.id = f.work_id where w.kind in ('artist', 'album', 'track') and w.status = 'active') as files,
+           (select coalesce(sum(f.size), 0)::float8 from file f join work w on w.id = f.work_id where w.kind in ('artist', 'album', 'track') and w.status = 'active') as bytes`,
       ).then((r) => r.rows[0]!),
       db.query<{ format: string; lossless: boolean; files: number; bytes: number }>(
         `select
@@ -2329,7 +2329,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
            count(*)::int as files,
            coalesce(sum(f.size), 0)::float8 as bytes
          from file f join work w on w.id = f.work_id
-         where w.kind in ('album', 'track')
+         where w.kind in ('artist', 'album', 'track') and w.status = 'active'
          group by 1 order by count(*) desc`,
       ).then((r) => r.rows),
       db.query<{ name: string; plays: number; minutes: number }>(
