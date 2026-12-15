@@ -556,26 +556,45 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     const offset = req.query.offset ?? 0;
     const limit = req.query.limit ?? 100;
     const streamable = streamableAudioSql('f');
+    const rawStemSql = `regexp_replace(regexp_replace(f.path, '^.*[/\\\\]', ''), '\\.[^.]+$', '')`;
+    const cleanFileTitleSql = `coalesce(
+      nullif(trim(case
+        when ${rawStemSql} ~ '^.+?\\s+-\\s+.+?\\s+-\\s+([0-9]{1,2}-)?[0-9]{1,3}\\s+-\\s+'
+          then regexp_replace(${rawStemSql}, '^.+?\\s+-\\s+.+?\\s+-\\s+([0-9]{1,2}-)?[0-9]{1,3}\\s+-\\s+', '')
+        else regexp_replace(${rawStemSql}, '^([0-9]{1,2}[-. ])?[0-9]{1,3}([[:space:]._-]+|[[:space:]]*-[[:space:]]*)', '')
+      end), ''),
+      ${rawStemSql}
+    )`;
+    const parentDirSql = `nullif(regexp_replace(f.path, '^.*[/\\\\]([^/\\\\]+)[/\\\\][^/\\\\]+$', '\\1'), f.path)`;
+    const grandDirSql = `nullif(regexp_replace(f.path, '^.*[/\\\\]([^/\\\\]+)[/\\\\][^/\\\\]+[/\\\\][^/\\\\]+$', '\\1'), f.path)`;
+    const artistFolderAlbumSql = `case
+      when ${parentDirSql} ~* '^(cd|disc|disk|digital[ ._\\-]*media|([0-9]{1,2}["″]?[[:space:]]*)?vinyl|cassette|tape|sacd|dvd|blu-?ray|bd|medium)[ ._\\-]*[0-9]+$'
+        then case when lower(coalesce(${grandDirSql}, '')) = lower(w.title) then null else ${grandDirSql} end
+      when lower(coalesce(${parentDirSql}, '')) = lower(w.title) then null
+      else ${parentDirSql}
+    end`;
 
     const baseCte = `
       with ${resolvedLikedTrackFilesCte('$1')},
       play_counts as (
-        select h.work_id, h.unit_id, count(*)::int as plays
+        select h.work_id, h.unit_id, case when h.unit_id is null then h.item_key end as item_key, count(*)::int as plays
           from play_history h
          where h.media_type = 'track' and h.work_id is not null and ${visibleTo(2)}
-         group by h.work_id, h.unit_id
+         group by h.work_id, h.unit_id, case when h.unit_id is null then h.item_key end
       ),
       all_tracks as (
         select
           f.id as "fileId",
           w.id as "workId",
+          paw.id as "parentWorkId",
+          f.path as file_path,
           u.id as "unitId",
           coalesce(u.metadata->>'recordingMbid', te.value) as mbid,
           case when w.kind = 'album' then ae.value else w.metadata->>'albumMbid' end as "albumMbid",
-          coalesce(pae.value, w.metadata->>'artistMbid') as "artistMbid",
-          coalesce(u.title, case when w.kind = 'track' then w.title end, regexp_replace(regexp_replace(f.path, '^.*/', ''), '\\.[^.]+$', '')) as title,
-          coalesce(nullif(w.metadata->>'artistName', ''), 'Unknown artist') as "artistName",
-          case when w.kind = 'album' then w.title else w.metadata->>'albumTitle' end as "albumTitle",
+          coalesce(case when w.kind = 'artist' then aae.value end, pae.value, w.metadata->>'artistMbid') as "artistMbid",
+          coalesce(nullif(u.title, ''), case when w.kind = 'track' then w.title end, ${cleanFileTitleSql}) as title,
+          case when w.kind = 'artist' then w.title else coalesce(nullif(w.metadata->>'artistName', ''), paw.title, 'Unknown artist') end as "artistName",
+          case when w.kind = 'album' then w.title when w.kind = 'track' then w.metadata->>'albumTitle' else ${artistFolderAlbumSql} end as "albumTitle",
           w.year,
           coalesce(
             nullif(w.metadata->>'poster_path', ''),
@@ -584,7 +603,11 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
               when nullif(w.metadata->>'albumMbid', '') is not null then 'https://coverartarchive.org/release-group/' || (w.metadata->>'albumMbid') || '/front-500'
             end
           ) as "coverUrl",
-          coalesce((u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int, ((f.facts->'mediaInfo'->>'durationSec')::int * 1000)) as "durationMs",
+          coalesce(
+            case when (u.metadata->>'lengthMs') ~ '^\\d+$' then (u.metadata->>'lengthMs')::int end,
+            case when (w.metadata->>'lengthMs') ~ '^\\d+$' then (w.metadata->>'lengthMs')::int end,
+            case when (f.facts->'mediaInfo'->>'durationSec') ~ '^\\d+(\\.\\d+)?$' then round((f.facts->'mediaInfo'->>'durationSec')::numeric * 1000)::int end
+          ) as "durationMs",
           coalesce(nullif(f.facts->'mediaInfo'->>'musicFormat', ''), substring(lower(f.path) from '\\.([a-z0-9]+)$')) as "audioFormat",
           ${BIT_DEPTH_SQL} as "bitDepth",
           ${SAMPLE_RATE_SQL} as "sampleRateKhz",
@@ -601,16 +624,21 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
             select 1 from resolved_likes rf where rf.file_id = f.id
           )) as liked,
           w.added_at as "addedAt",
-          coalesce((u.numbering->>'disc')::int, 1) as disc_num,
-          coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 999) as track_num
+          coalesce(case when (u.numbering->>'disc') ~ '^\\d+$' then (u.numbering->>'disc')::int end, 1) as disc_num,
+          coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int when (u.numbering->>'track') ~ '^\\d+$' then (u.numbering->>'track')::int end, 999) as track_num
         from file f
         join work w on w.id = f.work_id
         left join unit u on u.id = f.unit_ids[1]
+        left join work paw on paw.id = (case when (w.metadata->>'parentWorkId') ~* '${UUID_RE}' then (w.metadata->>'parentWorkId')::uuid end)
         left join external_id ae on ae.work_id = w.id and w.kind = 'album' and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
         left join external_id te on te.work_id = w.id and w.kind = 'track' and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
-        left join external_id pae on pae.work_id::text = w.metadata->>'parentWorkId' and pae.provider = 'musicbrainz' and pae.namespace = 'artist' and pae.status = 'current'
-        left join play_counts pc on pc.work_id = w.id and ((u.id is not null and pc.unit_id = u.id) or (u.id is null and pc.unit_id is null))
-        where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+        left join external_id aae on aae.work_id = w.id and w.kind = 'artist' and aae.provider = 'musicbrainz' and aae.namespace = 'artist' and aae.status = 'current'
+        left join external_id pae on pae.work_id = paw.id and pae.provider = 'musicbrainz' and pae.namespace = 'artist' and pae.status = 'current'
+        left join play_counts pc on pc.work_id = w.id and (
+          (u.id is not null and pc.unit_id = u.id)
+          or (u.id is null and pc.unit_id is null and (pc.item_key = ('file:' || f.id::text) or (w.kind = 'track' and coalesce(pc.item_key, '') not like 'file:%')))
+        )
+        where w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'
           and ${streamable}
       )
     `;
@@ -619,7 +647,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     const params: unknown[] = [ownerKey, viewerId];
     if (workIdFilter) {
       params.push(workIdFilter);
-      where.push(`"workId" = $${params.length}::uuid`);
+      where.push(`("workId" = $${params.length}::uuid or "parentWorkId" = $${params.length}::uuid)`);
     }
     if (q) {
       params.push(`%${q}%`);
@@ -643,7 +671,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     const whereSql = where.length ? `where ${where.join(' and ')}` : '';
     const d = dir === 'asc' ? 'asc' : 'desc';
     const orderSql = workIdFilter && !req.query.sort
-      ? `disc_num asc, track_num asc, "fileId" asc`
+      ? `disc_num asc, track_num asc, lower(file_path) asc, "fileId" asc`
       : sort === 'title' ? `lower(title) ${d}, lower("artistName") asc`
         : sort === 'artist' ? `lower("artistName") ${d}, lower(coalesce("albumTitle", '')) asc, disc_num asc, track_num asc`
           : sort === 'album' ? `lower(coalesce("albumTitle", '')) ${d}, disc_num asc, track_num asc`
@@ -722,9 +750,9 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
         total_playlists: number;
       }>(
         `select
-           (select count(*)::int from file f join work w on w.id = f.work_id where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active' and ${streamable}) as total_tracks,
-           (select count(*)::int from file f join work w on w.id = f.work_id where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active' and ${streamable} and ${LOSSLESS_SQL}) as lossless_tracks,
-           (select count(*)::int from file f join work w on w.id = f.work_id where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active' and ${streamable} and ${HIRES_SQL}) as hires_tracks,
+           (select count(*)::int from file f join work w on w.id = f.work_id where w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active' and ${streamable}) as total_tracks,
+           (select count(*)::int from file f join work w on w.id = f.work_id where w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active' and ${streamable} and ${LOSSLESS_SQL}) as lossless_tracks,
+           (select count(*)::int from file f join work w on w.id = f.work_id where w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active' and ${streamable} and ${HIRES_SQL}) as hires_tracks,
            (select count(*)::int from work where kind = 'album' and added_at is not null and status = 'active') as total_albums,
            (select count(*)::int from work where kind = 'artist' and added_at is not null and status = 'active') as total_artists,
            (select count(*)::int from music_like where owner_key = $1 and kind = 'track') as liked_count,

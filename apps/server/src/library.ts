@@ -217,7 +217,12 @@ const toEntry = (r: Row): LibraryEntry => {
       artistName: r.artist_name ?? null,
       ...(r.kind === 'track' ? { albumTitle: r.album_title ?? null, albumMbid: r.album_mbid ?? null, lengthMs: r.length_ms ?? null } : {}),
       parentWorkId: r.parent_work_id ?? null,
-      tracks: r.kind === 'album' ? { have: r.track_have ?? 0, total: r.track_total ?? 0 } : null,
+      tracks: r.kind === 'album'
+        ? {
+            have: (r.track_have ?? 0) > 0 ? (r.track_have ?? 0) : (r.track_total ?? 0) > 0 ? Math.min(r.files, r.track_total!) : r.files,
+            total: (r.track_total ?? 0) > 0 ? (r.track_total ?? 0) : r.files,
+          }
+        : null,
       albums: r.kind === 'artist' ? { have: r.album_have ?? 0, total: r.album_total ?? 0 } : null,
       audioFormat: r.audio_format ? (FORMAT_LABELS[r.audio_format.toLowerCase()] ?? r.audio_format.toUpperCase()) : null,
     } : {}),

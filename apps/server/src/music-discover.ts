@@ -6,7 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { getSetting } from './jobs.ts';
 import { entryById } from './library.ts';
-import { CAA_RELEASE_COVER, cleanGenres, COVER, extractMusicLinks, fetchWikiInfo, listenBrainz, musicBrainz, pickPrimaryRelease, streamableAudioSql } from './music.ts';
+import { CAA_RELEASE_COVER, cleanGenres, cleanMusicTrackTitle, COVER, extractMusicLinks, fetchWikiInfo, listenBrainz, musicBrainz, normalizeMusicTitle, parseMusicTrackFilename, pickPrimaryRelease, streamableAudioSql } from './music.ts';
 import { classifyAudioQuality, readLocalLrcForFile, type AudioQualitySummary } from './music-power.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
 
@@ -858,25 +858,53 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       tracks?: { disc: number; number: string; position: number; title: string; lengthMs: number | null; recordingMbid: string | null }[];
       similar?: { mbid: string; title: string; coverUrl?: string | null }[];
     };
+    const findLocalAlbum = (id: string) => db.query<{ id: string; title: string; year: number | null; genres: string[] | null; metadata: Record<string, unknown> }>(
+      `select w.id, w.title, w.year, w.genres, w.metadata from external_id e join work w on w.id = e.work_id
+       where e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
+      [id],
+    ).then((r) => r.rows[0] ?? null);
+
+    const buildLocalFallback = (la: NonNullable<Awaited<ReturnType<typeof findLocalAlbum>>>) => {
+      const m = la.metadata ?? {};
+      const fallbackRg: MbAlbum = {
+        mbid,
+        title: la.title,
+        artistCredit: typeof m.artistName === 'string' ? m.artistName : null,
+        artistMbid: typeof m.artistMbid === 'string' ? m.artistMbid : null,
+        primaryType: typeof m.primaryType === 'string' ? m.primaryType : 'Album',
+        secondaryTypes: Array.isArray(m.secondaryTypes) ? (m.secondaryTypes as string[]) : [],
+        firstReleaseDate: typeof m.releaseDate === 'string' ? m.releaseDate : (la.year ? String(la.year) : null),
+        disambiguation: '',
+        genres: la.genres ?? [],
+        relations: [],
+      };
+      return {
+        rg: fallbackRg,
+        wiki: { summary: typeof m.overview === 'string' ? m.overview : null, image: null, url: null },
+        artistRgs: [] as MbAlbum[],
+        rawSimilar: [] as { artistMbid: string; name: string; coverUrl?: string | null }[],
+      };
+    };
+
     let aggAlbum: AggAlbum | undefined;
+    let localAlbum: Awaited<ReturnType<typeof findLocalAlbum>> = null;
+    let aggReturned404 = false;
     if (agg) {
       try {
         aggAlbum = await agg.musicJson<AggAlbum>(`/v1/music/album/${mbid}`);
       } catch (err) {
-        if ((err as { statusCode?: number }).statusCode === 404) return reply.code(404).send({ error: 'Album not found on MusicBrainz' });
+        if ((err as { statusCode?: number }).statusCode === 404) {
+          localAlbum = await findLocalAlbum(mbid);
+          if (!localAlbum) return reply.code(404).send({ error: 'Album not found on MusicBrainz' });
+          aggReturned404 = true;
+        }
       }
     }
 
     let rg: MbAlbum;
     let wiki: { summary: string | null; image: string | null; url: string | null };
-    let localAlbum: { id: string; metadata: Record<string, unknown> } | null;
     let artistRgs: MbAlbum[];
     let rawSimilar: { artistMbid: string; name: string; coverUrl?: string | null }[];
-    const findLocalAlbum = (id: string) => db.query<{ id: string; metadata: Record<string, unknown> }>(
-      `select w.id, w.metadata from external_id e join work w on w.id = e.work_id
-       where e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' and lower(e.value) = lower($1) and w.added_at is not null and w.status = 'active' limit 1`,
-      [id],
-    ).then((r) => r.rows[0] ?? null);
 
     if (aggAlbum?.mbid) {
       rg = {
@@ -895,28 +923,34 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       wiki = { summary: aggAlbum.overview ?? null, image: null, url: null };
       rawSimilar = (aggAlbum.similar ?? []).map((s) => ({ artistMbid: s.mbid, name: s.title, coverUrl: s.coverUrl ?? null }));
       [localAlbum, artistRgs] = await Promise.all([
-        findLocalAlbum(rg.mbid),
+        localAlbum ? Promise.resolve(localAlbum) : findLocalAlbum(rg.mbid),
         rg.artistMbid
           ? cachedJson(db, `/artist/${rg.artistMbid}/release-groups`, { types: 'album,ep', maxPages: '2' }, () => mb.releaseGroups(rg.artistMbid!, { types: ['album', 'ep'], maxPages: 2 }), 'musicbrainz').catch(() => [] as MbAlbum[])
           : Promise.resolve([] as MbAlbum[]),
       ]);
+    } else if (aggReturned404 && localAlbum) {
+      ({ rg, wiki, artistRgs, rawSimilar } = buildLocalFallback(localAlbum));
     } else {
       try {
         rg = await cachedJson(db, `/release-group/${mbid}`, {}, () => mb.releaseGroup(mbid, { inc: ['artist-credits', 'genres', 'tags', 'ratings', 'url-rels'] }), 'musicbrainz');
+        [wiki, localAlbum, artistRgs, rawSimilar] = await Promise.all([
+          fetchWikiInfo(db, rg.relations, f),
+          localAlbum ? Promise.resolve(localAlbum) : findLocalAlbum(rg.mbid),
+          rg.artistMbid
+            ? cachedJson(db, `/artist/${rg.artistMbid}/release-groups`, { types: 'album,ep', maxPages: '2' }, () => mb.releaseGroups(rg.artistMbid!, { types: ['album', 'ep'], maxPages: 2 }), 'musicbrainz').catch(() => [] as MbAlbum[])
+            : Promise.resolve([] as MbAlbum[]),
+          rg.artistMbid
+            ? cachedJson(db, `/similar/${rg.artistMbid}`, {}, () => lb.similarArtists(rg.artistMbid!, 12), 'listenbrainz').catch(() => [])
+            : Promise.resolve([]),
+        ]);
       } catch (err) {
-        if (isNotFound(err)) return reply.code(404).send({ error: 'Album not found on MusicBrainz' });
-        throw err;
+        localAlbum ??= await findLocalAlbum(mbid);
+        if (!localAlbum) {
+          if (isNotFound(err)) return reply.code(404).send({ error: 'Album not found on MusicBrainz' });
+          throw err;
+        }
+        ({ rg, wiki, artistRgs, rawSimilar } = buildLocalFallback(localAlbum));
       }
-      [wiki, localAlbum, artistRgs, rawSimilar] = await Promise.all([
-        fetchWikiInfo(db, rg.relations, f),
-        findLocalAlbum(rg.mbid),
-        rg.artistMbid
-          ? cachedJson(db, `/artist/${rg.artistMbid}/release-groups`, { types: 'album,ep', maxPages: '2' }, () => mb.releaseGroups(rg.artistMbid!, { types: ['album', 'ep'], maxPages: 2 }), 'musicbrainz').catch(() => [] as MbAlbum[])
-          : Promise.resolve([] as MbAlbum[]),
-        rg.artistMbid
-          ? cachedJson(db, `/similar/${rg.artistMbid}`, {}, () => lb.similarArtists(rg.artistMbid!, 12), 'listenbrainz').catch(() => [])
-          : Promise.resolve([]),
-      ]);
     }
 
     const libEntry = localAlbum ? await entryById(db, localAlbum.id) : null;
@@ -1005,6 +1039,155 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       }
     }
 
+    // Resolve unmapped local audio files (e.g. Lidarr-imported albums before sync-album-tracks, or artist-attached album folders)
+    // so tracks are immediately playable even before MusicBrainz units & unit_ids are populated.
+    if (localAlbum) {
+      type LocalAudioRow = { id: string; path: string; durationMs: number | null; fromAlbum: boolean };
+      const { rows: albumFiles } = await db.query<{ id: string; path: string; duration_ms: number | null }>(
+        `select f.id, f.path,
+                case when (f.facts->'mediaInfo'->>'durationSec') ~ '^[0-9]+(\\.[0-9]+)?$'
+                     then round((f.facts->'mediaInfo'->>'durationSec')::numeric * 1000)::int else null end as duration_ms
+           from file f
+          where f.work_id = $1 and ${streamableAudioSql('f')}
+          order by f.path asc`,
+        [localAlbum.id],
+      );
+      let candidateFiles: LocalAudioRow[] = albumFiles.map((row) => ({
+        id: row.id,
+        path: row.path,
+        durationMs: row.duration_ms,
+        fromAlbum: true,
+      }));
+      const parentWorkId = typeof localAlbum.metadata?.parentWorkId === 'string' && new RegExp(MBID_RE, 'i').test(localAlbum.metadata.parentWorkId)
+        ? localAlbum.metadata.parentWorkId
+        : null;
+      if (!candidateFiles.length && parentWorkId) {
+        const albumNorm = normalizeMusicTitle(rg.title || localAlbum.title);
+        if (albumNorm) {
+          const [{ rows: artistFiles }, { rows: siblingAlbums }] = await Promise.all([
+            db.query<{ id: string; path: string; duration_ms: number | null }>(
+              `select f.id, f.path,
+                      case when (f.facts->'mediaInfo'->>'durationSec') ~ '^[0-9]+(\\.[0-9]+)?$'
+                           then round((f.facts->'mediaInfo'->>'durationSec')::numeric * 1000)::int else null end as duration_ms
+                 from file f
+                 join work pw on pw.id = f.work_id
+                where f.work_id = $1 and pw.added_at is not null and pw.status = 'active' and ${streamableAudioSql('f')}
+                order by f.path asc`,
+              [parentWorkId],
+            ),
+            db.query<{ id: string; title: string }>(
+              `select id, title from work where kind = 'album' and status = 'active' and metadata->>'parentWorkId' = $1`,
+              [parentWorkId],
+            ),
+          ]);
+          const otherSiblings = siblingAlbums
+            .filter((s) => s.id !== localAlbum!.id)
+            .map((s) => normalizeMusicTitle(s.title))
+            .filter((n) => n.length > 0);
+          candidateFiles = artistFiles
+            .filter((row) => {
+              const { albumDirName } = parseMusicTrackFilename(row.path);
+              const folderNorm = normalizeMusicTitle(albumDirName.replace(/\(?\b(19|20)\d{2}\b\)?/g, '').replace(/\[[^\]]*\]/g, ''));
+              if (!folderNorm) return false;
+              if (folderNorm === albumNorm) return true;
+              if (albumNorm.length < 3 || !folderNorm.includes(albumNorm)) return false;
+              // Reject containment match when the folder identifies another sibling album (exact or longer containment).
+              if (otherSiblings.some((sib) => sib === folderNorm || (sib.length > albumNorm.length && folderNorm.includes(sib)))) {
+                return false;
+              }
+              return true;
+            })
+            .map((row) => ({ id: row.id, path: row.path, durationMs: row.duration_ms, fromAlbum: false }));
+        }
+      }
+
+      if (candidateFiles.length) {
+        const usedFileIds = new Set(tracks.map((t) => t.fileId).filter((v): v is string => Boolean(v)));
+        const parsedCandidates = candidateFiles
+          .filter((cf) => !usedFileIds.has(cf.id))
+          .map((cf) => {
+            const parsed = parseMusicTrackFilename(cf.path);
+            const cleanTitle = cleanMusicTrackTitle(cf.path);
+            return {
+              ...cf,
+              disc: parsed.disc,
+              track: parsed.track,
+              cleanTitle,
+              titleNorm: normalizeMusicTitle(cleanTitle),
+            };
+          });
+        const discCount = new Set(tracks.map((t) => t.disc || 1)).size;
+        const trackNumCounts = new Map<number, number>();
+        for (const t of tracks) {
+          if (t.track > 0) trackNumCounts.set(t.track, (trackNumCounts.get(t.track) ?? 0) + 1);
+        }
+        const takeFile = (pred: (c: typeof parsedCandidates[number]) => boolean) => {
+          const idx = parsedCandidates.findIndex((c) => !usedFileIds.has(c.id) && pred(c));
+          if (idx < 0) return undefined;
+          const picked = parsedCandidates[idx]!;
+          usedFileIds.add(picked.id);
+          return picked;
+        };
+
+        if (tracks.length) {
+          // Pass 1: exact disc + track match (when file specifies disc)
+          for (const t of tracks) {
+            if (t.fileId) continue;
+            const hit = takeFile((c) => c.disc !== null && c.disc === (t.disc || 1) && c.track !== null && c.track === t.track);
+            if (hit) { t.fileId = hit.id; t.hasFile = true; if (!t.lengthMs && hit.durationMs) t.lengthMs = hit.durationMs; }
+          }
+          // Pass 2: track number match when unambiguous (single-disc album or track number does not repeat across discs)
+          for (const t of tracks) {
+            if (t.fileId) continue;
+            const uniqueAcrossDiscs = discCount <= 1 || (trackNumCounts.get(t.track) ?? 0) <= 1;
+            if (!uniqueAcrossDiscs) continue;
+            const hit = takeFile((c) => c.track !== null && c.track === t.track && (c.disc === null || discCount <= 1));
+            if (hit) { t.fileId = hit.id; t.hasFile = true; if (!t.lengthMs && hit.durationMs) t.lengthMs = hit.durationMs; }
+          }
+          // Pass 3: normalized title match
+          for (const t of tracks) {
+            if (t.fileId) continue;
+            const tn = normalizeMusicTitle(t.title);
+            if (!tn) continue;
+            const hit = takeFile((c) => c.titleNorm === tn);
+            if (hit) { t.fileId = hit.id; t.hasFile = true; if (!t.lengthMs && hit.durationMs) t.lengthMs = hit.durationMs; }
+          }
+          // Append any remaining unmatched album files (e.g. bonus/unnumbered tracks) so every owned file is playable.
+          const leftovers = parsedCandidates
+            .filter((c) => !usedFileIds.has(c.id))
+            .sort((a, b) => (a.disc ?? 1) - (b.disc ?? 1) || (a.track ?? 9999) - (b.track ?? 9999) || a.path.localeCompare(b.path));
+          let nextNum = tracks.reduce((max, t) => Math.max(max, t.track || 0), 0);
+          for (const lf of leftovers) {
+            nextNum += 1;
+            tracks.push({
+              disc: lf.disc ?? 1,
+              track: lf.track ?? nextNum,
+              title: lf.cleanTitle,
+              lengthMs: lf.durationMs,
+              monitored: true,
+              hasFile: true,
+              fileId: lf.id,
+              recordingMbid: null,
+            });
+          }
+        } else {
+          const sortedFiles = [...parsedCandidates].sort(
+            (a, b) => (a.disc ?? 1) - (b.disc ?? 1) || (a.track ?? 9999) - (b.track ?? 9999) || a.path.localeCompare(b.path),
+          );
+          tracks = sortedFiles.map((lf, idx) => ({
+            disc: lf.disc ?? 1,
+            track: lf.track ?? idx + 1,
+            title: lf.cleanTitle,
+            lengthMs: lf.durationMs,
+            monitored: true,
+            hasFile: true,
+            fileId: lf.id,
+            recordingMbid: null,
+          }));
+        }
+      }
+    }
+
     const otherRgs = artistRgs
       .filter((a) => a.mbid.toLowerCase() !== rg.mbid.toLowerCase() && !a.secondaryTypes.some((t) => SECONDARY_SKIP.has(t)))
       .sort((a, b) => (b.firstReleaseDate ?? '').localeCompare(a.firstReleaseDate ?? ''))
@@ -1079,6 +1262,13 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       if (bestFile) audioQuality = classifyAudioQuality(bestFile);
     }
 
+    const computedHave = enrichedTracks.filter((t) => t.hasFile).length;
+    const effectiveLibTracks = libEntry
+      ? (enrichedTracks.length > 0 && (!libEntry.tracks || libEntry.tracks.total === 0 || computedHave > libEntry.tracks.have || enrichedTracks.length > libEntry.tracks.total)
+        ? { have: computedHave, total: enrichedTracks.length }
+        : libEntry.tracks)
+      : null;
+
     const chosenCover = (localAlbum?.metadata?.poster_path as string | undefined) || aggAlbum?.coverUrl || COVER(rg.mbid);
     return {
       mbid: rg.mbid,
@@ -1102,12 +1292,12 @@ export function musicDiscoverRoutes(app: FastifyInstance, { db, fetch: f, agg }:
       library: libEntry ? {
         workId: libEntry.id,
         artistWorkId: libEntry.parentWorkId,
-        status: libEntry.status,
+        status: computedHave > 0 ? 'available' : libEntry.status,
         monitored: libEntry.monitored,
         sizeOnDisk: libEntry.sizeOnDisk,
         audioFormat: libEntry.audioFormat,
         audioQuality,
-        tracks: libEntry.tracks,
+        tracks: effectiveLibTracks,
         tags: libEntry.tags,
         play,
       } : null,

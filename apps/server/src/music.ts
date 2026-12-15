@@ -30,7 +30,8 @@ const STREAMABLE_AUDIO_EXT_SQL = Object.keys(AUDIO_MIME).map((e) => `'${e}'`).jo
 /** SQL predicate matching files whose extension is accepted by `/api/music/stream/:fileId`. */
 export const streamableAudioSql = (alias = 'f') =>
   `lower(coalesce(substring(${alias}.path from '(\\.[^./\\\\]+)$'), '')) in (${STREAMABLE_AUDIO_EXT_SQL})`;
-const norm = (s: string) => s.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
+export const normalizeMusicTitle = (s: string) => s.toLowerCase().normalize('NFKD').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
+const norm = normalizeMusicTitle;
 
 const UA = 'MUSE/0.1 ( https://github.com/muse-media )';
 export const musicBrainz = (f?: Fetch) => new MusicBrainz({ userAgent: UA, fetch: f, minIntervalMs: f ? 0 : 1000 });
@@ -662,8 +663,10 @@ async function cueFor(path: string): Promise<CueTrack[] | undefined> {
 }
 
 const TRACK_NO = /^(?:(\d{1,2})[-. ])?(\d{1,3})[\s._-]/;
-// Lidarr/standard track format: "Artist - Album - 01 - Track Title.flac" or "Artist - Album - 1-01 - Track Title.flac"
-const LIDARR_TRACK_NO = /\s+-\s+(?:(\d{1,2})-)?(\d{1,3})\s+-\s+/;
+// Complete Lidarr track prefix: "Artist - Album - 01 - Track Title.flac" or "Artist - Album - 1-01 - Track Title.flac".
+// Anchored and non-greedy so numeric artist names ("311 - Voyager - 01 - Track") parse cleanly while
+// titles with numbers ("01 Song - 2 - Part" or "Artist - Album - 01 - Song - 2 - Part") stop at the first track marker.
+const LIDARR_TRACK_NO = /^.+?\s+-\s+.+?\s+-\s+(?:(\d{1,2})-)?(\d{1,3})\s+-\s+/;
 const MUSIC_DISC_DIR_RE = /^(?:cd|disc|disk|digital[\s._-]*media|(?:\d{1,2}["″]?\s*)?vinyl|cassette|tape|sacd|dvd|blu-?ray|bd|medium)[\s._-]*(\d+)$/i;
 
 /** Parses disc number, track number, and album folder name from a music file path (including Lidarr `Artist - Album - 01 - Track` and multi-medium disc folders like `Digital Media 01`, `12 Vinyl 02`, `CD 01`). */
@@ -676,21 +679,37 @@ export function parseMusicTrackFilename(filePath: string): { disc: number | null
   const file = basename(filePath);
   const stem = file.replace(/\.[^.]+$/, '');
 
-  // 1. Leading track/disc number: "1-07 Track", "02 Track", "05. Artist - Track"
-  const lead = stem.match(TRACK_NO);
-  if (lead) {
-    const disc = lead[1] ? Number(lead[1]) : folderDisc;
-    return { disc, track: Number(lead[2]), albumDirName };
-  }
-
-  // 2. Lidarr "Artist - Album - 01 - Track Title" or "Artist - Album - 2-04 - Track Title"
+  // 1. Lidarr "Artist - Album - 01 - Track Title" or "Artist - Album - 2-04 - Track Title"
+  // Checked BEFORE leading TRACK_NO so numeric artist names ("311 - Voyager - 01 - Track", "50 Cent - ...", "21 Savage - ...") don't parse as track numbers.
   const lidarr = stem.match(LIDARR_TRACK_NO);
   if (lidarr) {
     const disc = lidarr[1] ? Number(lidarr[1]) : folderDisc;
     return { disc, track: Number(lidarr[2]), albumDirName };
   }
 
+  // 2. Leading track/disc number: "1-07 Track", "02 Track", "05. Artist - Track"
+  const lead = stem.match(TRACK_NO);
+  if (lead) {
+    const disc = lead[1] ? Number(lead[1]) : folderDisc;
+    return { disc, track: Number(lead[2]), albumDirName };
+  }
+
   return { disc: folderDisc, track: null, albumDirName };
+}
+
+/** Extracts a clean track title from a music filename (handles Lidarr `Artist - Album - 01 - Title.flac` and `01 - Title.mp3`). */
+export function cleanMusicTrackTitle(filePath: string): string {
+  const stem = basename(filePath).replace(/\.[^.]+$/, '').trim();
+  if (!stem) return basename(filePath);
+  const lidarr = stem.match(LIDARR_TRACK_NO);
+  if (lidarr && lidarr.index !== undefined) {
+    const after = stem.slice(lidarr.index + lidarr[0].length).trim();
+    if (after) return after;
+  }
+  const stripped = stem
+    .replace(/^(?:\d{1,2}[-.\s])?\d{1,3}(?:[\s._-]+|\s*-\s*)/, '')
+    .trim();
+  return stripped || stem;
 }
 
 /**
@@ -703,18 +722,38 @@ export async function mapMusicFiles(db: pg.Pool, workId: string, fingerprint: Fi
   if (!w) return;
   const artistId = w.kind === 'artist' ? workId : w.parent;
   if (artistId) {
-    const { rows: albums } = await db.query<{ id: string; title: string }>(`select id, title from work where kind = 'album' and metadata->>'parentWorkId' = $1`, [artistId]);
+    const { rows: albums } = await db.query<{ id: string; title: string }>(`select id, title from work where kind = 'album' and status = 'active' and metadata->>'parentWorkId' = $1`, [artistId]);
+    const normalizedAlbums = albums
+      .map((a) => ({ ...a, n: norm(a.title) }))
+      .filter((a) => a.n.length > 0)
+      .sort((a, b) => b.n.length - a.n.length);
     const { rows: files } = await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [artistId]);
     for (const f of files) {
       const { albumDirName } = parseMusicTrackFilename(f.path);
       const folder = norm(albumDirName.replace(/\(?\b(19|20)\d{2}\b\)?/g, '').replace(/\[[^\]]*\]/g, ''));
-      const album = albums.find((a) => norm(a.title) === folder) ?? albums.find((a) => folder.includes(norm(a.title)));
+      if (!folder) continue;
+      const album = normalizedAlbums.find((a) => a.n === folder)
+        ?? normalizedAlbums.find((a) => a.n.length >= 3 && folder.includes(a.n));
       if (album) await db.query(`update file set work_id = $2 where id = $1`, [f.id, album.id]);
     }
   }
-  const albumIds = w.kind === 'album' ? [workId] : (await db.query<{ id: string }>(`select id from work where kind = 'album' and metadata->>'parentWorkId' = $1`, [workId])).rows.map((r) => r.id);
+  const albumIds = w.kind === 'album' ? [workId] : (await db.query<{ id: string }>(`select id from work where kind = 'album' and status = 'active' and metadata->>'parentWorkId' = $1`, [workId])).rows.map((r) => r.id);
   for (const albumId of albumIds) {
+    const { rows: units } = await db.query<{ id: string; title: string | null }>(
+      `select id, title from unit where work_id = $1 and kind = 'track'`,
+      [albumId],
+    );
+    if (!units.length) continue;
     const { rows: files } = await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1 and not (facts ? 'manual')`, [albumId]);
+    const unitsByTitle = new Map<string, string[]>();
+    for (const u of units) {
+      if (!u.title) continue;
+      const key = norm(u.title);
+      if (!key) continue;
+      const list = unitsByTitle.get(key) ?? [];
+      list.push(u.id);
+      unitsByTitle.set(key, list);
+    }
     for (const f of files) {
       // A whole album in one file: its cue sheet lists the tracks it holds.
       const cue = await cueFor(f.path);
@@ -733,6 +772,19 @@ export async function mapMusicFiles(db: pg.Pool, workId: string, fingerprint: Fi
       );
     }
     if (fingerprint) await fingerprintFiles(db, albumId, fingerprint);
+    if (unitsByTitle.size) {
+      const { rows: unmapped } = await db.query<{ id: string; path: string }>(
+        `select id, path from file where work_id = $1 and unit_ids = '{}' and not (facts ? 'manual') and not (facts ? 'acoustid')`,
+        [albumId],
+      );
+      for (const f of unmapped) {
+        const titleKey = norm(cleanMusicTrackTitle(f.path));
+        const matchedByTitle = titleKey ? unitsByTitle.get(titleKey) : undefined;
+        if (matchedByTitle && matchedByTitle.length === 1) {
+          await db.query(`update file set unit_ids = $2 where id = $1`, [f.id, matchedByTitle]);
+        }
+      }
+    }
   }
 }
 

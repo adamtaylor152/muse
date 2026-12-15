@@ -12,7 +12,7 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { resolveBin } from './bins.ts';
 import { enqueue, getSetting, publish } from './jobs.ts';
-import { AUDIO_MIME, COVER, streamableAudioSql } from './music.ts';
+import { AUDIO_MIME, cleanMusicTrackTitle, COVER, streamableAudioSql } from './music.ts';
 import { resolvedLikedTrackFilesCte } from './music-studio.ts';
 import { cacheDir } from './paths.ts';
 import { refreshPlays } from './plays.ts';
@@ -243,7 +243,7 @@ export async function analyzeAudioFile(db: pg.Pool, fileId: string): Promise<Aud
     const { rows: [row] } = await db.query<{ id: string; work_id: string; kind: string; path: string }>(
       `select f.id, f.work_id, w.kind, f.path
          from file f join work w on w.id = f.work_id
-        where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+        where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [fileId],
     );
     if (!row) return null;
@@ -372,7 +372,7 @@ export async function analyzePendingAudioFiles(db: pg.Pool, limit = 15): Promise
        from file f
        join work w on w.id = f.work_id
        left join audio_analysis a on a.file_id = f.id
-      where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+      where w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'
         and ${streamable}
         and (a.file_id is null or (f.mtime is not null and a.file_mtime is not null and f.mtime > a.file_mtime)
           -- ponytail: a failed pass (ffmpeg missing or timed out) stores no loudness; retry daily, add a backoff column if that churns
@@ -670,7 +670,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
     }>(
       `select f.id, f.path, f.facts
          from file f join work w on w.id = f.work_id
-        where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+        where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [req.params.fileId],
     );
     if (!fRow) return reply.code(404).send({ error: 'Audio file not found' });
@@ -706,7 +706,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
        from file f
        join work w on w.id = f.work_id
        left join audio_analysis a on a.file_id = f.id
-      where w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+      where w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'
         and ${streamable}`,
     );
     const total = r?.total ?? 0;
@@ -757,7 +757,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
   }, async (req, reply) => {
     const { rows: [fRow] } = await db.query<{ id: string }>(
       `select f.id from file f join work w on w.id = f.work_id
-        where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+        where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [req.params.fileId],
     );
     if (!fRow) return reply.code(404).send({ error: 'Audio file not found in library' });
@@ -887,7 +887,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
              select value from external_id where work_id = w.id and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current' limit 1
            ) e on true
           where ml.owner_key = $1 and ml.kind = 'track' and coalesce(ml.file_id, rf.file_id) is not null
-            and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+            and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'
             and ${streamable}
           order by ml.created_at desc
           limit 250`,
@@ -931,7 +931,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
              select value from external_id where work_id = w.id and provider = 'musicbrainz' and namespace = 'release_group' and status = 'current' limit 1
            ) e on true
           where t.playlist_id = $1 and t.file_id is not null
-            and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'
+            and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'
             and ${streamable}
           order by t.position asc, t.added_at asc, t.id asc
           limit 250`,
@@ -1063,6 +1063,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       file_id: string;
       work_id: string;
       unit_id: string | null;
+      path: string;
       work_title: string;
       work_kind: string;
       artist_name: string | null;
@@ -1070,14 +1071,14 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       unit_title: string | null;
       length_ms: number | null;
     }>(
-      `select f.id as file_id, w.id as work_id, u.id as unit_id, w.title as work_title, w.kind as work_kind,
+      `select f.id as file_id, w.id as work_id, u.id as unit_id, f.path, w.title as work_title, w.kind as work_kind,
               w.metadata->>'artistName' as artist_name, w.metadata->>'albumTitle' as album_title,
               u.title as unit_title,
-              coalesce((u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as length_ms
+              coalesce(case when (u.metadata->>'lengthMs') ~ '^\\d+$' then (u.metadata->>'lengthMs')::int end, case when (w.metadata->>'lengthMs') ~ '^\\d+$' then (w.metadata->>'lengthMs')::int end) as length_ms
          from file f
          join work w on w.id = f.work_id
          left join unit u on u.id = f.unit_ids[1]
-        where f.id = any($1::uuid[]) and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+        where f.id = any($1::uuid[]) and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [normalizedIds],
     );
     const byFile = new Map(fileRows.map((r) => [r.file_id.toLowerCase(), r]));
@@ -1090,8 +1091,8 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       const row = byFile.get(p.fileId.toLowerCase());
       if (!row) { skipped += 1; continue; }
       matchedAny = true;
-      const title = p.title?.trim() || row.unit_title || row.work_title;
-      const artistName = p.artistName?.trim() || row.artist_name || 'Unknown Artist';
+      const title = p.title?.trim() || row.unit_title || (row.work_kind === 'track' ? row.work_title : cleanMusicTrackTitle(row.path));
+      const artistName = p.artistName?.trim() || (row.work_kind === 'artist' ? row.work_title : row.artist_name) || 'Unknown Artist';
       const albumTitle = p.albumTitle?.trim() || (row.work_kind === 'album' ? row.work_title : row.album_title) || null;
       const durationMs = p.durationMs ?? row.length_ms ?? p.listenedMs;
       const parsedAt = p.playedAt ? Date.parse(p.playedAt) : NaN;

@@ -353,7 +353,14 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   result.workId = workId;
   await resolve(db, `unmatched:${dir}`);
 
-  const { rows: known } = await db.query<{ path: string; size: string; mtime: Date | null }>(`select path, size, mtime from file where work_id = $1`, [workId]);
+  const { rows: known } = root.kind === 'music'
+    ? await db.query<{ path: string; size: string; mtime: Date | null }>(
+      `select path, size, mtime from file
+        where work_id = $1
+           or work_id in (select id from work where kind = 'album' and status = 'active' and metadata->>'parentWorkId' = $1::text)`,
+      [workId],
+    )
+    : await db.query<{ path: string; size: string; mtime: Date | null }>(`select path, size, mtime from file where work_id = $1`, [workId]);
   const byPath = new Map(known.map((k) => [k.path, k]));
   const changed: { path: string; size: number; mtime: Date; facts: object; probePatch: object | null }[] = [];
   for (const f of files) {
@@ -369,13 +376,22 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   }
   if (changed.length) {
     // One statement per title folder, however many episodes it holds.
+    // For music roots, preserve existing active album work_id assignments so rescanning an artist folder never
+    // steals Lidarr-imported or already-mapped album tracks back onto the parent artist work.
     await db.query(
       `insert into file (work_id, path, size, mtime, release_title, facts)
        select $1, p, s, m, r, f::jsonb from unnest($2::text[], $3::bigint[], $4::timestamptz[], $5::text[], $6::text[]) as t(p, s, m, r, f)
-       on conflict (path) do update set work_id = excluded.work_id, size = excluded.size, mtime = excluded.mtime,
+       on conflict (path) do update set
+         work_id = case
+           when $7::boolean and exists (select 1 from work ow where ow.id = file.work_id and ow.kind = 'album' and ow.status = 'active')
+             then file.work_id
+           else excluded.work_id
+         end,
+         size = excluded.size,
+         mtime = excluded.mtime,
          -- Same size: keep release-name provenance; fresh probe fields are merged right below.
          facts = case when file.size = excluded.size then file.facts else excluded.facts end`,
-      [workId, changed.map((f) => f.path), changed.map((f) => f.size), changed.map((f) => f.mtime), changed.map((f) => basename(f.path)), changed.map((f) => JSON.stringify(f.facts))],
+      [workId, changed.map((f) => f.path), changed.map((f) => f.size), changed.map((f) => f.mtime), changed.map((f) => basename(f.path)), changed.map((f) => JSON.stringify(f.facts)), root.kind === 'music'],
     );
     const probedChanged = changed.filter((f) => f.probePatch !== null);
     if (probedChanged.length) {
@@ -388,9 +404,10 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
     }
     result.added = changed.length;
   }
-  if (byPath.size) {
-    await db.query(`delete from file where path = any ($1::text[])`, [[...byPath.keys()]]);
-    result.removed = byPath.size;
+  const gonePaths = root.kind === 'music' ? [...byPath.keys()].filter((p) => isInside(dir, p)) : [...byPath.keys()];
+  if (gonePaths.length) {
+    await db.query(`delete from file where path = any ($1::text[])`, [gonePaths]);
+    result.removed = gonePaths.length;
   }
   await mapFileUnits(db, workId);
   if (root.kind === 'music') await mapMusicFiles(db, workId);
@@ -454,6 +471,17 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
     if (isWorkExcludedFromScan(w.id)) continue;
     if (!(await stat(w.path).catch(() => undefined))) {
       removed += (await db.query(`delete from file where work_id = $1`, [w.id])).rowCount ?? 0;
+      if (root.kind === 'music') {
+        const { rows: childFiles } = await db.query<{ id: string; path: string }>(
+          `select f.id, f.path from file f
+            where f.work_id in (select id from work where kind = 'album' and metadata->>'parentWorkId' = $1::text)`,
+          [w.id],
+        );
+        const insideIds = childFiles.filter((f) => isInside(w.path, f.path)).map((f) => f.id);
+        if (insideIds.length) {
+          removed += (await db.query(`delete from file where id = any($1::uuid[])`, [insideIds])).rowCount ?? 0;
+        }
+      }
     }
   }
   if (added || removed) await logActivity(db, { kind: 'scan', message: `Scanned ${root.path}: ${added} new or changed files, ${removed} gone`, data: { rootId: root.id, folders, added, removed } });

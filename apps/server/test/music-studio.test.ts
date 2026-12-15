@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { migrate } from '../src/migrate.ts';
+import { cleanMusicTrackTitle, parseMusicTrackFilename } from '../src/music.ts';
 import { formatM3u8 } from '../src/music-studio.ts';
+import { scanRoot } from '../src/scanner.ts';
 
 const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 const url = process.env.DATABASE_URL;
@@ -276,5 +281,242 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
     const dropPool = new pg.Pool({ connectionString: url });
     await dropPool.query(`drop schema if exists ${schema} cascade`);
     await dropPool.end();
+  }
+});
+
+test('cleanMusicTrackTitle and parseMusicTrackFilename handle Lidarr prefixes, numeric artists, and numbers inside titles', () => {
+  assert.equal(
+    cleanMusicTrackTitle('/music/311/Voyager (Instrumentals) (2019)/311 - Voyager (Instrumentals) - 01 - Crossfire (instrumental).flac'),
+    'Crossfire (instrumental)',
+  );
+  assert.equal(
+    parseMusicTrackFilename('/music/311/Voyager (Instrumentals) (2019)/311 - Voyager (Instrumentals) - 01 - Crossfire (instrumental).flac').track,
+    1,
+  );
+  assert.equal(
+    cleanMusicTrackTitle('/music/Artist/Album/Artist - Album - 01 - Song - 2 - Part.flac'),
+    'Song - 2 - Part',
+  );
+  assert.equal(
+    parseMusicTrackFilename('/music/Artist/Album/01 Song - 2 - Part.flac').track,
+    1,
+    'number inside a title must not override leading track number',
+  );
+  assert.equal(cleanMusicTrackTitle('/music/Artist/Album/01 Song - 2 - Part.flac'), 'Song - 2 - Part');
+  assert.equal(cleanMusicTrackTitle('/music/+44/When Your Heart Stops Beating/13 Crappy Love Ballad.mp3'), 'Crappy Love Ballad');
+  assert.equal(cleanMusicTrackTitle('/music/Artist/Album/1-04. Track Four.m4a'), 'Track Four');
+  assert.equal(cleanMusicTrackTitle('/music/Artist/Album/Plain Song.opus'), 'Plain Song');
+});
+
+test('Music playback & Songs: un-synced album files, artist-attached audio files, album detail matching, float durationSec, and scanner album preservation', { skip: !url && 'DATABASE_URL not set' }, async () => {
+  const schema = `test_mplay_${process.pid}_${Date.now()}`;
+  const adminPool = new pg.Pool({ connectionString: url });
+  await adminPool.query(`create schema ${schema}`);
+  await adminPool.end();
+
+  const db = new pg.Pool({ connectionString: url, options: `-c search_path=${schema},public` });
+  const dir = await mkdtemp(join(tmpdir(), 'muse-mplay-'));
+  try {
+    const c = await db.connect();
+    try { await migrate(c); } finally { c.release(); }
+
+    const pw = await hashPassword('password123');
+    await db.query(
+      `insert into app_user (username, password_hash, roles, api_key) values ('alice', $1, '{admin}', $2)`,
+      [pw, hashToken('key-alice')],
+    );
+
+    const artistMbid = 'aaaaaaaa-1111-4222-8333-444444444444';
+    const albumMbid = 'bbbbbbbb-1111-4222-8333-444444444444';
+    const offlineAlbumMbid = 'cccccccc-1111-4222-8333-444444444444';
+
+    const rootPath = join(dir, 'music');
+    const artistDir = join(rootPath, '311');
+    const albumDir = join(artistDir, 'Voyager (Instrumentals) (2019)');
+    const bonusDir = join(artistDir, 'Rare B-Sides', 'CD 01');
+    await mkdir(albumDir, { recursive: true });
+    await mkdir(bonusDir, { recursive: true });
+
+    const track1Path = join(albumDir, '311 - Voyager (Instrumentals) - 01 - Crossfire (instrumental).flac');
+    const track2Path = join(albumDir, '311 - Voyager (Instrumentals) - 02 - Stainless (instrumental).flac');
+    const artistTrackPath = join(bonusDir, '01 Hidden Gem.mp3');
+    await writeFile(track1Path, Buffer.from('fLaC-track-1-audio-data'));
+    await writeFile(track2Path, Buffer.from('fLaC-track-2-audio-data'));
+    await writeFile(artistTrackPath, Buffer.from('ID3-hidden-gem-audio-data'));
+
+    const { rows: [root] } = await db.query<{ id: string; path: string; kind: 'music' }>(
+      `insert into root_folder (path, kind) values ($1, 'music') returning id, path, kind`,
+      [rootPath],
+    );
+
+    // Seed an artist, a Lidarr-imported album with files but ZERO unit rows, and an artist-attached audio file
+    const { rows: [artist] } = await db.query<{ id: string }>(
+      `insert into work (kind, title, path, root_folder_id, metadata, added_at, status)
+       values ('artist', '311', $1, $2, '{}', now(), 'active') returning id`,
+      [artistDir, root!.id],
+    );
+    await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', 'artist', $1, $2)`, [artistMbid, artist!.id]);
+
+    const { rows: [album] } = await db.query<{ id: string }>(
+      `insert into work (kind, title, year, metadata, added_at, status)
+       values ('album', 'Voyager', 2019, $1::jsonb, now(), 'active') returning id`,
+      [JSON.stringify({ parentWorkId: artist!.id, artistName: '311' })],
+    );
+    await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', 'release_group', $1, $2)`, [albumMbid, album!.id]);
+
+    // Insert Lidarr-style files onto album with unit_ids = '{}' and float durationSec in mediaInfo
+    const { rows: [f1] } = await db.query<{ id: string }>(
+      `insert into file (work_id, unit_ids, path, size, facts)
+       values ($1, '{}', $2, 23, '{"mediaInfo":{"musicFormat":"flac","durationSec":195.4}}') returning id`,
+      [album!.id, track1Path],
+    );
+    const { rows: [f2] } = await db.query<{ id: string }>(
+      `insert into file (work_id, unit_ids, path, size, facts)
+       values ($1, '{}', $2, 23, '{"mediaInfo":{"musicFormat":"flac","durationSec":212.7}}') returning id`,
+      [album!.id, track2Path],
+    );
+    // Insert an audio file still attached directly to the artist work (e.g. non-studio album / pre-sync folder scan)
+    const { rows: [fArtist] } = await db.query<{ id: string }>(
+      `insert into file (work_id, unit_ids, path, size, facts)
+       values ($1, '{}', $2, 25, '{"mediaInfo":{"musicFormat":"mp3","durationSec":180.5}}') returning id`,
+      [artist!.id, artistTrackPath],
+    );
+
+    // Seed a second album whose MusicBrainz lookup returns 503 so local fallback synthesis is exercised
+    const { rows: [offlineAlbum] } = await db.query<{ id: string }>(
+      `insert into work (kind, title, year, metadata, added_at, status)
+       values ('album', 'Offline Tape', 2022, $1::jsonb, now(), 'active') returning id`,
+      [JSON.stringify({ parentWorkId: artist!.id, artistName: '311' })],
+    );
+    await db.query(`insert into external_id (provider, namespace, value, work_id) values ('musicbrainz', 'release_group', $1, $2)`, [offlineAlbumMbid, offlineAlbum!.id]);
+    const { rows: [fOffline] } = await db.query<{ id: string }>(
+      `insert into file (work_id, unit_ids, path, size, facts)
+       values ($1, '{}', '/tmp/offline/01 Demo Cut.flac', 12000, '{"mediaInfo":{"durationSec":142}}') returning id`,
+      [offlineAlbum!.id],
+    );
+
+    const stubFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u.includes(`/release-group/${albumMbid}`)) {
+        return Response.json({
+          id: albumMbid,
+          title: 'Voyager',
+          'primary-type': 'Album',
+          'first-release-date': '2019-07-12',
+          'artist-credit': [{ name: '311', artist: { id: artistMbid, name: '311' } }],
+        });
+      }
+      if (u.includes('/ws/2/release') && u.includes(albumMbid)) {
+        return Response.json({
+          'release-count': 1,
+          releases: [{
+            id: 'rel-1',
+            title: 'Voyager',
+            status: 'Official',
+            date: '2019-07-12',
+            media: [{
+              position: 1,
+              'track-count': 2,
+              tracks: [
+                { id: 't-1', title: 'Crossfire', number: '1', position: 1, length: 195000, recording: { id: 'rec-1' } },
+                { id: 't-2', title: 'Stainless', number: '2', position: 2, length: 213000, recording: { id: 'rec-2' } },
+              ],
+            }],
+          }],
+        });
+      }
+      if (u.includes(`/release-group/${offlineAlbumMbid}`)) {
+        return new Response('service unavailable', { status: 503 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const app = await buildApp({ db, fetch: stubFetch });
+    const headers = { 'x-api-key': 'key-alice' };
+
+    // 1. GET /api/music/tracks returns all 4 streamable files (album + artist-attached + float durationSec without 500)
+    const tracksRes = await app.inject({ method: 'GET', url: '/api/music/tracks', headers });
+    assert.equal(tracksRes.statusCode, 200);
+    const tracksBody = tracksRes.json();
+    assert.equal(tracksBody.total, 4);
+    const t1 = tracksBody.items.find((x: { fileId: string }) => x.fileId === f1!.id);
+    assert.equal(t1.title, 'Crossfire (instrumental)', 'Lidarr filename prefix stripped cleanly');
+    assert.equal(t1.durationMs, 195400, 'float durationSec rounded cleanly to ms');
+    assert.equal(t1.artistName, '311');
+    assert.equal(t1.albumTitle, 'Voyager');
+
+    const tArtist = tracksBody.items.find((x: { fileId: string }) => x.fileId === fArtist!.id);
+    assert.ok(tArtist, 'artist-attached audio file appears in /api/music/tracks');
+    assert.equal(tArtist.title, 'Hidden Gem');
+    assert.equal(tArtist.artistName, '311');
+    assert.equal(tArtist.albumTitle, 'Rare B-Sides', 'album folder derived past CD 01 disc subfolder');
+
+    // Artist workId filter returns both artist-attached files AND child album tracks
+    const byArtist = (await app.inject({ method: 'GET', url: `/api/music/tracks?workId=${artist!.id}`, headers })).json();
+    assert.equal(byArtist.filteredTotal, 4);
+
+    // 2. Studio Home counts all 4 streamable tracks (including artist-attached)
+    const home = (await app.inject({ method: 'GET', url: '/api/music/studio/home', headers })).json();
+    assert.equal(home.stats.totalTracks, 4);
+
+    // 3. Streaming works for artist-attached audio files as well as album files
+    const streamArtist = await app.inject({ method: 'GET', url: `/api/music/stream/${fArtist!.id}`, headers });
+    assert.equal(streamArtist.statusCode, 200);
+    assert.equal(streamArtist.body, 'ID3-hidden-gem-audio-data');
+
+    // 4. GET /api/music/album/:mbid matches un-synced local album files onto MusicBrainz tracks
+    const albRes = await app.inject({ method: 'GET', url: `/api/music/album/${albumMbid}`, headers });
+    assert.equal(albRes.statusCode, 200);
+    const alb = albRes.json();
+    assert.equal(alb.tracks.length, 2);
+    assert.equal(alb.tracks[0].hasFile, true);
+    assert.equal(alb.tracks[0].fileId, f1!.id);
+    assert.equal(alb.tracks[1].hasFile, true);
+    assert.equal(alb.tracks[1].fileId, f2!.id);
+    assert.deepEqual(alb.library.tracks, { have: 2, total: 2 });
+
+    // 5. GET /api/music/album/:mbid falls back to local album metadata & local audio files when MusicBrainz is unavailable
+    const offRes = await app.inject({ method: 'GET', url: `/api/music/album/${offlineAlbumMbid}`, headers });
+    assert.equal(offRes.statusCode, 200);
+    const offAlb = offRes.json();
+    assert.equal(offAlb.title, 'Offline Tape');
+    assert.equal(offAlb.tracks.length, 1);
+    assert.equal(offAlb.tracks[0].title, 'Demo Cut');
+    assert.equal(offAlb.tracks[0].fileId, fOffline!.id);
+    assert.equal(offAlb.tracks[0].hasFile, true);
+
+    // 6. GET /api/library/page?type=music&kind=album reports non-zero track counts for un-synced albums with files
+    const libAlbums = (await app.inject({ method: 'GET', url: '/api/library/page?type=music&kind=album', headers })).json();
+    const voyagerEntry = libAlbums.items.find((x: { id: string }) => x.id === album!.id);
+    assert.deepEqual(voyagerEntry.tracks, { have: 2, total: 2 });
+
+    // 7. Rescanning the music root preserves existing album work_id assignments instead of stealing files back onto artist
+    await scanRoot(db, undefined, root!);
+    const { rows: afterScan } = await db.query<{ id: string; work_id: string }>(
+      `select id, work_id from file where id = any($1::uuid[])`,
+      [[f1!.id, f2!.id, fArtist!.id]],
+    );
+    const byId = new Map(afterScan.map((r) => [r.id, r.work_id]));
+    assert.equal(byId.get(f1!.id), album!.id, 'rescan keeps track 1 on album work');
+    assert.equal(byId.get(f2!.id), album!.id, 'rescan keeps track 2 on album work');
+    assert.equal(byId.get(fArtist!.id), artist!.id, 'unmatched artist folder file remains intact');
+
+    // 8. Disappeared artist folder cleanup also removes child-album files inside that folder (keeping root non-empty)
+    await mkdir(join(rootPath, 'Other Artist'), { recursive: true });
+    await rm(artistDir, { recursive: true, force: true });
+    await scanRoot(db, undefined, root!);
+    const { rows: afterGone } = await db.query<{ id: string }>(
+      `select id from file where id = any($1::uuid[])`,
+      [[f1!.id, f2!.id, fArtist!.id]],
+    );
+    assert.equal(afterGone.length, 0, 'deleting artist folder cleans up both artist and child-album files inside it');
+
+    await app.close();
+  } finally {
+    await db.end();
+    const dropPool = new pg.Pool({ connectionString: url });
+    await dropPool.query(`drop schema if exists ${schema} cascade`);
+    await dropPool.end();
+    await rm(dir, { recursive: true, force: true });
   }
 });

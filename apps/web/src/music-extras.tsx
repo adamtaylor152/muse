@@ -972,6 +972,26 @@ function maybePreloadNext(state: PlayerState) {
   preloadedNextUrl = nextUrl;
 }
 
+let handledFailureSeq = -1;
+
+async function diagnoseStreamFailure(track: { title: string; fileId?: string | null; offlineStreamUrl?: string | null; isFullTrack: boolean }): Promise<string | null> {
+  if (!track.isFullTrack || !track.fileId || track.offlineStreamUrl) return null;
+  try {
+    const probeUrl = musicStreamUrl(track.fileId);
+    const res = await fetch(probeUrl, { headers: { range: 'bytes=0-0' } });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      if (res.status === 404 && body?.error?.toLowerCase().includes('missing on disk')) {
+        return `Audio file for “${track.title}” is missing on disk — check your music folder mount or remap paths in Settings.`;
+      }
+      if (body?.error) {
+        return `Couldn’t stream “${track.title}”: ${body.error}`;
+      }
+    }
+  } catch { /* fall through to default message */ }
+  return null;
+}
+
 function attachAudioListeners(el: HTMLAudioElement) {
   el.addEventListener('loadedmetadata', () => {
     if (!previewState || activeDeckEl !== el) return;
@@ -1058,25 +1078,36 @@ function attachAudioListeners(el: HTMLAudioElement) {
   });
   el.addEventListener('error', () => {
     if (!previewState || activeDeckEl !== el || !el.getAttribute('src')) return;
-    previewSeq += 1;
-    const wasFull = previewState.isFullTrack;
-    const errMsg = wasFull ? 'Couldn’t stream this audio file.' : 'Couldn’t play audio preview.';
+    const seq = previewSeq;
+    if (handledFailureSeq === seq) return;
+    handledFailureSeq = seq;
+    const failed = previewState;
     el.pause();
     el.removeAttribute('src');
-    if (previewState.queue.length > 1) {
-      setPreview({
-        ...previewState,
-        url: undefined,
-        loading: false,
-        playing: false,
-        error: errMsg,
-        progress: 0,
-        currentTimeSec: 0,
+    void (async () => {
+      const detail = await diagnoseStreamFailure({
+        title: failed.title,
+        fileId: failed.fileId,
+        offlineStreamUrl: failed.queue[failed.queueIndex]?.offlineStreamUrl,
+        isFullTrack: failed.isFullTrack,
       });
-    } else {
-      setPreview(null);
-    }
-    toast(errMsg);
+      if (seq !== previewSeq) return;
+      const errMsg = detail ?? (failed.isFullTrack ? `Couldn’t stream “${failed.title}”.` : 'Couldn’t play audio preview.');
+      if (previewState && previewState.queue.length > 1) {
+        setPreview({
+          ...previewState,
+          url: undefined,
+          loading: false,
+          playing: false,
+          error: errMsg,
+          progress: 0,
+          currentTimeSec: 0,
+        });
+      } else {
+        setPreview(null);
+      }
+      toast(errMsg);
+    })();
   });
 }
 
@@ -1345,8 +1376,16 @@ async function startQueueIndex(
     }
     return true;
   } catch {
+    if (seq !== previewSeq || handledFailureSeq === seq) return false;
+    handledFailureSeq = seq;
+    const detail = await diagnoseStreamFailure({
+      title: track.title,
+      fileId: track.fileId,
+      offlineStreamUrl: track.offlineStreamUrl,
+      isFullTrack,
+    });
     if (seq !== previewSeq) return false;
-    handleFailure(isFullTrack ? `Couldn’t stream “${track.title}”.` : `Couldn’t load preview for “${track.title}”.`);
+    handleFailure(detail ?? (isFullTrack ? `Couldn’t stream “${track.title}”.` : `Couldn’t load preview for “${track.title}”.`));
     return false;
   }
 }

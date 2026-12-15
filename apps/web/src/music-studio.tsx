@@ -1,7 +1,7 @@
 // Muse Music Studio — Spotify-style 3-column listening workspace (Option B inside Muse 360 + Option A standalone PWA).
 import { desktopBridge } from './desktop.ts';
 import { Link } from '@tanstack/react-router';
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
@@ -263,21 +263,59 @@ function QualityPill({ track }: { track: { fileId?: string | null; audioFormat?:
   return <span className={cls}>{label}</span>;
 }
 
+export async function playAlbumByWorkId(workId: string): Promise<boolean> {
+  try {
+    const collected: StudioTrack[] = [];
+    let offset = 0;
+    for (;;) {
+      const d = await api<TracksResponse>(`/music/tracks?workId=${encodeURIComponent(workId)}&limit=250&offset=${offset}`);
+      collected.push(...d.items);
+      if (collected.length >= d.filteredTotal || !d.items.length) break;
+      offset = collected.length;
+    }
+    if (collected.length) {
+      return await playMusicQueue(collected.map(studioTrackToPlayable), 0);
+    }
+    toast('No streamable audio files found for this album yet. Scan your music folder or check path mapping in Settings.');
+    return false;
+  } catch (e) {
+    toast((e as Error).message);
+    return false;
+  }
+}
+
 const FOCUS_PAGE_SIZE = 100;
 
-function FocusTracksView() {
+function FocusTracksView({
+  heading = 'Your Tracks',
+  initialGenre,
+  totalAlbums,
+  standaloneSinglesNode,
+}: {
+  heading?: string;
+  initialGenre?: string;
+  totalAlbums?: number;
+  standaloneSinglesNode?: ReactNode;
+} = {}) {
+  const me = useMe();
+  const admin = canDo(me, 'admin');
   const cur = useMusicPreview();
   const likes = useMusicLikes();
+  const [mode, setMode] = useState<'all' | 'singles'>('all');
   const [q, setQ] = useState('');
   const [debouncedQ, setDebouncedQ] = useState('');
   const [quality, setQuality] = useState<'all' | 'hires' | 'lossless' | 'lossy'>('all');
   const [likedOnly, setLikedOnly] = useState(false);
   const [unplayedOnly, setUnplayedOnly] = useState(false);
-  const [genre, setGenre] = useState<string | null>(null);
+  const [genre, setGenre] = useState<string | null>(initialGenre ?? null);
+  useEffect(() => {
+    if (initialGenre) setGenre(initialGenre);
+  }, [initialGenre]);
   const [sort, setSort] = useState<'recent' | 'title' | 'artist' | 'album' | 'year' | 'plays' | 'quality'>('recent');
   const [extraItems, setExtraItems] = useState<StudioTrack[]>([]);
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState<string | null>(null);
+  const [playAllBusy, setPlayAllBusy] = useState(false);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedQ(q.trim()), 200);
@@ -294,12 +332,19 @@ function FocusTracksView() {
     return p.toString();
   }, [debouncedQ, quality, likedOnly, unplayedOnly, genre, sort]);
 
+  const baseQsRef = useRef(baseQs);
+  baseQsRef.current = baseQs;
+
   useEffect(() => {
     setExtraItems([]);
     setMoreError(null);
+    setLoadingMore(false);
   }, [baseQs]);
 
-  const { data, error, reload } = useApi<TracksResponse>(`/music/tracks?${baseQs}&limit=${FOCUS_PAGE_SIZE}&offset=0`, ['activity']);
+  const { data, error, reload } = useApi<TracksResponse>(
+    mode === 'all' ? `/music/tracks?${baseQs}&limit=${FOCUS_PAGE_SIZE}&offset=0` : null,
+    ['activity'],
+  );
   const items = useMemo(() => {
     const first = data?.items ?? [];
     if (!extraItems.length) return first;
@@ -307,6 +352,7 @@ function FocusTracksView() {
     return [...first, ...extraItems.filter((t) => !seen.has(t.fileId))];
   }, [data?.items, extraItems]);
   const queue = useMemo(() => items.map(studioTrackToPlayable), [items]);
+  const hasActiveFilters = Boolean(debouncedQ || quality !== 'all' || likedOnly || unplayedOnly || genre);
 
   const loadMore = async () => {
     if (!data || loadingMore || items.length >= data.filteredTotal) return;
@@ -315,105 +361,186 @@ function FocusTracksView() {
     const reqQs = baseQs;
     try {
       const next = await api<TracksResponse>(`/music/tracks?${reqQs}&limit=${FOCUS_PAGE_SIZE}&offset=${items.length}`);
-      if (reqQs === baseQs && next.items.length) {
+      if (reqQs !== baseQsRef.current) return;
+      if (next.items.length) {
         setExtraItems((prev) => [...prev, ...next.items]);
       }
     } catch (e) {
+      if (reqQs !== baseQsRef.current) return;
       setMoreError((e as Error).message);
     } finally {
-      setLoadingMore(false);
+      if (reqQs === baseQsRef.current) setLoadingMore(false);
     }
   };
 
-  const playAll = (shuffled = false) => {
-    if (!queue.length) return;
-    void playMusicQueue(shuffled ? shuffleCopy(queue) : queue, 0);
+  const playAll = async (shuffled = false) => {
+    if (!queue.length || playAllBusy) return;
+    const reqQs = baseQs;
+    if (!data || data.filteredTotal <= items.length) {
+      void playMusicQueue(shuffled ? shuffleCopy(queue) : queue, 0);
+      return;
+    }
+    setPlayAllBusy(true);
+    try {
+      const collected = [...items];
+      const seen = new Set(collected.map((t) => t.fileId));
+      const cap = Math.min(data.filteredTotal, 2000);
+      while (collected.length < cap) {
+        const next = await api<TracksResponse>(`/music/tracks?${reqQs}&limit=250&offset=${collected.length}`);
+        if (reqQs !== baseQsRef.current) return;
+        if (!next.items.length) break;
+        for (const t of next.items) {
+          if (!seen.has(t.fileId)) {
+            seen.add(t.fileId);
+            collected.push(t);
+          }
+        }
+        if (collected.length >= next.filteredTotal) break;
+      }
+      if (reqQs !== baseQsRef.current) return;
+      const fullQueue = collected.map(studioTrackToPlayable);
+      void playMusicQueue(shuffled ? shuffleCopy(fullQueue) : fullQueue, 0);
+    } catch (e) {
+      if (reqQs === baseQsRef.current) toast((e as Error).message);
+    } finally {
+      setPlayAllBusy(false);
+    }
   };
 
   return (
     <div className="studio-section">
       <div className="studio-section-head">
         <div>
-          <h1 className="studio-h1">Your Tracks</h1>
+          <h1 className="studio-h1">{heading}</h1>
           <p className="muted" style={{ fontSize: 13, marginTop: 2 }}>
-            {data ? `${data.filteredTotal.toLocaleString()} of ${data.total.toLocaleString()} streamable tracks` : 'Loading library…'}
+            {mode === 'singles'
+              ? 'Individually tracked single songs (including wanted singles)'
+              : data
+                ? `${data.filteredTotal.toLocaleString()} of ${data.total.toLocaleString()} playable songs`
+                : 'Loading library…'}
           </p>
         </div>
-        <div className="toolbar" style={{ gap: 8 }}>
-          <button type="button" className="pill pill-brand pill-sm" disabled={!queue.length} onClick={() => playAll(false)}>
-            <Icon.play /> Play all
-          </button>
-          <button type="button" className="pill pill-glass pill-sm" disabled={!queue.length} onClick={() => playAll(true)}>
-            ⇄ Shuffle
-          </button>
+        <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+          {standaloneSinglesNode && (
+            <div className="chips" role="group" aria-label="Songs scope">
+              <button type="button" aria-pressed={mode === 'all'} onClick={() => setMode('all')}>All songs</button>
+              <button type="button" aria-pressed={mode === 'singles'} onClick={() => setMode('singles')}>Standalone singles</button>
+            </div>
+          )}
+          {mode === 'all' && (
+            <>
+              <button type="button" className="pill pill-brand pill-sm" disabled={!queue.length || playAllBusy} onClick={() => void playAll(false)}>
+                <Icon.play /> {playAllBusy ? 'Loading…' : 'Play all'}
+              </button>
+              <button type="button" className="pill pill-glass pill-sm" disabled={!queue.length || playAllBusy} onClick={() => void playAll(true)}>
+                ⇄ Shuffle
+              </button>
+            </>
+          )}
         </div>
       </div>
 
-      <div className="studio-focus-controls">
-        <div className="studio-search-box">
-          <Icon.search />
-          <input
-            type="search"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="Filter songs, artists, albums…"
-            aria-label="Filter library tracks"
-          />
-        </div>
-        <select
-          className="studio-select"
-          aria-label="Sort tracks"
-          value={sort}
-          onChange={(e) => setSort(e.target.value as typeof sort)}
-        >
-          <option value="recent">Recently added</option>
-          <option value="title">Title (A–Z)</option>
-          <option value="artist">Artist (A–Z)</option>
-          <option value="album">Album</option>
-          <option value="plays">Most played</option>
-          <option value="quality">Highest quality</option>
-          <option value="year">Release year</option>
-        </select>
-      </div>
-
-      <div className="chips chips-scroll" role="group" aria-label="Focus filters" style={{ marginBottom: '0.85rem' }}>
-        <button type="button" aria-pressed={quality === 'all' && !likedOnly && !unplayedOnly && !genre} onClick={() => { setQuality('all'); setLikedOnly(false); setUnplayedOnly(false); setGenre(null); }}>
-          All{data ? ` (${data.total})` : ''}
-        </button>
-        <button type="button" aria-pressed={quality === 'hires'} onClick={() => setQuality(quality === 'hires' ? 'all' : 'hires')}>
-          ✦ Hi-Res 24-bit{data ? ` (${data.facets.hiresCount})` : ''}
-        </button>
-        <button type="button" aria-pressed={quality === 'lossless'} onClick={() => setQuality(quality === 'lossless' ? 'all' : 'lossless')}>
-          Lossless{data ? ` (${data.facets.losslessCount})` : ''}
-        </button>
-        <button type="button" aria-pressed={quality === 'lossy'} onClick={() => setQuality(quality === 'lossy' ? 'all' : 'lossy')}>
-          Lossy
-        </button>
-        <button type="button" aria-pressed={likedOnly} onClick={() => setLikedOnly((v) => !v)}>
-          ♥ Liked{data ? ` (${data.facets.likedCount})` : ''}
-        </button>
-        <button type="button" aria-pressed={unplayedOnly} onClick={() => setUnplayedOnly((v) => !v)}>
-          Unplayed{data ? ` (${data.facets.unplayedCount})` : ''}
-        </button>
-        {(data?.facets.genres ?? []).slice(0, 8).map((g) => (
-          <button key={g} type="button" aria-pressed={genre === g} onClick={() => setGenre(genre === g ? null : g)}>
-            {g}
-          </button>
-        ))}
-      </div>
-
-      {error ? (
-        <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <span className="s-problem">{error}</span>
-          <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
-        </div>
-      ) : !data ? (
-        <p className="muted">Loading tracks…</p>
-      ) : items.length === 0 ? (
-        <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
-          <p className="muted">No tracks match these Focus filters.</p>
-        </div>
+      {mode === 'singles' && standaloneSinglesNode ? (
+        standaloneSinglesNode
       ) : (
+        <>
+          <div className="studio-focus-controls">
+            <div className="studio-search-box">
+              <Icon.search />
+              <input
+                type="search"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="Filter songs, artists, albums…"
+                aria-label="Filter library tracks"
+              />
+            </div>
+            <select
+              className="studio-select"
+              aria-label="Sort tracks"
+              value={sort}
+              onChange={(e) => setSort(e.target.value as typeof sort)}
+            >
+              <option value="recent">Recently added</option>
+              <option value="title">Title (A–Z)</option>
+              <option value="artist">Artist (A–Z)</option>
+              <option value="album">Album</option>
+              <option value="plays">Most played</option>
+              <option value="quality">Highest quality</option>
+              <option value="year">Release year</option>
+            </select>
+          </div>
+
+          <div className="chips chips-scroll" role="group" aria-label="Focus filters" style={{ marginBottom: '0.85rem' }}>
+            <button type="button" aria-pressed={quality === 'all' && !likedOnly && !unplayedOnly && !genre} onClick={() => { setQuality('all'); setLikedOnly(false); setUnplayedOnly(false); setGenre(null); }}>
+              All{data ? ` (${data.total.toLocaleString()})` : ''}
+            </button>
+            <button type="button" aria-pressed={quality === 'hires'} onClick={() => setQuality(quality === 'hires' ? 'all' : 'hires')}>
+              ✦ Hi-Res 24-bit{data ? ` (${data.facets.hiresCount.toLocaleString()})` : ''}
+            </button>
+            <button type="button" aria-pressed={quality === 'lossless'} onClick={() => setQuality(quality === 'lossless' ? 'all' : 'lossless')}>
+              Lossless{data ? ` (${data.facets.losslessCount.toLocaleString()})` : ''}
+            </button>
+            <button type="button" aria-pressed={quality === 'lossy'} onClick={() => setQuality(quality === 'lossy' ? 'all' : 'lossy')}>
+              Lossy
+            </button>
+            <button type="button" aria-pressed={likedOnly} onClick={() => setLikedOnly((v) => !v)}>
+              ♥ Liked{data ? ` (${data.facets.likedCount.toLocaleString()})` : ''}
+            </button>
+            <button type="button" aria-pressed={unplayedOnly} onClick={() => setUnplayedOnly((v) => !v)}>
+              Unplayed{data ? ` (${data.facets.unplayedCount.toLocaleString()})` : ''}
+            </button>
+            {(data?.facets.genres ?? []).slice(0, 8).map((g) => (
+              <button key={g} type="button" aria-pressed={genre === g} onClick={() => setGenre(genre === g ? null : g)}>
+                {g}
+              </button>
+            ))}
+          </div>
+
+          {error ? (
+            <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+              <span className="s-problem">{error}</span>
+              <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
+            </div>
+          ) : !data ? (
+            <p className="muted">Loading tracks…</p>
+          ) : items.length === 0 ? (
+            <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
+              {data.total === 0 ? (
+                <>
+                  <p style={{ margin: '0 0 0.5rem', fontWeight: 600 }}>
+                    {totalAlbums && totalAlbums > 0
+                      ? `No playable audio files linked yet across your ${totalAlbums.toLocaleString()} albums.`
+                      : 'No playable songs in your library yet.'}
+                  </p>
+                  <p className="muted" style={{ maxWidth: 560, margin: '0 auto 1rem', fontSize: 13 }}>
+                    {totalAlbums && totalAlbums > 0
+                      ? 'Your albums are in the catalog, but no local audio files (.flac, .mp3, .m4a, .opus, etc.) are linked yet — scan your music folder or check imported folder path mappings in Settings.'
+                      : 'Import your music folder or add albums to start playing your library here.'}
+                  </p>
+                  {admin && (
+                    <div className="toolbar" style={{ justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <a className="pill pill-brand pill-sm" href="#/library-import?kind=music">Import music folder</a>
+                      <a className="pill pill-glass pill-sm" href="#/settings">Check folders &amp; path mapping</a>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <p className="muted" style={{ marginBottom: hasActiveFilters ? '0.75rem' : 0 }}>No tracks match these filters.</p>
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      className="pill pill-glass pill-sm"
+                      onClick={() => { setQ(''); setQuality('all'); setLikedOnly(false); setUnplayedOnly(false); setGenre(null); }}
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          ) : (
         <>
           <div className="studio-table-wrap">
             <table className="studio-table">
@@ -518,6 +645,8 @@ function FocusTracksView() {
                 {loadingMore ? 'Loading more…' : `Show more (${items.length} / ${data.filteredTotal})`}
               </button>
             </div>
+          )}
+        </>
           )}
         </>
       )}
@@ -1487,6 +1616,7 @@ export function MusicStudio({
   listsNode,
   healthNode,
   homeExtraShelves,
+  initialGenre,
 }: {
   section: StudioSection;
   onSelectSection: (s: StudioSection) => void;
@@ -1500,6 +1630,7 @@ export function MusicStudio({
   listsNode: ReactNode;
   healthNode: ReactNode;
   homeExtraShelves: ReactNode;
+  initialGenre?: string;
 }) {
   const me = useMe();
   const cur = useMusicPreview();
@@ -1584,25 +1715,7 @@ export function MusicStudio({
     }
   };
 
-  const quickPlayAlbum = async (workId: string) => {
-    try {
-      const collected: StudioTrack[] = [];
-      let offset = 0;
-      for (;;) {
-        const d = await api<TracksResponse>(`/music/tracks?workId=${encodeURIComponent(workId)}&limit=250&offset=${offset}`);
-        collected.push(...d.items);
-        if (collected.length >= d.filteredTotal || !d.items.length) break;
-        offset = collected.length;
-      }
-      if (collected.length) {
-        void playMusicQueue(collected.map(studioTrackToPlayable), 0);
-      } else {
-        toast('No streamable tracks found for this album.');
-      }
-    } catch (e) {
-      toast((e as Error).message);
-    }
-  };
+  const quickPlayAlbum = (workId: string) => playAlbumByWorkId(workId);
 
   const openQuickTile = (tile: StudioHomeResponse['quickAccess'][number]) => {
     if (tile.kind === 'liked') onSelectSection('liked');
@@ -1891,7 +2004,7 @@ export function MusicStudio({
             </div>
           )}
 
-          {section === 'focus' && <FocusTracksView />}
+          {section === 'focus' && <FocusTracksView key="focus" heading="Your Tracks" totalAlbums={homeData?.stats.totalAlbums} />}
           {section === 'dj' && <RadioAndDjsView />}
           {section === 'wrapped' && <MuseWrappedView />}
           {section === 'liked' && <LikedSongsView />}
@@ -1909,7 +2022,15 @@ export function MusicStudio({
           {section === 'discover' && discoverNode}
           {section === 'artists' && artistsNode}
           {section === 'albums' && albumsNode}
-          {section === 'songs' && songsNode}
+          {section === 'songs' && (
+            <FocusTracksView
+              key="songs"
+              heading="Songs"
+              initialGenre={initialGenre}
+              totalAlbums={homeData?.stats.totalAlbums}
+              standaloneSinglesNode={songsNode}
+            />
+          )}
           {section === 'lists' && listsNode}
           {section === 'health' && (
             <>

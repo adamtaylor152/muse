@@ -13,7 +13,7 @@ import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
 import { addToMusicQueue, ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, startMusicRadio, type PlayableTrack } from './music-extras.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf } from './music-social.tsx';
 import { MusicDailyMixesShelf, MusicMobileAndScrobblePanel } from './music-mobile-mixes.tsx';
-import { MusicStudio, OfflinePinButton, type StudioSection } from './music-studio.tsx';
+import { MusicStudio, OfflinePinButton, playAlbumByWorkId, type StudioSection } from './music-studio.tsx';
 
 // ---------- Shared types ----------
 export type MusicCardData = {
@@ -198,7 +198,7 @@ export function MusicWantlistButton({ kind, mbid, title, artistName, year, cover
 }
 
 // ---------- Square Music Card ----------
-export function MusicCardTile({ item, sub }: { item: MusicCardData; sub?: string }) {
+export function MusicCardTile({ item, sub, onPlay }: { item: MusicCardData; sub?: string; onPlay?: () => void }) {
   const candidates: string[] = [];
   if (item.coverUrl) candidates.push(item.coverUrl);
   const rgFallback = item.fallbackCoverUrl ?? (item.kind === 'album' && /^[0-9a-f-]{36}$/i.test(item.mbid) ? `https://coverartarchive.org/release-group/${item.mbid}/front-500` : null);
@@ -211,7 +211,7 @@ export function MusicCardTile({ item, sub }: { item: MusicCardData; sub?: string
   const to = item.kind === 'artist' ? ('/music/artist/$mbid' as const) : item.kind === 'track' ? ('/music/song/$mbid' as const) : ('/music/album/$mbid' as const);
   const subtitle = sub ?? [item.artistName, item.albumTitle, item.year ?? (item.releaseDate ? item.releaseDate.slice(0, 4) : null), item.reason].filter(Boolean).join(' · ');
   const status = item.status ?? (item.inLibrary ? 'available' : 'none');
-  return (
+  const linkNode = (
     <Link to={to} params={{ mbid: item.mbid }} className="card poster-card square">
       <div className="card-frame">
         {activeUrl ? (
@@ -233,6 +233,21 @@ export function MusicCardTile({ item, sub }: { item: MusicCardData; sub?: string
       <span className="card-title">{item.title}</span>
       <span className="card-sub" title={subtitle}>{subtitle || (item.kind === 'artist' ? 'Artist' : item.kind === 'track' ? 'Song' : 'Album')}</span>
     </Link>
+  );
+  if (!onPlay) return linkNode;
+  return (
+    <div className="music-card-wrap">
+      {linkNode}
+      <button
+        type="button"
+        className="music-card-play"
+        aria-label={`Play ${item.title}`}
+        title={`Play ${item.title}`}
+        onClick={onPlay}
+      >
+        ▶
+      </button>
+    </div>
   );
 }
 
@@ -588,6 +603,7 @@ export function MusicHub() {
       artistsNode={<MusicLibraryGrid kind="artist" initialGenre={search.genre ? String(search.genre) : undefined} />}
       albumsNode={<MusicLibraryGrid kind="album" initialGenre={search.genre ? String(search.genre) : undefined} />}
       songsNode={<MusicLibraryGrid kind="track" initialGenre={search.genre ? String(search.genre) : undefined} />}
+      initialGenre={search.genre ? String(search.genre) : undefined}
       listsNode={<MusicListsTab />}
       healthNode={(
         <>
@@ -1188,6 +1204,7 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
             <thead>
               <tr>
                 {selecting && <th className="col-check" />}
+                <th style={{ width: 38 }} aria-label="Play" />
                 {th('title', kind === 'track' ? 'Song' : kind === 'album' ? 'Album' : 'Artist', 'col-title')}
                 {(kind === 'album' || kind === 'track') && <th className="col-extra">Artist</th>}
                 {kind === 'track' && <th className="col-extra">Album</th>}
@@ -1206,6 +1223,19 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
                 return (
                   <tr key={e.id}>
                     {selecting && <td className="col-check"><input type="checkbox" aria-label={`Select ${e.title}`} checked={picked.has(e.id)} onChange={() => togglePick(e.id)} /></td>}
+                    <td style={{ width: 38 }}>
+                      {e.status === 'available' && (
+                        <button
+                          type="button"
+                          className="queue-icon-btn"
+                          aria-label={`Play ${e.title}`}
+                          title={`Play ${e.title}`}
+                          onClick={() => void playAlbumByWorkId(e.id)}
+                        >
+                          ▶
+                        </button>
+                      )}
+                    </td>
                     <td className="col-title"><Link {...link}>{e.title}</Link></td>
                     {(kind === 'album' || kind === 'track') && <td className="muted col-extra">{e.artistName ?? ''}</td>}
                     {kind === 'track' && (
@@ -1239,6 +1269,7 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
               : kind === 'album'
                 ? [e.artistName, e.year, e.tracks?.total ? `${e.tracks.have}/${e.tracks.total} tracks` : null].filter(Boolean).join(' · ')
                 : [e.albums?.total ? `${e.albums.have} of ${e.albums.total} albums` : null, e.year].filter(Boolean).join(' · ');
+            const canQuickPlay = !selecting && e.status === 'available';
             const card = e.mbid ? (
               <MusicCardTile
                 item={{
@@ -1257,16 +1288,30 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
                   audioFormat: e.audioFormat,
                 }}
                 sub={sub}
+                onPlay={canQuickPlay ? () => void playAlbumByWorkId(e.id) : undefined}
               />
             ) : (
-              <Link to="/work/$id" params={{ id: e.id }} className="card poster-card square">
-                <div className="card-frame">
-                  <Art item={entryToItem(e)} kind="poster" />
-                  <Badge status={e.status} resolution={e.audioFormat} compact />
-                </div>
-                <span className="card-title">{e.title}</span>
-                <span className="card-sub">{sub}</span>
-              </Link>
+              <div className="music-card-wrap">
+                <Link to="/work/$id" params={{ id: e.id }} className="card poster-card square">
+                  <div className="card-frame">
+                    <Art item={entryToItem(e)} kind="poster" />
+                    <Badge status={e.status} resolution={e.audioFormat} compact />
+                  </div>
+                  <span className="card-title">{e.title}</span>
+                  <span className="card-sub">{sub}</span>
+                </Link>
+                {canQuickPlay && (
+                  <button
+                    type="button"
+                    className="music-card-play"
+                    aria-label={`Play ${e.title}`}
+                    title={`Play ${e.title}`}
+                    onClick={() => void playAlbumByWorkId(e.id)}
+                  >
+                    ▶
+                  </button>
+                )}
+              </div>
             );
             return selecting ? (
               <div key={e.id} style={{ position: 'relative' }}>
@@ -1814,9 +1859,15 @@ export function MusicAlbumPage() {
           {lib && <Watchers workId={lib.workId} movie={false} rate />}
           {data.overview && <p className="overview">{data.overview}</p>}
           <div className="hero-actions">
-            {albumPlayQueue.length > 0 && (
+            {(albumPlayQueue.length > 0 || lib?.status === 'available') && (
               <>
-                <button className="pill pill-white pill-lg" onClick={() => void playMusicQueue(albumPlayQueue, 0)}>
+                <button
+                  className="pill pill-white pill-lg"
+                  onClick={() => {
+                    if (albumPlayQueue.length > 0) void playMusicQueue(albumPlayQueue, 0);
+                    else if (lib?.workId) void playAlbumByWorkId(lib.workId);
+                  }}
+                >
                   <Icon.play /> Play album
                 </button>
                 {lib?.workId && (
@@ -1831,7 +1882,7 @@ export function MusicAlbumPage() {
               </>
             )}
             {lib?.play.map((l) => (
-              <a key={l.url} className={`pill ${albumPlayQueue.length > 0 ? 'pill-glass' : 'pill-white'} pill-lg`} href={l.url} target="_blank" rel="noreferrer">
+              <a key={l.url} className={`pill ${(albumPlayQueue.length > 0 || lib.status === 'available') ? 'pill-glass' : 'pill-white'} pill-lg`} href={l.url} target="_blank" rel="noreferrer">
                 <Icon.play /> Play on {lib.play.length > 1 ? l.server : serverName(l.kind)}
               </a>
             ))}

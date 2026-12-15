@@ -5,7 +5,7 @@ import { basename, extname } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { getSetting, setSetting } from './jobs.ts';
-import { AUDIO_MIME, COVER, streamableAudioSql } from './music.ts';
+import { AUDIO_MIME, cleanMusicTrackTitle, COVER, parseMusicTrackFilename, streamableAudioSql } from './music.ts';
 import { streamAudioWithProfile } from './music-audio.ts';
 import { interleaveRadioTracks, readLocalLrcForFile } from './music-power.ts';
 import { openFields, sealFields } from './secrets.ts';
@@ -161,6 +161,7 @@ type OwnedTrackRow = {
   facts: Record<string, unknown> | null;
   imported_at: string | null;
   work_title: string;
+  work_kind?: string;
   year: number | null;
   work_meta: Record<string, unknown> | null;
   unit_title: string | null;
@@ -178,9 +179,13 @@ type OwnedTrackRow = {
 function toSubsonicSong(r: OwnedTrackRow) {
   const meta = r.work_meta ?? {};
   const facts = r.facts ?? {};
-  const artist = String(meta.artistName ?? 'Unknown Artist');
-  const album = String(meta.albumTitle ?? r.work_title ?? 'Unknown Album');
-  const title = r.unit_title || basename(r.path, extname(r.path));
+  const isArtistOwned = r.work_kind === 'artist';
+  const parsedFolder = isArtistOwned ? parseMusicTrackFilename(r.path).albumDirName : null;
+  const artist = isArtistOwned ? r.work_title : String(meta.artistName ?? 'Unknown Artist');
+  const album = isArtistOwned
+    ? (parsedFolder && parsedFolder.toLowerCase() !== r.work_title.toLowerCase() ? parsedFolder : 'Unknown Album')
+    : String(meta.albumTitle ?? r.work_title ?? 'Unknown Album');
+  const title = r.unit_title || cleanMusicTrackTitle(r.path);
   const ext = extname(r.path).replace(/^\./, '').toLowerCase() || 'mp3';
   const contentType = AUDIO_MIME[`.${ext}`] ?? 'audio/mpeg';
   const durationSec = r.length_ms ? Math.max(1, Math.round(r.length_ms / 1000)) : Math.max(1, Number(facts.durationSec ?? 180));
@@ -352,7 +357,7 @@ export type DailyMix = {
 export async function buildDailyMixes(db: pg.Pool, userId: string | null): Promise<DailyMix[]> {
   const { rows: allOwned } = await db.query<OwnedTrackRow>(
     `select f.id as file_id, f.work_id, f.path, f.size, f.facts, f.imported_at::text,
-            w.title as work_title, w.year, w.metadata as work_meta,
+            w.title as work_title, w.kind as work_kind, w.year, w.metadata as work_meta,
             u.title as unit_title,
             coalesce((u.numbering->>'disc')::int, 1) as disc,
             coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 1) as track,
@@ -361,23 +366,29 @@ export async function buildDailyMixes(db: pg.Pool, userId: string | null): Promi
        from file f
        join work w on w.id = f.work_id
        left join unit u on u.id = f.unit_ids[1]
-      where w.kind in ('album', 'track') and w.status = 'active' and ${streamableAudioSql('f')}
+      where w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active' and ${streamableAudioSql('f')}
       order by f.imported_at desc nulls last
       limit 400`,
   );
   if (allOwned.length === 0) return [];
 
-  const toMixTrack = (r: OwnedTrackRow) => ({
-    key: `file:${r.file_id}`,
-    fileId: r.file_id,
-    workId: r.work_id,
-    title: r.unit_title || basename(r.path, extname(r.path)),
-    artist: String(r.work_meta?.artistName ?? 'Unknown Artist'),
-    album: String(r.work_meta?.albumTitle ?? r.work_title),
-    coverUrl: coverUrlOf(r.work_meta, r.album_mbid),
-    durationMs: r.length_ms,
-    year: r.year,
-  });
+  const toMixTrack = (r: OwnedTrackRow) => {
+    const isArtistOwned = r.work_kind === 'artist';
+    const parsedFolder = isArtistOwned ? parseMusicTrackFilename(r.path).albumDirName : null;
+    return {
+      key: `file:${r.file_id}`,
+      fileId: r.file_id,
+      workId: r.work_id,
+      title: r.unit_title || cleanMusicTrackTitle(r.path),
+      artist: isArtistOwned ? r.work_title : String(r.work_meta?.artistName ?? 'Unknown Artist'),
+      album: isArtistOwned
+        ? (parsedFolder && parsedFolder.toLowerCase() !== r.work_title.toLowerCase() ? parsedFolder : r.work_title)
+        : String(r.work_meta?.albumTitle ?? r.work_title),
+      coverUrl: coverUrlOf(r.work_meta, r.album_mbid),
+      durationMs: r.length_ms,
+      year: r.year,
+    };
+  };
 
   // A signed-in user's mixes come from their own listening only (no user: the whole household, e.g. smart-home scenes).
   const MINE = `($1::uuid is null or account in (select a from app_user, unnest(array[plex_id, jellyfin_id, 'muse:' || id::text]) a where a is not null and id = $1::uuid))`;
@@ -820,7 +831,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
     const loadAllOwned = async () => {
       const { rows } = await db.query<OwnedTrackRow>(
         `select f.id as file_id, f.work_id, f.path, f.size, f.facts, f.imported_at::text,
-                w.title as work_title, w.year, w.metadata as work_meta,
+                w.title as work_title, w.kind as work_kind, w.year, w.metadata as work_meta,
                 u.title as unit_title,
                 coalesce((u.numbering->>'disc')::int, 1) as disc,
                 coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 1) as track,
@@ -831,7 +842,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
            join work w on w.id = f.work_id
            left join unit u on u.id = f.unit_ids[1]
            left join audio_analysis aa on aa.file_id = f.id
-          where w.kind in ('album', 'track') and w.status = 'active' and ${streamableAudioSql('f')}
+          where w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active' and ${streamableAudioSql('f')}
           order by w.title asc, coalesce((u.numbering->>'disc')::int, 1) asc, coalesce(case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int end, 1) asc
           limit 2000`,
       );
@@ -1122,7 +1133,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
         const id = params.id ?? '';
         const { rows: [fRow] } = await db.query<{ id: string; path: string }>(
           `select f.id, f.path from file f join work w on w.id = f.work_id
-            where f.id = $1 and w.kind in ('album', 'track') and w.added_at is not null and w.status = 'active'`,
+            where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
           [id],
         ).catch(() => ({ rows: [] }));
         if (!fRow?.path) return reply.code(404).send({ error: 'Audio file not found' });
