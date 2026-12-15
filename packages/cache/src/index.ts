@@ -853,17 +853,15 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
         let requested = 0;
         let hydrated = 0;
         let cacheHits = 0;
-        let anyOk = false;
         for (let i = 0; i < slice.length; i += 50) {
           const part = await sendOne(slice.slice(i, i + 50));
-          if (!part.data) continue;
-          anyOk = true;
+          if (!part.data) return undefined;
           requested += part.data.requested;
           hydrated += part.data.hydrated;
           cacheHits += part.data.cacheHits;
           Object.assign(mergedItems, part.data.items);
         }
-        if (anyOk) return { requested, hydrated, cacheHits, items: mergedItems };
+        return { requested, hydrated, cacheHits, items: mergedItems };
       }
       return undefined;
     },
@@ -929,9 +927,11 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     async museUnitsBatch(
       museIds: string[],
       batchOpts: { kind?: 'season' | 'episode' | 'disc' | 'track' } = {},
-    ): Promise<{ requested: number; matchedEntities: number; items: Record<string, CompactMuseUnit[]> } | undefined> {
+    ): Promise<{ requested: number; matchedEntities: number; items: Record<string, CompactMuseUnit[]>; unsupported?: boolean } | undefined> {
       const key = '/v1/muse/units/batch';
-      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) return undefined;
+      if (Date.now() < (endpointUnsupportedUntil.get(key) ?? 0)) {
+        return { requested: 0, matchedEntities: 0, items: {}, unsupported: true };
+      }
       const slice = museIds.slice(0, 50);
       if (!slice.length) return { requested: 0, matchedEntities: 0, items: {} };
       const url = `${root}${key}`;
@@ -948,7 +948,7 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
       if (res.status === 429 || res.status === 403) return undefined;
       if (await isRouteMissing(res)) {
         endpointUnsupportedUntil.set(key, Date.now() + 300_000);
-        return undefined;
+        return { requested: 0, matchedEntities: 0, items: {}, unsupported: true };
       }
       if (!res.ok) return undefined;
       const raw = (await res.json()) as { requested?: number; matchedEntities?: number; items?: Record<string, CompactMuseUnit[]> };

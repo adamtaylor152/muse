@@ -1091,8 +1091,13 @@ export function coreRoutes(
       pauseMs: 15,
     });
     let backgroundQueued = false;
-    if (tick.state.running) {
-      await enqueue(db, 'link-muse-ids', {}, { dedupeKey: 'link-muse-ids', priority: 5 });
+    if (tick.state?.running && tick.state.sweepId) {
+      await enqueue(
+        db,
+        'link-muse-ids',
+        { sweepId: tick.state.sweepId },
+        { dedupeKey: `link-muse-ids:${tick.state.sweepId}`, priority: 5 },
+      );
       backgroundQueued = true;
     }
     const stats = await museIdCoverageStats(db);

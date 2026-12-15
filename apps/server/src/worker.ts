@@ -352,13 +352,18 @@ export function coreHandlers(
       // letting ON CONFLICT hit the running row and immediately mark it done.
       if (res.needsContinue) return { rescheduleAfterMs: 3000 };
     },
-    'link-muse-ids': async () => {
-      const { state } = await runMuseIdLinkTick(db, agg, {
+    'link-muse-ids': async (payload) => {
+      const expectedSweepId = typeof payload?.sweepId === 'string' ? payload.sweepId : undefined;
+      const res = await runMuseIdLinkTick(db, agg, {
+        resumeOnly: true,
+        expectedSweepId,
         workBatches: 25,
         episodeBatches: 30,
         pauseMs: 25,
       });
-      if (state.running) return { rescheduleAfterMs: 250 };
+      if (res.skipped || !res.state?.running) return;
+      if (res.transientAborted) return { rescheduleAfterMs: 15_000 };
+      return { rescheduleAfterMs: 250 };
     },
     'refresh-metadata': async ({ workId, force }) => {
       const tvdbClient = await resolveTvdbClient(db, agg, f);

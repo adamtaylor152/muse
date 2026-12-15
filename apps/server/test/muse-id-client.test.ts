@@ -699,17 +699,25 @@ test('MUSE-121: cursor-paginated work linking, multi-ID fallback, batch episode 
   const movieMuseId = 'ms_m_01KCH8A2B3C4D5E6F7G8H9J1Z2';
   const ep1MuseId = 'ms_e_01KCH8A2B3C4D5E6F7G8H9J1Z3';
   const ep2MuseId = 'ms_e_01KCH8A2B3C4D5E6F7G8H9J1Z4';
+  const albumHitMuseId = 'ms_al_01KCH8A2B3C4D5E6F7G8H9J1Z5';
 
-  // Create uncached recent albums that previously starved movies/series at the top of added_at desc.
+  // Create 15 albums so a small pageSize (5) must resume across multiple ticks via `afterId` to reach the cached album hit.
+  const albumIds: { id: string; mbid: string }[] = [];
   for (let i = 0; i < 15; i++) {
-    await upsertWork(db, {
+    const mbid = `00000000-0000-4000-8000-${String(100000000000 + i)}`;
+    const { id } = await upsertWork(db, {
       kind: 'album',
-      title: `Uncached Album ${i}`,
+      title: `Paged Album ${i}`,
       year: 2024,
-      aliases: [{ provider: 'musicbrainz', namespace: 'release_group', value: `00000000-0000-4000-8000-${String(100000000000 + i)}` }],
+      aliases: [{ provider: 'musicbrainz', namespace: 'release_group', value: mbid }],
       monitored: false,
     });
+    albumIds.push({ id, mbid });
   }
+  // Pick the lexicographically largest album UUID so it sits strictly past the first full page of uncached albums.
+  albumIds.sort((a, b) => a.id.localeCompare(b.id));
+  const lastAlbum = albumIds.at(-1)!;
+
   // Create a movie & a show where the show's primary TMDB ID misses but its fallback TVDB ID hits!
   const { id: mvId } = await upsertWork(db, {
     kind: 'movie',
@@ -728,9 +736,10 @@ test('MUSE-121: cursor-paginated work linking, multi-ID fallback, batch episode 
     ],
     monitored: false,
   });
-  // Add 2 unlinked episodes (1 matched by TVDB episode ID, 1 matched by aired season/episode).
+  // Ep 1 has NO aired numbering so linking strictly proves TVDB episode ID matching (with status='current').
+  // Ep 2 has aired numbering only so linking proves aired S/E fallback without duplicating Ep 1's MuseID.
   const { rows: [ep1] } = await db.query<{ id: string }>(
-    `insert into unit (work_id, kind, title, numbering) values ($1, 'episode', 'Ep 1', '{"aired":{"season":1,"episode":1}}'::jsonb) returning id`,
+    `insert into unit (work_id, kind, title, numbering) values ($1, 'episode', 'Ep 1', '{}'::jsonb) returning id`,
     [tvId],
   );
   await db.query(
@@ -773,11 +782,22 @@ test('MUSE-121: cursor-paginated work linking, multi-ID fallback, batch episode 
               revision: 1,
               canonical: { museId: showMuseId, kind: 'series', title: 'Fallback TVDB Show', year: 2022, ids: { muse: showMuseId, tvdb: 888123 }, revision: 1 },
             };
+          } else if (k === `musicbrainz:release_group:${lastAlbum.mbid}`) {
+            items[k] = {
+              museId: albumHitMuseId,
+              kind: 'album',
+              title: 'Last Paged Album',
+              year: 2024,
+              status: 'active',
+              mergedInto: null,
+              revision: 1,
+              canonical: { museId: albumHitMuseId, kind: 'album', title: 'Last Paged Album', year: 2024, ids: { muse: albumHitMuseId, musicbrainz: lastAlbum.mbid }, revision: 1 },
+            };
           } else {
             items[k] = null;
           }
         }
-        return new Response(JSON.stringify({ requested: body.items.length, hydrated: 2, cacheHits: 2, items }), {
+        return new Response(JSON.stringify({ requested: body.items.length, hydrated: Object.values(items).filter(Boolean).length, cacheHits: Object.values(items).filter(Boolean).length, items }), {
           status: 200,
           headers: { [AGGREGATOR_HEADER]: '1', 'content-type': 'application/json' },
         });
@@ -802,20 +822,29 @@ test('MUSE-121: cursor-paginated work linking, multi-ID fallback, batch episode 
     }) as unknown as typeof fetch,
   });
 
-  // Run persisted tick loop until complete (should link movie, show via TVDB fallback, AND both episodes!).
-  let lastState = (await runMuseIdLinkTick(db, mockAgg, { reset: true, workBatches: 2, episodeBatches: 2, pauseMs: 0 })).state;
-  for (let guard = 0; guard < 20 && lastState.running; guard++) {
-    lastState = (await runMuseIdLinkTick(db, mockAgg, { workBatches: 2, episodeBatches: 2, pauseMs: 0 })).state;
+  // Run persisted tick loop with small pageSize=5, workBatches=1 so multi-tick afterId resumption is exercised across albums!
+  let tick = await runMuseIdLinkTick(db, mockAgg, { reset: true, workBatches: 1, pageSize: 5, episodeBatches: 2, pauseMs: 0 });
+  assert.ok(tick.state?.running, 'initial bounded tick leaves sweep running for continuation');
+  const sweepId = tick.state!.sweepId;
+  for (let guard = 0; guard < 30 && tick.state?.running; guard++) {
+    tick = await runMuseIdLinkTick(db, mockAgg, { resumeOnly: true, expectedSweepId: sweepId, workBatches: 1, pageSize: 5, episodeBatches: 2, pauseMs: 0 });
   }
-  assert.equal(lastState.running, false);
-  assert.equal(lastState.phase, 'done');
+  assert.equal(tick.state?.running, false);
+  assert.equal(tick.state?.status, 'done');
+  assert.equal(tick.state?.phase, 'done');
+
+  // Stale continuation job with resumeOnly=true must be a no-op once sweep is done!
+  const staleRes = await runMuseIdLinkTick(db, mockAgg, { resumeOnly: true, expectedSweepId: sweepId, workBatches: 1, pauseMs: 0 });
+  assert.equal(staleRes.skipped, true, 'resumeOnly leaves completed sweep untouched');
 
   const { rows: [mvRow] } = await db.query<{ muse_id: string | null }>(`select muse_id from work where id = $1`, [mvId]);
   const { rows: [tvRow] } = await db.query<{ muse_id: string | null }>(`select muse_id from work where id = $1`, [tvId]);
+  const { rows: [alRow] } = await db.query<{ muse_id: string | null }>(`select muse_id from work where id = $1`, [lastAlbum.id]);
   const { rows: epRows } = await db.query<{ id: string; muse_id: string | null }>(`select id, muse_id from unit where id = any ($1::uuid[])`, [[ep1!.id, ep2!.id]]);
   assert.equal(mvRow?.muse_id, movieMuseId, 'movie linked despite newer uncached albums');
   assert.equal(tvRow?.muse_id, showMuseId, 'series linked via fallback TVDB ID when TMDB ID missed');
-  assert.equal(epRows.find((e) => e.id === ep1!.id)?.muse_id, ep1MuseId, 'episode 1 linked via TVDB episode ID');
+  assert.equal(alRow?.muse_id, albumHitMuseId, 'last album past first full uncached page reached via afterId cursor');
+  assert.equal(epRows.find((e) => e.id === ep1!.id)?.muse_id, ep1MuseId, 'episode 1 strictly linked via current TVDB episode ID');
   assert.equal(epRows.find((e) => e.id === ep2!.id)?.muse_id, ep2MuseId, 'episode 2 linked via aired season/episode');
 
   // Verify linkEpisodeMuseIds reports done with 0 remaining for this series.
