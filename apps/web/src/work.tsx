@@ -890,7 +890,7 @@ export function ReleaseSearch({
           remember([added]);
           targetWorkId = added.id;
         } else if (preview.type === 'album') {
-          const added = await api<{ id: string }>('/music/albums', { json: { mbid: preview.mbid } });
+          const added = await api<{ id: string }>('/music/albums', { json: { mbid: preview.mbid, search: false } });
           targetWorkId = added.id;
         } else if (preview.type === 'track') {
           const added = await api<{ id: string }>('/music/tracks', {
@@ -903,6 +903,7 @@ export function ReleaseSearch({
               albumMbid: preview.albumMbid ?? null,
               year: preview.year ?? null,
               lengthMs: preview.lengthMs ?? null,
+              search: false,
             },
           });
           targetWorkId = added.id;

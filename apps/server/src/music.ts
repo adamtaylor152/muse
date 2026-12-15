@@ -200,7 +200,7 @@ export async function refreshArtist(db: pg.Pool, mb: MusicBrainz, artistId: stri
 }
 
 /** Adds a single album (release group) from MusicBrainz, monitors it, and queues its track list and download search. */
-export async function addAlbum(db: pg.Pool, mb: MusicBrainz, mbid: string, rootFolderId?: string | null, opts: { foldSingles?: boolean } = {}) {
+export async function addAlbum(db: pg.Pool, mb: MusicBrainz, mbid: string, rootFolderId?: string | null, opts: { foldSingles?: boolean; search?: boolean } = {}) {
   const rg = await mb.releaseGroup(mbid, { inc: ['artist-credits', 'genres', 'tags', 'ratings', 'url-rels'] });
   let artistId: string | undefined;
   if (rg.artistMbid) {
@@ -239,7 +239,7 @@ export async function addAlbum(db: pg.Pool, mb: MusicBrainz, mbid: string, rootF
     },
   ]);
   await enqueue(db, 'sync-album-tracks', { workId: id }, { dedupeKey: `sync-album-tracks:${id}` });
-  await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
+  if (opts.search !== false) await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
   await logActivity(db, { kind: 'added', workId: id, message: `Added ${rg.title}${rg.artistCredit ? ` by ${rg.artistCredit}` : ''} to the library` });
   // If the user previously added individual songs from this album, fold their files into the full album cleanly.
   if (opts.foldSingles !== false) {
@@ -279,6 +279,7 @@ export type AddTrackHint = {
   albumMbid?: string | null;
   year?: number | null;
   lengthMs?: number | null;
+  search?: boolean;
 };
 
 /** Adds an individual song (MusicBrainz recording) as a standalone monitored track work and queues a download search. */
@@ -332,7 +333,7 @@ export async function addTrack(db: pg.Pool, mb: MusicBrainz, mbid: string, rootF
       links,
     },
   ]);
-  await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
+  if (hint.search !== false) await enqueue(db, 'search-work', { workId: id }, { dedupeKey: `search-work:${id}` });
   await logActivity(db, { kind: 'added', workId: id, message: `Added song ${title}${artistName ? ` by ${artistName}` : ''} to the library` });
   return id;
 }
@@ -910,11 +911,11 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     return reply.code(201).send({ id });
   });
 
-  app.post<{ Body: { mbid: string } }>('/api/music/albums', {
-    schema: { body: { type: 'object', required: ['mbid'], additionalProperties: false, properties: { mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' } } } },
+  app.post<{ Body: { mbid: string; search?: boolean } }>('/api/music/albums', {
+    schema: { body: { type: 'object', required: ['mbid'], additionalProperties: false, properties: { mbid: { type: 'string', pattern: '^[0-9a-f-]{36}$' }, search: { type: 'boolean' } } } },
   }, async (req, reply) => {
     const { rows: [root] } = await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`);
-    const id = await addAlbum(db, mb, req.body.mbid, root?.id);
+    const id = await addAlbum(db, mb, req.body.mbid, root?.id, { search: req.body.search });
     return reply.code(201).send({ id });
   });
 
@@ -933,6 +934,7 @@ export function musicRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
           albumMbid: { type: ['string', 'null'], pattern: '^[0-9a-f-]{36}$' },
           year: { type: ['integer', 'null'], minimum: 1800, maximum: 2100 },
           lengthMs: { type: ['integer', 'null'], minimum: 0 },
+          search: { type: 'boolean' },
         },
       },
     },
