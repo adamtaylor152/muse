@@ -12,7 +12,7 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { resolveBin } from './bins.ts';
 import { enqueue, getSetting, publish } from './jobs.ts';
-import { AUDIO_MIME, COVER, streamableAudioSql } from './music.ts';
+import { AUDIO_MIME, cleanMusicTrackTitle, COVER, streamableAudioSql } from './music.ts';
 import { resolvedLikedTrackFilesCte } from './music-studio.ts';
 import { cacheDir } from './paths.ts';
 import { refreshPlays } from './plays.ts';
@@ -1063,6 +1063,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       file_id: string;
       work_id: string;
       unit_id: string | null;
+      path: string;
       work_title: string;
       work_kind: string;
       artist_name: string | null;
@@ -1070,10 +1071,10 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       unit_title: string | null;
       length_ms: number | null;
     }>(
-      `select f.id as file_id, w.id as work_id, u.id as unit_id, w.title as work_title, w.kind as work_kind,
+      `select f.id as file_id, w.id as work_id, u.id as unit_id, f.path, w.title as work_title, w.kind as work_kind,
               w.metadata->>'artistName' as artist_name, w.metadata->>'albumTitle' as album_title,
               u.title as unit_title,
-              coalesce((u.metadata->>'lengthMs')::int, (w.metadata->>'lengthMs')::int) as length_ms
+              coalesce(case when (u.metadata->>'lengthMs') ~ '^\\d+$' then (u.metadata->>'lengthMs')::int end, case when (w.metadata->>'lengthMs') ~ '^\\d+$' then (w.metadata->>'lengthMs')::int end) as length_ms
          from file f
          join work w on w.id = f.work_id
          left join unit u on u.id = f.unit_ids[1]
@@ -1090,8 +1091,8 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       const row = byFile.get(p.fileId.toLowerCase());
       if (!row) { skipped += 1; continue; }
       matchedAny = true;
-      const title = p.title?.trim() || row.unit_title || row.work_title;
-      const artistName = p.artistName?.trim() || row.artist_name || 'Unknown Artist';
+      const title = p.title?.trim() || row.unit_title || (row.work_kind === 'track' ? row.work_title : cleanMusicTrackTitle(row.path));
+      const artistName = p.artistName?.trim() || (row.work_kind === 'artist' ? row.work_title : row.artist_name) || 'Unknown Artist';
       const albumTitle = p.albumTitle?.trim() || (row.work_kind === 'album' ? row.work_title : row.album_title) || null;
       const durationMs = p.durationMs ?? row.length_ms ?? p.listenedMs;
       const parsedAt = p.playedAt ? Date.parse(p.playedAt) : NaN;

@@ -471,6 +471,17 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
     if (isWorkExcludedFromScan(w.id)) continue;
     if (!(await stat(w.path).catch(() => undefined))) {
       removed += (await db.query(`delete from file where work_id = $1`, [w.id])).rowCount ?? 0;
+      if (root.kind === 'music') {
+        const { rows: childFiles } = await db.query<{ id: string; path: string }>(
+          `select f.id, f.path from file f
+            where f.work_id in (select id from work where kind = 'album' and metadata->>'parentWorkId' = $1::text)`,
+          [w.id],
+        );
+        const insideIds = childFiles.filter((f) => isInside(w.path, f.path)).map((f) => f.id);
+        if (insideIds.length) {
+          removed += (await db.query(`delete from file where id = any($1::uuid[])`, [insideIds])).rowCount ?? 0;
+        }
+      }
     }
   }
   if (added || removed) await logActivity(db, { kind: 'scan', message: `Scanned ${root.path}: ${added} new or changed files, ${removed} gone`, data: { rootId: root.id, folders, added, removed } });

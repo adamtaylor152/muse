@@ -1,7 +1,7 @@
 // Muse Music Studio — Spotify-style 3-column listening workspace (Option B inside Muse 360 + Option A standalone PWA).
 import { desktopBridge } from './desktop.ts';
 import { Link } from '@tanstack/react-router';
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
@@ -315,6 +315,7 @@ function FocusTracksView({
   const [extraItems, setExtraItems] = useState<StudioTrack[]>([]);
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState<string | null>(null);
+  const [playAllBusy, setPlayAllBusy] = useState(false);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedQ(q.trim()), 200);
@@ -331,9 +332,13 @@ function FocusTracksView({
     return p.toString();
   }, [debouncedQ, quality, likedOnly, unplayedOnly, genre, sort]);
 
+  const baseQsRef = useRef(baseQs);
+  baseQsRef.current = baseQs;
+
   useEffect(() => {
     setExtraItems([]);
     setMoreError(null);
+    setLoadingMore(false);
   }, [baseQs]);
 
   const { data, error, reload } = useApi<TracksResponse>(
@@ -356,19 +361,50 @@ function FocusTracksView({
     const reqQs = baseQs;
     try {
       const next = await api<TracksResponse>(`/music/tracks?${reqQs}&limit=${FOCUS_PAGE_SIZE}&offset=${items.length}`);
-      if (reqQs === baseQs && next.items.length) {
+      if (reqQs !== baseQsRef.current) return;
+      if (next.items.length) {
         setExtraItems((prev) => [...prev, ...next.items]);
       }
     } catch (e) {
+      if (reqQs !== baseQsRef.current) return;
       setMoreError((e as Error).message);
     } finally {
-      setLoadingMore(false);
+      if (reqQs === baseQsRef.current) setLoadingMore(false);
     }
   };
 
-  const playAll = (shuffled = false) => {
-    if (!queue.length) return;
-    void playMusicQueue(shuffled ? shuffleCopy(queue) : queue, 0);
+  const playAll = async (shuffled = false) => {
+    if (!queue.length || playAllBusy) return;
+    const reqQs = baseQs;
+    if (!data || data.filteredTotal <= items.length) {
+      void playMusicQueue(shuffled ? shuffleCopy(queue) : queue, 0);
+      return;
+    }
+    setPlayAllBusy(true);
+    try {
+      const collected = [...items];
+      const seen = new Set(collected.map((t) => t.fileId));
+      const cap = Math.min(data.filteredTotal, 2000);
+      while (collected.length < cap) {
+        const next = await api<TracksResponse>(`/music/tracks?${reqQs}&limit=250&offset=${collected.length}`);
+        if (reqQs !== baseQsRef.current) return;
+        if (!next.items.length) break;
+        for (const t of next.items) {
+          if (!seen.has(t.fileId)) {
+            seen.add(t.fileId);
+            collected.push(t);
+          }
+        }
+        if (collected.length >= next.filteredTotal) break;
+      }
+      if (reqQs !== baseQsRef.current) return;
+      const fullQueue = collected.map(studioTrackToPlayable);
+      void playMusicQueue(shuffled ? shuffleCopy(fullQueue) : fullQueue, 0);
+    } catch (e) {
+      if (reqQs === baseQsRef.current) toast((e as Error).message);
+    } finally {
+      setPlayAllBusy(false);
+    }
   };
 
   return (
@@ -393,10 +429,10 @@ function FocusTracksView({
           )}
           {mode === 'all' && (
             <>
-              <button type="button" className="pill pill-brand pill-sm" disabled={!queue.length} onClick={() => playAll(false)}>
-                <Icon.play /> Play all
+              <button type="button" className="pill pill-brand pill-sm" disabled={!queue.length || playAllBusy} onClick={() => void playAll(false)}>
+                <Icon.play /> {playAllBusy ? 'Loading…' : 'Play all'}
               </button>
-              <button type="button" className="pill pill-glass pill-sm" disabled={!queue.length} onClick={() => playAll(true)}>
+              <button type="button" className="pill pill-glass pill-sm" disabled={!queue.length || playAllBusy} onClick={() => void playAll(true)}>
                 ⇄ Shuffle
               </button>
             </>
@@ -1580,6 +1616,7 @@ export function MusicStudio({
   listsNode,
   healthNode,
   homeExtraShelves,
+  initialGenre,
 }: {
   section: StudioSection;
   onSelectSection: (s: StudioSection) => void;
@@ -1593,6 +1630,7 @@ export function MusicStudio({
   listsNode: ReactNode;
   healthNode: ReactNode;
   homeExtraShelves: ReactNode;
+  initialGenre?: string;
 }) {
   const me = useMe();
   const cur = useMusicPreview();
@@ -1988,6 +2026,7 @@ export function MusicStudio({
             <FocusTracksView
               key="songs"
               heading="Songs"
+              initialGenre={initialGenre}
               totalAlbums={homeData?.stats.totalAlbums}
               standaloneSinglesNode={songsNode}
             />

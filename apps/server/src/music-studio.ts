@@ -559,8 +559,8 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     const rawStemSql = `regexp_replace(regexp_replace(f.path, '^.*[/\\\\]', ''), '\\.[^.]+$', '')`;
     const cleanFileTitleSql = `coalesce(
       nullif(trim(case
-        when ${rawStemSql} ~ '\\s+-\\s+([0-9]{1,2}-)?[0-9]{1,3}\\s+-\\s+'
-          then regexp_replace(${rawStemSql}, '^.*\\s+-\\s+([0-9]{1,2}-)?[0-9]{1,3}\\s+-\\s+', '')
+        when ${rawStemSql} ~ '^.+?\\s+-\\s+.+?\\s+-\\s+([0-9]{1,2}-)?[0-9]{1,3}\\s+-\\s+'
+          then regexp_replace(${rawStemSql}, '^.+?\\s+-\\s+.+?\\s+-\\s+([0-9]{1,2}-)?[0-9]{1,3}\\s+-\\s+', '')
         else regexp_replace(${rawStemSql}, '^([0-9]{1,2}[-. ])?[0-9]{1,3}([[:space:]._-]+|[[:space:]]*-[[:space:]]*)', '')
       end), ''),
       ${rawStemSql}
@@ -577,10 +577,10 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     const baseCte = `
       with ${resolvedLikedTrackFilesCte('$1')},
       play_counts as (
-        select h.work_id, h.unit_id, count(*)::int as plays
+        select h.work_id, h.unit_id, case when h.unit_id is null then h.item_key end as item_key, count(*)::int as plays
           from play_history h
          where h.media_type = 'track' and h.work_id is not null and ${visibleTo(2)}
-         group by h.work_id, h.unit_id
+         group by h.work_id, h.unit_id, case when h.unit_id is null then h.item_key end
       ),
       all_tracks as (
         select
@@ -634,7 +634,10 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
         left join external_id te on te.work_id = w.id and w.kind = 'track' and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
         left join external_id aae on aae.work_id = w.id and w.kind = 'artist' and aae.provider = 'musicbrainz' and aae.namespace = 'artist' and aae.status = 'current'
         left join external_id pae on pae.work_id = paw.id and pae.provider = 'musicbrainz' and pae.namespace = 'artist' and pae.status = 'current'
-        left join play_counts pc on pc.work_id = w.id and ((u.id is not null and pc.unit_id = u.id) or (u.id is null and pc.unit_id is null))
+        left join play_counts pc on pc.work_id = w.id and (
+          (u.id is not null and pc.unit_id = u.id)
+          or (u.id is null and pc.unit_id is null and (pc.item_key = ('file:' || f.id::text) or (w.kind = 'track' and coalesce(pc.item_key, '') not like 'file:%')))
+        )
         where w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'
           and ${streamable}
       )

@@ -663,8 +663,10 @@ async function cueFor(path: string): Promise<CueTrack[] | undefined> {
 }
 
 const TRACK_NO = /^(?:(\d{1,2})[-. ])?(\d{1,3})[\s._-]/;
-// Lidarr/standard track format: "Artist - Album - 01 - Track Title.flac" or "Artist - Album - 1-01 - Track Title.flac"
-const LIDARR_TRACK_NO = /\s+-\s+(?:(\d{1,2})-)?(\d{1,3})\s+-\s+/;
+// Complete Lidarr track prefix: "Artist - Album - 01 - Track Title.flac" or "Artist - Album - 1-01 - Track Title.flac".
+// Anchored and non-greedy so numeric artist names ("311 - Voyager - 01 - Track") parse cleanly while
+// titles with numbers ("01 Song - 2 - Part" or "Artist - Album - 01 - Song - 2 - Part") stop at the first track marker.
+const LIDARR_TRACK_NO = /^.+?\s+-\s+.+?\s+-\s+(?:(\d{1,2})-)?(\d{1,3})\s+-\s+/;
 const MUSIC_DISC_DIR_RE = /^(?:cd|disc|disk|digital[\s._-]*media|(?:\d{1,2}["″]?\s*)?vinyl|cassette|tape|sacd|dvd|blu-?ray|bd|medium)[\s._-]*(\d+)$/i;
 
 /** Parses disc number, track number, and album folder name from a music file path (including Lidarr `Artist - Album - 01 - Track` and multi-medium disc folders like `Digital Media 01`, `12 Vinyl 02`, `CD 01`). */

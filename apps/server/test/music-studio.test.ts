@@ -8,7 +8,7 @@ import pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { migrate } from '../src/migrate.ts';
-import { cleanMusicTrackTitle } from '../src/music.ts';
+import { cleanMusicTrackTitle, parseMusicTrackFilename } from '../src/music.ts';
 import { formatM3u8 } from '../src/music-studio.ts';
 import { scanRoot } from '../src/scanner.ts';
 
@@ -284,11 +284,25 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
   }
 });
 
-test('cleanMusicTrackTitle strips Lidarr prefixes and leading track numbers cleanly', () => {
+test('cleanMusicTrackTitle and parseMusicTrackFilename handle Lidarr prefixes, numeric artists, and numbers inside titles', () => {
   assert.equal(
     cleanMusicTrackTitle('/music/311/Voyager (Instrumentals) (2019)/311 - Voyager (Instrumentals) - 01 - Crossfire (instrumental).flac'),
     'Crossfire (instrumental)',
   );
+  assert.equal(
+    parseMusicTrackFilename('/music/311/Voyager (Instrumentals) (2019)/311 - Voyager (Instrumentals) - 01 - Crossfire (instrumental).flac').track,
+    1,
+  );
+  assert.equal(
+    cleanMusicTrackTitle('/music/Artist/Album/Artist - Album - 01 - Song - 2 - Part.flac'),
+    'Song - 2 - Part',
+  );
+  assert.equal(
+    parseMusicTrackFilename('/music/Artist/Album/01 Song - 2 - Part.flac').track,
+    1,
+    'number inside a title must not override leading track number',
+  );
+  assert.equal(cleanMusicTrackTitle('/music/Artist/Album/01 Song - 2 - Part.flac'), 'Song - 2 - Part');
   assert.equal(cleanMusicTrackTitle('/music/+44/When Your Heart Stops Beating/13 Crappy Love Ballad.mp3'), 'Crappy Love Ballad');
   assert.equal(cleanMusicTrackTitle('/music/Artist/Album/1-04. Track Four.m4a'), 'Track Four');
   assert.equal(cleanMusicTrackTitle('/music/Artist/Album/Plain Song.opus'), 'Plain Song');
@@ -486,6 +500,16 @@ test('Music playback & Songs: un-synced album files, artist-attached audio files
     assert.equal(byId.get(f1!.id), album!.id, 'rescan keeps track 1 on album work');
     assert.equal(byId.get(f2!.id), album!.id, 'rescan keeps track 2 on album work');
     assert.equal(byId.get(fArtist!.id), artist!.id, 'unmatched artist folder file remains intact');
+
+    // 8. Disappeared artist folder cleanup also removes child-album files inside that folder (keeping root non-empty)
+    await mkdir(join(rootPath, 'Other Artist'), { recursive: true });
+    await rm(artistDir, { recursive: true, force: true });
+    await scanRoot(db, undefined, root!);
+    const { rows: afterGone } = await db.query<{ id: string }>(
+      `select id from file where id = any($1::uuid[])`,
+      [[f1!.id, f2!.id, fArtist!.id]],
+    );
+    assert.equal(afterGone.length, 0, 'deleting artist folder cleans up both artist and child-album files inside it');
 
     await app.close();
   } finally {

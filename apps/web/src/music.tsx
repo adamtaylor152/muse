@@ -603,6 +603,7 @@ export function MusicHub() {
       artistsNode={<MusicLibraryGrid kind="artist" initialGenre={search.genre ? String(search.genre) : undefined} />}
       albumsNode={<MusicLibraryGrid kind="album" initialGenre={search.genre ? String(search.genre) : undefined} />}
       songsNode={<MusicLibraryGrid kind="track" initialGenre={search.genre ? String(search.genre) : undefined} />}
+      initialGenre={search.genre ? String(search.genre) : undefined}
       listsNode={<MusicListsTab />}
       healthNode={(
         <>
