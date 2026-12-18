@@ -15,7 +15,7 @@ import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, normalizeClientCategories, 
 import { dispatchAutomationHooks } from './hooks.ts';
 import { canQueryIndexer, evaluateHitAndRun, recordIndexerGrab, recordIndexerGrabById, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { classifySampleOrCorrupt, evaluatePreImportQuality, isExcludedVideoSubdir } from './import-decision.ts';
-import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
+import { enqueue, getSetting, logActivity, logHook, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile, type MediaInfo } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 import {
@@ -2248,6 +2248,140 @@ export function canSafelyDeleteDownloadData(
   return true;
 }
 
+/**
+ * Removes a download from its client. rTorrent has no delete-data XML-RPC (d.erase only drops the entry), so with
+ * deleteData MUSE deletes the item's content path itself after mapping it through remote path mappings, as Sonarr
+ * does. Callers pass deleteData only after canSafelyDeleteDownloadData approved this same item. The target is
+ * checked before d.erase: data that is shared or overlaps the library is kept (no d.custom5 flag either, so an
+ * erase hook can't delete it); data MUSE can't see is left to the d.custom5=1 erase hook.
+ */
+export async function removeFromClient(
+  db: pg.Pool,
+  cli: Pick<DownloadClient, 'remove' | 'list'>,
+  client: { id: string; implementation: string },
+  itemId: string,
+  deleteData: boolean,
+  item?: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
+  mappings: PathMapping[] = [],
+): Promise<void> {
+  const decision = deleteData && item && client.implementation.toLowerCase() === 'rtorrent'
+    // Can't list the client's torrents: sharing is unknown, so keep the data.
+    ? await localDeleteDecision(db, cli, client.id, itemId, item, mappings).catch(() => ({ action: 'keep' as const }))
+    : undefined;
+  if (decision?.action !== 'delete') {
+    await cli.remove(itemId, deleteData && decision?.action !== 'keep');
+    return;
+  }
+  const target = decision.path;
+  // Persist the cleanup before d.erase, so a crash after it still deletes the data. The job waits (backing off)
+  // while the torrent is still listed, so it never runs ahead of an in-progress removal.
+  const dedupeKey = `delete-download-data:${client.id}:${target}`;
+  await enqueue(db, 'delete-download-data', { clientId: client.id, itemId, remote: downloadRemotePath(item!) }, { dedupeKey, runAfter: new Date(Date.now() + 60_000) });
+  // Also stops a job that is running right now: runOne won't requeue a job that is no longer 'running'.
+  const cancel = (status: 'done' | 'failed', error: string | null) => db.query(
+    `update job set status = $2, error = $3, finished_at = now() where dedupe_key = $1 and status in ('queued', 'running')`,
+    [dedupeKey, status, error],
+  );
+  try {
+    await cli.remove(itemId, true);
+  } catch (err) {
+    await cancel('failed', 'cancelled: the client kept the torrent, so its data stays');
+    throw err;
+  }
+  // A failed delete stays queued for the retry job (backoff, bounded attempts).
+  await rm(target, { recursive: true, force: true }).then(() => cancel('done', null), (err: Error) => {
+    logHook.record?.('warn', 'download-data', `Couldn't delete ${target}: ${err.message}. Retrying later.`);
+  });
+}
+
+/**
+ * Job handler: retries a local delete that failed after the client already erased the item. Re-runs every safety
+ * check (path mapping, library folders and files, symlinks, other torrents' data) since anything may have changed.
+ * Throws so the job queue backs off and retries; on the last attempt it raises an alert instead of failing silently.
+ */
+export async function retryDownloadDataDelete(db: pg.Pool, payload: Record<string, unknown>, meta?: { attempts: number; maxAttempts: number }, f?: Fetch) {
+  const clientId = String(payload.clientId);
+  const remote = String(payload.remote);
+  const { rows: [row] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from download_client where id = $1`, [clientId]);
+  if (!row) return;
+  const [mappings, filesRes, rootsRes] = await Promise.all([
+    pathMappings(db),
+    db.query<{ path: string }>(`select path from file`),
+    db.query<{ path: string }>(`select path from root_folder`),
+  ]);
+  const cli = clientFor(row, f);
+  if (typeof payload.itemId === 'string') {
+    const pending = (await cli.list()).some((o) => o.id.toLowerCase() === String(payload.itemId).toLowerCase());
+    // Still listed: the removal is in progress (retry later), or never happened (last attempt: keep the data).
+    if (pending) {
+      if (meta && meta.attempts >= meta.maxAttempts) return;
+      throw new Error(`${row.name} still lists the torrent; waiting for its removal before deleting ${remote}`);
+    }
+  }
+  const item = { contentPath: remote, name: basename(remote) };
+  if (!canSafelyDeleteDownloadData(mappings, clientId, item, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))) return;
+  const decision = await localDeleteDecision(db, cli, clientId, '', item, mappings);
+  if (decision.action !== 'delete') return;
+  const target = decision.path;
+  try {
+    await rm(target, { recursive: true, force: true });
+    await resolve(db, `delete-download-data:${clientId}:${target}`);
+  } catch (err) {
+    if (meta && meta.attempts >= meta.maxAttempts) {
+      await raise(db, {
+        kind: 'download-data-delete-failed',
+        title: `Couldn't delete download data from ${row.name}`,
+        detail: `Muse removed the torrent but couldn't delete ${target} after ${meta.attempts} tries. Check that Muse can write to this folder, then delete it by hand.`,
+        cause: err,
+        dedupeKey: `delete-download-data:${clientId}:${target}`,
+      });
+    }
+    throw err;
+  }
+}
+
+/**
+ * Decides, before the client erases an rTorrent item, what happens to its data:
+ * - delete: MUSE deletes this local path itself;
+ * - keep: data another torrent uses, or that may reach the library; the item is removed without its data and
+ *   without the d.custom5 flag, so an erase hook can't delete it either;
+ * - hook: MUSE can't see the path (no mapping, or not on its disk), so only the d.custom5 erase hook cleans up.
+ */
+async function localDeleteDecision(
+  db: pg.Pool,
+  cli: Pick<DownloadClient, 'list'>,
+  clientId: string,
+  itemId: string,
+  item: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
+  mappings: PathMapping[],
+): Promise<{ action: 'delete'; path: string } | { action: 'keep' } | { action: 'hook' }> {
+  const remote = downloadRemotePath(item);
+  if (!remote) return { action: 'hook' };
+  // Shared data (cross-seeds, a shared save folder): compared in the client's own paths, so it holds unmapped too.
+  const others = await cli.list(); // throws: the caller keeps the data, and the retry job retries later
+  for (const o of others) {
+    if (o.id.toLowerCase() === itemId.toLowerCase()) continue;
+    const content = downloadRemotePath(o);
+    if (content && (isPathInside(remote, content) || isPathInside(content, remote))) return { action: 'keep' };
+    if (o.savePath && isPathInside(remote, o.savePath)) return { action: 'keep' };
+  }
+  // Unmapped: the same pathname on MUSE's side may be a different folder, so never act on it.
+  const mapping = findMatchingPathMapping(mappings, clientId, remote);
+  if (!mapping) return { action: 'hook' };
+  const local = resolvePath(mapPath(mappings, clientId, remote));
+  if (local === resolvePath(mapping.local)) return { action: 'keep' }; // the mapped download folder itself
+  const real = await realpath(local).catch(() => undefined);
+  if (!real) return { action: 'hook' };
+  // The library-overlap checks are lexical: any symlink on the path could lead into the library.
+  if (real !== local) return { action: 'keep' };
+  // Compare with canonical library folders too, in case a library folder is itself a symlink.
+  const roots = (await db.query<{ path: string }>(`select path from root_folder`)).rows.map((r) => r.path);
+  for (const root of await Promise.all(roots.map((r) => realpath(r).catch(() => resolvePath(r))))) {
+    if (isPathInside(root, local) || isPathInside(local, root)) return { action: 'keep' };
+  }
+  return { action: 'delete', path: local };
+}
+
 /** Polls all enabled download clients via single-writer TrackedDownloadService (Muse grabs + external category items). */
 export async function checkQueue(db: pg.Pool, f?: Fetch) {
   const { syncTrackedDownloads } = await import('./tracked-downloads.ts');
@@ -2291,7 +2425,7 @@ export async function failGrab(
     const deleteData = item
       ? canSafelyDeleteDownloadData(mappings, row.id, item, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))
       : false;
-    await clientFor(row, f).remove(g.client_item_id, deleteData).catch(() => undefined);
+    await removeFromClient(db, clientFor(row, f), row, g.client_item_id, deleteData, item, mappings).catch(() => undefined);
   }
   await logActivity(db, { kind: 'failed', workId: g.work_id, message: `${g.release.title} failed (${reason}).${handling.redownloadFailed ? ' Trying another release.' : ''}` });
   await notifyHook.send?.(db, { type: 'failed', workId: g.work_id, message: reason });

@@ -661,10 +661,10 @@ export async function auditDownloadClient(
   const cliOpts = clientOptions(row);
   if (row.implementation.toLowerCase() === 'rtorrent' && cliOpts.removeCompleted) {
     base.diagnostics.push({
-      code: 'rtorrent-remove-completed-keeps-files',
+      code: 'rtorrent-remove-completed-local-delete',
       severity: 'info',
-      title: '“Remove completed” on rTorrent keeps files on disk',
-      detail: 'rTorrent’s XML-RPC API removes the torrent entry but cannot delete payload data itself. Muse marks torrents whose data should go with d.custom5=1; files are deleted only if rTorrent has an erase hook for that flag (ruTorrent’s erasedata plugin, or an event.download.erased hook in .rtorrent.rc).',
+      title: '“Remove completed” on rTorrent: Muse deletes the files itself',
+      detail: 'rTorrent’s XML-RPC API removes the torrent entry but cannot delete payload data. When Muse removes a torrent with its data, it deletes the torrent’s content folder itself when a remote path mapping covers it. Data another torrent uses, or that could reach a library folder, is always kept, and an erase hook is not told to delete it. Add a path mapping for rTorrent’s download folder, even when both sides use the same path. Without one, Muse flags the torrent d.custom5=1 so an erase hook (ruTorrent’s erasedata plugin, or event.download.erased in .rtorrent.rc) can clean up.',
     });
   }
 

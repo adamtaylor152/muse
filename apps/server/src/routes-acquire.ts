@@ -1,11 +1,11 @@
 import { CLIENT_OPTIONS, CONFIG, getConfig, INDEXER_OPTIONS, normalizeClientCategories, optionsSchema, sectionSchema, setConfig, type Config, type Section } from './config.ts';
 import { explainFailure } from './explain.ts';
-import { jackettIndexers, prowlarrInspect, type IndexerRelease } from '@muse/acquire';
+import { jackettIndexers, prowlarrInspect, type IndexerRelease, type QueueItem } from '@muse/acquire';
 import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustomFormat, type ArrQualityProfile, type PresetId, type QualityTarget } from '@muse/quality';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { addToBlocklist, applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, DEFAULT_NAMING, downloadRemotePath, findPreviewReleases, findReleases, grab, grabPendingNow, indexerFor, invalidateDownloadClientCache, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, qualityLabel, queueSnapshot, renamePlan, type Decision, type IntegrationRow, type NamingFormat, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
+import { addToBlocklist, applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, removeFromClient, DEFAULT_NAMING, downloadRemotePath, findPreviewReleases, findReleases, grab, grabPendingNow, indexerFor, invalidateDownloadClientCache, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, qualityLabel, queueSnapshot, renamePlan, type Decision, type IntegrationRow, type NamingFormat, type PathMapping, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { getDownloadsOverview, importTrackedDownload, syncTrackedDownloads } from './tracked-downloads.ts';
 import { can } from './auth.ts';
 import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
@@ -905,21 +905,24 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (g.cid && g.client_item_id) {
       const cli = clientFor({ id: g.cid, name: g.name, implementation: g.implementation, settings: g.settings, enabled: g.enabled }, f);
       let deleteData = wantDeleteData;
+      let hit: QueueItem | undefined;
+      let mappings: PathMapping[] = [];
       if (wantDeleteData) {
-        const [items, mappings, filesRes, rootsRes] = await Promise.all([
+        const [items, maps, filesRes, rootsRes] = await Promise.all([
           cli.list().catch(() => []),
           pathMappings(db),
           db.query<{ path: string }>(`select path from file`),
           db.query<{ path: string }>(`select path from root_folder`),
         ]);
-        const hit = items.find((i) => i.id.toLowerCase() === String(g.client_item_id).toLowerCase());
+        mappings = maps;
+        hit = items.find((i) => i.id.toLowerCase() === String(g.client_item_id).toLowerCase());
         if (!hit || !canSafelyDeleteDownloadData(mappings, g.cid, hit, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))) {
           return reply.code(409).send({ error: 'Refused to delete download data because its folder overlaps a library folder' });
         }
         deleteData = true;
       }
       try {
-        await cli.remove(g.client_item_id, deleteData);
+        await removeFromClient(db, cli, { id: g.cid, implementation: g.implementation }, g.client_item_id, deleteData, hit, mappings);
       } catch (err) {
         return reply.code(502).send({ error: `Could not cancel download in ${g.name}: ${(err as Error).message}` });
       }
@@ -978,7 +981,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       ]);
       const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
       const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.cid, hit, workFiles.rows.map((wf) => wf.path), rootsRes.rows.map((r) => r.path)) : false;
-      await cli.remove(g.client_item_id, safeDelete).catch(() => undefined);
+      await removeFromClient(db, cli, { id: g.cid, implementation: g.implementation! }, g.client_item_id, safeDelete, hit, mappings).catch(() => undefined);
     }
     if (g.release?.title) {
       const torrentHash = g.release.infoHash ?? (g.release.protocol === 'torrent' ? g.client_item_id : null);
@@ -1045,7 +1048,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         }
         const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
         const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.cid, hit, filePaths, rootPaths) : false;
-        await cli.remove(g.client_item_id, safeDelete).catch(() => undefined);
+        await removeFromClient(db, cli, { id: g.cid, implementation: g.implementation }, g.client_item_id, safeDelete, hit, mappings).catch(() => undefined);
       }
       if (g.release?.title) {
         const torrentHash = g.release.infoHash ?? (g.release.protocol === 'torrent' ? g.client_item_id : null);
@@ -1165,8 +1168,10 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     if (!wantIgnoreOnly) {
       const cli = clientFor({ id: td.client_id, name: td.client_name, implementation: td.client_impl, settings: td.client_settings, enabled: td.client_enabled }, f);
       let deleteData = false;
+      let hit: QueueItem | undefined;
+      let mappings: PathMapping[] = [];
       if (wantDeleteData) {
-        const [items, mappings, filesRes, rootsRes] = await Promise.all([
+        const [items, maps, filesRes, rootsRes] = await Promise.all([
           cli.list().catch(() => []),
           pathMappings(db),
           td.work_id
@@ -1174,14 +1179,15 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
             : Promise.resolve({ rows: [] as { path: string }[] }),
           db.query<{ path: string }>(`select path from root_folder`),
         ]);
-        const hit = items.find((i) => i.id.toLowerCase() === td.client_item_id.toLowerCase());
+        mappings = maps;
+        hit = items.find((i) => i.id.toLowerCase() === td.client_item_id.toLowerCase());
         if (!hit || !canSafelyDeleteDownloadData(mappings, td.client_id, hit, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))) {
           return reply.code(409).send({ error: 'Refused to delete download data because its folder overlaps a library folder' });
         }
         deleteData = true;
       }
       try {
-        await cli.remove(td.client_item_id, deleteData);
+        await removeFromClient(db, cli, { id: td.client_id, implementation: td.client_impl }, td.client_item_id, deleteData, hit, mappings);
       } catch (err) {
         return reply.code(502).send({
           error: `${td.client_name} rejected removal: ${err instanceof Error ? err.message : String(err)}`,
@@ -1291,13 +1297,14 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       }
       const cli = clientFor({ id: td.client_id, name: td.client_name, implementation: td.client_impl, settings: td.client_settings, enabled: td.client_enabled }, f);
       let safeDel = false;
+      let hit: QueueItem | undefined;
       if (deleteData) {
         let items = clientListCache.get(td.client_id);
         if (!items) {
           items = await cli.list().catch(() => []);
           clientListCache.set(td.client_id, items);
         }
-        const hit = items.find((i) => i.id.toLowerCase() === td.client_item_id.toLowerCase());
+        hit = items.find((i) => i.id.toLowerCase() === td.client_item_id.toLowerCase());
         safeDel = Boolean(hit && canSafelyDeleteDownloadData(mappings, td.client_id, hit, filePaths, rootPaths));
         if (!safeDel) {
           errors.push({ id, error: 'Refused to delete download data because its folder overlaps a library folder' });
@@ -1305,7 +1312,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         }
       }
       try {
-        await cli.remove(td.client_item_id, safeDel);
+        await removeFromClient(db, cli, { id: td.client_id, implementation: td.client_impl }, td.client_item_id, safeDel, hit, mappings);
       } catch (err) {
         errors.push({ id, error: `${td.client_name} rejected removal: ${err instanceof Error ? err.message : String(err)}` });
         continue;

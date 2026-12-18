@@ -177,6 +177,7 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
     claimClient.release();
   }
   if (!job) return false;
+  // Results are written only while the job is still 'running', so a job cancelled mid-run stays cancelled.
   try {
     const handler = handlers[job.kind];
     if (!handler) throw new Error(`No handler for job ${job.kind}`);
@@ -184,11 +185,11 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
     if (outcome && typeof outcome === 'object' && typeof outcome.rescheduleAfterMs === 'number' && outcome.rescheduleAfterMs > 0) {
       const delaySec = Math.max(1, Math.ceil(outcome.rescheduleAfterMs / 1000));
       await db.query(
-        `update job set status = 'queued', attempts = 0, error = null, run_after = now() + make_interval(secs => $2) where id = $1`,
+        `update job set status = 'queued', attempts = 0, error = null, run_after = now() + make_interval(secs => $2) where id = $1 and status = 'running'`,
         [job.id, delaySec],
       );
     } else {
-      await db.query(`update job set status = 'done', finished_at = now(), error = null where id = $1`, [job.id]);
+      await db.query(`update job set status = 'done', finished_at = now(), error = null where id = $1 and status = 'running'`, [job.id]);
     }
     if (METADATA_JOB_SET.has(job.kind)) metadataStreakByDb.delete(db);
     else if (MUSIC_METADATA_JOB_SET.has(job.kind)) musicStreakByDb.delete(db);
@@ -216,7 +217,7 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
       else if (isTvdbOnly) setTvdbCooldown(db, rateDelaySec * 1000);
       else if (isVideoMeta) setMetadataCooldown(db, rateDelaySec * 1000);
       await db.query(
-        `update job set status = 'queued', attempts = greatest(0, attempts - 1), error = $2, run_after = now() + make_interval(secs => $3) where id = $1`,
+        `update job set status = 'queued', attempts = greatest(0, attempts - 1), error = $2, run_after = now() + make_interval(secs => $3) where id = $1 and status = 'running'`,
         [job.id, msg, rateDelaySec],
       );
       return true;
@@ -225,8 +226,8 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
     const retry = job.attempts < MAX_ATTEMPTS;
     await db.query(
       retry
-        ? `update job set status = 'queued', error = $2, run_after = now() + make_interval(secs => 30 * power(2, attempts)) where id = $1`
-        : `update job set status = 'failed', error = $2, finished_at = now() where id = $1`,
+        ? `update job set status = 'queued', error = $2, run_after = now() + make_interval(secs => 30 * power(2, attempts)) where id = $1 and status = 'running'`
+        : `update job set status = 'failed', error = $2, finished_at = now() where id = $1 and status = 'running'`,
       [job.id, msg],
     );
   }
