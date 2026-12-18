@@ -484,8 +484,10 @@ export async function applyWorkBatch(
       const wanted = upserted.created || (prior !== undefined && !prior.has_metadata && !prior.backing_off);
       if (wanted && (!hasTmdbId || works.length <= 50)) {
         await enqueue(db, 'refresh-metadata', { workId: upserted.id }, { dedupeKey: `refresh-metadata:${upserted.id}` });
-      } else if (w.kind === 'series' && prior && JSON.stringify(prior.monitoring ?? {}) !== JSON.stringify(seasons)) {
-        // Season choices changed in the source app: re-apply them to the episodes (no refresh, so nothing else does).
+      }
+      if (w.kind === 'series' && prior && JSON.stringify(prior.monitoring ?? {}) !== JSON.stringify(seasons)) {
+        // Season choices changed in the source app: re-apply them to the episodes. Queued even alongside a refresh,
+        // since not every refresh path (TVDB-only) queues an episode sync; the shared dedupe key keeps it to one job.
         await enqueue(db, 'sync-episodes', { workId: upserted.id }, { dedupeKey: `sync-episodes:${upserted.id}` });
       }
     }

@@ -625,4 +625,13 @@ test('a repeat import sync refreshes only new or still-unmatched works, and re-s
   await applyWorkBatch(db, [series(false)], ctx);
   assert.equal(await jobs('sync-episodes', s!.id), 1);
   assert.equal(await jobs('refresh-metadata', s!.id), 0);
+
+  // A series still without metadata whose seasons change gets both: the refresh and the episode sync.
+  const bare = (s1: boolean) => ({ ...series(s1), title: 'Sync Twice Bare Show', aliases: [{ provider: 'tvdb', namespace: 'series', value: '8887773' }] });
+  await applyWorkBatch(db, [bare(true)], ctx);
+  const { rows: [b] } = await db.query<{ id: string }>(`select id from work where title = 'Sync Twice Bare Show'`);
+  await clear(b!.id);
+  await applyWorkBatch(db, [bare(false)], ctx);
+  assert.equal(await jobs('refresh-metadata', b!.id), 1);
+  assert.equal(await jobs('sync-episodes', b!.id), 1);
 });
