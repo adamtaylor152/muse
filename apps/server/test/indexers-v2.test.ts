@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { IndexerError, isLiveFetch, markLiveFetch, NewznabIndexer, type IndexerRelease } from '@muse/acquire';
-import { addToBlocklist, findReleases, grab, wrapIndexerFetch } from '../src/acquire.ts';
+import { activeIndexers, addToBlocklist, findReleases, grab, wrapIndexerFetch } from '../src/acquire.ts';
 import { listIndexerHealth, recordIndexerOutcome } from '../src/indexer-health.ts';
 import { syncProwlarrIndexers } from '../src/indexer-ops.ts';
 import { setSetting } from '../src/jobs.ts';
@@ -337,6 +337,29 @@ test('grab does not burn daily grab quota on client.add failure, and Prowlarr sy
     const { rows: [synced] } = await t.db.query<{ options: Record<string, unknown> }>(`select options from indexer where id = $1`, [ix!.id]);
     assert.equal(synced?.options?.proxyUrl, 'http://proxy:8080', 'must preserve local proxyUrl override');
     assert.deepEqual(synced?.options?.categories, [2000, 2040], 'must preserve local categories override');
+  } finally {
+    await t.drop();
+  }
+});
+
+test('Prowlarr sync stores disabledTill and activeIndexers skips the indexer until it passes (MUSE-125)', { skip }, async () => {
+  const t = await testDb('prowlarr_disabled_till');
+  try {
+    await setSetting(t.db, 'prowlarr.sync', sealFields({ url: 'http://prowlarr:9696', apiKey: 'pkey', enabled: true }));
+    let status: unknown[] = [{ id: 9, indexerId: 1, disabledTill: new Date(Date.now() + 3_600_000).toISOString() }];
+    const prowlarrFetch: typeof fetch = (async (input) => {
+      const u = String(input);
+      if (u.includes('/indexerstatus')) return new Response(JSON.stringify(status), { status: 200 });
+      if (u.includes('/indexer')) return new Response(JSON.stringify([{ id: 1, name: 'Backoff', enable: true, protocol: 'torrent' }]), { status: 200 });
+      return new Response(JSON.stringify(u.includes('/system/status') ? {} : []), { status: 200 });
+    }) as typeof fetch;
+
+    await syncProwlarrIndexers(t.db, { force: true, fetch: prowlarrFetch });
+    assert.deepEqual((await activeIndexers(t.db, 'automatic')).map((i) => i.name), [], 'skipped while Prowlarr backs it off');
+
+    status = [];
+    await syncProwlarrIndexers(t.db, { force: true, fetch: prowlarrFetch });
+    assert.deepEqual((await activeIndexers(t.db, 'automatic')).map((i) => i.name), ['Backoff'], 'back once the backoff clears');
   } finally {
     await t.drop();
   }

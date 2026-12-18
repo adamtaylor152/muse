@@ -146,7 +146,8 @@ export async function syncProwlarrIndexers(
     const normApiKey = typeof normSettings.apiKey === 'string' ? normSettings.apiKey : item.apiKey;
     seenUrls.add(normKey);
     const cur = byUrl.get(normKey);
-    const incomingManagedOpts: Record<string, unknown> = { ...(item.options ?? {}), managedBy: 'prowlarr' };
+    // prowlarrDisabledTill: Prowlarr's own failure backoff; activeIndexers skips the indexer until it passes.
+    const incomingManagedOpts: Record<string, unknown> = { ...(item.options ?? {}), managedBy: 'prowlarr', prowlarrDisabledTill: item.disabledTill ?? null };
     if (!cur) {
       await db.query(
         `insert into indexer (name, implementation, settings, options, priority) values ($1, $2, $3, $4, $5)`,

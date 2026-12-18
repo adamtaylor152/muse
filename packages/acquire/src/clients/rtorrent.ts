@@ -27,12 +27,13 @@ const FIELDS = [
   'd.custom1=',
   'd.ratio=',
   'd.message=',
-  'd.peers_accounted=',
+  'd.peers_complete=',
   'd.hashing=',
   'd.timestamp.finished=',
   'd.base_path=',
   'd.is_multi_file=',
   'd.up.rate=',
+  'd.is_meta=',
 ];
 
 function safeDecode(s: string): string {
@@ -186,13 +187,16 @@ export class RTorrentClient implements DownloadClient {
   async list(category?: string): Promise<QueueItem[]> {
     const rows = (await this.call('d.multicall2', '', 'main', ...FIELDS)) as XmlRpcValue[][];
     const nowSec = Math.floor(Date.now() / 1000);
-    const items = rows.map(([hash, name, size, done, rate, open, active, complete, dir, label, ratio, message, peers, hashing, finishedAt, basePath, isMultiFile, upRate]) => {
-      const sizeBytes = Number(size);
-      const downloaded = Number(done);
+    const items = rows.map(([hash, name, size, done, rate, open, active, complete, dir, label, ratio, message, peers, hashing, finishedAt, basePath, isMultiFile, upRate, isMeta]) => {
+      // A magnet still fetching metadata reports the tiny metadata size, not the payload's.
+      const meta = Number(isMeta) === 1;
+      const sizeBytes = meta ? 0 : Number(size);
+      const downloaded = meta ? 0 : Number(done);
       const downRate = Number(rate);
       const uploadRate = upRate !== undefined ? Number(upRate) : 0;
       let state: QueueState;
       if (Number(hashing) > 0) state = 'queued';
+      else if (meta) state = Number(open) === 1 && Number(active) === 1 ? 'downloading' : 'paused';
       else if (Number(complete) === 1) state = Number(active) === 1 ? 'seeding' : 'completed';
       else if (Number(open) !== 1 || Number(active) !== 1) state = 'paused';
       else state = downRate === 0 && Number(peers) === 0 ? 'stalled' : 'downloading';
@@ -209,6 +213,7 @@ export class RTorrentClient implements DownloadClient {
       if (uploadRate > 0) item.uploadSpeedBps = Math.round(uploadRate);
       if (Number.isFinite(Number(peers)) && Number(peers) >= 0) item.seeders = Number(peers);
       if (downRate > 0 && sizeBytes > downloaded) item.etaSeconds = Math.round((sizeBytes - downloaded) / downRate);
+      if (meta) item.stage = 'metadata';
       if (dir) item.savePath = String(dir);
       // Safe path resolution: d.base_path is exact when open; for closed multi-file torrents d.directory already includes the root folder.
       const basePathStr = basePath !== undefined ? String(basePath).trim() : '';
@@ -250,13 +255,21 @@ export class RTorrentClient implements DownloadClient {
       });
   }
 
-  /** rTorrent can't delete files itself; with deleteData the files stay and must be removed by the caller. */
-  async remove(id: string, _deleteData: boolean): Promise<void> {
-    await this.call('d.erase', id.toUpperCase());
+  /**
+   * rTorrent has no delete-data command. With deleteData, flag the torrent the way ruTorrent's erasedata plugin
+   * (and an equivalent .rtorrent.rc erase hook) expects, `d.custom5` = "1", so the hook removes the files on erase.
+   */
+  async remove(id: string, deleteData: boolean): Promise<void> {
+    const hash = id.toUpperCase();
+    if (deleteData) await this.call('d.custom5.set', hash, '1');
+    await this.call('d.erase', hash);
   }
 
-  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
-    const kib = limited ? (limitKbps > 0 ? limitKbps : 2000) : 0;
+  async setThrottle(limited: boolean, limitKbps = 0, restoreKbps = 0): Promise<number | undefined> {
+    // throttle.global_down.max_rate reads bytes/s; 0 means unlimited.
+    const before = limited ? await this.call('throttle.global_down.max_rate', '').then(Number).catch(() => undefined) : undefined;
+    const kib = limited ? (limitKbps > 0 ? limitKbps : 2000) : Math.max(0, restoreKbps);
     await this.call('throttle.global_down.max_rate.set_kb', '', kib);
+    return before !== undefined && Number.isFinite(before) ? Math.max(0, Math.round(before / 1024)) : undefined;
   }
 }

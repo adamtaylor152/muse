@@ -228,7 +228,8 @@ test('Minor 7 & 8: SABnzbd sanitizes HTML errors & uses absolute throttle; NZBGe
 
   const seenSpeeds: string[] = [];
   const speedFetch = (async (input: string | URL | Request) => {
-    seenSpeeds.push(new URL(String(input)).searchParams.get('value') ?? '');
+    const q = new URL(String(input)).searchParams;
+    if (q.get('name') === 'speedlimit') seenSpeeds.push(q.get('value') ?? '');
     return json({ status: true });
   }) as typeof fetch;
   const sab2 = new SabnzbdClient({ url: 'http://sab:8080', apiKey: 'k', fetch: speedFetch });

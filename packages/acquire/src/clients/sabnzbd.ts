@@ -22,6 +22,7 @@ interface SabQueueSlot {
   percentage: string;
   status: string;
   timeleft?: string;
+  labels?: string[];
 }
 
 interface SabQueueResponse {
@@ -99,6 +100,9 @@ function queueState(status: string): QueueState {
   if (status === 'Downloading' || status === 'Fetching' || status === 'Grabbing' || status === 'Checking') return 'downloading';
   return 'queued'; // Queued, Propagating, Idle
 }
+
+/** Queue labels on a paused job that mean the release itself is bad (SABnzbd translates these; English UI only). */
+const FAIL_LABELS = new Set(['ENCRYPTED', 'TOO LARGE', 'UNWANTED', 'DUPLICATE']);
 
 function historyState(status: string): QueueState {
   if (status === 'Completed') return 'completed';
@@ -390,6 +394,11 @@ export class SabnzbdClient implements DownloadClient {
         progress: clamp01(Number(s.percentage) / 100),
         state: queueState(s.status),
       };
+      const failLabel = s.status === 'Paused' ? s.labels?.find((l) => FAIL_LABELS.has(l.trim().toUpperCase())) : undefined;
+      if (failLabel) {
+        item.state = 'failed';
+        item.errorMessage = failLabel;
+      }
       if (item.state === 'downloading' && !assignedSpeed && queueBps > 0) {
         item.downloadSpeedBps = queueBps;
         assignedSpeed = true;
@@ -434,12 +443,18 @@ export class SabnzbdClient implements DownloadClient {
     const params = { name: 'delete', value: id, del_files: deleteData ? '1' : '0' };
     const out = await this.api<{ nzo_ids?: string[] }>({ mode: 'queue', ...params });
     if (out.nzo_ids?.includes(id)) return;
-    await this.api({ mode: 'history', ...params });
+    // archive=0 deletes for good; otherwise SABnzbd 4.3+ moves the job to its Archive.
+    await this.api({ mode: 'history', ...params, ...(deleteData ? { archive: '0' } : {}) });
   }
 
-  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
+  async setThrottle(limited: boolean, limitKbps = 0, restoreKbps = 0): Promise<number | undefined> {
+    // Queue `speedlimit_abs` is the current limit in bytes/s (0 or empty = unlimited).
+    const before = limited
+      ? await this.api<SabQueueResponse>({ mode: 'queue', limit: '1' }).then((r) => Number(r.queue?.speedlimit_abs) || 0).catch(() => undefined)
+      : undefined;
     // SABnzbd treats `<N>K` as absolute KB/s and `0` as unlimited (works even when bandwidth_max is unset).
-    const value = limited ? `${limitKbps > 0 ? limitKbps : 2000}K` : '0';
+    const value = limited ? `${limitKbps > 0 ? limitKbps : 2000}K` : restoreKbps > 0 ? `${restoreKbps}K` : '0';
     await this.api({ mode: 'config', name: 'speedlimit', value });
+    return before === undefined ? undefined : Math.max(0, Math.round(before / 1024));
   }
 }

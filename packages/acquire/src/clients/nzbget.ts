@@ -81,7 +81,9 @@ function groupStage(status: string): string | undefined {
   }
 }
 
-const FATAL_WARNINGS = new Set(['WARNING/PASSWORD', 'WARNING/DAMAGED', 'WARNING/HEALTH', 'WARNING/REPAIRABLE', 'WARNING/URL']);
+const FATAL_WARNINGS = new Set(['WARNING/PASSWORD', 'WARNING/DAMAGED', 'WARNING/HEALTH', 'WARNING/REPAIRABLE', 'WARNING/URL', 'WARNING/SKIPPED']);
+/** Not failures: the user deleted it, or the duplicate check found the same NZB (COPY) or a good copy (GOOD) elsewhere. */
+const HIDDEN_DELETES = new Set(['DELETED/MANUAL', 'DELETED/COPY', 'DELETED/GOOD']);
 const PAUSED_WARNINGS = new Set(['WARNING/SPACE']);
 
 function historyErrorMessage(status: string): string | undefined {
@@ -94,6 +96,7 @@ function historyErrorMessage(status: string): string | undefined {
     case 'WARNING/HEALTH': return 'NZBGet: download health dropped below critical threshold';
     case 'WARNING/URL': return 'NZBGet failed to fetch the NZB URL';
     case 'FAILURE/FETCH': return 'NZBGet failed to fetch the NZB URL';
+    case 'WARNING/SKIPPED': return 'NZBGet: the indexer link did not return an NZB';
     default: return `NZBGet reported ${status}`;
   }
 }
@@ -322,12 +325,15 @@ export class NzbgetClient implements DownloadClient {
     const queued = groups.map((g): QueueItem => {
       const size = big(g.FileSizeLo, g.FileSizeHi);
       const left = big(g.RemainingSizeLo, g.RemainingSizeHi);
+      // RemainingSize counts paused files (usually par2 recovery blocks NZBGet only fetches if repair needs them).
+      const paused = big(g.PausedSizeLo ?? 0, g.PausedSizeHi ?? 0);
+      const wanted = Math.max(0, size - paused);
       const item: QueueItem = {
         id: String(g.NZBID),
         name: g.NZBName,
         sizeBytes: size,
         downloadedBytes: Math.max(0, size - left),
-        progress: clamp01(size > 0 ? (size - left) / size : 0),
+        progress: clamp01(wanted > 0 ? (size - left) / wanted : 0),
         state: groupState(g),
       };
       const stage = groupStage(g.Status);
@@ -340,11 +346,11 @@ export class NzbgetClient implements DownloadClient {
     const done = history
       .filter((h) => {
         const kind = h.Kind ?? 'NZB';
-        // Only a manual delete is the user's own doing; DELETED/HEALTH, /BAD and /DUPE are failures Muse must see to blocklist and move on.
-        if (h.Status === 'DELETED/MANUAL') return false;
+        // DELETED/HEALTH, /BAD and /DUPE are failures Muse must see to blocklist and move on; the hidden deletes are not.
+        if (HIDDEN_DELETES.has(h.Status)) return false;
         if (kind === 'NZB') return true;
-        // Surface failed URL fetches (e.g. broken indexer download link) so Muse can blocklist and retry!
-        return kind === 'URL' && h.Status.startsWith('FAILURE');
+        // Surface failed URL fetches (broken link, or WARNING/SKIPPED: the link returned something other than an NZB).
+        return kind === 'URL' && (h.Status.startsWith('FAILURE') || h.Status === 'WARNING/SKIPPED');
       })
       .map((h): QueueItem => {
         const size = big(h.FileSizeLo, h.FileSizeHi);
@@ -383,7 +389,10 @@ export class NzbgetClient implements DownloadClient {
     if (!(await this.rpc<boolean>('editqueue', [command, '', ids]))) throw new Error('NZBGet could not remove the download');
   }
 
-  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
-    await this.rpc('rate', [limited ? (limitKbps > 0 ? limitKbps : 2000) : 0]);
+  async setThrottle(limited: boolean, limitKbps = 0, restoreKbps = 0): Promise<number | undefined> {
+    // `rate` takes KB/s (0 = unlimited); `status.DownloadLimit` reports the current limit in bytes/s.
+    const before = limited ? await this.rpc<{ DownloadLimit?: number }>('status').then((st) => st.DownloadLimit).catch(() => undefined) : undefined;
+    await this.rpc('rate', [limited ? (limitKbps > 0 ? limitKbps : 2000) : Math.max(0, restoreKbps)]);
+    return typeof before === 'number' ? Math.max(0, Math.round(before / 1024)) : undefined;
   }
 }

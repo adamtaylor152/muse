@@ -139,8 +139,12 @@ export interface DownloadClient {
   add(req: AddRequest): Promise<{ id: string }>;
   list(category?: string): Promise<QueueItem[]>;
   remove(id: string, deleteData: boolean): Promise<void>;
-  /** Engage or release bandwidth throttling (e.g. while media playback is active). */
-  setThrottle?(limited: boolean, limitKbps?: number): Promise<void>;
+  /**
+   * Engage or release bandwidth throttling (e.g. while media playback is active). Engaging a speed cap returns the
+   * client's own download limit from before the change (KB/s, 0 = unlimited); pass it back as `restoreKbps` on
+   * release to put it back. Releasing without it means unlimited. Alt-speed modes return undefined.
+   */
+  setThrottle?(limited: boolean, limitKbps?: number, restoreKbps?: number): Promise<number | undefined>;
   /** Inspect tracker statuses for a torrent hash (for detecting unregistered/failing trackers). */
   trackers?(id: string): Promise<{ url: string; working: boolean; message?: string }[]>;
   /** Change the category of an existing download (e.g. post-import category switching). */

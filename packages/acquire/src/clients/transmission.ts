@@ -224,10 +224,8 @@ export class TransmissionClient implements DownloadClient {
       setArgs.seedRatioMode = 1;
       setArgs.seedRatioLimit = req.seedRatioLimit;
     }
-    if (req.seedTimeMinutes !== undefined && req.seedTimeMinutes > 0) {
-      setArgs.seedIdleMode = 1;
-      setArgs.seedIdleLimit = Math.round(req.seedTimeMinutes);
-    }
+    // No seed-time limit here: Transmission's seedIdleLimit counts idle minutes, not total seed time.
+    // apps/server/src/seeding.ts enforces seedTimeMinutes from secondsSeeding, as it does for Deluge and rTorrent.
     if (Object.keys(setArgs).length) {
       await this.rpc('torrent-set', { ids: [hash], ...setArgs }).catch(() => undefined);
     }
@@ -286,11 +284,23 @@ export class TransmissionClient implements DownloadClient {
     await this.rpc('torrent-remove', { ids: [id], 'delete-local-data': deleteData });
   }
 
-  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
-    if (limitKbps > 0) {
-      await this.rpc('session-set', { 'speed-limit-down': limitKbps, 'speed-limit-down-enabled': limited });
-    } else {
-      await this.rpc('session-set', { 'alt-speed-enabled': limited, 'speed-limit-down-enabled': false });
+  async setThrottle(limited: boolean, limitKbps = 0, restoreKbps = 0): Promise<number | undefined> {
+    if (limitKbps <= 0) {
+      // Turtle mode only: the user's regular speed limit is left alone.
+      await this.rpc('session-set', { 'alt-speed-enabled': limited });
+      return undefined;
     }
+    if (!limited) {
+      await this.rpc('session-set', restoreKbps > 0
+        ? { 'speed-limit-down': restoreKbps, 'speed-limit-down-enabled': true }
+        : { 'speed-limit-down-enabled': false });
+      return undefined;
+    }
+    const before = await this.rpc<{ 'speed-limit-down'?: number; 'speed-limit-down-enabled'?: boolean }>('session-get', {
+      fields: ['speed-limit-down', 'speed-limit-down-enabled'],
+    }).catch(() => null);
+    await this.rpc('session-set', { 'speed-limit-down': limitKbps, 'speed-limit-down-enabled': true });
+    if (!before) return undefined;
+    return before['speed-limit-down-enabled'] && (before['speed-limit-down'] ?? 0) > 0 ? before['speed-limit-down'] : 0;
   }
 }

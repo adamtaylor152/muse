@@ -6,7 +6,7 @@ import test from 'node:test';
 import type pg from 'pg';
 import type { Tmdb } from '@muse/metadata';
 import { buildApp } from '../src/app.ts';
-import { removeServerStreamThrottle, syncServerStreamThrottle, syncStreamThrottle } from '../src/acquire.ts';
+import { applyDownloadThrottle, removeServerStreamThrottle, syncServerStreamThrottle, syncStreamThrottle } from '../src/acquire.ts';
 import { syncMonitoredFranchises } from '../src/franchises.ts';
 import { setSetting } from '../src/jobs.ts';
 import { addToLibrary } from '../src/library.ts';
@@ -314,4 +314,26 @@ test('Batch B [42.2] & [42.7]: throttle all-client failure preserves limited sta
     assert.equal(syncJob.payload.searchAfter, true);
     assert.equal(syncJob.priority, 10);
     assert.equal(searchJob, undefined, 'immediate search-work skipped when searchAfterSync=true');
+  }));
+
+test('Throttle release restores each client’s own speed limit, even after the cap changes while throttled (MUSE-125)', { skip }, () =>
+  withDb('stream_qos_restore', async (db) => {
+    await db.query(`insert into download_client (name, implementation, settings, enabled) values ('Qbit', 'qbittorrent', '{"url":"http://qbit.local"}'::jsonb, true)`);
+    let limitBps = 2000 * 1024; // the user's own global limit
+    const f = (async (url: string | URL, init?: RequestInit) => {
+      const s = String(url);
+      if (s.includes('/auth/login')) return new Response('Ok.', { headers: { 'set-cookie': 'SID=1' } });
+      if (s.includes('transfer/downloadLimit')) return new Response(String(limitBps));
+      if (s.includes('transfer/setDownloadLimit')) limitBps = Number(new URLSearchParams(String(init?.body)).get('limit'));
+      return new Response('Ok.');
+    }) as typeof fetch;
+
+    const engaged = await applyDownloadThrottle(db, true, { limitKbps: 500, fetch: f });
+    assert.equal(limitBps, 500 * 1024);
+    assert.equal(Object.values(engaged.priorKbps ?? {})[0], 2000);
+    await applyDownloadThrottle(db, true, { limitKbps: 300, fetch: f }); // cap change must not record Muse's own 500
+    assert.equal(limitBps, 300 * 1024);
+    const released = await applyDownloadThrottle(db, false, { fetch: f });
+    assert.equal(limitBps, 2000 * 1024, 'user limit restored, not unlimited');
+    assert.equal(released.priorKbps, undefined);
   }));

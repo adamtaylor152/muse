@@ -118,3 +118,73 @@ test('NZBGet: 401 and unreachable host map to plain errors', async () => {
   const down = (() => Promise.reject(new TypeError('fetch failed'))) as typeof fetch;
   assert.deepEqual(await new NzbgetClient({ url: 'https://nzb.example', fetch: down }).test(), { ok: false, error: "Can't reach nzb.example:443" });
 });
+
+// ---------------------------------------------------------------- MUSE-125 client fixes
+
+test('SABnzbd: paused jobs with a bad-release label fail with the label; deleting data skips the Archive; throttle restores', async () => {
+  const calls: Record<string, string>[] = [];
+  const stub = stubFetch((req) => {
+    const p = Object.fromEntries(new URL(req.url).searchParams);
+    calls.push(p);
+    if (p.mode === 'queue' && p.name === 'delete') return json({ status: true, nzo_ids: [] });
+    if (p.mode === 'queue') {
+      return json({ queue: { speedlimit_abs: String(5000 * 1024), slots: [
+        { nzo_id: 'enc', filename: 'A', mb: '10', mbleft: '5', percentage: '50', status: 'Paused', labels: ['ENCRYPTED'] },
+        { nzo_id: 'big', filename: 'B', mb: '10', mbleft: '10', percentage: '0', status: 'Paused', labels: ['TOO LARGE'] },
+        { nzo_id: 'alt', filename: 'C', mb: '10', mbleft: '10', percentage: '0', status: 'Paused', labels: ['ALTERNATIVE'] },
+        { nzo_id: 'prop', filename: 'D', mb: '10', mbleft: '10', percentage: '0', status: 'Queued', labels: ['DUPLICATE'] },
+      ] } });
+    }
+    if (p.mode === 'history' && p.name !== 'delete') return json({ history: { slots: [] } });
+    return json({ status: true });
+  });
+  const sab = new SabnzbdClient({ url: 'http://sab:8080', apiKey: 'k', fetch: stub.fetch });
+  const items = await sab.list();
+  assert.deepEqual(items.map((i) => [i.id, i.state, i.errorMessage]), [
+    ['enc', 'failed', 'ENCRYPTED'],
+    ['big', 'failed', 'TOO LARGE'],
+    ['alt', 'paused', undefined],
+    ['prop', 'queued', undefined],
+  ]);
+
+  calls.length = 0;
+  await sab.remove('h1', true);
+  await sab.remove('h2', false);
+  const historyDeletes = calls.filter((c) => c.mode === 'history');
+  assert.equal(historyDeletes[0]!.archive, '0');
+  assert.equal(historyDeletes[1]!.archive, undefined);
+
+  calls.length = 0;
+  assert.equal(await sab.setThrottle(true, 300), 5000);
+  await sab.setThrottle(false, 300, 5000);
+  assert.deepEqual(calls.filter((c) => c.name === 'speedlimit').map((c) => c.value), ['300K', '5000K']);
+});
+
+test('NZBGet: good duplicates are not failures, skipped URL fetches fail, progress ignores paused pars, throttle restores', async () => {
+  const rates: number[] = [];
+  const stub = stubFetch(async (req) => {
+    const { method, params } = await req.json();
+    const result = (r: unknown) => json({ result: r });
+    if (method === 'listgroups') {
+      // 1000 total, 300 of them paused par2 files, 400 remaining (incl. the paused 300) → 600 of 700 wanted bytes done.
+      return result([{ NZBID: 1, NZBName: 'q', FileSizeLo: 1000, FileSizeHi: 0, RemainingSizeLo: 400, RemainingSizeHi: 0, PausedSizeLo: 300, PausedSizeHi: 0, Status: 'DOWNLOADING' }]);
+    }
+    if (method === 'history') {
+      const h = (NZBID: number, Status: string, Kind = 'NZB') => ({ NZBID, Name: `h${NZBID}`, FileSizeLo: 10, FileSizeHi: 0, Status, Kind });
+      return result([h(2, 'DELETED/COPY'), h(3, 'DELETED/GOOD'), h(4, 'DELETED/DUPE'), h(5, 'WARNING/SKIPPED', 'URL'), h(6, 'DELETED/MANUAL', 'URL')]);
+    }
+    if (method === 'status') return result({ DownloadLimit: 4000 * 1024 });
+    if (method === 'rate') { rates.push(params[0]); return result(true); }
+    return result(true);
+  });
+  const ng = new NzbgetClient({ url: 'http://ng:6789', fetch: stub.fetch });
+  const items = await ng.list();
+  assert.deepEqual(items.map((i) => [i.id, i.state]), [['1', 'downloading'], ['4', 'failed'], ['5', 'failed']]);
+  assert.equal(items[0]!.progress, 600 / 700);
+  assert.equal(items[2]!.errorMessage, 'NZBGet: the indexer link did not return an NZB');
+
+  assert.equal(await ng.setThrottle(true, 250), 4000);
+  await ng.setThrottle(false, 250, 4000);
+  await ng.setThrottle(false);
+  assert.deepEqual(rates, [250, 4000, 0]);
+});
