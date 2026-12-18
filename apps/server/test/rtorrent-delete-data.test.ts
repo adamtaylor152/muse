@@ -87,7 +87,7 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
     assert.equal(ok.statusCode, 200, ok.body);
     assert.ok(calls.includes('d.erase'));
     assert.equal(await exists(download), false, 'mapped download folder is deleted by MUSE');
-    assert.equal((await db.query(`select 1 from job where kind = 'delete-download-data'`)).rowCount, 0, 'no retry left once deleted');
+    assert.equal((await db.query(`select 1 from job where kind = 'delete-download-data' and status in ('queued', 'running')`)).rowCount, 0, 'no retry left once deleted');
 
     calls.length = 0;
     const refused = await app.inject({ method: 'DELETE', url: `/api/seeding/torrents/${client!.id}/bb22?deleteData=true` });
@@ -166,8 +166,21 @@ test('a failed rTorrent local delete is queued and retried until it succeeds', {
 
     eraseFails = true;
     assert.notEqual((await del()).statusCode, 200);
-    assert.deepEqual(await job(), [], 'the client kept the torrent, so no cleanup is pending');
+    assert.deepEqual(await job(), [{ status: 'failed', attempts: 0 }], 'the client kept the torrent, so the cleanup is cancelled');
     assert.equal(await exists(download), true);
+
+    // The removal fails while a cleanup job for the same data is running: the job must not be requeued afterwards.
+    await db.query(`delete from job where kind = 'delete-download-data'`);
+    await enqueue(db, 'delete-download-data', { clientId: client!.id, itemId: 'aa11', remote: '/remote/downloads/Movie.2024.1080p' }, { dedupeKey: `delete-download-data:${client!.id}:${download}` });
+    assert.equal(await runOne(db, {
+      'delete-download-data': async () => {
+        assert.notEqual((await del()).statusCode, 200);
+        throw new Error('still listed');
+      },
+    }), true);
+    assert.deepEqual(await job(), [{ status: 'failed', attempts: 1 }], 'cancelled mid-run, not requeued');
+    assert.equal(await exists(download), true);
+    await db.query(`delete from job where kind = 'delete-download-data'`);
     eraseFails = false;
 
     await chmod(parent, 0o555); // MUSE can't delete inside the download folder yet

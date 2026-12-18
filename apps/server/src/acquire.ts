@@ -2277,15 +2277,19 @@ export async function removeFromClient(
   // while the torrent is still listed, so it never runs ahead of an in-progress removal.
   const dedupeKey = `delete-download-data:${client.id}:${target}`;
   await enqueue(db, 'delete-download-data', { clientId: client.id, itemId, remote: downloadRemotePath(item!) }, { dedupeKey, runAfter: new Date(Date.now() + 60_000) });
-  const cancel = () => db.query(`delete from job where dedupe_key = $1 and status = 'queued'`, [dedupeKey]);
+  // Also stops a job that is running right now: runOne won't requeue a job that is no longer 'running'.
+  const cancel = (status: 'done' | 'failed', error: string | null) => db.query(
+    `update job set status = $2, error = $3, finished_at = now() where dedupe_key = $1 and status in ('queued', 'running')`,
+    [dedupeKey, status, error],
+  );
   try {
     await cli.remove(itemId, true);
   } catch (err) {
-    await cancel(); // the client kept the torrent, so its data must stay
+    await cancel('failed', 'cancelled: the client kept the torrent, so its data stays');
     throw err;
   }
   // A failed delete stays queued for the retry job (backoff, bounded attempts).
-  await rm(target, { recursive: true, force: true }).then(cancel, (err: Error) => {
+  await rm(target, { recursive: true, force: true }).then(() => cancel('done', null), (err: Error) => {
     logHook.record?.('warn', 'download-data', `Couldn't delete ${target}: ${err.message}. Retrying later.`);
   });
 }
