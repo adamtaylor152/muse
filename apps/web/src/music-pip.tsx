@@ -582,11 +582,8 @@ export function useMusicMiniPlayer(
         openSourceRef.current = null;
       };
       video.addEventListener('leavepictureinpicture', onLeave, { once: true });
+      // ponytail: no visible-page self-close; Chrome may fire before the tab reports hidden and closes auto-PiP itself on return.
       await video.requestPictureInPicture();
-      if (source === 'auto' && document.visibilityState === 'visible') {
-        closeBrowserPip(true);
-        return false;
-      }
       openSourceRef.current = source;
       setVideoPipOpen(true);
       return true;
@@ -594,7 +591,7 @@ export function useMusicMiniPlayer(
       cleanupVideoPipResources();
       return false;
     }
-  }, [cleanupVideoPipResources, closeBrowserPip, drawVideoPipCanvas]);
+  }, [cleanupVideoPipResources, drawVideoPipCanvas]);
 
   const openBrowserPip = useCallback(async (source: Exclude<PipOpenSource, null>): Promise<boolean> => {
     const current = snapRef.current;
@@ -622,10 +619,6 @@ export function useMusicMiniPlayer(
             height: 178,
             disallowReturnToOpener: false,
           });
-          if (source === 'auto' && typeof document !== 'undefined' && document.visibilityState === 'visible') {
-            try { win.close(); } catch { /* ignore */ }
-            return false;
-          }
           win.document.title = `${current.title} · Muse Music`;
           const styleEl = win.document.createElement('style');
           styleEl.textContent = PIP_STYLES;
