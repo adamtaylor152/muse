@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import Fastify from 'fastify';
 import { retryDownloadDataDelete } from '../src/acquire.ts';
-import { runOne, setSetting } from '../src/jobs.ts';
+import { enqueue, runOne, setSetting } from '../src/jobs.ts';
 import { seedingRoutes } from '../src/seeding.ts';
 import { skip, testDb } from './db.ts';
 
@@ -156,6 +156,13 @@ test('a failed rTorrent local delete is queued and retried until it succeeds', {
     const app = Fastify();
     seedingRoutes(app, { db, fetch: fetchStub });
     const del = () => app.inject({ method: 'DELETE', url: `/api/seeding/torrents/${client!.id}/aa11?deleteData=true` });
+
+    // A cleanup job that runs while the removal is still in progress waits for it instead of finishing.
+    await enqueue(db, 'delete-download-data', { clientId: client!.id, itemId: 'aa11', remote: '/remote/downloads/Movie.2024.1080p' });
+    assert.equal(await runOne(db, handlers), true);
+    assert.deepEqual(await job(), [{ status: 'queued', attempts: 1 }], 'torrent still listed: retried later, not done');
+    assert.equal(await exists(download), true);
+    await db.query(`delete from job where kind = 'delete-download-data'`);
 
     eraseFails = true;
     assert.notEqual((await del()).statusCode, 200);

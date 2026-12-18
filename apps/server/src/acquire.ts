@@ -2273,10 +2273,10 @@ export async function removeFromClient(
     return;
   }
   const target = decision.path;
-  // Persist the cleanup before d.erase, so a crash after it still deletes the data. The delay keeps the job from
-  // running while the torrent is still listed; if it does, the torrent counts as sharing the data and it is kept.
+  // Persist the cleanup before d.erase, so a crash after it still deletes the data. The job waits (backing off)
+  // while the torrent is still listed, so it never runs ahead of an in-progress removal.
   const dedupeKey = `delete-download-data:${client.id}:${target}`;
-  await enqueue(db, 'delete-download-data', { clientId: client.id, remote: downloadRemotePath(item!) }, { dedupeKey, runAfter: new Date(Date.now() + 60_000) });
+  await enqueue(db, 'delete-download-data', { clientId: client.id, itemId, remote: downloadRemotePath(item!) }, { dedupeKey, runAfter: new Date(Date.now() + 60_000) });
   const cancel = () => db.query(`delete from job where dedupe_key = $1 and status = 'queued'`, [dedupeKey]);
   try {
     await cli.remove(itemId, true);
@@ -2305,9 +2305,18 @@ export async function retryDownloadDataDelete(db: pg.Pool, payload: Record<strin
     db.query<{ path: string }>(`select path from file`),
     db.query<{ path: string }>(`select path from root_folder`),
   ]);
+  const cli = clientFor(row, f);
+  if (typeof payload.itemId === 'string') {
+    const pending = (await cli.list()).some((o) => o.id.toLowerCase() === String(payload.itemId).toLowerCase());
+    // Still listed: the removal is in progress (retry later), or never happened (last attempt: keep the data).
+    if (pending) {
+      if (meta && meta.attempts >= meta.maxAttempts) return;
+      throw new Error(`${row.name} still lists the torrent; waiting for its removal before deleting ${remote}`);
+    }
+  }
   const item = { contentPath: remote, name: basename(remote) };
   if (!canSafelyDeleteDownloadData(mappings, clientId, item, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))) return;
-  const decision = await localDeleteDecision(db, clientFor(row, f), clientId, '', item, mappings);
+  const decision = await localDeleteDecision(db, cli, clientId, '', item, mappings);
   if (decision.action !== 'delete') return;
   const target = decision.path;
   try {
