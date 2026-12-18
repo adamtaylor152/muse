@@ -2252,7 +2252,8 @@ export function canSafelyDeleteDownloadData(
  * Removes a download from its client. rTorrent has no delete-data XML-RPC (d.erase only drops the entry), so with
  * deleteData MUSE deletes the item's content path itself after mapping it through remote path mappings, as Sonarr
  * does. Callers pass deleteData only after canSafelyDeleteDownloadData approved this same item. The target is
- * checked before d.erase; when MUSE can't safely delete it, the d.custom5=1 erase-hook flag is the only cleanup.
+ * checked before d.erase: data that is shared or overlaps the library is kept (no d.custom5 flag either, so an
+ * erase hook can't delete it); data MUSE can't see is left to the d.custom5=1 erase hook.
  */
 export async function removeFromClient(
   db: pg.Pool,
@@ -2263,11 +2264,12 @@ export async function removeFromClient(
   item?: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
   mappings: PathMapping[] = [],
 ): Promise<void> {
-  const target = deleteData && item && client.implementation.toLowerCase() === 'rtorrent'
-    ? await localDeleteTarget(cli, client.id, itemId, item, mappings)
+  const decision = deleteData && item && client.implementation.toLowerCase() === 'rtorrent'
+    ? await localDeleteDecision(db, cli, client.id, itemId, item, mappings)
     : undefined;
-  await cli.remove(itemId, deleteData);
-  if (!target) return;
+  await cli.remove(itemId, deleteData && decision?.action !== 'keep');
+  if (decision?.action !== 'delete') return;
+  const target = decision.path;
   // The client removal is committed; a failed delete is queued for retry (backoff, bounded attempts) instead.
   await rm(target, { recursive: true, force: true }).catch(async (err: Error) => {
     logHook.record?.('warn', 'download-data', `Couldn't delete ${target}: ${err.message}. Retrying later.`);
@@ -2292,8 +2294,9 @@ export async function retryDownloadDataDelete(db: pg.Pool, payload: Record<strin
   ]);
   const item = { contentPath: remote, name: basename(remote) };
   if (!canSafelyDeleteDownloadData(mappings, clientId, item, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))) return;
-  const target = await localDeleteTarget(clientFor(row, f), clientId, '', item, mappings);
-  if (!target) return;
+  const decision = await localDeleteDecision(db, clientFor(row, f), clientId, '', item, mappings);
+  if (decision.action !== 'delete') return;
+  const target = decision.path;
   try {
     await rm(target, { recursive: true, force: true });
     await resolve(db, `delete-download-data:${clientId}:${target}`);
@@ -2311,35 +2314,47 @@ export async function retryDownloadDataDelete(db: pg.Pool, payload: Record<strin
   }
 }
 
-/** The local path MUSE may delete for a client item, or undefined to leave the files to the client's erase hook. */
-async function localDeleteTarget(
+/**
+ * Decides, before the client erases an rTorrent item, what happens to its data:
+ * - delete: MUSE deletes this local path itself;
+ * - keep: data another torrent uses, or that may reach the library; the item is removed without its data and
+ *   without the d.custom5 flag, so an erase hook can't delete it either;
+ * - hook: MUSE can't see the path (no mapping, or not on its disk), so only the d.custom5 erase hook cleans up.
+ */
+async function localDeleteDecision(
+  db: pg.Pool,
   cli: Pick<DownloadClient, 'list'>,
   clientId: string,
   itemId: string,
   item: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
   mappings: PathMapping[],
-): Promise<string | undefined> {
+): Promise<{ action: 'delete'; path: string } | { action: 'keep' } | { action: 'hook' }> {
   const remote = downloadRemotePath(item);
-  // Unmapped: the same pathname on MUSE's side may be a different folder, so never act on it.
-  const mapping = remote ? findMatchingPathMapping(mappings, clientId, remote) : undefined;
-  if (!remote || !mapping) return undefined;
-  const local = resolvePath(mapPath(mappings, clientId, remote));
-  if (local === resolvePath(mapping.local)) return undefined; // the mapped download folder itself
-  // Canonical check: the library-overlap checks are lexical, so any symlink on the path (including a symlinked
-  // mapping folder) could point the delete into the library. Only delete when the path is already canonical.
-  if ((await realpath(local).catch(() => undefined)) !== local) return undefined;
-  // Never delete data another torrent still uses (cross-seeds, a shared save folder).
+  if (!remote) return { action: 'hook' };
+  // Shared data (cross-seeds, a shared save folder): compared in the client's own paths, so it holds unmapped too.
   const others = await cli.list().catch(() => undefined);
-  if (!others) return undefined;
+  if (!others) return { action: 'keep' };
   for (const o of others) {
     if (o.id.toLowerCase() === itemId.toLowerCase()) continue;
     const content = downloadRemotePath(o);
-    const otherContent = content ? resolvePath(mapPath(mappings, clientId, content)) : undefined;
-    const otherSave = o.savePath ? resolvePath(mapPath(mappings, clientId, o.savePath)) : undefined;
-    if (otherContent && (isPathInside(local, otherContent) || isPathInside(otherContent, local))) return undefined;
-    if (otherSave && isPathInside(local, otherSave)) return undefined;
+    if (content && (isPathInside(remote, content) || isPathInside(content, remote))) return { action: 'keep' };
+    if (o.savePath && isPathInside(remote, o.savePath)) return { action: 'keep' };
   }
-  return local;
+  // Unmapped: the same pathname on MUSE's side may be a different folder, so never act on it.
+  const mapping = findMatchingPathMapping(mappings, clientId, remote);
+  if (!mapping) return { action: 'hook' };
+  const local = resolvePath(mapPath(mappings, clientId, remote));
+  if (local === resolvePath(mapping.local)) return { action: 'keep' }; // the mapped download folder itself
+  const real = await realpath(local).catch(() => undefined);
+  if (!real) return { action: 'hook' };
+  // The library-overlap checks are lexical: any symlink on the path could lead into the library.
+  if (real !== local) return { action: 'keep' };
+  // Compare with canonical library folders too, in case a library folder is itself a symlink.
+  const roots = (await db.query<{ path: string }>(`select path from root_folder`)).rows.map((r) => r.path);
+  for (const root of await Promise.all(roots.map((r) => realpath(r).catch(() => resolvePath(r))))) {
+    if (isPathInside(root, local) || isPathInside(local, root)) return { action: 'keep' };
+  }
+  return { action: 'delete', path: local };
 }
 
 /** Polls all enabled download clients via single-writer TrackedDownloadService (Muse grabs + external category items). */

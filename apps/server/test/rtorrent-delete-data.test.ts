@@ -33,6 +33,11 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
     await symlink(outside, join(tmp, 'downloads', 'Link.2024'));
     // A mapping whose local folder is itself a symlink into the library.
     await symlink(library, join(tmp, 'alias'));
+    // A library folder that is itself a symlink to the storage the download sits in.
+    const stored = join(tmp, 'storage', 'Movie.Lib');
+    await mkdir(stored, { recursive: true });
+    await symlink(join(tmp, 'storage'), join(tmp, 'library2'));
+    await db.query(`insert into root_folder (path, kind) values ($1, 'movie')`, [join(tmp, 'library2')]);
     await db.query(`insert into root_folder (path, kind) values ($1, 'movie')`, [library]);
     const { rows: [client] } = await db.query<{ id: string }>(
       `insert into download_client (name, implementation, settings, enabled, category)
@@ -61,6 +66,7 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
           ${row(['DD44', 'Shared.2024', 7, 7, 0, 1, 1, 1, '/remote/downloads/Shared.2024', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Shared.2024', 1, 0, 0])}
           ${row(['EE55', 'Shared.2024', 7, 7, 0, 1, 1, 1, '/remote/downloads/Shared.2024', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Shared.2024', 1, 0, 0])}
           ${row(['GG77', 'Movie.2024', 7, 7, 0, 1, 1, 1, '/aliased/Movie.2024', 'movies', 2000, '', 0, 0, 0, '/aliased/Movie.2024', 1, 0, 0])}
+          ${row(['HH88', 'Movie.Lib', 7, 7, 0, 1, 1, 1, '/remote/storage/Movie.Lib', 'movies', 2000, '', 0, 0, 0, '/remote/storage/Movie.Lib', 1, 0, 0])}
           ${row(['FF66', 'Link.2024', 7, 7, 0, 1, 1, 1, '/remote/downloads/Link.2024', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Link.2024', 1, 0, 0])}
         </data></array>`);
       }
@@ -81,17 +87,21 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
     assert.ok(!calls.includes('d.erase'), 'library-overlapping torrent is not erased');
     assert.equal(await exists(join(libraryMovie, 'movie.mkv')), true, 'library file is kept');
 
-    // Erased in rTorrent (d.custom5 set for an erase hook), but MUSE leaves these files alone.
-    for (const [hash, kept, why] of [
-      ['cc33', unmapped, 'an unmapped path may be a different folder on MUSE\'s side'],
-      ['dd44', shared, 'another torrent still seeds this payload'],
-      ['ff66', outside, 'a symlink below the mapped mount points outside it'],
-      ['gg77', libraryMovie, 'a symlinked mapping folder points into the library'],
+    // MUSE leaves these files alone. Unmapped data is flagged d.custom5 for an erase hook; shared or
+    // library-reaching data is erased without the flag, so a hook can't delete it either.
+    const hook = ['d.custom5.set', 'd.erase'];
+    const keep = ['d.erase'];
+    for (const [hash, kept, rpc, why] of [
+      ['cc33', unmapped, hook, 'an unmapped path may be a different folder on MUSE\'s side'],
+      ['dd44', shared, keep, 'another torrent still seeds this payload'],
+      ['ff66', outside, keep, 'a symlink below the mapped mount points outside it'],
+      ['gg77', libraryMovie, keep, 'a symlinked mapping folder points into the library'],
+      ['hh88', stored, keep, 'a symlinked library folder points at this download'],
     ] as const) {
       calls.length = 0;
       const res = await app.inject({ method: 'DELETE', url: `/api/seeding/torrents/${client!.id}/${hash}?deleteData=true` });
       assert.equal(res.statusCode, 200, res.body);
-      assert.deepEqual(calls.filter((c) => c !== 'd.multicall2'), ['d.custom5.set', 'd.erase']);
+      assert.deepEqual(calls.filter((c) => c !== 'd.multicall2'), rpc, why);
       assert.equal(await exists(kept), true, why);
     }
     await app.close();
