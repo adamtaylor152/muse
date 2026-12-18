@@ -11,6 +11,7 @@ import { wantedRoutes } from './routes-wanted.ts';
 import { acquireRoutes } from './routes-acquire.ts';
 import { releaseDatesHook } from './acquire.ts';
 import { authRoutes, can } from './auth.ts';
+import { localTlsRoutes, type LocalTls } from './local-tls.ts';
 import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
 import { allowedRatings, capTop, certification, peopleRoutes, withinCap } from './routes-people.ts';
@@ -90,11 +91,13 @@ pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v))
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
 export function buildApp({
-  db, tmdb, hasDirectTmdbKey, fetch: fetchImpl, probeFetch, dockerTransport, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers, alexaFetchCert,
+  db, tmdb, hasDirectTmdbKey, fetch: fetchImpl, probeFetch, dockerTransport, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers, alexaFetchCert, localTls,
 }: {
   db: pg.Pool; tmdb?: Tmdb; hasDirectTmdbKey?: boolean; fetch?: typeof fetch; probeFetch?: typeof fetch; dockerTransport?: DockerTransport; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string;
   overlayRenderer?: OverlayRenderer; optimizerRunner?: OptimizerRunner; subtitleRunner?: SubtitleToolRunner; hookScriptRunner?: ScriptRunner; allowLoopbackSpeakers?: boolean;
   alexaFetchCert?: (url: string) => Promise<string>;
+  /** Local HTTPS (local-tls.ts); main.ts makes it when the aggregator is on. */
+  localTls?: LocalTls;
 }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
   const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
@@ -229,6 +232,7 @@ export function buildApp({
   releaseDatesHook.lookup = agg ? (tmdbId) => agg.releaseDates(tmdbId, 'US') : undefined;
   const musicFetch = agg ? agg.musicFetch(fetchImpl ?? fetch) : fetchImpl;
   authRoutes(app, { db, fetch: fetchImpl, aggregatorUrl: agg?.url ?? null });
+  localTlsRoutes(app, { db, tls: localTls });
   coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });

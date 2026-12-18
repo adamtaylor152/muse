@@ -128,7 +128,7 @@ function authClientIp(req: FastifyRequest): string {
   return peer || 'unknown';
 }
 
-async function startSession(db: pg.Pool, reply: FastifyReply, userId: string, req?: FastifyRequest) {
+export async function startSession(db: pg.Pool, reply: FastifyReply, userId: string, req?: FastifyRequest) {
   const token = randomBytes(32).toString('base64url');
   await db.query(`insert into session (token, user_id, expires_at) values ($1, $2, now() + make_interval(days => $3))`, [hashToken(token), userId, SESSION_DAYS]);
   appendSetCookie(reply, `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
