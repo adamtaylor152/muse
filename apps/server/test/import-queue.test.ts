@@ -570,8 +570,8 @@ test('applyWorkBatch survives deleted/remapped root_folder & target_id and apply
   assert.equal(applied.imported, 1);
 });
 
-test('a repeat import sync only queues metadata refreshes for works it created', { skip }, async () => {
-  const work = {
+test('a repeat import sync refreshes only new or still-unmatched works, and re-syncs episodes when seasons change', { skip }, async () => {
+  const movie = {
     kind: 'movie' as const,
     title: 'Sync Twice Movie',
     year: 2020,
@@ -580,15 +580,49 @@ test('a repeat import sync only queues metadata refreshes for works it created',
     files: [],
   };
   const ctx = { roots: new Map<string, string>(), targets: new Map<number, string>(), sharedFolders: [] };
-  const jobsFor = async (id: string) =>
-    (await db.query(`select 1 from job where kind = 'refresh-metadata' and payload->>'workId' = $1`, [id])).rowCount;
+  const jobs = async (kind: string, id: string) =>
+    (await db.query(`select 1 from job where kind = $1 and payload->>'workId' = $2`, [kind, id])).rowCount ?? 0;
+  const clear = (id: string) => db.query(`delete from job where payload->>'workId' = $1`, [id]);
 
-  await applyWorkBatch(db, [work], ctx);
-  const { rows: [w] } = await db.query<{ id: string }>(`select id from work where title = 'Sync Twice Movie'`);
-  assert.equal(await jobsFor(w!.id), 1, 'a new work is refreshed');
+  await applyWorkBatch(db, [movie], ctx);
+  const { rows: [m] } = await db.query<{ id: string }>(`select id from work where title = 'Sync Twice Movie'`);
+  assert.equal(await jobs('refresh-metadata', m!.id), 1, 'a new work is refreshed');
 
-  await db.query(`delete from job where kind = 'refresh-metadata' and payload->>'workId' = $1`, [w!.id]);
-  const again = await applyWorkBatch(db, [work], ctx);
+  // Still no metadata and no backoff (e.g. a TVDB-only setup that backfill can't serve): the sync keeps trying.
+  await clear(m!.id);
+  await applyWorkBatch(db, [movie], ctx);
+  assert.equal(await jobs('refresh-metadata', m!.id), 1);
+
+  // Backfill is backing off it: leave it alone.
+  await clear(m!.id);
+  await db.query(`insert into work_hydrate_backoff (work_id, retry_after) values ($1, now() + interval '1 hour')`, [m!.id]);
+  await applyWorkBatch(db, [movie], ctx);
+  assert.equal(await jobs('refresh-metadata', m!.id), 0);
+
+  // Has metadata: the 30-minute sync must not re-refresh it.
+  await db.query(`delete from work_hydrate_backoff where work_id = $1`, [m!.id]);
+  await db.query(`insert into source_record (provider, namespace, value, payload) values ('tmdb', 'movie', '8887771', '{}') on conflict do nothing`);
+  const again = await applyWorkBatch(db, [movie], ctx);
   assert.equal(again.matched, 1);
-  assert.equal(await jobsFor(w!.id), 0, 'the 30-minute sync must not re-refresh a work it already has');
+  assert.equal(await jobs('refresh-metadata', m!.id), 0, 'the 30-minute sync must not re-refresh a work it already has');
+
+  // A series with metadata: unchanged seasons queue nothing, a changed season choice re-syncs its episodes.
+  const series = (s1: boolean) => ({
+    kind: 'series' as const,
+    title: 'Sync Twice Show',
+    year: 2020,
+    aliases: [{ provider: 'tmdb', namespace: 'series', value: '8887772' }],
+    monitored: true,
+    files: [],
+    units: [{ season: 1, monitored: s1 }, { season: 2, monitored: true }],
+  });
+  await applyWorkBatch(db, [series(true)], ctx);
+  const { rows: [s] } = await db.query<{ id: string }>(`select id from work where title = 'Sync Twice Show'`);
+  await db.query(`insert into source_record (provider, namespace, value, payload) values ('tmdb', 'tv', '8887772', '{}') on conflict do nothing`);
+  await clear(s!.id);
+  await applyWorkBatch(db, [series(true)], ctx);
+  assert.equal((await jobs('refresh-metadata', s!.id)) + (await jobs('sync-episodes', s!.id)), 0);
+  await applyWorkBatch(db, [series(false)], ctx);
+  assert.equal(await jobs('sync-episodes', s!.id), 1);
+  assert.equal(await jobs('refresh-metadata', s!.id), 0);
 });

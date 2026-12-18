@@ -3057,6 +3057,16 @@ export async function backfillMetadata(
     if (rev.rateLimited) rateLimited = true;
   }
 
+  // Works matched since they failed (cache pass, MuseID linking, a manual refresh) no longer need a backoff.
+  await db.query(
+    `delete from work_hydrate_backoff b using work w
+     where w.id = b.work_id
+       and (exists (select 1 from source_record ms where ms.provider = 'muse' and ms.value = w.muse_id)
+         or exists (select 1 from external_id te
+                    join source_record ts on ts.provider = 'tmdb' and ts.namespace = (case when te.namespace = 'series' then 'tv' else te.namespace end) and ts.value = te.value
+                    where te.work_id = w.id and te.provider = 'tmdb' and te.status = 'current'))`,
+  ).catch(() => undefined);
+
   // Pass 2: Paced live batch hydration for works still missing source_record (cold misses not yet on aggregator).
   if (agg && batchSupported && !rateLimited && !aggTmdbExhausted) {
     const failedLiveIds = [...tracker.failedAt.entries()]

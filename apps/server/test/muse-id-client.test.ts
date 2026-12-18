@@ -905,5 +905,9 @@ test('backfill remembers unmatchable works in Postgres and backs off live lookup
   } finally {
     await fresh.end();
   }
+  // Matched later by any other path (here: its TMDB record appears): the next backfill drops the backoff.
+  await db.query(`insert into source_record (provider, namespace, value, payload) values ('tmdb', 'movie', '4040404', '{}') on conflict do nothing`);
+  await backfillMetadata(db, undefined, agg(), opts);
+  assert.equal((await db.query(`select 1 from work_hydrate_backoff where work_id = $1`, [workId])).rowCount, 0);
   await db.query(`delete from work where id = $1`, [workId]);
 });
