@@ -160,8 +160,9 @@ export class QBittorrentClient implements DownloadClient {
         }
         throw new Error('qBittorrent has temporarily banned this IP after too many failed logins');
       }
+      // qBittorrent 5.2+ (WebAPI 2.14+) answers bad credentials with 401; older versions with 200 "Fails.".
+      if (res.status === 401 || text === 'Fails.') throw new Error('Wrong username or password');
       if (!res.ok) throw new Error(`qBittorrent returned HTTP ${res.status}`);
-      if (text === 'Fails.') throw new Error('Wrong username or password');
       const cookies = res.headers.getSetCookie().map((c) => c.split(';')[0]!).filter(Boolean);
       const sid = cookies.find((c) => /^(SID|QBT_SID_\d+)=/.test(c)) ?? cookies[0];
       // No cookie with "Ok." means auth is bypassed for this address (localhost/whitelist).
@@ -364,9 +365,22 @@ export class QBittorrentClient implements DownloadClient {
     if (req.seedTimeMinutes !== undefined && req.seedTimeMinutes > 0) {
       form.append('seedingTimeLimit', String(Math.round(req.seedTimeMinutes)));
     }
-    const text = (await (await this.call('torrents/add', { method: 'POST', body: form })).text()).trim();
-    if (text === 'Fails.') throw new Error('qBittorrent rejected the torrent');
+    let text: string;
+    try {
+      text = (await (await this.call('torrents/add', { method: 'POST', body: form })).text()).trim();
+    } catch (err) {
+      // qBittorrent 5.2+ (WebAPI 2.14+) answers 409 when every torrent failed to add, duplicates included.
+      if (!/HTTP 409$/.test((err as Error).message)) throw err;
+      text = 'Fails.';
+    }
+    if (text === 'Fails.' && !(await this.has(src.hash))) throw new Error('qBittorrent rejected the torrent');
     return { id: src.hash };
+  }
+
+  /** Whether qBittorrent already holds this torrent (a rejected add is a duplicate, not a failure). */
+  private async has(hash: string): Promise<boolean> {
+    const rows = (await (await this.call(`torrents/info?${new URLSearchParams({ hashes: hash.toLowerCase() })}`)).json()) as unknown[];
+    return Array.isArray(rows) && rows.length > 0;
   }
 
   async setCategory(id: string, category: string): Promise<void> {
@@ -426,18 +440,23 @@ export class QBittorrentClient implements DownloadClient {
     await this.call('torrents/delete', { method: 'POST', body });
   }
 
-  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
+  async setThrottle(limited: boolean, limitKbps = 0, restoreKbps = 0): Promise<number | undefined> {
     if (limitKbps > 0) {
+      // Read the user's own global limit (bytes/s, 0 = unlimited) so release can put it back.
+      const before = limited
+        ? await this.call('transfer/downloadLimit').then(async (r) => Math.round(Number((await r.text()).trim()) / 1024)).catch(() => undefined)
+        : undefined;
       await this.call('transfer/setDownloadLimit', {
         method: 'POST',
-        body: new URLSearchParams({ limit: String(limited ? limitKbps * 1024 : 0) }),
+        body: new URLSearchParams({ limit: String(limited ? limitKbps * 1024 : Math.max(0, restoreKbps) * 1024) }),
       });
-      return;
+      return Number.isFinite(before) && before! >= 0 ? before : undefined;
     }
     const mode = Number((await (await this.call('transfer/speedLimitsMode')).text()).trim());
     if ((mode === 1) !== limited) {
       await this.call('transfer/toggleSpeedLimitsMode', { method: 'POST' });
     }
+    return undefined;
   }
 
   /** Pauses/stops or resumes/starts torrents using the right endpoint for qBittorrent v4 (<2.11) vs v5 (>=2.11). */

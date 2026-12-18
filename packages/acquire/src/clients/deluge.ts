@@ -17,6 +17,7 @@ import {
 interface DeTorrent {
   name: string;
   total_size: number;
+  total_wanted?: number;
   total_done: number;
   progress: number;
   eta: number;
@@ -45,7 +46,7 @@ interface DeConfig {
   max_download_speed?: number;
 }
 
-const FIELDS = ['name', 'total_size', 'total_done', 'progress', 'eta', 'state', 'save_path', 'download_location', 'label', 'ratio', 'seeding_time', 'message', 'num_seeds', 'num_peers', 'download_payload_rate', 'upload_payload_rate'];
+const FIELDS = ['name', 'total_size', 'total_wanted', 'total_done', 'progress', 'eta', 'state', 'save_path', 'download_location', 'label', 'ratio', 'seeding_time', 'message', 'num_seeds', 'num_peers', 'download_payload_rate', 'upload_payload_rate'];
 const VALID_DELUGE_LABEL = /^[a-z0-9_-]+$/;
 const LOW_SPACE_BYTES = 1024 * 1024 * 1024;
 
@@ -131,7 +132,9 @@ export class DelugeClient implements DownloadClient {
     try {
       return await this.raw<T>(method, params);
     } catch (e) {
-      if (!(e instanceof RpcError) || e.code !== 1) throw e; // 1 = not authenticated
+      if (!(e instanceof RpcError)) throw e;
+      // 1 = not authenticated. Anything else may mean the daemon restarted and the web UI lost it ("Unknown method").
+      if (e.code !== 1 && (await this.raw<boolean>('web.connected', []).catch(() => true))) throw e;
       await this.login();
       return this.raw<T>(method, params);
     }
@@ -266,13 +269,20 @@ export class DelugeClient implements DownloadClient {
 
   async list(category?: string): Promise<QueueItem[]> {
     const filter = category ? { label: category.toLowerCase() } : {};
-    const ui = await this.call<{ torrents: Record<string, DeTorrent> | null }>('web.update_ui', [FIELDS, filter]);
+    let ui = await this.call<{ connected?: boolean; torrents?: Record<string, DeTorrent> | null }>('web.update_ui', [FIELDS, filter]);
+    if (ui.connected === false) {
+      // The web UI lost its daemon (e.g. after a restart); reconnect instead of reporting an empty queue.
+      await this.login();
+      ui = await this.raw('web.update_ui', [FIELDS, filter]);
+      if (ui.connected === false) throw new Error('Deluge web UI is not connected to a daemon');
+    }
     return Object.entries(ui.torrents ?? {}).map(([hash, t]) => {
       const dir = t.download_location || t.save_path;
       const item: QueueItem = {
         id: hash.toLowerCase(),
         name: t.name,
-        sizeBytes: t.total_size,
+        // total_wanted excludes files the user set to skip; total_size counts every file in the torrent.
+        sizeBytes: t.total_wanted ?? t.total_size,
         downloadedBytes: t.total_done,
         progress: clamp01(t.progress / 100),
         state: state(t),
@@ -309,7 +319,10 @@ export class DelugeClient implements DownloadClient {
     await this.call('core.remove_torrent', [id, deleteData]);
   }
 
-  async setThrottle(limited: boolean, limitKbps = 0): Promise<void> {
-    await this.call('core.set_config', [{ max_download_speed: limited ? (limitKbps > 0 ? limitKbps : 2000) : -1 }]);
+  async setThrottle(limited: boolean, limitKbps = 0, restoreKbps = 0): Promise<number | undefined> {
+    // max_download_speed is KiB/s; -1 (or any value <= 0) means unlimited.
+    const before = limited ? await this.call<number>('core.get_config_value', ['max_download_speed']).catch(() => undefined) : undefined;
+    await this.call('core.set_config', [{ max_download_speed: limited ? (limitKbps > 0 ? limitKbps : 2000) : restoreKbps > 0 ? restoreKbps : -1 }]);
+    return typeof before === 'number' ? Math.max(0, Math.round(before)) : undefined;
   }
 }

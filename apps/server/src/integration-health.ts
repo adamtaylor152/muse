@@ -664,7 +664,7 @@ export async function auditDownloadClient(
       code: 'rtorrent-remove-completed-keeps-files',
       severity: 'info',
       title: '“Remove completed” on rTorrent keeps files on disk',
-      detail: 'rTorrent’s XML-RPC API removes the torrent entry but cannot delete payload data remotely without an .rtorrent.rc erase hook.',
+      detail: 'rTorrent’s XML-RPC API removes the torrent entry but cannot delete payload data itself. Muse marks torrents whose data should go with d.custom5=1; files are deleted only if rTorrent has an erase hook for that flag (ruTorrent’s erasedata plugin, or an event.download.erased hook in .rtorrent.rc).',
     });
   }
 

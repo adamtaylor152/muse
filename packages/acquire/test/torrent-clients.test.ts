@@ -259,3 +259,149 @@ test('rTorrent: XML-RPC faults surface as plain errors', async () => {
   const stub = stubFetch(() => xml('<methodResponse><fault><value><struct><member><name>faultString</name><value><string>Could not find info-hash.</string></value></member></struct></value></fault></methodResponse>'));
   await assert.rejects(new RTorrentClient({ url: 'http://rt/RPC2', fetch: stub.fetch }).remove('x', false), { message: 'Could not find info-hash.' });
 });
+
+// ---------------------------------------------------------------- MUSE-125 client fixes
+
+test('qBittorrent 5.2+: a 409 add of a torrent already present succeeds; 409 for a missing one fails; 401 login is wrong credentials', async () => {
+  let present = true;
+  const stub = stubFetch((req) => {
+    const u = new URL(req.url);
+    if (u.pathname.endsWith('/auth/login')) return new Response(null, { status: 204, headers: { 'set-cookie': 'SID=x' } });
+    if (u.pathname.endsWith('/torrents/add')) return new Response('', { status: 409 });
+    if (u.pathname.endsWith('/torrents/info')) {
+      assert.equal(u.searchParams.get('hashes'), MAGNET_HASH);
+      return json(present ? [{ hash: MAGNET_HASH }] : []);
+    }
+    return new Response('', { status: 404 });
+  });
+  const qb = new QBittorrentClient({ url: 'http://qb:8080', fetch: stub.fetch });
+  assert.deepEqual(await qb.add({ url: MAGNET }), { id: MAGNET_HASH });
+  present = false;
+  await assert.rejects(qb.add({ url: MAGNET }), { message: 'qBittorrent rejected the torrent' });
+
+  const legacyDupe = stubFetch((req) => {
+    if (req.url.endsWith('/auth/login')) return new Response('Ok.', { headers: { 'set-cookie': 'SID=y' } });
+    if (req.url.endsWith('/torrents/add')) return new Response('Fails.');
+    return json([{ hash: MAGNET_HASH }]);
+  });
+  assert.deepEqual(await new QBittorrentClient({ url: 'http://qb:8080', fetch: legacyDupe.fetch }).add({ url: MAGNET }), { id: MAGNET_HASH });
+
+  const unauthorized = stubFetch(() => new Response('', { status: 401 }));
+  assert.deepEqual(await new QBittorrentClient({ url: 'http://qb:8080', fetch: unauthorized.fetch }).test(), { ok: false, error: 'Wrong username or password' });
+});
+
+test('qBittorrent throttle: engaging a cap returns the user’s own limit and release restores it', async () => {
+  const limits: string[] = [];
+  const stub = stubFetch(async (req) => {
+    const u = new URL(req.url);
+    if (u.pathname.endsWith('/auth/login')) return new Response('Ok.', { headers: { 'set-cookie': 'SID=x' } });
+    if (u.pathname.endsWith('/transfer/downloadLimit')) return new Response(String(3000 * 1024));
+    if (u.pathname.endsWith('/transfer/setDownloadLimit')) limits.push(new URLSearchParams(await req.text()).get('limit')!);
+    return new Response('');
+  });
+  const qb = new QBittorrentClient({ url: 'http://qb:8080', fetch: stub.fetch });
+  assert.equal(await qb.setThrottle(true, 500), 3000);
+  await qb.setThrottle(false, 500, 3000);
+  assert.deepEqual(limits, [String(500 * 1024), String(3000 * 1024)]);
+});
+
+test('Transmission: seed time is not sent as seedIdleLimit; throttle restores the user’s limit and alt-speed leaves it alone', async () => {
+  const sets: Record<string, unknown>[] = [];
+  const stub = stubFetch(async (req) => {
+    const { method, arguments: args } = await req.json();
+    if (method === 'session-get') return json({ result: 'success', arguments: { 'rpc-version': 17, 'speed-limit-down': 800, 'speed-limit-down-enabled': true } });
+    if (method === 'torrent-add') return json({ result: 'success', arguments: { 'torrent-added': { hashString: MAGNET_HASH } } });
+    sets.push({ method, ...args });
+    return json({ result: 'success', arguments: {} });
+  });
+  const tr = new TransmissionClient({ url: 'http://tr:9091', fetch: stub.fetch });
+  await tr.add({ url: MAGNET, seedRatioLimit: 2, seedTimeMinutes: 4320 });
+  assert.deepEqual(sets[0], { method: 'torrent-set', ids: [MAGNET_HASH], seedRatioMode: 1, seedRatioLimit: 2 });
+
+  sets.length = 0;
+  assert.equal(await tr.setThrottle(true, 300), 800);
+  await tr.setThrottle(false, 300, 800);
+  await tr.setThrottle(true, 300);
+  await tr.setThrottle(false, 300);
+  await tr.setThrottle(true);
+  await tr.setThrottle(false);
+  assert.deepEqual(sets.map(({ method: _m, ...a }) => a), [
+    { 'speed-limit-down': 300, 'speed-limit-down-enabled': true },
+    { 'speed-limit-down': 800, 'speed-limit-down-enabled': true },
+    { 'speed-limit-down': 300, 'speed-limit-down-enabled': true },
+    { 'speed-limit-down-enabled': false },
+    { 'alt-speed-enabled': true },
+    { 'alt-speed-enabled': false },
+  ]);
+});
+
+test('Deluge: reconnects to the daemon after it restarts, sizes by total_wanted, and restores the speed limit', async () => {
+  let connected = true;
+  let connects = 0;
+  const speeds: number[] = [];
+  const stub = stubFetch(async (req) => {
+    const { method, params, id } = await req.json();
+    const ok = (result: unknown) => json({ id, result, error: null }, { headers: { 'set-cookie': '_session_id=s' } });
+    if (method === 'auth.login') return ok(true);
+    if (method === 'web.connected') return ok(connected);
+    if (method === 'web.get_hosts') return ok([['host1', '127.0.0.1', 58846, 'Online']]);
+    if (method === 'web.connect') { connected = true; connects++; return ok(null); }
+    if (!connected && method !== 'web.update_ui') return json({ id, result: null, error: { message: 'Unknown method', code: 2 } });
+    if (method === 'web.update_ui') {
+      if (!connected) return ok({ connected: false });
+      return ok({ connected: true, torrents: { ABC: { name: 'a', total_size: 2000, total_wanted: 1500, total_done: 750, progress: 50, eta: 10, state: 'Downloading', num_seeds: 1 } } });
+    }
+    if (method === 'core.get_config_value') return ok(700);
+    if (method === 'core.set_config') { speeds.push(params[0].max_download_speed); return ok(null); }
+    return ok(null);
+  });
+  const de = new DelugeClient({ url: 'http://d:8112', password: 'x', fetch: stub.fetch });
+  assert.equal((await de.list())[0]!.sizeBytes, 1500);
+
+  connected = false; // daemon restarted
+  assert.equal((await de.list())[0]!.id, 'abc');
+  connected = false;
+  assert.equal(await de.setThrottle(true, 100), 700);
+  await de.setThrottle(false, 100, 700);
+  await de.setThrottle(true, 100);
+  await de.setThrottle(false, 100);
+  assert.deepEqual(speeds, [100, 700, 100, -1]);
+  assert.equal(connects, 2);
+});
+
+test('rTorrent: seeders from d.peers_complete, magnet metadata has unknown size, deleteData flags d.custom5, throttle restores', async () => {
+  const methods: { method: string; body: string }[] = [];
+  const ok = () => xml('<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>');
+  const stub = stubFetch(async (req) => {
+    const body = await req.text();
+    const method = /<methodName>([^<]+)<\/methodName>/.exec(body)![1]!;
+    methods.push({ method, body });
+    if (method === 'd.multicall2') {
+      assert.match(body, /d\.peers_complete=/);
+      assert.match(body, /d\.is_meta=/);
+      const row = (vals: (string | number)[]) => `<value><array><data>${vals.map((v) => typeof v === 'number' ? `<value><i8>${v}</i8></value>` : `<value><string>${v}</string></value>`).join('')}</data></array></value>`;
+      // hash, name, size, done, rate, open, active, complete, dir, label, ratio, message, peers_complete, hashing, finished, base_path, multi, up, is_meta
+      return xml(`<methodResponse><params><param><value><array><data>
+        ${row(['AB12', 'dl', 1000, 250, 50, 1, 1, 0, '/dl', '', 0, '', 7, 0, 0, '', 0, 0, 0])}
+        ${row(['MAG1', 'magnet', 312, 312, 0, 1, 1, 1, '/dl', '', 0, '', 0, 0, 0, '', 0, 0, 1])}
+      </data></array></value></param></params></methodResponse>`);
+    }
+    if (method === 'throttle.global_down.max_rate') return xml(`<methodResponse><params><param><value><i8>${900 * 1024}</i8></value></param></params></methodResponse>`);
+    return ok();
+  });
+  const rt = new RTorrentClient({ url: 'http://rt:8000', fetch: stub.fetch });
+  const [dl, mag] = await rt.list();
+  assert.equal(dl!.seeders, 7);
+  assert.deepEqual([mag!.sizeBytes, mag!.progress, mag!.state, mag!.stage], [0, 0, 'downloading', 'metadata']);
+
+  methods.length = 0;
+  await rt.remove('ab12', true);
+  await rt.remove('cd34', false);
+  assert.deepEqual(methods.map((m) => m.method), ['d.custom5.set', 'd.erase', 'd.erase']);
+  assert.match(methods[0]!.body, /<string>AB12<\/string>.*<string>1<\/string>/s);
+
+  methods.length = 0;
+  assert.equal(await rt.setThrottle(true, 100), 900);
+  await rt.setThrottle(false, 100, 900);
+  assert.match(methods.at(-1)!.body, /<i4>900<\/i4>/);
+});

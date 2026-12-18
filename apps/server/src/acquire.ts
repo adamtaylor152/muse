@@ -556,7 +556,12 @@ export async function activeIndexers(db: pg.Pool, mode: SearchMode) {
        and (h.cooldown_until is null or h.cooldown_until < now())
      order by i.priority, i.name`,
   );
-  return rows.filter((r) => indexerOptions(r)[MODE_OPTION[mode]]);
+  const now = Date.now();
+  return rows.filter((r) => {
+    const till = r.options?.prowlarrDisabledTill;
+    if (typeof till === 'string' && Date.parse(till) > now) return false; // Prowlarr has this indexer in backoff
+    return indexerOptions(r)[MODE_OPTION[mode]];
+  });
 }
 
 const clientSessionCache = new Map<string, { sig: string; client: DownloadClient }>();
@@ -3849,6 +3854,8 @@ export type StreamThrottleState = {
   updatedAt: string;
   clientsUpdated: number;
   pendingClients: string[];
+  /** Each client's own download limit (KB/s, 0 = unlimited) read before a cap was engaged; restored on release. */
+  priorKbps?: Record<string, number>;
 };
 
 /** Per-server active sessions so multi-server setups never flap throttle state. */
@@ -3874,6 +3881,7 @@ export async function applyDownloadThrottle(
   const targetIds = opts.onlyClients ? new Set(opts.onlyClients) : null;
   let clientsUpdated = 0;
   const pendingClients: string[] = [];
+  const priorKbps: Record<string, number> = { ...(prev?.priorKbps ?? {}) };
   for (const row of rows) {
     if (targetIds && !targetIds.has(row.id)) continue;
     const cli = clientFor(row, opts.fetch);
@@ -3881,9 +3889,14 @@ export async function applyDownloadThrottle(
     try {
       // If switching from an engaged cap to alt-speed (or vice versa) while staying limited, release the old mechanism first.
       if (limited && prev?.limited && prev.mechanism && prev.mechanism !== mechanism) {
-        await cli.setThrottle(false, prev.mechanism === 'cap' ? Math.max(1, prev.limitKbps || 1) : 0);
+        await cli.setThrottle(false, prev.mechanism === 'cap' ? Math.max(1, prev.limitKbps || 1) : 0, priorKbps[row.id]);
+        delete priorKbps[row.id];
       }
-      await cli.setThrottle(limited, targetKbps);
+      const before = await cli.setThrottle(limited, targetKbps, limited ? undefined : priorKbps[row.id]);
+      if (!limited) delete priorKbps[row.id];
+      // Remember the user's own limit once; never record Muse's own cap read back while already throttled.
+      else if (typeof before === 'number' && priorKbps[row.id] === undefined
+        && before !== targetKbps && !(prev?.limited && before === prev.limitKbps)) priorKbps[row.id] = before;
       clientsUpdated++;
     } catch {
       pendingClients.push(row.id);
@@ -3904,6 +3917,7 @@ export async function applyDownloadThrottle(
     updatedAt: new Date().toISOString(),
     clientsUpdated,
     pendingClients,
+    ...(Object.keys(priorKbps).length ? { priorKbps } : {}),
   };
   await setSetting(db, 'downloads.throttleState', state);
   publish('queue', { throttle: state });
