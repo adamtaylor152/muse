@@ -569,3 +569,26 @@ test('applyWorkBatch survives deleted/remapped root_folder & target_id and apply
   );
   assert.equal(applied.imported, 1);
 });
+
+test('a repeat import sync only queues metadata refreshes for works it created', { skip }, async () => {
+  const work = {
+    kind: 'movie' as const,
+    title: 'Sync Twice Movie',
+    year: 2020,
+    aliases: [{ provider: 'tmdb', namespace: 'movie', value: '8887771' }],
+    monitored: true,
+    files: [],
+  };
+  const ctx = { roots: new Map<string, string>(), targets: new Map<number, string>(), sharedFolders: [] };
+  const jobsFor = async (id: string) =>
+    (await db.query(`select 1 from job where kind = 'refresh-metadata' and payload->>'workId' = $1`, [id])).rowCount;
+
+  await applyWorkBatch(db, [work], ctx);
+  const { rows: [w] } = await db.query<{ id: string }>(`select id from work where title = 'Sync Twice Movie'`);
+  assert.equal(await jobsFor(w!.id), 1, 'a new work is refreshed');
+
+  await db.query(`delete from job where kind = 'refresh-metadata' and payload->>'workId' = $1`, [w!.id]);
+  const again = await applyWorkBatch(db, [work], ctx);
+  assert.equal(again.matched, 1);
+  assert.equal(await jobsFor(w!.id), 0, 'the 30-minute sync must not re-refresh a work it already has');
+});

@@ -851,3 +851,59 @@ test('MUSE-121: cursor-paginated work linking, multi-ID fallback, batch episode 
   const epAgain = await linkEpisodeMuseIds(db, mockAgg, { maxBatches: 1, pauseMs: 0 });
   assert.equal(epAgain.episodesLinked, 0);
 });
+
+test('backfill remembers unmatchable works in Postgres and backs off live lookups across restarts', { skip }, async () => {
+  const { id: workId } = await upsertWork(db, {
+    kind: 'movie',
+    title: 'Nowhere To Be Found',
+    year: 2001,
+    aliases: [{ provider: 'tmdb', namespace: 'movie', value: '4040404' }],
+    monitored: true,
+  });
+  let liveCalls = 0;
+  const agg = () => aggregator('https://agg.test', {
+    fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (body && !body.includes('"cacheOnly":true')) liveCalls++;
+      if (String(input).endsWith('/v1/muse/resolve')) {
+        return new Response(JSON.stringify({ requested: 1, hydrated: 0, cacheHits: 0, items: {} }), { status: 200, headers: { [AGGREGATOR_HEADER]: '1', 'content-type': 'application/json' } });
+      }
+      if (String(input).endsWith('/v1/titles/batch')) {
+        return new Response(JSON.stringify({ requested: 1, hydrated: 0, cacheHits: 0, items: [] }), { status: 200, headers: { [AGGREGATOR_HEADER]: '1', 'content-type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404, headers: { [AGGREGATOR_HEADER]: '1' } });
+    }) as unknown as typeof fetch,
+  });
+  const opts = { maxReverifyBatches: 0, maxCacheBatches: 0, maxLiveBatches: 2, maxDirect: 5, cachePauseMs: 0, livePauseMs: 0, reschedule: false };
+
+  await backfillMetadata(db, undefined, agg(), opts);
+  assert.ok(liveCalls > 0, 'the first run tries the work live');
+  const { rows: [b1] } = await db.query<{ fail_count: number; wait: number }>(
+    `select fail_count, extract(epoch from retry_after - now())::float8 as wait from work_hydrate_backoff where work_id = $1`, [workId]);
+  assert.equal(b1?.fail_count, 1);
+  assert.ok(b1!.wait > 3000 && b1!.wait <= 3600, `first retry in ~1h, got ${b1!.wait}s`);
+
+  // A new pool has no in-memory cooldown (as after a restart): the Postgres backoff alone must keep it from asking.
+  const fresh = new pg.Pool({ connectionString: url, options: `-c search_path=${schema},public` });
+  try {
+    const before = liveCalls;
+    await backfillMetadata(fresh, undefined, agg(), opts);
+    assert.equal(liveCalls, before, 'no live lookups while backing off');
+
+    // Once due, the next failure waits 6 hours.
+    await db.query(`update work_hydrate_backoff set retry_after = now() - interval '1 second' where work_id = $1`, [workId]);
+    const fresh2 = new pg.Pool({ connectionString: url, options: `-c search_path=${schema},public` });
+    try {
+      await backfillMetadata(fresh2, undefined, agg(), opts);
+    } finally {
+      await fresh2.end();
+    }
+    const { rows: [b2] } = await db.query<{ fail_count: number; wait: number }>(
+      `select fail_count, extract(epoch from retry_after - now())::float8 as wait from work_hydrate_backoff where work_id = $1`, [workId]);
+    assert.equal(b2?.fail_count, 2);
+    assert.ok(b2!.wait > 5 * 3600, `second retry in ~6h, got ${b2!.wait}s`);
+  } finally {
+    await fresh.end();
+  }
+  await db.query(`delete from work where id = $1`, [workId]);
+});

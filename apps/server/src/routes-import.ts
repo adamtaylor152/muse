@@ -463,7 +463,9 @@ export async function applyWorkBatch(
       const hasTmdbId = w.aliases.some((a) => a.provider === 'tmdb' && /^\d+$/.test(a.value));
       // For bulk imports (> 50 works), let batched backfill-metadata (50/call cacheOnly first) hydrate works that
       // already carry a TMDB ID instead of enqueueing tens of thousands of individual refresh-metadata jobs.
-      if (!hasTmdbId || works.length <= 50) {
+      // Only new works: the periodic sync re-reads every title, and re-refreshing ones we already have spends
+      // provider quota for nothing (backfill picks up any still missing metadata, and the change feed updates the rest).
+      if (upserted.created && (!hasTmdbId || works.length <= 50)) {
         await enqueue(db, 'refresh-metadata', { workId: upserted.id }, { dedupeKey: `refresh-metadata:${upserted.id}` });
       }
     }
