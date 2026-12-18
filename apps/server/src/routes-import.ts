@@ -418,6 +418,22 @@ export async function applyWorkBatch(
       ...(w.scores ? { scores: w.scores } : {}),
       ...(w.genres?.length ? { genres: w.genres } : {}),
     };
+    // For a work we already had: its season choices before this sync, whether it has metadata yet, and whether backfill
+    // is backing off it. Decides below whether the sync needs to queue anything for it.
+    const prior = upserted.created || (w.kind !== 'movie' && w.kind !== 'series')
+      ? undefined
+      : (await db.query<{ monitoring: Record<string, boolean> | null; has_metadata: boolean; backing_off: boolean }>(
+        `select w.metadata->'importedMonitoring' as monitoring,
+                (exists (select 1 from source_record ms where ms.provider = 'muse' and ms.value = w.muse_id)
+                 or exists (select 1 from external_id te
+                            join source_record ts on ts.provider = 'tmdb' and ts.namespace = (case when te.namespace = 'series' then 'tv' else te.namespace end) and ts.value = te.value
+                            where te.work_id = w.id and te.provider = 'tmdb' and te.status = 'current')
+                 or exists (select 1 from source_record tv join external_id e on e.provider = 'tvdb' and e.value = tv.value and e.status = 'current'
+                            where tv.provider = 'tvdb' and e.work_id = w.id)) as has_metadata,
+                exists (select 1 from work_hydrate_backoff b where b.work_id = w.id and b.retry_after > now()) as backing_off
+         from work w where w.id = $1`,
+        [upserted.id],
+      ).catch(() => ({ rows: [] }))).rows[0];
     try {
       await db.query(
         `update work set metadata = metadata || $2::jsonb, target_id = coalesce(target_id, $3) where id = $1`,
@@ -463,8 +479,16 @@ export async function applyWorkBatch(
       const hasTmdbId = w.aliases.some((a) => a.provider === 'tmdb' && /^\d+$/.test(a.value));
       // For bulk imports (> 50 works), let batched backfill-metadata (50/call cacheOnly first) hydrate works that
       // already carry a TMDB ID instead of enqueueing tens of thousands of individual refresh-metadata jobs.
-      if (!hasTmdbId || works.length <= 50) {
+      // The periodic sync re-reads every title: refresh only new works, and ones still without metadata that backfill
+      // isn't backing off (it can't run TVDB-only), so existing titles don't spend provider quota every 30 minutes.
+      const wanted = upserted.created || (prior !== undefined && !prior.has_metadata && !prior.backing_off);
+      if (wanted && (!hasTmdbId || works.length <= 50)) {
         await enqueue(db, 'refresh-metadata', { workId: upserted.id }, { dedupeKey: `refresh-metadata:${upserted.id}` });
+      }
+      if (w.kind === 'series' && prior && JSON.stringify(prior.monitoring ?? {}) !== JSON.stringify(seasons)) {
+        // Season choices changed in the source app: re-apply them to the episodes. Queued even alongside a refresh,
+        // since not every refresh path (TVDB-only) queues an episode sync; the shared dedupe key keeps it to one job.
+        await enqueue(db, 'sync-episodes', { workId: upserted.id }, { dedupeKey: `sync-episodes:${upserted.id}` });
       }
     }
   }

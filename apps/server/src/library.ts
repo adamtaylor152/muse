@@ -1249,6 +1249,24 @@ const hydrationTrackers = new WeakMap<pg.Pool, HydrationTracker>();
 const HYDRATE_COOLDOWN_MS = 10 * 60_000;
 const CACHE_MISS_TTL_MS = 60 * 60_000;
 
+/** Remembers in Postgres that live backfill couldn't match these works; each further failure waits longer (1h, 6h, 1d, 7d). */
+async function noteHydrateFailures(db: pg.Pool, workIds: string[]) {
+  if (!workIds.length) return;
+  await db.query(
+    `insert into work_hydrate_backoff (work_id, fail_count, retry_after)
+     select id, 1, now() + interval '1 hour' from unnest($1::uuid[]) id
+     on conflict (work_id) do update set
+       fail_count = work_hydrate_backoff.fail_count + 1,
+       retry_after = now() + (array['1 hour', '6 hours', '1 day', '7 days']::interval[])[least(work_hydrate_backoff.fail_count + 1, 4)]`,
+    [workIds],
+  ).catch(() => undefined); // before the migration: the in-memory cooldown still applies
+}
+
+async function clearHydrateFailures(db: pg.Pool, workIds: string[]) {
+  if (!workIds.length) return;
+  await db.query(`delete from work_hydrate_backoff where work_id = any ($1::uuid[])`, [workIds]).catch(() => undefined);
+}
+
 function trackerFor(db: pg.Pool): HydrationTracker {
   let t = hydrationTrackers.get(db);
   if (!t) {
@@ -2878,7 +2896,7 @@ export async function backfillMetadata(
   let aggTmdbExhausted = false;
   let batchSupported = Boolean(agg);
 
-  const selectHydrationBatch = async (exclude: string[], limit: number): Promise<BatchCandidate[]> => {
+  const selectHydrationBatch = async (exclude: string[], limit: number, live = false): Promise<BatchCandidate[]> => {
     const { rows } = await db.query<{
       work_id: string;
       kind: 'movie' | 'series';
@@ -2904,6 +2922,7 @@ export async function backfillMetadata(
            or exists (select 1 from external_id ex where ex.work_id = w.id and ex.status = 'current' and ex.provider in ('tmdb', 'tvdb', 'imdb'))
          )
          and not (w.id = any ($1::uuid[]))
+         ${live ? 'and not exists (select 1 from work_hydrate_backoff b where b.work_id = w.id and b.retry_after > now())' : ''}
        order by w.added_at desc, w.id
        limit $2`,
       [exclude, limit],
@@ -3038,13 +3057,23 @@ export async function backfillMetadata(
     if (rev.rateLimited) rateLimited = true;
   }
 
+  // Works matched since they failed (cache pass, MuseID linking, a manual refresh) no longer need a backoff.
+  await db.query(
+    `delete from work_hydrate_backoff b using work w
+     where w.id = b.work_id
+       and (exists (select 1 from source_record ms where ms.provider = 'muse' and ms.value = w.muse_id)
+         or exists (select 1 from external_id te
+                    join source_record ts on ts.provider = 'tmdb' and ts.namespace = (case when te.namespace = 'series' then 'tv' else te.namespace end) and ts.value = te.value
+                    where te.work_id = w.id and te.provider = 'tmdb' and te.status = 'current'))`,
+  ).catch(() => undefined);
+
   // Pass 2: Paced live batch hydration for works still missing source_record (cold misses not yet on aggregator).
   if (agg && batchSupported && !rateLimited && !aggTmdbExhausted) {
     const failedLiveIds = [...tracker.failedAt.entries()]
       .filter(([, at]) => Date.now() - at < HYDRATE_COOLDOWN_MS)
       .map(([id]) => id);
     for (let b = 0; b < maxLiveBatches; b++) {
-      const candidates = await selectHydrationBatch(failedLiveIds, 20);
+      const candidates = await selectHydrationBatch(failedLiveIds, 20, true);
       if (!candidates.length) break;
       try {
         const res = await hydrateBatchViaAggregator(db, agg, candidates, { cacheOnly: false });
@@ -3054,6 +3083,7 @@ export async function backfillMetadata(
         }
         liveHydrated += res.hydrated.length;
         for (const id of res.hydrated) tracker.cacheMissAt.delete(id);
+        await clearHydrateFailures(db, res.hydrated);
         for (const m of res.misses) {
           if (rateLimited || (!hasDirectTmdbKey && metadataCooldownRemainingMs(db) > 0)) {
             rateLimited = true;
@@ -3064,12 +3094,14 @@ export async function backfillMetadata(
           if (r === 'ok') {
             directHydrated++;
             tracker.cacheMissAt.delete(m.workId);
+            await clearHydrateFailures(db, [m.workId]);
           } else if (r === 'rate-limited') {
             rateLimited = true;
             break;
           } else {
             tracker.failedAt.set(m.workId, Date.now());
             failedLiveIds.push(m.workId);
+            await noteHydrateFailures(db, [m.workId]);
           }
         }
         if (rateLimited) break;
@@ -3103,6 +3135,7 @@ export async function backfillMetadata(
          )
          ${batchSupported && !aggTmdbExhausted ? `and w.muse_id is null and not exists (select 1 from external_id ex where ex.work_id = w.id and ex.status = 'current' and ex.provider in ('tmdb', 'tvdb', 'imdb'))` : ''}
          and not (w.id = any ($1::uuid[]))
+         and not exists (select 1 from work_hydrate_backoff b where b.work_id = w.id and b.retry_after > now())
        order by w.added_at desc, w.id
        limit $2`,
       [skipFailed, maxDirect],
@@ -3111,11 +3144,13 @@ export async function backfillMetadata(
       const outcome = await hydrateOneWork(db, tmdb, r.id, agg, { hasDirectTmdbKey, fetch: opts.fetch });
       if (outcome === 'ok') {
         directHydrated++;
+        await clearHydrateFailures(db, [r.id]);
       } else if (outcome === 'rate-limited') {
         rateLimited = true;
         break;
       } else {
         tracker.failedAt.set(r.id, Date.now());
+        await noteHydrateFailures(db, [r.id]);
       }
     }
   }
