@@ -18,9 +18,40 @@ export type About = {
   release_dates?: { results: { iso_3166_1: string; release_dates: { certification: string; type: number; release_date: string }[] }[] };
   content_ratings?: { results: { iso_3166_1: string; rating: string }[] };
   'watch/providers'?: { results: Record<string, Providers> };
-  /** Added by the assembled record: external IDs and scores from OMDb/IMDb/TVDB. */
-  muse?: { ids?: { imdb?: string | null; tvdb?: number | null }; scores?: Ratings };
+  /** Added by the assembled record: external IDs and scores from OMDb/IMDb/TVDB, and MuseID's credits and production details. */
+  muse?: { ids?: { imdb?: string | null; tvdb?: number | null }; scores?: Ratings; credits?: MuseCredits; production?: MuseProduction };
 };
+
+type MusePerson = { name: string; tmdbId?: number; profilePath?: string | null };
+type MuseCredits = { cast: (MusePerson & { character?: string })[]; crew?: (MusePerson & { job: string })[]; creators?: MusePerson[] };
+type MuseProduction = {
+  tagline?: string; homepage?: string; budget?: number; revenue?: number; companies?: Named[]; networks?: Named[];
+  countries?: { iso: string; name: string }[]; numberOfSeasons?: number; numberOfEpisodes?: number;
+};
+
+/**
+ * The title as MuseID has it: its cast, crew and production details (merged from every provider, with curated fixes)
+ * laid over TMDB's own, in TMDB's shape so everything that reads the page keeps working. Fields MuseID doesn't have
+ * stay as TMDB sent them. Trailers stay TMDB's: they come in the viewer's language.
+ */
+export function withMuse<T extends About>(d: T): T {
+  const c = d.muse?.credits;
+  const p = d.muse?.production;
+  const person = (x: MusePerson) => ({ id: x.tmdbId, name: x.name });
+  const set = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+  return {
+    ...d,
+    ...(c && set({
+      credits: { cast: c.cast.filter((x) => x.tmdbId).map((x) => ({ id: x.tmdbId, name: x.name, profile_path: x.profilePath ?? null, character: x.character })), crew: (c.crew ?? []).map((x) => ({ ...person(x), job: x.job })) },
+      created_by: c.creators?.map(person),
+    })),
+    ...(c && { aggregate_credits: undefined }), // MuseID's cast already covers every season
+    ...(p && set({
+      tagline: p.tagline, homepage: p.homepage, budget: p.budget, revenue: p.revenue, production_companies: p.companies, networks: p.networks,
+      production_countries: p.countries?.map((x) => ({ iso_3166_1: x.iso, name: x.name })), number_of_seasons: p.numberOfSeasons, number_of_episodes: p.numberOfEpisodes,
+    })),
+  };
+}
 
 export type Fact = { label: string; value: string };
 export type Ratings = { imdb?: number; imdbVotes?: number; rottenTomatoes?: number; metacritic?: number };

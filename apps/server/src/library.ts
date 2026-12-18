@@ -512,7 +512,7 @@ type TmdbDetails = {
   content_ratings?: { results?: { iso_3166_1?: string; rating?: string }[] };
   external_ids?: { imdb_id?: string | null; tvdb_id?: number | null };
   museId?: string | null;
-  muse?: { museId?: string | null; ids?: { muse?: string | null; imdb?: string | null; tvdb?: number | null }; scores?: LibraryScores };
+  muse?: { museId?: string | null; ids?: { muse?: string | null; imdb?: string | null; tvdb?: number | null }; scores?: LibraryScores; credits?: unknown; production?: unknown };
 };
 
 const extractCertification = (d: TmdbDetails): string | null => {
@@ -646,7 +646,6 @@ export async function applyMuseEntity(
       runtime?: number;
       original_language?: string;
       belongs_to_collection?: { id?: number; name: string; poster_path?: string | null; backdrop_path?: string | null };
-      credits?: unknown;
     } = {
       id: c.ids.tmdb,
       museId: entity.museId,
@@ -669,7 +668,6 @@ export async function applyMuseEntity(
           backdrop_path: c.collection.backdropPath ?? null,
         },
       } : {}),
-      ...(c.credits !== undefined ? { credits: c.credits } : {}),
       ...(isMovie && c.certification ? { release_dates: { results: [{ iso_3166_1: 'US', release_dates: [{ certification: c.certification }] }] } } : {}),
       ...(!isMovie && c.certification ? { content_ratings: { results: [{ iso_3166_1: 'US', rating: c.certification }] } } : {}),
       ...(c.genres?.length ? { genres: c.genres.map((name) => ({ name })) } : {}),
@@ -679,6 +677,8 @@ export async function applyMuseEntity(
         museId: entity.museId,
         ids: c.ids,
         scores: normalizeScores(c.scores) ?? undefined,
+        // MuseID's own shape, kept apart from TMDB's `credits` (whose cast the title page links by TMDB person ID).
+        ...((c.compiler ?? 1) >= 2 ? { credits: c.credits, production: c.production } : {}),
       },
     };
     await saveTmdbRecord(db, type, tmdbCompat);

@@ -480,6 +480,9 @@ test('MUSE-119 P0 #1-#6 + P1 #8-#9: stranded MuseID hydration, addToLibrary, mat
                 certification: 'R',
                 originalLanguage: 'en',
                 collection: { id: 9001, name: 'Crime Classics' },
+                compiler: 2,
+                credits: { cast: [{ name: 'Al Pacino', tmdbId: 1158, character: 'Hanna' }], directors: ['Michael Mann'], writers: [] },
+                production: { budget: 60000000 },
                 ids: { muse: strandedMuseId, tmdb: 949, imdb: 'tt0113277' },
                 revision: 1,
               },
@@ -563,6 +566,10 @@ test('MUSE-119 P0 #1-#6 + P1 #8-#9: stranded MuseID hydration, addToLibrary, mat
   assert.equal(certification(heatSr!.payload), 'R');
   assert.equal(heatSr!.payload.original_language, 'en');
   assert.deepEqual((heatSr!.payload.belongs_to_collection as { name?: string })?.name, 'Crime Classics');
+  // MuseID's credits sit under `muse`, never in TMDB's `credits` slot (whose cast the title page links by person ID).
+  assert.equal(heatSr!.payload.credits, undefined);
+  assert.deepEqual((heatSr!.payload.muse as { credits?: { cast: unknown[] } }).credits?.cast, [{ name: 'Al Pacino', tmdbId: 1158, character: 'Hanna' }]);
+  assert.deepEqual((heatSr!.payload.muse as { production?: unknown }).production, { budget: 60000000 });
 
   // Verify P0 #4: linkLibraryMuseIds linked both movie and artist, and museIdCoverageStats reflects it
   const { rows: linkedCheck } = await db.query<{ id: string; muse_id: string | null }>(

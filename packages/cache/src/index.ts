@@ -491,6 +491,10 @@ export type MuseEntityCanonical = {
   originalLanguage?: string | null;
   collection?: { id?: number; name: string; posterPath?: string | null; backdropPath?: string | null } | null;
   credits?: unknown;
+  /** Production details (studios, networks, countries, budget…), from MuseID compiler 2 on. */
+  production?: unknown;
+  /** Which version of the aggregator's compiler built this record; 2 added full credits and `production`. */
+  compiler?: number;
   genres?: string[];
   posterPath?: string | null;
   backdropPath?: string | null;
