@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import Fastify from 'fastify';
-import { setSetting } from '../src/jobs.ts';
+import { retryDownloadDataDelete } from '../src/acquire.ts';
+import { runOne, setSetting } from '../src/jobs.ts';
 import { seedingRoutes } from '../src/seeding.ts';
 import { skip, testDb } from './db.ts';
 
@@ -95,6 +96,57 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
     }
     await app.close();
   } finally {
+    await rm(tmp, { recursive: true, force: true });
+    await drop();
+  }
+});
+
+// Root ignores the read-only folder this test uses to make the delete fail.
+test('a failed rTorrent local delete is queued and retried until it succeeds', { skip: skip || (process.getuid?.() === 0 && 'running as root') }, async () => {
+  const { db, drop } = await testDb('rtorrent_delete_retry');
+  const tmp = await realpath(await mkdtemp(join(tmpdir(), 'muse-rt-retry-')));
+  const parent = join(tmp, 'downloads');
+  const download = join(parent, 'Movie.2024.1080p');
+  try {
+    await mkdir(download, { recursive: true });
+    await writeFile(join(download, 'movie.mkv'), 'payload');
+    const { rows: [client] } = await db.query<{ id: string }>(
+      `insert into download_client (name, implementation, settings, enabled, category)
+       values ('rTorrent', 'rtorrent', '{"url":"http://rt.test:8000/RPC2"}', true, 'movies') returning id`,
+    );
+    await setSetting(db, 'pathMappings', [{ id: 'm1', clientId: client!.id, remote: '/remote', local: tmp }]);
+    let listed = true;
+    const fetchStub = (async (_url: string | URL, init?: RequestInit) => {
+      const method = /<methodName>([^<]+)<\/methodName>/.exec(String(init?.body ?? ''))![1]!;
+      const vals = ['AA11', 'Movie.2024.1080p', 7, 7, 0, 1, 1, 1, '/remote/downloads/Movie.2024.1080p', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Movie.2024.1080p', 1, 0, 0];
+      const row = `<value><array><data>${vals.map((v) => (typeof v === 'number' ? `<value><i8>${v}</i8></value>` : `<value><string>${v}</string></value>`)).join('')}</data></array></value>`;
+      if (method === 'd.erase') listed = false;
+      const body = method === 'd.multicall2' ? `<array><data>${listed ? row : ''}</data></array>` : '<i4>0</i4>';
+      return new Response(`<methodResponse><params><param><value>${body}</value></param></params></methodResponse>`, { headers: { 'content-type': 'text/xml' } });
+    }) as typeof fetch;
+    const handlers = { 'delete-download-data': (p: Record<string, unknown>, m?: { attempts: number; maxAttempts: number }) => retryDownloadDataDelete(db, p, m, fetchStub) };
+    const job = async () => (await db.query<{ status: string; attempts: number }>(`select status, attempts from job where kind = 'delete-download-data'`)).rows;
+
+    await chmod(parent, 0o555); // MUSE can't delete inside the download folder yet
+    const app = Fastify();
+    seedingRoutes(app, { db, fetch: fetchStub });
+    const res = await app.inject({ method: 'DELETE', url: `/api/seeding/torrents/${client!.id}/aa11?deleteData=true` });
+    await app.close();
+    assert.equal(res.statusCode, 200, 'the client removal is committed even though the local delete failed');
+    assert.equal(await exists(download), true);
+    assert.deepEqual(await job(), [{ status: 'queued', attempts: 0 }]);
+
+    assert.equal(await runOne(db, handlers), true);
+    assert.deepEqual(await job(), [{ status: 'queued', attempts: 1 }], 'still failing: backed off for another try');
+    assert.equal(await exists(download), true);
+
+    await chmod(parent, 0o755);
+    await db.query(`update job set run_after = now() where kind = 'delete-download-data'`);
+    assert.equal(await runOne(db, handlers), true);
+    assert.equal((await job())[0]!.status, 'done');
+    assert.equal(await exists(download), false, 'the retry deleted the payload');
+  } finally {
+    await chmod(parent, 0o755).catch(() => undefined);
     await rm(tmp, { recursive: true, force: true });
     await drop();
   }

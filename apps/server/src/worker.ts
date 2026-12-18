@@ -2,7 +2,7 @@ import { IndexerError } from '@muse/acquire';
 import { isTmdbNotFoundError, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { activeIndexers, ALT_TITLES_SQL, checkQueue, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, normTitle, processPendingReleases, resolveIndexerCategories, searchWork } from './acquire.ts';
+import { activeIndexers, ALT_TITLES_SQL, checkQueue, retryDownloadDataDelete, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, normTitle, processPendingReleases, resolveIndexerCategories, searchWork } from './acquire.ts';
 import { importTrackedDownload } from './tracked-downloads.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
@@ -75,6 +75,7 @@ export function coreHandlers(
       for (const r of (await db.query<RootFolder>(`select id, path, kind from root_folder`)).rows) await scanRoot(db, tmdb, r, { agg });
     },
     'search-work': async ({ workId }) => searchWork(db, String(workId), f),
+    'delete-download-data': async (payload, meta) => retryDownloadDataDelete(db, payload, meta, f),
     // A few titles per run, so indexers aren't flooded: missing ones first, then upgrades, longest-unsearched first.
     'search-missing': async ({ kind }) => {
       const { backgroundSearchesPerRun: n } = await getConfig(db, 'indexing');

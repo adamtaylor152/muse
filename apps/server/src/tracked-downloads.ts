@@ -403,7 +403,7 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
             if (!hnr.protected) {
               const { rows: workFiles } = await db.query<{ path: string }>(`select path from file where work_id = $1`, [g.work_id]);
               const deleteData = canSafelyDeleteDownloadData(mappings, row.id, item, workFiles.map((wf) => wf.path), rootPaths);
-              await removeFromClient(cli, row, item.id, deleteData, item, mappings).catch(() => undefined);
+              await removeFromClient(db, cli, row, item.id, deleteData, item, mappings).catch(() => undefined);
             }
           }
           continue;

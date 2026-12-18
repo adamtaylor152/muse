@@ -239,7 +239,7 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
 
       try {
         const deleteData = canSafelyDeleteTorrentData(mappings, row.id, item, allLibraryPaths);
-        await removeFromClient(client, row, item.id, deleteData, item, mappings);
+        await removeFromClient(db, client, row, item.id, deleteData, item, mappings);
         removed++;
         removedItems.push({ clientName: row.name, name: item.name, ratio: item.ratio ?? null, seedingMinutes, reason });
         await logActivity(db, {
@@ -605,7 +605,7 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         }
         deleteData = true;
       }
-      await removeFromClient(client, row, req.params.hash, deleteData, targetItem, mappings);
+      await removeFromClient(db, client, row, req.params.hash, deleteData, targetItem, mappings);
       await logActivity(db, {
         kind: 'seeding',
         message: `Removed torrent ${req.params.hash.slice(0, 12)} from ${row.name}${deleteData ? ' (with data)' : ' (kept data)'}`,

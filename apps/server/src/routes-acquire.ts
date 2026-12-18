@@ -922,7 +922,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         deleteData = true;
       }
       try {
-        await removeFromClient(cli, { id: g.cid, implementation: g.implementation }, g.client_item_id, deleteData, hit, mappings);
+        await removeFromClient(db, cli, { id: g.cid, implementation: g.implementation }, g.client_item_id, deleteData, hit, mappings);
       } catch (err) {
         return reply.code(502).send({ error: `Could not cancel download in ${g.name}: ${(err as Error).message}` });
       }
@@ -981,7 +981,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       ]);
       const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
       const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.cid, hit, workFiles.rows.map((wf) => wf.path), rootsRes.rows.map((r) => r.path)) : false;
-      await removeFromClient(cli, { id: g.cid, implementation: g.implementation! }, g.client_item_id, safeDelete, hit, mappings).catch(() => undefined);
+      await removeFromClient(db, cli, { id: g.cid, implementation: g.implementation! }, g.client_item_id, safeDelete, hit, mappings).catch(() => undefined);
     }
     if (g.release?.title) {
       const torrentHash = g.release.infoHash ?? (g.release.protocol === 'torrent' ? g.client_item_id : null);
@@ -1048,7 +1048,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         }
         const hit = items.find((i) => i.id.toLowerCase() === g.client_item_id!.toLowerCase());
         const safeDelete = hit ? canSafelyDeleteDownloadData(mappings, g.cid, hit, filePaths, rootPaths) : false;
-        await removeFromClient(cli, { id: g.cid, implementation: g.implementation }, g.client_item_id, safeDelete, hit, mappings).catch(() => undefined);
+        await removeFromClient(db, cli, { id: g.cid, implementation: g.implementation }, g.client_item_id, safeDelete, hit, mappings).catch(() => undefined);
       }
       if (g.release?.title) {
         const torrentHash = g.release.infoHash ?? (g.release.protocol === 'torrent' ? g.client_item_id : null);
@@ -1187,7 +1187,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         deleteData = true;
       }
       try {
-        await removeFromClient(cli, { id: td.client_id, implementation: td.client_impl }, td.client_item_id, deleteData, hit, mappings);
+        await removeFromClient(db, cli, { id: td.client_id, implementation: td.client_impl }, td.client_item_id, deleteData, hit, mappings);
       } catch (err) {
         return reply.code(502).send({
           error: `${td.client_name} rejected removal: ${err instanceof Error ? err.message : String(err)}`,
@@ -1312,7 +1312,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         }
       }
       try {
-        await removeFromClient(cli, { id: td.client_id, implementation: td.client_impl }, td.client_item_id, safeDel, hit, mappings);
+        await removeFromClient(db, cli, { id: td.client_id, implementation: td.client_impl }, td.client_item_id, safeDel, hit, mappings);
       } catch (err) {
         errors.push({ id, error: `${td.client_name} rejected removal: ${err instanceof Error ? err.message : String(err)}` });
         continue;

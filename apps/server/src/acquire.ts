@@ -15,7 +15,7 @@ import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, normalizeClientCategories, 
 import { dispatchAutomationHooks } from './hooks.ts';
 import { canQueryIndexer, evaluateHitAndRun, recordIndexerGrab, recordIndexerGrabById, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { classifySampleOrCorrupt, evaluatePreImportQuality, isExcludedVideoSubdir } from './import-decision.ts';
-import { enqueue, getSetting, logActivity, publish, raise, resolve, setSetting } from './jobs.ts';
+import { enqueue, getSetting, logActivity, logHook, publish, raise, resolve, setSetting } from './jobs.ts';
 import { mergeMediaInfo, probeFile, type MediaInfo } from './mediainfo.ts';
 import { mapMusicFiles } from './music.ts';
 import {
@@ -2255,6 +2255,7 @@ export function canSafelyDeleteDownloadData(
  * checked before d.erase; when MUSE can't safely delete it, the d.custom5=1 erase-hook flag is the only cleanup.
  */
 export async function removeFromClient(
+  db: pg.Pool,
   cli: Pick<DownloadClient, 'remove' | 'list'>,
   client: { id: string; implementation: string },
   itemId: string,
@@ -2266,8 +2267,48 @@ export async function removeFromClient(
     ? await localDeleteTarget(cli, client.id, itemId, item, mappings)
     : undefined;
   await cli.remove(itemId, deleteData);
-  // ponytail: a failed rm after d.erase is reported, not queued for retry; add a pending-cleanup job if that bites.
-  if (target) await rm(target, { recursive: true, force: true });
+  if (!target) return;
+  // The client removal is committed; a failed delete is queued for retry (backoff, bounded attempts) instead.
+  await rm(target, { recursive: true, force: true }).catch(async (err: Error) => {
+    logHook.record?.('warn', 'download-data', `Couldn't delete ${target}: ${err.message}. Retrying later.`);
+    await enqueue(db, 'delete-download-data', { clientId: client.id, remote: downloadRemotePath(item!) }, { dedupeKey: `delete-download-data:${client.id}:${target}` });
+  });
+}
+
+/**
+ * Job handler: retries a local delete that failed after the client already erased the item. Re-runs every safety
+ * check (path mapping, library folders and files, symlinks, other torrents' data) since anything may have changed.
+ * Throws so the job queue backs off and retries; on the last attempt it raises an alert instead of failing silently.
+ */
+export async function retryDownloadDataDelete(db: pg.Pool, payload: Record<string, unknown>, meta?: { attempts: number; maxAttempts: number }, f?: Fetch) {
+  const clientId = String(payload.clientId);
+  const remote = String(payload.remote);
+  const { rows: [row] } = await db.query<IntegrationRow>(`select id, name, implementation, settings, enabled from download_client where id = $1`, [clientId]);
+  if (!row) return;
+  const [mappings, filesRes, rootsRes] = await Promise.all([
+    pathMappings(db),
+    db.query<{ path: string }>(`select path from file`),
+    db.query<{ path: string }>(`select path from root_folder`),
+  ]);
+  const item = { contentPath: remote, name: basename(remote) };
+  if (!canSafelyDeleteDownloadData(mappings, clientId, item, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))) return;
+  const target = await localDeleteTarget(clientFor(row, f), clientId, '', item, mappings);
+  if (!target) return;
+  try {
+    await rm(target, { recursive: true, force: true });
+    await resolve(db, `delete-download-data:${clientId}:${target}`);
+  } catch (err) {
+    if (meta && meta.attempts >= meta.maxAttempts) {
+      await raise(db, {
+        kind: 'download-data-delete-failed',
+        title: `Couldn't delete download data from ${row.name}`,
+        detail: `Muse removed the torrent but couldn't delete ${target} after ${meta.attempts} tries. Check that Muse can write to this folder, then delete it by hand.`,
+        cause: err,
+        dedupeKey: `delete-download-data:${clientId}:${target}`,
+      });
+    }
+    throw err;
+  }
 }
 
 /** The local path MUSE may delete for a client item, or undefined to leave the files to the client's erase hook. */
@@ -2344,7 +2385,7 @@ export async function failGrab(
     const deleteData = item
       ? canSafelyDeleteDownloadData(mappings, row.id, item, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))
       : false;
-    await removeFromClient(clientFor(row, f), row, g.client_item_id, deleteData, item, mappings).catch(() => undefined);
+    await removeFromClient(db, clientFor(row, f), row, g.client_item_id, deleteData, item, mappings).catch(() => undefined);
   }
   await logActivity(db, { kind: 'failed', workId: g.work_id, message: `${g.release.title} failed (${reason}).${handling.redownloadFailed ? ' Trying another release.' : ''}` });
   await notifyHook.send?.(db, { type: 'failed', workId: g.work_id, message: reason });
