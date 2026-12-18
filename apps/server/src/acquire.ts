@@ -2265,15 +2265,28 @@ export async function removeFromClient(
   mappings: PathMapping[] = [],
 ): Promise<void> {
   const decision = deleteData && item && client.implementation.toLowerCase() === 'rtorrent'
-    ? await localDeleteDecision(db, cli, client.id, itemId, item, mappings)
+    // Can't list the client's torrents: sharing is unknown, so keep the data.
+    ? await localDeleteDecision(db, cli, client.id, itemId, item, mappings).catch(() => ({ action: 'keep' as const }))
     : undefined;
-  await cli.remove(itemId, deleteData && decision?.action !== 'keep');
-  if (decision?.action !== 'delete') return;
+  if (decision?.action !== 'delete') {
+    await cli.remove(itemId, deleteData && decision?.action !== 'keep');
+    return;
+  }
   const target = decision.path;
-  // The client removal is committed; a failed delete is queued for retry (backoff, bounded attempts) instead.
-  await rm(target, { recursive: true, force: true }).catch(async (err: Error) => {
+  // Persist the cleanup before d.erase, so a crash after it still deletes the data. The delay keeps the job from
+  // running while the torrent is still listed; if it does, the torrent counts as sharing the data and it is kept.
+  const dedupeKey = `delete-download-data:${client.id}:${target}`;
+  await enqueue(db, 'delete-download-data', { clientId: client.id, remote: downloadRemotePath(item!) }, { dedupeKey, runAfter: new Date(Date.now() + 60_000) });
+  const cancel = () => db.query(`delete from job where dedupe_key = $1 and status = 'queued'`, [dedupeKey]);
+  try {
+    await cli.remove(itemId, true);
+  } catch (err) {
+    await cancel(); // the client kept the torrent, so its data must stay
+    throw err;
+  }
+  // A failed delete stays queued for the retry job (backoff, bounded attempts).
+  await rm(target, { recursive: true, force: true }).then(cancel, (err: Error) => {
     logHook.record?.('warn', 'download-data', `Couldn't delete ${target}: ${err.message}. Retrying later.`);
-    await enqueue(db, 'delete-download-data', { clientId: client.id, remote: downloadRemotePath(item!) }, { dedupeKey: `delete-download-data:${client.id}:${target}` });
   });
 }
 
@@ -2332,8 +2345,7 @@ async function localDeleteDecision(
   const remote = downloadRemotePath(item);
   if (!remote) return { action: 'hook' };
   // Shared data (cross-seeds, a shared save folder): compared in the client's own paths, so it holds unmapped too.
-  const others = await cli.list().catch(() => undefined);
-  if (!others) return { action: 'keep' };
+  const others = await cli.list(); // throws: the caller keeps the data, and the retry job retries later
   for (const o of others) {
     if (o.id.toLowerCase() === itemId.toLowerCase()) continue;
     const content = downloadRemotePath(o);

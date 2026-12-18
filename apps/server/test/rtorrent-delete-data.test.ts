@@ -80,6 +80,7 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
     assert.equal(ok.statusCode, 200, ok.body);
     assert.ok(calls.includes('d.erase'));
     assert.equal(await exists(download), false, 'mapped download folder is deleted by MUSE');
+    assert.equal((await db.query(`select 1 from job where kind = 'delete-download-data'`)).rowCount, 0, 'no retry left once deleted');
 
     calls.length = 0;
     const refused = await app.inject({ method: 'DELETE', url: `/api/seeding/torrents/${client!.id}/bb22?deleteData=true` });
@@ -126,8 +127,14 @@ test('a failed rTorrent local delete is queued and retried until it succeeds', {
     );
     await setSetting(db, 'pathMappings', [{ id: 'm1', clientId: client!.id, remote: '/remote', local: tmp }]);
     let listed = true;
+    let eraseFails = false;
+    let listFails = false;
+    let jobsAtErase = -1;
     const fetchStub = (async (_url: string | URL, init?: RequestInit) => {
       const method = /<methodName>([^<]+)<\/methodName>/.exec(String(init?.body ?? ''))![1]!;
+      if (method === 'd.erase' && eraseFails) return new Response('boom', { status: 500 });
+      if (method === 'd.multicall2' && listFails) return new Response('boom', { status: 500 });
+      if (method === 'd.erase') jobsAtErase = (await db.query(`select 1 from job where kind = 'delete-download-data'`)).rowCount ?? 0;
       const vals = ['AA11', 'Movie.2024.1080p', 7, 7, 0, 1, 1, 1, '/remote/downloads/Movie.2024.1080p', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Movie.2024.1080p', 1, 0, 0];
       const row = `<value><array><data>${vals.map((v) => (typeof v === 'number' ? `<value><i8>${v}</i8></value>` : `<value><string>${v}</string></value>`)).join('')}</data></array></value>`;
       if (method === 'd.erase') listed = false;
@@ -136,22 +143,38 @@ test('a failed rTorrent local delete is queued and retried until it succeeds', {
     }) as typeof fetch;
     const handlers = { 'delete-download-data': (p: Record<string, unknown>, m?: { attempts: number; maxAttempts: number }) => retryDownloadDataDelete(db, p, m, fetchStub) };
     const job = async () => (await db.query<{ status: string; attempts: number }>(`select status, attempts from job where kind = 'delete-download-data'`)).rows;
-
-    await chmod(parent, 0o555); // MUSE can't delete inside the download folder yet
+    const due = () => db.query(`update job set run_after = now() where kind = 'delete-download-data'`);
     const app = Fastify();
     seedingRoutes(app, { db, fetch: fetchStub });
-    const res = await app.inject({ method: 'DELETE', url: `/api/seeding/torrents/${client!.id}/aa11?deleteData=true` });
+    const del = () => app.inject({ method: 'DELETE', url: `/api/seeding/torrents/${client!.id}/aa11?deleteData=true` });
+
+    eraseFails = true;
+    assert.notEqual((await del()).statusCode, 200);
+    assert.deepEqual(await job(), [], 'the client kept the torrent, so no cleanup is pending');
+    assert.equal(await exists(download), true);
+    eraseFails = false;
+
+    await chmod(parent, 0o555); // MUSE can't delete inside the download folder yet
+    const res = await del();
     await app.close();
     assert.equal(res.statusCode, 200, 'the client removal is committed even though the local delete failed');
+    assert.equal(jobsAtErase, 1, 'the cleanup was persisted before d.erase');
     assert.equal(await exists(download), true);
     assert.deepEqual(await job(), [{ status: 'queued', attempts: 0 }]);
 
+    listFails = true;
+    await due();
     assert.equal(await runOne(db, handlers), true);
-    assert.deepEqual(await job(), [{ status: 'queued', attempts: 1 }], 'still failing: backed off for another try');
+    assert.deepEqual(await job(), [{ status: 'queued', attempts: 1 }], 'client unreachable: retried, not marked done');
+    listFails = false;
+
+    await due();
+    assert.equal(await runOne(db, handlers), true);
+    assert.deepEqual(await job(), [{ status: 'queued', attempts: 2 }], 'still failing: backed off for another try');
     assert.equal(await exists(download), true);
 
     await chmod(parent, 0o755);
-    await db.query(`update job set run_after = now() where kind = 'delete-download-data'`);
+    await due();
     assert.equal(await runOne(db, handlers), true);
     assert.equal((await job())[0]!.status, 'done');
     assert.equal(await exists(download), false, 'the retry deleted the payload');
