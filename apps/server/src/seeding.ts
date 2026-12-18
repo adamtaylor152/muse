@@ -6,7 +6,7 @@ import type { IndexerRelease, QueueItem } from '@muse/acquire';
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { activeIndexers, canSafelyDeleteDownloadData, clientFor, indexerFor, indexerOptions, mapPath, pathMappings, type IntegrationRow, type PathMapping } from './acquire.ts';
+import { activeIndexers, canSafelyDeleteDownloadData, clientFor, removeFromClient, indexerFor, indexerOptions, mapPath, pathMappings, type IntegrationRow, type PathMapping } from './acquire.ts';
 import { can } from './auth.ts';
 import { INDEXER_OPTIONS, type IndexerOptions } from './config.ts';
 import { evaluateHitAndRun, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
@@ -239,7 +239,7 @@ export async function enforceSeedingGoals(db: pg.Pool, f?: typeof fetch): Promis
 
       try {
         const deleteData = canSafelyDeleteTorrentData(mappings, row.id, item, allLibraryPaths);
-        await client.remove(item.id, deleteData);
+        await removeFromClient(client, row, item.id, deleteData, item, mappings);
         removed++;
         removedItems.push({ clientName: row.name, name: item.name, ratio: item.ratio ?? null, seedingMinutes, reason });
         await logActivity(db, {
@@ -586,14 +586,17 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       const client = clientFor(row, f);
       const wantDeleteData = req.query.deleteData === 'true';
       let deleteData = wantDeleteData;
+      let targetItem: QueueItem | undefined;
+      let mappings: PathMapping[] = [];
       if (wantDeleteData) {
-        const [items, mappings, filesRes, rootsRes] = await Promise.all([
+        const [items, maps, filesRes, rootsRes] = await Promise.all([
           client.list().catch(() => [] as QueueItem[]),
           pathMappings(db),
           db.query<{ path: string }>(`select path from file`),
           db.query<{ path: string }>(`select path from root_folder`),
         ]);
-        const targetItem = items.find((it) => it.id.toLowerCase() === req.params.hash.toLowerCase());
+        mappings = maps;
+        targetItem = items.find((it) => it.id.toLowerCase() === req.params.hash.toLowerCase());
         const libPaths = [...filesRes.rows.map((r) => r.path), ...rootsRes.rows.map((r) => r.path)];
         if (!targetItem || !canSafelyDeleteTorrentData(mappings, row.id, targetItem, libPaths)) {
           return reply.code(409).send({
@@ -602,7 +605,7 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         }
         deleteData = true;
       }
-      await client.remove(req.params.hash, deleteData);
+      await removeFromClient(client, row, req.params.hash, deleteData, targetItem, mappings);
       await logActivity(db, {
         kind: 'seeding',
         message: `Removed torrent ${req.params.hash.slice(0, 12)} from ${row.name}${deleteData ? ' (with data)' : ' (kept data)'}`,

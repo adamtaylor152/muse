@@ -2248,6 +2248,29 @@ export function canSafelyDeleteDownloadData(
   return true;
 }
 
+/**
+ * Removes a download from its client. rTorrent has no delete-data XML-RPC (d.erase only drops the entry), so with
+ * deleteData MUSE deletes the item's content path itself after mapping it through remote path mappings, as Sonarr
+ * does. Callers pass deleteData only after canSafelyDeleteDownloadData approved this same item, so library paths
+ * are never touched. The rTorrent client still flags d.custom5=1 for erase hooks when MUSE can't see the path.
+ */
+export async function removeFromClient(
+  cli: Pick<DownloadClient, 'remove'>,
+  client: { id: string; implementation: string },
+  itemId: string,
+  deleteData: boolean,
+  item?: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
+  mappings: PathMapping[] = [],
+): Promise<void> {
+  await cli.remove(itemId, deleteData);
+  if (!deleteData || !item || client.implementation.toLowerCase() !== 'rtorrent') return;
+  const remote = downloadRemotePath(item);
+  if (!remote) return;
+  const local = resolvePath(mapPath(mappings, client.id, remote));
+  if (local === dirname(local)) return; // never a filesystem root
+  await rm(local, { recursive: true, force: true });
+}
+
 /** Polls all enabled download clients via single-writer TrackedDownloadService (Muse grabs + external category items). */
 export async function checkQueue(db: pg.Pool, f?: Fetch) {
   const { syncTrackedDownloads } = await import('./tracked-downloads.ts');
@@ -2291,7 +2314,7 @@ export async function failGrab(
     const deleteData = item
       ? canSafelyDeleteDownloadData(mappings, row.id, item, filesRes.rows.map((r) => r.path), rootsRes.rows.map((r) => r.path))
       : false;
-    await clientFor(row, f).remove(g.client_item_id, deleteData).catch(() => undefined);
+    await removeFromClient(clientFor(row, f), row, g.client_item_id, deleteData, item, mappings).catch(() => undefined);
   }
   await logActivity(db, { kind: 'failed', workId: g.work_id, message: `${g.release.title} failed (${reason}).${handling.redownloadFailed ? ' Trying another release.' : ''}` });
   await notifyHook.send?.(db, { type: 'failed', workId: g.work_id, message: reason });

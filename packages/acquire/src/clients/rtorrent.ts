@@ -121,7 +121,7 @@ export class RTorrentClient implements DownloadClient {
       code: 'rtorrent-no-remote-delete',
       severity: 'info',
       title: 'rTorrent XML-RPC removes torrents without deleting files',
-      detail: 'rTorrent’s d.erase XML-RPC call removes the torrent entry from rTorrent, but downloaded files stay on disk unless you configure an event.download.erased hook in .rtorrent.rc.',
+      detail: 'rTorrent’s d.erase XML-RPC call removes only the torrent entry. When Muse removes a torrent with its data, it deletes the files itself through your remote path mappings, so Muse must be able to see the download path.',
     });
     return {
       version,
@@ -256,8 +256,9 @@ export class RTorrentClient implements DownloadClient {
   }
 
   /**
-   * rTorrent has no delete-data command. With deleteData, flag the torrent the way ruTorrent's erasedata plugin
-   * (and an equivalent .rtorrent.rc erase hook) expects, `d.custom5` = "1", so the hook removes the files on erase.
+   * rTorrent has no delete-data command: the server deletes the mapped content path itself (removeFromClient).
+   * With deleteData, also flag `d.custom5` = "1" so ruTorrent's erasedata plugin or an .rtorrent.rc erase hook
+   * removes the files when MUSE can't see them.
    */
   async remove(id: string, deleteData: boolean): Promise<void> {
     const hash = id.toUpperCase();
