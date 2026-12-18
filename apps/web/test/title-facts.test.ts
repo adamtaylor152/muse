@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { certification, crew, facts, flag, links, scores, trailer, viewerRegion, whereToWatch, type About } from '../src/title-facts.ts';
+import { certification, crew, facts, flag, links, scores, trailer, viewerRegion, whereToWatch, withMuse, type About } from '../src/title-facts.ts';
 
 const movie: About = {
   title: 'Fight Club', original_title: 'Fight Club', original_language: 'en', status: 'Released', release_date: '1999-10-15', runtime: 139,
@@ -76,4 +76,29 @@ test('scores, crew, trailer, streaming services and links', () => {
   assert.equal(whereToWatch({ 'watch/providers': { results: { CA: { link: 'javascript:alert(1)', rent: [{ provider_id: 2, provider_name: 'Apple TV', logo_path: null }] } } } }, 'CA')!.link, undefined, 'only https links are followed');
   assert.equal(whereToWatch(movie, 'GB'), undefined);
   assert.deepEqual(links(movie, 'movie', '550').map((l) => l.label), ['TMDB', 'IMDb', 'Trakt', 'Letterboxd']);
+});
+
+test('MuseID’s credits and production details win over TMDB’s; what MuseID lacks stays as TMDB sent it', () => {
+  const show = withMuse({
+    name: 'Show', status: 'Ended', budget: 5, homepage: 'https://tmdb.example', production_companies: [{ name: 'TMDB Studio' }],
+    created_by: [{ id: 1, name: 'Old Creator' }], videos: { results: [{ key: 'k', site: 'YouTube', type: 'Trailer', iso_639_1: 'fr' }] },
+    aggregate_credits: { cast: [{ id: 9, name: 'Uncurated', profile_path: null }] },
+    muse: {
+      credits: {
+        cast: [{ name: 'Lead', tmdbId: 10, profilePath: '/l.jpg', character: 'Hero / Villain' }, { name: 'No ID' }],
+        crew: [{ name: 'Dana', tmdbId: 11, job: 'Director' }], creators: [{ name: 'Casey', tmdbId: 12 }],
+      },
+      production: { budget: 7, companies: [{ id: 3, name: 'Studio One' }], countries: [{ iso: 'GB', name: 'United Kingdom' }], numberOfSeasons: 2 },
+    },
+  } as About & { aggregate_credits?: unknown });
+  assert.deepEqual((show as { credits?: { cast?: unknown[] } }).credits?.cast, [{ id: 10, name: 'Lead', profile_path: '/l.jpg', character: 'Hero / Villain' }], 'people without an ID can’t open a page');
+  assert.equal(show.aggregate_credits, undefined);
+  assert.deepEqual(show.created_by, [{ id: 12, name: 'Casey' }]);
+  assert.equal(show.budget, 7);
+  assert.equal(show.homepage, 'https://tmdb.example', 'MuseID had none: TMDB’s stays');
+  assert.deepEqual(show.production_countries, [{ iso_3166_1: 'GB', name: 'United Kingdom' }]);
+  assert.equal(show.videos?.results[0]?.key, 'k', 'trailers stay TMDB’s, in the viewer’s language');
+  assert.deepEqual(crew(show, 'tv'), [{ label: 'Created by', people: [{ id: 12, name: 'Casey' }] }]);
+  const plain: About = { title: 'No MuseID' };
+  assert.deepEqual(withMuse(plain), plain);
 });

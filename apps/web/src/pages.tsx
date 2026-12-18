@@ -16,7 +16,7 @@ import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeatur
 import { MusicHomeShelves } from './music.tsx';
 import { FranchisesView, SetupChecklist } from './franchises.tsx';
 import { ForYouShelf } from './power-intelligence-panels.tsx';
-import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, type About, type Provider } from './title-facts.ts';
+import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, withMuse, type About, type Provider } from './title-facts.ts';
 
 
 const typeLabel = (i: Item) => (i.type === 'tv' ? 'TV show' : i.type === 'movie' ? 'Movie' : i.kind === 'artist' ? 'Artist' : 'Album');
@@ -885,7 +885,7 @@ export function Title() {
     // streaming services, plus IMDb / Rotten Tomatoes / Metacritic scores and TVDB's facts). Never gated on Home catalog
     // discovery so a transient shelf rate limit never blanks out title pages or ratings.
     api<NonNullable<typeof details>>(`/title/${type}/${tmdbId}?include_video_language=${lang},en,null`)
-      .then((d) => { if (live) { setDetails(d); setDetailsDone(true); } })
+      .then((d) => { if (live) { setDetails(withMuse(d)); setDetailsDone(true); } })
       .catch((e: Error) => {
         if (!live) return;
         if (/limit of/.test(e.message)) setRefused(e.message);
