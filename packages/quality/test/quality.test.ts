@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parse } from '@muse/parser';
 import {
-  DEFAULT_ORDER, PRESETS, evaluate, isUpgrade, parseMusic, preset, rank, testTarget, whatWouldBeatThis,
+  DEFAULT_ORDER, PRESETS, evaluate, isUpgrade, parseMusic, preset, rank, sizeCapMb, testTarget, whatWouldBeatThis,
   type Candidate, type CurrentFile, type QualityTarget,
 } from '../src/index.ts';
 
@@ -130,7 +130,7 @@ test('size budget scales with runtime', () => {
   const c = cand(FHD_WEB, { sizeBytes: 5 * GB });
   assert.equal(evaluate(c, t, { runtimeMinutes: 120 }).accepted, true, '2.5 GB per hour');
   assert.equal(evaluate(c, t, { runtimeMinutes: 45 }).accepted, false, '6.7 GB per hour');
-  assert.equal(evaluate(c, t).accepted, true, 'unknown runtime skips the budget');
+  assert.equal(evaluate(c, t).accepted, false, 'unknown runtime assumes an hour-long episode, so the budget still caps');
 
   const smaller = rank([cand(FHD_WEB, { sizeBytes: 2 * GB }), cand(FHD_WEB, { sizeBytes: 1 * GB })], preset('smallFast'), { runtimeMinutes: 60 });
   assert.equal(smaller[0]!.candidate.sizeBytes, 1 * GB);
@@ -272,8 +272,10 @@ test('install-wide limits: Usenet minimum age and retention, maximum size, minim
   const r = (over: Partial<Candidate>) => evaluate({ ...cand(FHD_WEB), ...over }, t, { limits: { minimumAgeMinutes: 60, retentionDays: 1000, maximumSizeMb: 5000, minimumSeeders: 3 } });
   assert.match(r({ protocol: 'usenet', ageMinutes: 10 }).rejections.join(), /Too new/);
   assert.match(r({ protocol: 'usenet', ageMinutes: 1001 * 1440 }).rejections.join(), /retention/);
-  assert.equal(r({ protocol: 'torrent', ageMinutes: 10, seeders: 5 }).accepted, true, 'age limits are Usenet only');
+  assert.equal(r({ protocol: 'torrent', ageMinutes: 10, seeders: 5, sizeBytes: 2e9 }).accepted, true, 'age limits are Usenet only');
   assert.match(r({ sizeBytes: 6e9 }).rejections.join(), /maximum size/);
+  assert.match(r({ sizeBytes: 0 }).rejections.join(), /Size unknown/, 'a 0 size from an indexer means unknown, never "fits"');
+  assert.match(r({}).rejections.join(), /Size unknown/);
   assert.match(r({ protocol: 'torrent', seeders: 1 }).rejections.join(), /Too few seeders/);
   const perIndexer = (indexer: string) => evaluate({ ...cand(FHD_WEB), protocol: 'torrent', seeders: 2, indexer }, t, { limits: { minimumSeeders: { Strict: 5, Loose: 1 } } }).rejections.join();
   assert.match(perIndexer('Strict'), /Too few seeders \(2, minimum 5\)/);
@@ -303,4 +305,21 @@ test('H.265 or H.264 first: the order of preferred codecs decides between otherw
   const base = preset('balanced1080p');
   assert.equal(rank([x264, x265], { ...base, videoCodecs: { h265: 'prefer', h264: 'prefer' } })[0]!.candidate, x265);
   assert.equal(rank([x265, x264], { ...base, videoCodecs: { h264: 'prefer', h265: 'prefer' } })[0]!.candidate, x264);
+});
+
+test('a size budget still caps when the runtime or size is unknown', () => {
+  const t: QualityTarget = { ...preset('smallFast'), sizeMbPerHour: { max: 1500 } };
+  const eleven = evaluate(cand('Night.Harbor.S01E01.1080p.WEB-DL.x265-GRP', { sizeBytes: 11 * GB }), t);
+  assert.match(eleven.rejections.join(), /Larger than your size budget/, 'no runtime: falls back to a typical length');
+  assert.match(evaluate(cand('Night.Harbor.2019.1080p.WEB-DL.x265-GRP', { sizeBytes: 11 * GB }), t).rejections.join(), /size budget/);
+  const floor: QualityTarget = { ...t, sizeMbPerHour: { min: 8000 } };
+  assert.doesNotMatch(evaluate(cand('Night.Harbor.2019.1080p.WEB-DL.x265-GRP', { sizeBytes: 2 * GB }), floor).rejections.join(), /size budget/, 'a guessed runtime never floors');
+});
+
+test('sizeCapMb: the smaller of the install-wide maximum and the size budget, by the same runtime rules', () => {
+  const t: QualityTarget = { ...preset('balanced1080p'), sizeMbPerHour: { max: 1500 } };
+  assert.equal(sizeCapMb(parse(FHD_WEB), t, { runtimeMinutes: 120 }), 3000);
+  assert.equal(sizeCapMb(parse(FHD_WEB), t, { runtimeMinutes: 120, limits: { maximumSizeMb: 2000 } }), 2000);
+  assert.equal(sizeCapMb(parse(FHD_WEB), t), 1500, 'unknown runtime: an hour-long episode');
+  assert.equal(sizeCapMb(parse(FHD_WEB), { ...t, sizeMbPerHour: undefined }), undefined);
 });

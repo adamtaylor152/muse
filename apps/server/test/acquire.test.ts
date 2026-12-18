@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { checkQueue, formatName, refreshHook, searchWork } from '../src/acquire.ts';
+import { setConfig } from '../src/config.ts';
 import { buildApp } from '../src/app.ts';
 import { runOne } from '../src/jobs.ts';
 import { listLibrary } from '../src/library.ts';
@@ -266,3 +267,66 @@ test('interactive search supports unadded movies & TV shows, season/episode scop
 
   await app.close();
 });
+
+test('the real size is held to the limit: read from the .torrent before sending, and from the client after', { skip }, async () => {
+  await db.query(`delete from grab; delete from blocklist; delete from file; delete from work; delete from indexer; delete from download_client`);
+  await setConfig(db, 'indexing', { maximumSizeMb: 2000 });
+  const bstr = (s: string) => `${s.length}:${s}`;
+  const torrentOf = (name: string, bytes: number) => Buffer.from(`d4:infod6:lengthi${bytes}e4:name${bstr(name)}12:piece lengthi16384e6:pieces${bstr('x'.repeat(20))}ee`, 'latin1');
+  const files: Record<string, Buffer> = {
+    'big.torrent': torrentOf('Heat.1995.1080p.WEB-DL.DDP5.1.H.264-LIAR', 11e9),
+    'ok.torrent': torrentOf('Heat.1995.720p.WEB-DL.DDP5.1.H.264-OK', 1e9),
+  };
+  const linkItem = (title: string, file: string, claimed: number, seeders: number) =>
+    `<item><title>${title}</title><guid>${file}</guid><link>http://indexer/dl/${file}</link><size>${claimed}</size><pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+     <torznab:attr name="seeders" value="${seeders}"/><category>2000</category></item>`;
+  let feed = `${linkItem('Heat.1995.1080p.WEB-DL.DDP5.1.H.264-LIAR', 'big.torrent', 1.5e9, 90)}${linkItem('Heat.1995.720p.WEB-DL.DDP5.1.H.264-OK', 'ok.torrent', 1e9, 10)}`;
+  const added: string[] = [];
+  let reportedSize = 1e9;
+  const fake: typeof fetch = async (input, init) => {
+    const req = new Request(input, init);
+    const u = new URL(req.url);
+    if (u.host === 'indexer') {
+      if (u.pathname.startsWith('/dl/')) return new Response(new Uint8Array(files[u.pathname.slice(4)]!), { headers: { 'content-type': 'application/x-bittorrent' } });
+      if (u.searchParams.get('t') === 'caps') return new Response(`<caps><searching><movie-search available="yes" supportedParams="q"/></searching><categories/></caps>`);
+      return new Response(`<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>${feed}</channel></rss>`);
+    }
+    if (u.host === 'qbit') {
+      if (u.pathname.endsWith('/auth/login')) return new Response('Ok.', { headers: { 'set-cookie': 'SID=x; path=/' } });
+      if (u.pathname.endsWith('/app/version')) return new Response('v5.0.0');
+      if (u.pathname.endsWith('/torrents/add')) {
+        const form = await req.formData();
+        added.push(form.get('torrents') ? 'file' : String(form.get('urls')));
+        return new Response('Ok.');
+      }
+      if (u.pathname.endsWith('/torrents/info')) {
+        const { rows } = await db.query<{ client_item_id: string }>(`select client_item_id from grab where status in ('grabbed', 'downloading')`);
+        return Response.json(rows.map((r) => ({ hash: r.client_item_id, name: 'Heat', size: reportedSize, completed: 1e8, progress: 0.01, eta: 600, state: 'downloading', save_path: '/downloads', category: 'muse', ratio: 0 })));
+      }
+      if (u.pathname.endsWith('/torrents/delete')) return new Response('');
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const app = buildApp({ db, fetch: fake });
+  assert.equal((await app.inject({ method: 'POST', url: '/api/indexers', payload: { name: 'Indexer', implementation: 'torznab', settings: { url: 'http://indexer/api', apiKey: 'k' } } })).statusCode, 201);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/download-clients', payload: { name: 'qBit', implementation: 'qbittorrent', settings: { url: 'http://qbit', username: 'u', password: 'p' } } })).statusCode, 201);
+  const { rows: [w] } = await db.query(`insert into work (kind, title, year, added_at, monitored) values ('movie', 'Heat', 1995, now(), true) returning id`);
+
+  // Before sending: the indexer said 1.5 GB, the .torrent says 11 GB, so it's blocklisted and the next release goes instead.
+  await searchWork(db, w.id, fake);
+  const block = (await db.query(`select title, reason_code, reason from blocklist`)).rows;
+  assert.deepEqual(block.map((b) => [b.title, b.reason_code]), [['Heat.1995.1080p.WEB-DL.DDP5.1.H.264-LIAR', 'too-large']]);
+  assert.match(block[0].reason, /Really 11\.0 GB, over your 2\.0 GB limit \(the indexer said 1\.5 GB\)/);
+  assert.deepEqual(added, ['file'], 'only the release that fits reached the client');
+  assert.equal((await db.query(`select release->>'title' as t from grab`)).rows[0].t, 'Heat.1995.720p.WEB-DL.DDP5.1.H.264-OK');
+
+  // After sending (a magnet, or a .torrent we couldn't read): once the client reports 11 GB, the grab fails and is removed.
+  reportedSize = 11e9;
+  await checkQueue(db, fake);
+  const g = (await db.query(`select status, error from grab`)).rows[0];
+  assert.equal(g.status, 'failed');
+  assert.match(g.error, /Really 11\.0 GB, over your 2\.0 GB limit/);
+  await setConfig(db, 'indexing', { maximumSizeMb: 0 });
+  await app.close();
+});
+

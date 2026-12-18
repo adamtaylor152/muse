@@ -158,3 +158,14 @@ test('tracker flags come from torznab volume factors and tags', async () => {
   assert.deepEqual(flagsOf(m({ downloadvolumefactor: ['0.5'], tag: ['Internal'] })), ['halfleech', 'internal']);
   assert.equal(flagsOf(m({ downloadvolumefactor: ['1'], uploadvolumefactor: ['1'] })), undefined);
 });
+
+test('a size of 0 means unknown: the next source gets a turn, and all-zero stays unknown', async () => {
+  const sized = (size: string, length: string, attr = '') => FEED
+    .replace('<size>1500000000</size>', `<size>${size}</size>`)
+    .replace('length="1500000000"', `length="${length}"`)
+    .replace('<torznab:attr name="seeders"', `${attr}<torznab:attr name="seeders"`);
+  const sizeFrom = async (feed: string) => (await indexer('torznab', feed).idx.search({ type: 'search', q: 'x' }))[0]!.sizeBytes;
+  assert.equal(await sizeFrom(sized('11000000000', '0', '<torznab:attr name="size" value="0"/>')), 11e9, 'Jackett-style attr 0 falls through');
+  assert.equal(await sizeFrom(sized('0', '0')), undefined, 'every source 0 is unknown, never "fits"');
+  assert.equal(await sizeFrom(sized('11,000,000,000', '0')), 11e9);
+});
