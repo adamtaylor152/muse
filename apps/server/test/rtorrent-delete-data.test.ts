@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import { skip, testDb } from './db.ts';
 
 const exists = (p: string) => stat(p).then(() => true, () => false);
 
-test('rTorrent remove with deleteData deletes the mapped content path locally and never a library path', { skip }, async () => {
+test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical content path and never a library path', { skip }, async () => {
   const { db, drop } = await testDb('rtorrent_delete');
   const tmp = await mkdtemp(join(tmpdir(), 'muse-rt-delete-'));
   try {
@@ -21,6 +21,15 @@ test('rTorrent remove with deleteData deletes the mapped content path locally an
     await mkdir(libraryMovie, { recursive: true });
     await writeFile(join(download, 'movie.mkv'), 'payload');
     await writeFile(join(libraryMovie, 'movie.mkv'), 'library');
+    // Unmapped path that happens to exist on MUSE's side, a payload shared by two torrents, and a symlink escape.
+    const unmapped = join(tmp, 'unmapped', 'Other.2024');
+    const shared = join(tmp, 'downloads', 'Shared.2024');
+    const outside = join(tmp, 'outside', 'Keep.2024');
+    for (const d of [unmapped, shared, outside]) {
+      await mkdir(d, { recursive: true });
+      await writeFile(join(d, 'f.mkv'), 'x');
+    }
+    await symlink(outside, join(tmp, 'downloads', 'Link.2024'));
     await db.query(`insert into root_folder (path, kind) values ($1, 'movie')`, [library]);
     const { rows: [client] } = await db.query<{ id: string }>(
       `insert into download_client (name, implementation, settings, enabled, category)
@@ -42,6 +51,10 @@ test('rTorrent remove with deleteData deletes the mapped content path locally an
         return xml(`<array><data>
           ${row(['AA11', 'Movie.2024.1080p', 7, 7, 0, 1, 1, 1, '/remote/downloads/Movie.2024.1080p', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Movie.2024.1080p', 1, 0, 0])}
           ${row(['BB22', 'Movie.2024', 7, 7, 0, 1, 1, 1, '/remote/library/Movie.2024', 'movies', 2000, '', 0, 0, 0, '/remote/library/Movie.2024', 1, 0, 0])}
+          ${row(['CC33', 'Other.2024', 7, 7, 0, 1, 1, 1, unmapped, 'movies', 2000, '', 0, 0, 0, unmapped, 1, 0, 0])}
+          ${row(['DD44', 'Shared.2024', 7, 7, 0, 1, 1, 1, '/remote/downloads/Shared.2024', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Shared.2024', 1, 0, 0])}
+          ${row(['EE55', 'Shared.2024', 7, 7, 0, 1, 1, 1, '/remote/downloads/Shared.2024', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Shared.2024', 1, 0, 0])}
+          ${row(['FF66', 'Link.2024', 7, 7, 0, 1, 1, 1, '/remote/downloads/Link.2024', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Link.2024', 1, 0, 0])}
         </data></array>`);
       }
       return xml('<i4>0</i4>');
@@ -60,6 +73,19 @@ test('rTorrent remove with deleteData deletes the mapped content path locally an
     assert.equal(refused.statusCode, 409, refused.body);
     assert.ok(!calls.includes('d.erase'), 'library-overlapping torrent is not erased');
     assert.equal(await exists(join(libraryMovie, 'movie.mkv')), true, 'library file is kept');
+
+    // Erased in rTorrent (d.custom5 set for an erase hook), but MUSE leaves these files alone.
+    for (const [hash, kept, why] of [
+      ['cc33', unmapped, 'an unmapped path may be a different folder on MUSE\'s side'],
+      ['dd44', shared, 'another torrent still seeds this payload'],
+      ['ff66', outside, 'a symlink below the mapped mount points outside it'],
+    ] as const) {
+      calls.length = 0;
+      const res = await app.inject({ method: 'DELETE', url: `/api/seeding/torrents/${client!.id}/${hash}?deleteData=true` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(calls.filter((c) => c !== 'd.multicall2'), ['d.custom5.set', 'd.erase']);
+      assert.equal(await exists(join(kept, 'f.mkv')), true, why);
+    }
     await app.close();
   } finally {
     await rm(tmp, { recursive: true, force: true });

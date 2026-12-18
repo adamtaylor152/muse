@@ -121,7 +121,7 @@ export class RTorrentClient implements DownloadClient {
       code: 'rtorrent-no-remote-delete',
       severity: 'info',
       title: 'rTorrent XML-RPC removes torrents without deleting files',
-      detail: 'rTorrent’s d.erase XML-RPC call removes only the torrent entry. When Muse removes a torrent with its data, it deletes the files itself through your remote path mappings, so Muse must be able to see the download path.',
+      detail: 'rTorrent’s d.erase XML-RPC call removes only the torrent entry. When Muse removes a torrent with its data, it deletes the files itself when a remote path mapping covers the download folder.',
     });
     return {
       version,

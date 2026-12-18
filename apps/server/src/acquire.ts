@@ -2251,24 +2251,55 @@ export function canSafelyDeleteDownloadData(
 /**
  * Removes a download from its client. rTorrent has no delete-data XML-RPC (d.erase only drops the entry), so with
  * deleteData MUSE deletes the item's content path itself after mapping it through remote path mappings, as Sonarr
- * does. Callers pass deleteData only after canSafelyDeleteDownloadData approved this same item, so library paths
- * are never touched. The rTorrent client still flags d.custom5=1 for erase hooks when MUSE can't see the path.
+ * does. Callers pass deleteData only after canSafelyDeleteDownloadData approved this same item. The target is
+ * checked before d.erase; when MUSE can't safely delete it, the d.custom5=1 erase-hook flag is the only cleanup.
  */
 export async function removeFromClient(
-  cli: Pick<DownloadClient, 'remove'>,
+  cli: Pick<DownloadClient, 'remove' | 'list'>,
   client: { id: string; implementation: string },
   itemId: string,
   deleteData: boolean,
   item?: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
   mappings: PathMapping[] = [],
 ): Promise<void> {
+  const target = deleteData && item && client.implementation.toLowerCase() === 'rtorrent'
+    ? await localDeleteTarget(cli, client.id, itemId, item, mappings)
+    : undefined;
   await cli.remove(itemId, deleteData);
-  if (!deleteData || !item || client.implementation.toLowerCase() !== 'rtorrent') return;
+  // ponytail: a failed rm after d.erase is reported, not queued for retry; add a pending-cleanup job if that bites.
+  if (target) await rm(target, { recursive: true, force: true });
+}
+
+/** The local path MUSE may delete for a client item, or undefined to leave the files to the client's erase hook. */
+async function localDeleteTarget(
+  cli: Pick<DownloadClient, 'list'>,
+  clientId: string,
+  itemId: string,
+  item: Pick<QueueItem, 'contentPath' | 'savePath' | 'name'>,
+  mappings: PathMapping[],
+): Promise<string | undefined> {
   const remote = downloadRemotePath(item);
-  if (!remote) return;
-  const local = resolvePath(mapPath(mappings, client.id, remote));
-  if (local === dirname(local)) return; // never a filesystem root
-  await rm(local, { recursive: true, force: true });
+  // Unmapped: the same pathname on MUSE's side may be a different folder, so never act on it.
+  const mapping = remote ? findMatchingPathMapping(mappings, clientId, remote) : undefined;
+  if (!remote || !mapping) return undefined;
+  const mount = resolvePath(mapping.local);
+  const local = resolvePath(mapPath(mappings, clientId, remote));
+  if (local === mount) return undefined; // the shared download folder itself
+  // Canonical check: no symlink between the mapped mount and the target may redirect the delete elsewhere.
+  const [realMount, realLocal] = await Promise.all([realpath(mount).catch(() => undefined), realpath(local).catch(() => undefined)]);
+  if (!realMount || !realLocal || realLocal !== join(realMount, relative(mount, local))) return undefined;
+  // Never delete data another torrent still uses (cross-seeds, a shared save folder).
+  const others = await cli.list().catch(() => undefined);
+  if (!others) return undefined;
+  for (const o of others) {
+    if (o.id.toLowerCase() === itemId.toLowerCase()) continue;
+    const content = downloadRemotePath(o);
+    const otherContent = content ? resolvePath(mapPath(mappings, clientId, content)) : undefined;
+    const otherSave = o.savePath ? resolvePath(mapPath(mappings, clientId, o.savePath)) : undefined;
+    if (otherContent && (isPathInside(local, otherContent) || isPathInside(otherContent, local))) return undefined;
+    if (otherSave && isPathInside(local, otherSave)) return undefined;
+  }
+  return local;
 }
 
 /** Polls all enabled download clients via single-writer TrackedDownloadService (Muse grabs + external category items). */
