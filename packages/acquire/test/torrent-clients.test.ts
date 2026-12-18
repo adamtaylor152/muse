@@ -238,6 +238,10 @@ test('rTorrent: XML-RPC requests, safe typed add calls, multicall list', async (
         ${row(['0000', 'film', 1000, 1000, 0, 0, 0, 1, '/dl/mov', 'movies', 0, '', 0, 0])}
       </data></array></value></param></params></methodResponse>`);
     }
+    if (method === 'd.custom5.set') {
+      assert.match(body, /<string>AB12<\/string>\s*<\/value><\/param><param><value><string><\/string>/);
+      return xml('<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>');
+    }
     if (method === 'd.erase') {
       assert.match(body, /<string>AB12<\/string>/);
       return xml('<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>');
@@ -397,8 +401,9 @@ test('rTorrent: seeders from d.peers_complete, magnet metadata has unknown size,
   methods.length = 0;
   await rt.remove('ab12', true);
   await rt.remove('cd34', false);
-  assert.deepEqual(methods.map((m) => m.method), ['d.custom5.set', 'd.erase', 'd.erase']);
+  assert.deepEqual(methods.map((m) => m.method), ['d.custom5.set', 'd.erase', 'd.custom5.set', 'd.erase']);
   assert.match(methods[0]!.body, /<string>AB12<\/string>.*<string>1<\/string>/s);
+  assert.match(methods[2]!.body, /<string>CD34<\/string>.*<string><\/string>/s, 'a flag left by an earlier failed erase is cleared');
 
   methods.length = 0;
   assert.equal(await rt.setThrottle(true, 100), 900);

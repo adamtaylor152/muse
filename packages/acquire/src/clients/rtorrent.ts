@@ -258,11 +258,12 @@ export class RTorrentClient implements DownloadClient {
   /**
    * rTorrent has no delete-data command: the server deletes the mapped content path itself (removeFromClient).
    * With deleteData, also flag `d.custom5` = "1" so ruTorrent's erasedata plugin or an .rtorrent.rc erase hook
-   * removes the files when MUSE can't see them.
+   * removes the files when MUSE can't see them. Without it, clear the flag first (an earlier remove may have set it
+   * and then failed at d.erase); if clearing fails, the torrent is not erased.
    */
   async remove(id: string, deleteData: boolean): Promise<void> {
     const hash = id.toUpperCase();
-    if (deleteData) await this.call('d.custom5.set', hash, '1');
+    await this.call('d.custom5.set', hash, deleteData ? '1' : '');
     await this.call('d.erase', hash);
   }
 

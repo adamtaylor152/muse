@@ -50,13 +50,20 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
     ]);
 
     const calls: string[] = [];
+    const flags = new Map<string, string>(); // d.custom5 per torrent
     const row = (vals: (string | number)[]) =>
       `<value><array><data>${vals.map((v) => (typeof v === 'number' ? `<value><i8>${v}</i8></value>` : `<value><string>${v}</string></value>`)).join('')}</data></array></value>`;
     const xml = (body: string) => new Response(`<methodResponse><params><param><value>${body}</value></param></params></methodResponse>`, { headers: { 'content-type': 'text/xml' } });
     const fetchStub = (async (_url: string | URL, init?: RequestInit) => {
       const body = String(init?.body ?? '');
       const method = /<methodName>([^<]+)<\/methodName>/.exec(body)![1]!;
-      calls.push(method);
+      if (method === 'd.custom5.set') {
+        const [hash, value] = [...body.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1]!);
+        flags.set(hash!, value!);
+        calls.push(`d.custom5.set=${value}`);
+      } else {
+        calls.push(method);
+      }
       if (method === 'd.multicall2') {
         // hash, name, size, done, rate, open, active, complete, dir, label, ratio, message, peers, hashing, finished, base_path, multi, up, is_meta
         return xml(`<array><data>
@@ -90,8 +97,9 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
 
     // MUSE leaves these files alone. Unmapped data is flagged d.custom5 for an erase hook; shared or
     // library-reaching data is erased without the flag, so a hook can't delete it either.
-    const hook = ['d.custom5.set', 'd.erase'];
-    const keep = ['d.erase'];
+    const hook = ['d.custom5.set=1', 'd.erase'];
+    const keep = ['d.custom5.set=', 'd.erase'];
+    flags.set('DD44', '1'); // left by an earlier remove that failed at d.erase
     for (const [hash, kept, rpc, why] of [
       ['cc33', unmapped, hook, 'an unmapped path may be a different folder on MUSE\'s side'],
       ['dd44', shared, keep, 'another torrent still seeds this payload'],
@@ -105,6 +113,7 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
       assert.deepEqual(calls.filter((c) => c !== 'd.multicall2'), rpc, why);
       assert.equal(await exists(kept), true, why);
     }
+    assert.equal(flags.get('DD44'), '', 'a pre-set erase-hook flag is cleared before erasing shared data');
     await app.close();
   } finally {
     await rm(tmp, { recursive: true, force: true });
