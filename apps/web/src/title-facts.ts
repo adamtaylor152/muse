@@ -37,19 +37,23 @@ type MuseProduction = {
 export function withMuse<T extends About>(d: T): T {
   const c = d.muse?.credits;
   const p = d.muse?.production;
+  // Empty lists count as "MuseID doesn't know": they must not blank out what TMDB sent.
+  const set = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && !(Array.isArray(v) && v.length === 0)));
+  // People only count with a TMDB person ID (their card opens their page). MuseID's cast can come from TVDB without one;
+  // then TMDB's cast and crew stay.
   const person = (x: MusePerson) => ({ id: x.tmdbId, name: x.name });
-  const set = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+  const cast = c?.cast.filter((x) => x.tmdbId).map((x) => ({ id: x.tmdbId, name: x.name, profile_path: x.profilePath ?? null, character: x.character }));
+  const crew = c?.crew?.filter((x) => x.tmdbId).map((x) => ({ ...person(x), job: x.job }));
+  const people = set({ cast, crew });
   return {
     ...d,
-    ...(c && set({
-      credits: { cast: c.cast.filter((x) => x.tmdbId).map((x) => ({ id: x.tmdbId, name: x.name, profile_path: x.profilePath ?? null, character: x.character })), crew: (c.crew ?? []).map((x) => ({ ...person(x), job: x.job })) },
-      created_by: c.creators?.map(person),
-    })),
-    ...(c && { aggregate_credits: undefined }), // MuseID's cast already covers every season
-    ...(p && set({
+    ...(Object.keys(people).length ? { credits: { ...(d as { credits?: object }).credits, ...people } } : {}),
+    ...(people.cast ? { aggregate_credits: undefined } : {}), // MuseID's cast already covers every season
+    ...set({ created_by: c?.creators?.filter((x) => x.tmdbId).map(person) }),
+    ...(p ? set({
       tagline: p.tagline, homepage: p.homepage, budget: p.budget, revenue: p.revenue, production_companies: p.companies, networks: p.networks,
       production_countries: p.countries?.map((x) => ({ iso_3166_1: x.iso, name: x.name })), number_of_seasons: p.numberOfSeasons, number_of_episodes: p.numberOfEpisodes,
-    })),
+    }) : {}),
   };
 }
 

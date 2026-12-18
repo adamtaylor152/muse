@@ -102,3 +102,17 @@ test('MuseID’s credits and production details win over TMDB’s; what MuseID l
   const plain: About = { title: 'No MuseID' };
   assert.deepEqual(withMuse(plain), plain);
 });
+
+test('MuseID people without TMDB IDs (cast from TVDB) and empty lists leave TMDB’s cast, crew and studios in place', () => {
+  const tmdbCast = [{ id: 9, name: 'Shun Oguri', profile_path: null, character: 'Genji' }];
+  const tmdbCrew = [{ id: 7, name: 'Takashi Miike', job: 'Director' }];
+  const film = withMuse({
+    title: 'Crows Zero II', production_companies: [{ name: 'Toho' }],
+    credits: { cast: tmdbCast, crew: tmdbCrew },
+    muse: { credits: { cast: [{ name: 'Shun Oguri', profilePath: 'https://artworks.thetvdb.com/p.jpg', character: 'Genji Takaya' }], crew: [], creators: [] }, production: { companies: [], budget: 5 } },
+  } as About & { credits: { cast: unknown[]; crew: unknown[] } });
+  assert.deepEqual(film.credits, { cast: tmdbCast, crew: tmdbCrew });
+  assert.deepEqual(crew(film, 'movie'), [{ label: 'Directed by', people: [{ id: 7, name: 'Takashi Miike', job: 'Director' }] }]);
+  assert.deepEqual(film.production_companies, [{ name: 'Toho' }]);
+  assert.equal(film.budget, 5);
+});
