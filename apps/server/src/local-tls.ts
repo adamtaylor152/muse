@@ -20,7 +20,7 @@ import { seal, unseal } from './secrets.ts';
 const DAY = 86_400_000;
 const RENEW_BEFORE_MS = 30 * DAY;
 
-type Stored = { host?: string; ip?: string; key?: string; cert?: string; expiresAt?: string };
+type Stored = { host?: string; ip?: string; key?: string; csr?: string; cert?: string; expiresAt?: string };
 
 /** Private LAN IPv4 (RFC 1918 and CGNAT), the only addresses the aggregator will point a name at. */
 export function isPrivateIpv4(ip: string): boolean {
@@ -84,7 +84,14 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
       keyPem = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
       await save({ ...state, key: seal(keyPem) });
     }
-    const res = await agg.json<{ host: string; cert: string; expiresAt: string }>('/v1/local-tls/cert', { csr: makeCsr(state.host, keyPem) });
+    // Keep the CSR: ECDSA signatures differ every time, and the aggregator serves its stored certificate only for the same CSR.
+    let csr = state.csr;
+    if (!csr) {
+      csr = makeCsr(state.host, keyPem);
+      await save({ ...state, csr });
+    }
+    // Let's Encrypt's DNS-01 check takes a while: give this one call two minutes.
+    const res = await agg.json<{ host: string; cert: string; expiresAt: string }>('/v1/local-tls/cert', { csr }, { timeoutMs: 120_000 });
     ctx = tls.createSecureContext({ key: keyPem, cert: res.cert });
     await save({ ...state, cert: res.cert, expiresAt: res.expiresAt });
   })().catch((err) => log(`Local HTTPS: certificate not renewed (${(err as Error).message})`)).finally(() => { busy = undefined; }));
@@ -106,7 +113,7 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
       if (state.ip !== ip || !state.host) {
         const { host } = await agg.json<{ host: string }>('/v1/local-tls/address', { ip });
         if (host !== state.host) ctx = undefined; // a new name needs a new certificate
-        await save(host === state.host ? { ...state, ip } : { key: state.key, host, ip });
+        await save(host === state.host ? { ...state, ip } : { key: state.key, host, ip }); // new name: new CSR and certificate
       }
       await ensureCert();
       return { host: state.host!, ready: Boolean(ctx) };
