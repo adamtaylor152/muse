@@ -83,6 +83,17 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 | PATCH, DELETE | `/api/users/:id` | Change or remove a user. PATCH also takes `avatar` (a `data:image/png\|jpeg\|webp;base64,` URL or an `https://` address, or null), `plexId` and `jellyfinId` (the account's ID there, or null to unlink; 409 if someone else has it). You can't remove your own admin role or your last way to sign in. `DELETE ?plex=unshare` takes away Plex access; `?jellyfin=disable\|delete` disables or removes their Jellyfin/Emby account. |
 | GET, PUT | `/api/settings/auth` | `{ publicUrl?, oidc? }`. |
 
+### Local HTTPS (`local-tls.ts`)
+Gives the server its own HTTPS name on the LAN (`<id>.lan.muse360.tv`, same port as HTTP) through the aggregator. The web app calls these by itself when opened at `http://<private IPv4>:<port>`.
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/me/local-https` | Signed in. `{ enabled, host, ready }`: the name (or null) and whether a certificate is loaded. |
+| POST | `/api/me/local-https` | Signed in. `{ ip }` (private IPv4 the browser reached us on): points the name at it, gets a name the first time, fetches the certificate if missing or due. `{ host, ready }`. 400 for a public address, 501 when off (no aggregator or `MUSE_LOCAL_HTTPS=off`). |
+| POST | `/api/me/local-https/handoff` | Signed in. `{ code }`: one-time code (60 s) to carry this session to the HTTPS name. |
+| GET | `/api/auth/local-https/ping` | Public, `Access-Control-Allow-Origin: *`. `{ ok: true }`: the web app checks the HTTPS name reaches us before moving over. |
+| POST | `/api/auth/local-https/claim` | Public, HTTPS only. `{ code }`: trades a hand-off code for a session cookie. 400 over plain HTTP or for a used/expired code. |
+
 ### Library (`app.ts`, `routes-core.ts`)
 | Method | Path | What it does |
 |---|---|---|

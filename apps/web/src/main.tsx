@@ -17,6 +17,7 @@ import { WatchlistPage } from './watchlist.tsx';
 import { ListPage, ListsPage } from './lists.tsx';
 import { setOfflineSwStatus } from './music-offline.ts';
 import { MovieNightPage } from './movie-night.tsx';
+import { claimLocalHttpsHandoff, upgradeToLocalHttps } from './local-https.ts';
 
 // Route-level code splitting for the heaviest sub-apps (Music Studio, Settings, Setup Wizard, Downloads, Library Import).
 const Settings = lazy(() => import('./settings.tsx').then((m) => ({ default: m.Settings })));
@@ -159,10 +160,15 @@ const routeTree = root.addChildren([
 // Hash history keeps deep links working under any subpath without server rewrites.
 const router = createRouter({ routeTree, history: createHashHistory(), scrollRestoration: true });
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <AuthGate>
-      <RouterProvider router={router} />
-    </AuthGate>
-  </StrictMode>,
-);
+// Arriving from http://<LAN IP>: sign in with the hand-off code before AuthGate asks who we are.
+// ponytail: the move to HTTPS runs once per page load; someone who signs in on HTTP moves over on their next visit.
+void claimLocalHttpsHandoff().finally(() => {
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <AuthGate>
+        <RouterProvider router={router} />
+      </AuthGate>
+    </StrictMode>,
+  );
+  void upgradeToLocalHttps();
+});
