@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -12,7 +12,7 @@ const exists = (p: string) => stat(p).then(() => true, () => false);
 
 test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical content path and never a library path', { skip }, async () => {
   const { db, drop } = await testDb('rtorrent_delete');
-  const tmp = await mkdtemp(join(tmpdir(), 'muse-rt-delete-'));
+  const tmp = await realpath(await mkdtemp(join(tmpdir(), 'muse-rt-delete-')));
   try {
     const download = join(tmp, 'downloads', 'Movie.2024.1080p');
     const library = join(tmp, 'library');
@@ -30,13 +30,18 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
       await writeFile(join(d, 'f.mkv'), 'x');
     }
     await symlink(outside, join(tmp, 'downloads', 'Link.2024'));
+    // A mapping whose local folder is itself a symlink into the library.
+    await symlink(library, join(tmp, 'alias'));
     await db.query(`insert into root_folder (path, kind) values ($1, 'movie')`, [library]);
     const { rows: [client] } = await db.query<{ id: string }>(
       `insert into download_client (name, implementation, settings, enabled, category)
        values ('rTorrent', 'rtorrent', '{"url":"http://rt.test:8000/RPC2"}', true, 'movies') returning id`,
     );
     // rTorrent sees /remote; MUSE sees the same files under tmp.
-    await setSetting(db, 'pathMappings', [{ id: 'm1', clientId: client!.id, remote: '/remote', local: tmp }]);
+    await setSetting(db, 'pathMappings', [
+      { id: 'm1', clientId: client!.id, remote: '/remote', local: tmp },
+      { id: 'm2', clientId: client!.id, remote: '/aliased', local: join(tmp, 'alias') },
+    ]);
 
     const calls: string[] = [];
     const row = (vals: (string | number)[]) =>
@@ -54,6 +59,7 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
           ${row(['CC33', 'Other.2024', 7, 7, 0, 1, 1, 1, unmapped, 'movies', 2000, '', 0, 0, 0, unmapped, 1, 0, 0])}
           ${row(['DD44', 'Shared.2024', 7, 7, 0, 1, 1, 1, '/remote/downloads/Shared.2024', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Shared.2024', 1, 0, 0])}
           ${row(['EE55', 'Shared.2024', 7, 7, 0, 1, 1, 1, '/remote/downloads/Shared.2024', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Shared.2024', 1, 0, 0])}
+          ${row(['GG77', 'Movie.2024', 7, 7, 0, 1, 1, 1, '/aliased/Movie.2024', 'movies', 2000, '', 0, 0, 0, '/aliased/Movie.2024', 1, 0, 0])}
           ${row(['FF66', 'Link.2024', 7, 7, 0, 1, 1, 1, '/remote/downloads/Link.2024', 'movies', 2000, '', 0, 0, 0, '/remote/downloads/Link.2024', 1, 0, 0])}
         </data></array>`);
       }
@@ -79,12 +85,13 @@ test('rTorrent remove with deleteData deletes only a mapped, unshared, canonical
       ['cc33', unmapped, 'an unmapped path may be a different folder on MUSE\'s side'],
       ['dd44', shared, 'another torrent still seeds this payload'],
       ['ff66', outside, 'a symlink below the mapped mount points outside it'],
+      ['gg77', libraryMovie, 'a symlinked mapping folder points into the library'],
     ] as const) {
       calls.length = 0;
       const res = await app.inject({ method: 'DELETE', url: `/api/seeding/torrents/${client!.id}/${hash}?deleteData=true` });
       assert.equal(res.statusCode, 200, res.body);
       assert.deepEqual(calls.filter((c) => c !== 'd.multicall2'), ['d.custom5.set', 'd.erase']);
-      assert.equal(await exists(join(kept, 'f.mkv')), true, why);
+      assert.equal(await exists(kept), true, why);
     }
     await app.close();
   } finally {

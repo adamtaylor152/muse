@@ -2282,12 +2282,11 @@ async function localDeleteTarget(
   // Unmapped: the same pathname on MUSE's side may be a different folder, so never act on it.
   const mapping = remote ? findMatchingPathMapping(mappings, clientId, remote) : undefined;
   if (!remote || !mapping) return undefined;
-  const mount = resolvePath(mapping.local);
   const local = resolvePath(mapPath(mappings, clientId, remote));
-  if (local === mount) return undefined; // the shared download folder itself
-  // Canonical check: no symlink between the mapped mount and the target may redirect the delete elsewhere.
-  const [realMount, realLocal] = await Promise.all([realpath(mount).catch(() => undefined), realpath(local).catch(() => undefined)]);
-  if (!realMount || !realLocal || realLocal !== join(realMount, relative(mount, local))) return undefined;
+  if (local === resolvePath(mapping.local)) return undefined; // the mapped download folder itself
+  // Canonical check: the library-overlap checks are lexical, so any symlink on the path (including a symlinked
+  // mapping folder) could point the delete into the library. Only delete when the path is already canonical.
+  if ((await realpath(local).catch(() => undefined)) !== local) return undefined;
   // Never delete data another torrent still uses (cross-seeds, a shared save folder).
   const others = await cli.list().catch(() => undefined);
   if (!others) return undefined;
