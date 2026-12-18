@@ -87,6 +87,12 @@ function num(v: string | undefined): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+/** A size in bytes, or undefined: 0 or negative (Jackett writes 0 when a tracker's size won't parse) means unknown, so the next source gets a turn. */
+function sizeOf(v: string | undefined): number | undefined {
+  const n = num(v?.replace(/[,_\s]/g, ''));
+  return n !== undefined && n > 0 ? n : undefined;
+}
+
 function normalizeImdb(v: string | undefined): string | undefined {
   const digits = v?.replace(/^tt/i, '').trim();
   return digits && /^\d+$/.test(digits) && Number(digits) > 0 ? `tt${digits.padStart(7, '0')}` : undefined;
@@ -239,7 +245,7 @@ function parseItem(item: XmlElement, protocol: Protocol, indexer: string): Index
   };
   const optional: Partial<IndexerRelease> = {
     infoUrl: infoUrl || undefined,
-    sizeBytes: num(attr('size')) ?? num(enclosure?.attrs.length) ?? num(textOf(item, 'size')),
+    sizeBytes: sizeOf(attr('size')) ?? sizeOf(enclosure?.attrs.length) ?? sizeOf(textOf(item, 'size')),
     publishedAt: published,
     feedPubDate: pubDate && !Number.isNaN(pubDate.getTime()) ? pubDate : undefined,
     seeders: num(attr('seeders')),

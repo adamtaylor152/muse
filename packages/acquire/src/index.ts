@@ -3,6 +3,7 @@ export { joinRemotePath, isRemoteAbsolute, buildDigestAuthHeader, markLiveFetch,
 export { parseXml, decodeEntities, escapeXml, child, children, textOf, type XmlElement } from './xml.ts';
 export { encodeCall, decodeResponse, type XmlRpcValue } from './xmlrpc.ts';
 export { magnetInfoHash, torrentInfoHash, resolveTorrent, type TorrentSource } from './torrent.ts';
+export { torrentSizeBytes, nzbSizeBytes } from './size.ts';
 export * from './indexers/newznab.ts';
 export * from './indexers/prowlarr.ts';
 export * from './indexers/jackett.ts';

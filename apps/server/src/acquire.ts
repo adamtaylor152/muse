@@ -6,10 +6,10 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import { basename, dirname, extname, join, relative, resolve as resolvePath, sep } from 'node:path';
 import tls from 'node:tls';
-import { createDownloadClient, createIndexer, IndexerError, isLiveFetch, joinRemotePath, markLiveFetch, NewznabIndexer, resolveTorrent, type AddRequest, type DownloadClient, type IndexerCaps, type IndexerRelease, type QueueItem } from '@muse/acquire';
+import { createDownloadClient, createIndexer, IndexerError, isLiveFetch, joinRemotePath, markLiveFetch, NewznabIndexer, nzbSizeBytes, resolveTorrent, torrentSizeBytes, type AddRequest, type DownloadClient, type IndexerCaps, type IndexerRelease, type QueueItem } from '@muse/acquire';
 import { cachedJson, type MovieReleaseDates } from '@muse/cache';
 import { parse } from '@muse/parser';
-import { evaluate, isUpgrade, label, preset, rank, upgradesWanted, type Candidate, type Context, type CurrentFile, type IndexerFlag, type MusicFormat, type QualityTarget, type Ranked } from '@muse/quality';
+import { evaluate, isUpgrade, label, preset, rank, sizeCapMb, upgradesWanted, type Candidate, type Context, type CurrentFile, type IndexerFlag, type MusicFormat, type QualityTarget, type Ranked } from '@muse/quality';
 import type pg from 'pg';
 import { CLIENT_OPTIONS, getConfig, INDEXER_OPTIONS, normalizeClientCategories, type ClientCategories, type ClientOptions, type Config, type IndexerOptions } from './config.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
@@ -1517,6 +1517,45 @@ export async function engineOptions(db: pg.Pool) {
   return { propers: media.propers, limits: { minimumAgeMinutes: indexing.minimumAgeMinutes, retentionDays: indexing.retentionDays, maximumSizeMb: indexing.maximumSizeMb, minimumSeeders } };
 }
 
+/** A release whose real size (from its .torrent, NZB or download client) breaks the limits its indexer size passed. */
+export class TooLargeError extends Error {
+  statusCode = 422;
+}
+
+const lowerFirstChar = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
+const mbText = (mb: number) => (mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${Math.round(mb)} MB`);
+
+/**
+ * The most a grab may weigh in MB, by the same rules the search used (install-wide maximum and the target's size budget),
+ * with 10% slack for Usenet's yEnc overhead and par2 in client totals. Undefined when no limit applies, or when the
+ * indexer already said it was over and it was grabbed anyway (an interactive pick is your call, not a surprise).
+ */
+export async function grabSizeCapMb(
+  db: pg.Pool,
+  workId: string,
+  unitIds: string[],
+  version: Version,
+  release: Pick<IndexerRelease, 'title' | 'sizeBytes' | 'protocol'>,
+): Promise<number | undefined> {
+  if (release.protocol === 'soulseek') return undefined;
+  const w = await workInfo(db, workId);
+  if (!w) return undefined;
+  const episodes = unitIds.length || 1;
+  const cap = sizeCapMb(parse(release.title), await targetFor(db, workId, version), {
+    runtimeMinutes: w.runtime ? w.runtime * episodes : undefined, episodes, ...(await engineOptions(db)),
+  });
+  if (cap === undefined) return undefined;
+  if (release.sizeBytes && release.sizeBytes > 0 && release.sizeBytes / 1e6 > cap) return undefined;
+  return cap * (release.protocol === 'usenet' ? 1.1 : 1);
+}
+
+/** The reason a real size is over the cap, or undefined when it fits (or is unknown). */
+export function overSizeCap(realBytes: number | undefined, capMb: number | undefined, claimedBytes?: number): string | undefined {
+  if (realBytes === undefined || capMb === undefined || realBytes / 1e6 <= capMb) return undefined;
+  const said = claimedBytes && claimedBytes > 0 ? `the indexer said ${mbText(claimedBytes / 1e6)}` : 'the indexer gave no size';
+  return `Really ${mbText(realBytes / 1e6)}, over your ${mbText(capMb)} limit (${said})`;
+}
+
 /** Monitored, in the library, and (movies) out by the release-date setting. Unreleased movies count as searched. */
 export async function searchable(db: pg.Pool, w: WorkInfo): Promise<boolean> {
   if (w.kind === 'artist') return false;
@@ -1573,7 +1612,8 @@ async function decideWant(db: pg.Pool, w: WorkInfo, want: Want, target: QualityT
   if (raw && !decisions.length) return false; // not in the season results: searched on its own instead
   const current = await currentFile(db, workId, want.unitIds, version);
   const opts = await engineOptions(db);
-  const best = decisions.find((d) => d.accepted && (!current || isUpgrade(current, d.candidate, target, opts)));
+  const acceptable = decisions.filter((d) => d.accepted && (!current || isUpgrade(current, d.candidate, target, opts)));
+  const best = acceptable[0];
   await logActivity(db, {
     kind: 'search', workId,
     message: best ? `Searched for ${want.label}: chose ${best.release.title}` : decisions.length ? `Searched for ${want.label}: nothing met your Quality Target` : `Searched for ${want.label}: no releases found`,
@@ -1599,7 +1639,15 @@ async function decideWant(db: pg.Pool, w: WorkInfo, want: Want, target: QualityT
     }
     return decisions.length > 0;
   }
-  await grab(db, workId, want.unitIds, best, f, version, { skipIfActive: true });
+  // A release whose real size breaks the limit is blocklisted by grab(): try the next one.
+  for (const pick of acceptable) {
+    try {
+      await grab(db, workId, want.unitIds, pick, f, version, { skipIfActive: true });
+      return true;
+    } catch (err) {
+      if (!(err instanceof TooLargeError)) throw err;
+    }
+  }
   return true;
 }
 
@@ -1862,7 +1910,12 @@ export async function considerRelease(db: pg.Pool, workId: string, r: IndexerRel
     }
     if (!d?.accepted) continue;
     await logActivity(db, { kind: 'search', workId, message: `Spotted ${effectiveRelease.title} on ${effectiveRelease.indexer}’s feed: it fits ${want.label}`, data: { considered: 1, accepted: 1, top: [{ title: effectiveRelease.title, indexer: effectiveRelease.indexer, verdict: d.verdict, rejections: [], accepted: true }] } });
-    await grab(db, workId, want.unitIds, { release: effectiveRelease, verdict: d.verdict }, f, version, { skipIfActive: true });
+    try {
+      await grab(db, workId, want.unitIds, { release: effectiveRelease, verdict: d.verdict }, f, version, { skipIfActive: true });
+    } catch (err) {
+      if (err instanceof TooLargeError) return false;
+      throw err;
+    }
     return true;
   }
   return false;
@@ -2058,15 +2111,22 @@ async function grabUnlocked(db: pg.Pool, workId: string, unitIds: string[], d: {
     ...(d.release.protocol === 'torrent' && effectiveSeedRatio > 0 ? { seedRatioLimit: effectiveSeedRatio } : {}),
     ...(d.release.protocol === 'torrent' && effectiveSeedTime > 0 ? { seedTimeMinutes: effectiveSeedTime } : {}),
   };
-  // When the source indexer uses FlareSolverr or a proxy, fetch .torrent links through its wrapped fetch before handing to the client.
-  if (ix && ixOpts && d.release.protocol === 'torrent' && /^https?:\/\//i.test(d.release.downloadUrl)) {
-    if (ixOpts.flaresolverrUrl || ixOpts.proxyUrl) {
-      const ixFetch = wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: ixOpts.flaresolverrUrl, proxyUrl: ixOpts.proxyUrl });
-      const resolved = await resolveTorrent({ url: d.release.downloadUrl }, ixFetch);
-      if (resolved.kind === 'file') {
+  const sizeCap = await grabSizeCapMb(db, workId, unitIds, version, d.release);
+  let realBytes: number | undefined;
+  // Fetch .torrent links ourselves when the indexer needs FlareSolverr or a proxy, or when a size limit applies (to read the real size first).
+  if (d.release.protocol === 'torrent' && /^https?:\/\//i.test(d.release.downloadUrl)) {
+    const proxied = Boolean(ixOpts && (ixOpts.flaresolverrUrl || ixOpts.proxyUrl));
+    if (proxied || sizeCap !== undefined) {
+      const tFetch = proxied ? wrapIndexerFetch(f ?? fetch, { flaresolverrUrl: ixOpts!.flaresolverrUrl, proxyUrl: ixOpts!.proxyUrl }) : (f ?? fetch);
+      // Only for the size check: if reading the link fails, the client still gets the link, as before.
+      const resolved = proxied
+        ? await resolveTorrent({ url: d.release.downloadUrl }, tFetch)
+        : await resolveTorrent({ url: d.release.downloadUrl }, tFetch).catch(() => undefined);
+      if (resolved?.kind === 'file') {
         delete addReq.url;
         addReq.torrentFile = resolved.data;
-      } else {
+        realBytes = torrentSizeBytes(resolved.data);
+      } else if (resolved) {
         addReq.url = resolved.uri;
       }
     }
@@ -2080,9 +2140,19 @@ async function grabUnlocked(db: pg.Pool, workId: string, unitIds: string[], d: {
     if (nzbBytes) {
       delete addReq.url;
       addReq.nzbFile = nzbBytes;
+      realBytes = nzbSizeBytes(nzbBytes);
       const safeBase = sanitizeFilenameSegment(d.release.title) || 'release';
       addReq.name = safeBase.toLowerCase().endsWith('.nzb') ? safeBase : `${safeBase}.nzb`;
     }
+  }
+  const tooLarge = overSizeCap(realBytes, sizeCap, d.release.sizeBytes);
+  if (tooLarge) {
+    await addToBlocklist(db, {
+      workId, title: d.release.title, guid: d.release.guid, infoHash: d.release.infoHash, indexerId: ix?.id ?? d.release.indexerId,
+      indexerName: d.release.indexer, protocol: d.release.protocol, sizeBytes: realBytes, qualityLabel: qualityLabel(p), reasonCode: 'too-large', reason: tooLarge,
+    });
+    await logActivity(db, { kind: 'failed', workId, message: `Didn't send ${d.release.title}: ${lowerFirstChar(tooLarge)}` });
+    throw new TooLargeError(`${d.release.title}: ${lowerFirstChar(tooLarge)}`);
   }
   const { id } = await clientFor(row, f).add(addReq);
   // Only burn daily grab quota AFTER the download client confirmed adding the release.
@@ -3754,7 +3824,13 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
         return { matched: true, workId: w.id, workTitle: w.title, decision: 'would-grab', verdict: d.verdict, rejections: [] };
       }
       await logActivity(db, { kind: 'search', workId: w.id, message: `Pushed release ${release.title} (${release.indexer}): fits ${want.label}`, data: { considered: 1, accepted: 1, top: [{ title: release.title, indexer: release.indexer, verdict: d.verdict, rejections: [], accepted: true }] } });
-      const grabId = await grab(db, w.id, want.unitIds, { release, verdict: d.verdict }, f, version, { skipIfActive: true });
+      let grabId: string | undefined;
+      try {
+        grabId = await grab(db, w.id, want.unitIds, { release, verdict: d.verdict }, f, version, { skipIfActive: true });
+      } catch (err) {
+        if (!(err instanceof TooLargeError)) throw err;
+        return { matched: true, workId: w.id, workTitle: w.title, decision: 'rejected', verdict: `Rejected: ${err.message}`, rejections: [err.message] };
+      }
       if (!grabId && await activeGrab(db, w.id, want.unitIds, version)) {
         return { matched: true, workId: w.id, workTitle: w.title, decision: 'ignored', verdict: 'Already downloading.', rejections: ['Already downloading'] };
       }

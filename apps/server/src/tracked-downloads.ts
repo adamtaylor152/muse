@@ -36,11 +36,13 @@ import {
   effectiveRemoveCompleted,
   failGrab,
   finalizeImportedWorkRequests,
+  grabSizeCapMb,
   importDownload,
   importFile,
   mediaFiles,
   normTitle,
   notifyHook,
+  overSizeCap,
   refreshHook,
   releaseMatchKey,
   setQueueSnapshot,
@@ -51,6 +53,9 @@ import {
 } from './acquire.ts';
 
 type Fetch = typeof fetch;
+
+/** Each grab's size cap in MB (undefined: no limit), looked up once per grab rather than every poll. */
+const grabSizeCaps = new Map<string, number | undefined>();
 
 export type TrackedState =
   | 'queued'
@@ -495,6 +500,25 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
         trackedCount++;
 
         if (g.status === 'importing') continue;
+
+        // The real size, once the client knows it, held to the limits the search used: catches magnets and indexers that gave no or a wrong size.
+        if ((g.status === 'grabbed' || g.status === 'downloading') && item.sizeBytes > 0 && item.state !== 'completed' && item.state !== 'seeding') {
+          if (!grabSizeCaps.has(g.id)) {
+            if (grabSizeCaps.size > 5000) grabSizeCaps.clear(); // ponytail: crude bound; a cleared cap is just looked up again
+            const version = (g.release as { version?: string | null }).version ?? null;
+            grabSizeCaps.set(g.id, await grabSizeCapMb(db, g.work_id, g.unit_ids ?? [], version, g.release).catch(() => undefined));
+          }
+          const tooLarge = overSizeCap(item.sizeBytes, grabSizeCaps.get(g.id), g.release.sizeBytes);
+          if (tooLarge) {
+            // Removed even when "remove failed downloads" is off: leaving it would download what the limit forbids.
+            await failGrab(db, g, tooLarge, row, { ...handling, removeFailed: true }, f, item);
+            await db.query(
+              `update tracked_download set state = 'failed', status = 'error', status_messages = $2::jsonb, updated_at = now() where grab_id = $1`,
+              [g.id, JSON.stringify([{ code: 'too-large', message: tooLarge }])],
+            );
+            continue;
+          }
+        }
 
         if ((item.state === 'completed' || item.state === 'seeding') && handling.completedHandling) {
           const claimed = await db.query(

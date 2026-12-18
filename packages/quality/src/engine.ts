@@ -220,13 +220,14 @@ function assess(c: Candidate, t: QualityTarget, ctx: Context, probedMusicFormat?
 
   scores.size = UNKNOWN_SIZE;
   const budget = t.sizeMbPerHour;
-  if (c.sizeBytes !== undefined && ctx.runtimeMinutes) {
-    const mb = c.sizeBytes / 1e6;
-    const hours = ctx.runtimeMinutes / 60;
+  const size = knownSize(c);
+  if (size !== undefined) {
+    const mb = size / 1e6;
+    const hours = runtimeFor(r, ctx) / 60;
     const perHour = mb / hours;
     if (budget?.max !== undefined && perHour > budget.max) {
       rejections.push(`Larger than your size budget (${formatMb(mb)}, budget ${formatMb(budget.max * hours)})`);
-    } else if (budget?.min !== undefined && perHour < budget.min) {
+    } else if (budget?.min !== undefined && ctx.runtimeMinutes && perHour < budget.min) { // a guessed runtime only ever caps, never floors
       rejections.push(`Smaller than your size budget (${formatMb(mb)}, at least ${formatMb(budget.min * hours)})`);
     } else if (budget?.max !== undefined || budget?.min !== undefined) {
       match('size', 'within size budget');
@@ -234,8 +235,8 @@ function assess(c: Candidate, t: QualityTarget, ctx: Context, probedMusicFormat?
     scores.size = budget?.prefer === 'smaller' ? -Math.round(perHour) : budget?.prefer === 'larger' ? Math.round(perHour) : 0;
   }
   const around = sizeAround(t, r, ctx);
-  if (c.sizeBytes !== undefined && around) {
-    const each = c.sizeBytes / 1e6 / around.count;
+  if (size !== undefined && around) {
+    const each = size / 1e6 / around.count;
     // Closest wins: the size key is how far off it is. Within a quarter either way counts as a match.
     scores.size = -Math.round(Math.abs(each - around.mb));
     if (Math.abs(each - around.mb) <= around.mb * 0.25) match('size', `about the size you prefer (${formatMb(each)}${around.unit})`);
@@ -249,9 +250,36 @@ function assess(c: Candidate, t: QualityTarget, ctx: Context, probedMusicFormat?
   return { rejections, matches, misses, sortKey, facts };
 }
 
+/** Indexers report a missing size as 0 or nothing: both mean unknown. */
+function knownSize(c: Pick<Candidate, 'sizeBytes'>): number | undefined {
+  return c.sizeBytes !== undefined && Number.isFinite(c.sizeBytes) && c.sizeBytes > 0 ? c.sizeBytes : undefined;
+}
+
+/** Minutes the size budget is measured against. */
+function runtimeFor(r: Release, ctx: Context): number {
+  // ponytail: unknown runtime falls back to a generous typical length so the budget still caps; real runtime wins when known.
+  return ctx.runtimeMinutes || (isTv(r) ? 60 * Math.max(1, ctx.episodes ?? 1) : 150);
+}
+
+/**
+ * The most this release may weigh in MB: the install-wide maximum or the target's size budget, whichever is smaller.
+ * Undefined when neither is set. Lets a grab check the real size (from the .torrent, NZB or client) by the same rules.
+ */
+export function sizeCapMb(release: Release, target: QualityTarget, ctx: Context = {}): number | undefined {
+  const caps: number[] = [];
+  if (ctx.limits?.maximumSizeMb) caps.push(ctx.limits.maximumSizeMb);
+  const max = target.sizeMbPerHour?.max;
+  if (max !== undefined) caps.push((max * runtimeFor(release, ctx)) / 60);
+  return caps.length ? Math.min(...caps) : undefined;
+}
+
+function isTv(r: Release): boolean {
+  return r.season !== undefined || Boolean(r.seasonPack) || Boolean(r.airDate) || Boolean(r.episodes?.length) || Boolean(r.absoluteEpisodes?.length);
+}
+
 /** The preferred size that applies to this release: per episode for TV (packs divided by their episodes), else per movie. */
 function sizeAround(t: QualityTarget, r: Release, ctx: Context) {
-  const tv = r.season !== undefined || r.seasonPack || Boolean(r.airDate) || Boolean(r.episodes?.length) || Boolean(r.absoluteEpisodes?.length);
+  const tv = isTv(r);
   const mb = tv ? t.sizeAround?.episodeMb : t.sizeAround?.movieMb;
   if (!mb) return undefined;
   // ponytail: a pack's episode count comes from what it's judged for; a pack found by an episode search counts as 1.
@@ -310,8 +338,11 @@ export function evaluate(candidate: Candidate, target: QualityTarget, ctx: Conte
     a.rejections.push(`Too new to download from Usenet yet (posted ${formatMinutes(age)} ago, minimum ${formatMinutes(l.minimumAgeMinutes)})`);
   }
   if (usenet && l.retentionDays && age !== undefined && age > l.retentionDays * 1440) a.rejections.push(`Older than your Usenet retention (${l.retentionDays} days)`);
-  if (l.maximumSizeMb && candidate.sizeBytes !== undefined && candidate.sizeBytes / 1e6 > l.maximumSizeMb) {
-    a.rejections.push(`Larger than your maximum size (${formatMb(candidate.sizeBytes / 1e6)}, maximum ${formatMb(l.maximumSizeMb)})`);
+  const size = knownSize(candidate);
+  if (l.maximumSizeMb && size === undefined) {
+    a.rejections.push(`Size unknown, so it can't be checked against your maximum size (${formatMb(l.maximumSizeMb)})`);
+  } else if (l.maximumSizeMb && size! / 1e6 > l.maximumSizeMb) {
+    a.rejections.push(`Larger than your maximum size (${formatMb(size! / 1e6)}, maximum ${formatMb(l.maximumSizeMb)})`);
   }
   // A number applies to every indexer; a map holds each indexer's own minimum, by name.
   const minSeeders = typeof l.minimumSeeders === 'number' ? l.minimumSeeders : candidate.indexer ? l.minimumSeeders?.[candidate.indexer] : undefined;
