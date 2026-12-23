@@ -1,20 +1,32 @@
 // Milestone 4C — Live Internet Radio (Radio Browser directory search, saved household/user stations,
 // custom Icecast/SHOUTcast/HLS streams, and SSRF-safe server-side live audio stream relay).
 import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import type { Aggregator } from '@muse/cache';
-import { assertSafeSpeakerUrl, safeSpeakerFetch } from '@muse/players';
+import { assertSafeSpeakerUrl, isBlockedSpeakerIp, safeSpeakerFetch } from '@muse/players';
 import { can } from './auth.ts';
 
 const MAX_HLS_PLAYLIST_BYTES = 1024 * 1024; // 1 MiB cap for playlist rewriting
 const MAX_RADIO_ART_BYTES = 4 * 1024 * 1024; // 4 MiB cap for station favicons / cover art
 const RADIO_ART_TIMEOUT_MS = 8_000;
+const RADIO_ART_MAX_REDIRECTS = 3;
 const RADIO_ART_POSITIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const RADIO_ART_MISS_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const RADIO_ART_BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+]);
 
 /** Sniffs safe binary raster image magic bytes (rejects HTML/SVG/scripts). */
 export function sniffRadioArtMime(b: Buffer): string | null {
@@ -28,7 +40,58 @@ export function sniffRadioArtMime(b: Buffer): string | null {
   return null;
 }
 
-async function readBoundedBuffer(res: Response, maxBytes: number): Promise<Buffer | null> {
+/**
+ * Resolves and validates a public radio artwork URL, returning the exact validated IP address
+ * so connections can be pinned to that IP (preventing DNS rebinding between check and connect).
+ */
+async function resolvePinnedRadioArtTarget(
+  rawUrl: string,
+  allowLoopback: boolean,
+): Promise<{ url: URL; address: string; family: 4 | 6 }> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid speaker URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`Unsupported speaker URL protocol: ${url.protocol}`);
+  }
+  if (url.username || url.password) {
+    throw new Error('Speaker URL must not contain credentials');
+  }
+  const clean = url.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) throw new Error('Invalid speaker URL');
+  if (RADIO_ART_BLOCKED_HOSTNAMES.has(clean) || clean.endsWith('.localhost')) {
+    if (!(allowLoopback && (clean === 'localhost' || clean === 'localhost.localdomain'))) {
+      throw new Error(`Blocked speaker destination host: ${clean}`);
+    }
+  }
+  const ipVersion = net.isIP(clean);
+  if (ipVersion) {
+    if (isBlockedSpeakerIp(clean, allowLoopback, true)) {
+      throw new Error(`Blocked speaker destination IP: ${clean}`);
+    }
+    return { url, address: clean, family: ipVersion === 6 ? 6 : 4 };
+  }
+  const addrs = await lookup(clean, { all: true }).catch(() => []);
+  if (!addrs.length) {
+    throw new Error(`Could not resolve speaker host: ${clean}`);
+  }
+  for (const a of addrs) {
+    if (isBlockedSpeakerIp(a.address, allowLoopback, true)) {
+      throw new Error(`Speaker host "${clean}" resolves to blocked IP ${a.address}`);
+    }
+  }
+  const first = addrs[0]!;
+  return { url, address: first.address, family: first.family === 6 ? 6 : 4 };
+}
+
+async function readBoundedBuffer(res: Response, maxBytes: number, signal?: AbortSignal): Promise<Buffer | null> {
+  if (signal?.aborted) {
+    await res.body?.cancel().catch(() => undefined);
+    throw signal.reason ?? new Error('Radio artwork request timed out');
+  }
   const lenHeader = Number(res.headers.get('content-length'));
   if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
     await res.body?.cancel().catch(() => undefined);
@@ -41,8 +104,15 @@ async function readBoundedBuffer(res: Response, maxBytes: number): Promise<Buffe
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  const onAbort = () => {
+    void reader.cancel(signal?.reason).catch(() => undefined);
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
     for (;;) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new Error('Radio artwork request timed out');
+      }
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;
@@ -54,9 +124,157 @@ async function readBoundedBuffer(res: Response, maxBytes: number): Promise<Buffe
       chunks.push(value);
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error('Radio artwork request timed out');
+  }
   return Buffer.concat(chunks, total);
+}
+
+type PinnedArtHttpResponse =
+  | { kind: 'ok'; body: Buffer }
+  | { kind: 'miss' }
+  | { kind: 'err' };
+
+/**
+ * Fetches radio artwork via Node's `http`/`https` client with DNS lookup pinned to the validated
+ * public IP on the initial request and every redirect hop, while preserving HTTP `Host` and TLS SNI
+ * and bounding the entire request + body read under `signal`.
+ */
+export async function fetchPinnedRadioArt(
+  initialUrl: string,
+  opts: {
+    allowLoopback: boolean;
+    maxBytes: number;
+    signal: AbortSignal;
+    initialTarget?: { url: URL; address: string; family: 4 | 6 };
+  },
+): Promise<PinnedArtHttpResponse> {
+  let currentHref = initialUrl;
+
+  for (let hop = 0; hop <= RADIO_ART_MAX_REDIRECTS; hop++) {
+    if (opts.signal.aborted) throw opts.signal.reason ?? new Error('Radio artwork request timed out');
+    const target = hop === 0 && opts.initialTarget
+      ? opts.initialTarget
+      : await resolvePinnedRadioArtTarget(currentHref, opts.allowLoopback);
+    const cleanHost = target.url.hostname.replace(/^\[|\]$/g, '');
+    const isHttps = target.url.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const pinnedLookup: NonNullable<http.RequestOptions['lookup']> = ((
+      _hostname: string,
+      lookupOpts: unknown,
+      cb: (...args: unknown[]) => void,
+    ) => {
+      if (typeof lookupOpts === 'function') {
+        (lookupOpts as (...args: unknown[]) => void)(null, target.address, target.family);
+        return;
+      }
+      if (typeof lookupOpts === 'object' && lookupOpts !== null && (lookupOpts as { all?: boolean }).all) {
+        cb(null, [{ address: target.address, family: target.family }]);
+        return;
+      }
+      cb(null, target.address, target.family);
+    }) as NonNullable<http.RequestOptions['lookup']>;
+
+    const hopResult = await new Promise<PinnedArtHttpResponse | { kind: 'redirect'; location: string }>((resolve, reject) => {
+      let settled = false;
+      const done = (val: PinnedArtHttpResponse | { kind: 'redirect'; location: string }) => {
+        if (settled) return;
+        settled = true;
+        opts.signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      };
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        opts.signal.removeEventListener('abort', onAbort);
+        reject(err);
+      };
+
+      const req = transport.request(target.url, {
+        method: 'GET',
+        headers: {
+          'user-agent': 'Muse360/1.0',
+          accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif,image/x-icon,image/*;q=0.8',
+        },
+        lookup: pinnedLookup,
+        ...(isHttps && !net.isIP(cleanHost) ? { servername: cleanHost } : {}),
+      }, (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          const loc = typeof res.headers.location === 'string' ? res.headers.location : '';
+          res.resume();
+          if (!loc || hop === RADIO_ART_MAX_REDIRECTS) {
+            fail(new Error(`Radio artwork redirect limit exceeded (${status})`));
+            return;
+          }
+          try {
+            done({ kind: 'redirect', location: new URL(loc, target.url.href).href });
+          } catch {
+            fail(new Error('Invalid speaker URL'));
+          }
+          return;
+        }
+        if (status === 404 || status === 410) {
+          res.resume();
+          done({ kind: 'miss' });
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          done({ kind: 'err' });
+          return;
+        }
+        const lenHeader = Number(res.headers['content-length']);
+        if (Number.isFinite(lenHeader) && lenHeader > opts.maxBytes) {
+          res.destroy();
+          done({ kind: 'miss' });
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on('data', (chunk: Buffer | string) => {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+          total += buf.byteLength;
+          if (total > opts.maxBytes) {
+            res.destroy();
+            done({ kind: 'miss' });
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on('end', () => {
+          if (opts.signal.aborted) {
+            fail(opts.signal.reason ?? new Error('Radio artwork request timed out'));
+            return;
+          }
+          done({ kind: 'ok', body: Buffer.concat(chunks, total) });
+        });
+        res.on('error', fail);
+      });
+
+      const onAbort = () => {
+        req.destroy(opts.signal.reason instanceof Error ? opts.signal.reason : new Error('Radio artwork request timed out'));
+      };
+      if (opts.signal.aborted) {
+        onAbort();
+        return;
+      }
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+      req.on('error', fail);
+      req.end();
+    });
+
+    if (hopResult.kind === 'redirect') {
+      currentHref = hopResult.location;
+      continue;
+    }
+    return hopResult;
+  }
+
+  return { kind: 'err' };
 }
 
 type RadioArtResult =
@@ -361,15 +579,15 @@ export function musicRadioRoutes(
   }
 
   async function fetchRadioArt(targetUrl: string): Promise<RadioArtResult> {
-    let safeUrl: URL;
+    let initialTarget: { url: URL; address: string; family: 4 | 6 };
     try {
-      safeUrl = await assertSafeSpeakerUrl(targetUrl.trim(), { allowLoopback: allowLoopbackSpeakers, publicOnly: true });
+      initialTarget = await resolvePinnedRadioArtTarget(targetUrl.trim(), allowLoopbackSpeakers);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Invalid radio artwork URL';
       return SSRF_REJECTION_RE.test(msg) ? { status: 400, error: msg } : { status: 502 };
     }
 
-    const href = safeUrl.href;
+    const href = initialTarget.url.href;
     const existing = artInflight.get(href);
     if (existing) return existing;
 
@@ -392,39 +610,67 @@ export function musicRadioRoutes(
         }
       }
 
-      try {
-        const { res } = await safeSpeakerFetch(href, {
-          method: 'GET',
-          headers: {
-            'user-agent': 'Muse360/1.0',
-            accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif,image/x-icon,image/*;q=0.8',
-          },
-          timeoutMs: RADIO_ART_TIMEOUT_MS,
-        }, { allowLoopback: allowLoopbackSpeakers, publicOnly: true, fetch: direct });
+      const totalCtrl = new AbortController();
+      const totalTimer = setTimeout(
+        () => totalCtrl.abort(new Error(`Radio artwork request timed out after ${RADIO_ART_TIMEOUT_MS}ms`)),
+        RADIO_ART_TIMEOUT_MS,
+      );
+      totalTimer.unref?.();
 
-        if (res.status === 404 || res.status === 410) {
-          await res.body?.cancel().catch(() => undefined);
+      try {
+        let fetched: PinnedArtHttpResponse;
+        if (direct === fetch) {
+          fetched = await fetchPinnedRadioArt(href, {
+            allowLoopback: allowLoopbackSpeakers,
+            maxBytes: MAX_RADIO_ART_BYTES,
+            signal: totalCtrl.signal,
+            initialTarget,
+          });
+        } else {
+          const { res } = await safeSpeakerFetch(href, {
+            method: 'GET',
+            headers: {
+              'user-agent': 'Muse360/1.0',
+              accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif,image/x-icon,image/*;q=0.8',
+            },
+            signal: totalCtrl.signal,
+            timeoutMs: RADIO_ART_TIMEOUT_MS,
+          }, { allowLoopback: allowLoopbackSpeakers, publicOnly: true, fetch: direct });
+
+          if (res.status === 404 || res.status === 410) {
+            await res.body?.cancel().catch(() => undefined);
+            fetched = { kind: 'miss' };
+          } else if (!res.ok) {
+            await res.body?.cancel().catch(() => undefined);
+            fetched = { kind: 'err' };
+          } else {
+            const body = await readBoundedBuffer(res, MAX_RADIO_ART_BYTES, totalCtrl.signal);
+            fetched = body ? { kind: 'ok', body } : { kind: 'miss' };
+          }
+        }
+
+        if (fetched.kind === 'miss') {
           await persistRadioArtCache(file, Buffer.alloc(0));
           return { status: 404 };
         }
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => undefined);
+        if (fetched.kind === 'err') {
           return { status: 502 };
         }
-        const body = await readBoundedBuffer(res, MAX_RADIO_ART_BYTES);
-        const type = body && body.length > 0 ? sniffRadioArtMime(body) : null;
-        if (!body || !type) {
+        const type = fetched.body.length > 0 ? sniffRadioArtMime(fetched.body) : null;
+        if (!type) {
           await persistRadioArtCache(file, Buffer.alloc(0));
           return { status: 404 };
         }
-        await persistRadioArtCache(file, body);
-        return { status: 200, type, body };
+        await persistRadioArtCache(file, fetched.body);
+        return { status: 200, type, body: fetched.body };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to fetch radio artwork';
         if (SSRF_REJECTION_RE.test(msg)) {
           return { status: 400, error: msg };
         }
         return { status: 502 };
+      } finally {
+        clearTimeout(totalTimer);
       }
     })();
 

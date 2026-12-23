@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
-import { sniffRadioArtMime } from '../src/music-radio.ts';
+import { fetchPinnedRadioArt, sniffRadioArtMime } from '../src/music-radio.ts';
 
 const PNG_BYTES = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -228,5 +229,70 @@ test('GET /api/music/radio/art/:id serves saved station favicon and enforces 404
   } finally {
     await app.close();
     await rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test('fetchPinnedRadioArt uses validated IP connections across redirects and enforces total body-read deadline', async () => {
+  const stalledSockets = new Set<http.ServerResponse>();
+  const server = http.createServer((req, res) => {
+    if (req.url === '/redirect-ok') {
+      res.writeHead(302, { location: '/logo.png' });
+      res.end();
+      return;
+    }
+    if (req.url === '/redirect-blocked') {
+      res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' });
+      res.end();
+      return;
+    }
+    if (req.url === '/logo.png') {
+      res.writeHead(200, { 'content-type': 'image/png' });
+      res.end(PNG_BYTES);
+      return;
+    }
+    if (req.url === '/stalled.png') {
+      res.writeHead(200, { 'content-type': 'image/png' });
+      res.write(PNG_BYTES.subarray(0, 4));
+      stalledSockets.add(res);
+      res.on('close', () => stalledSockets.delete(res));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const ok = await fetchPinnedRadioArt(`${base}/redirect-ok`, {
+      allowLoopback: true,
+      maxBytes: 1024 * 1024,
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(ok.kind, 'ok');
+    assert.deepEqual(ok.body, PNG_BYTES);
+
+    await assert.rejects(
+      () => fetchPinnedRadioArt(`${base}/redirect-blocked`, {
+        allowLoopback: true,
+        maxBytes: 1024 * 1024,
+        signal: AbortSignal.timeout(3000),
+      }),
+      /Blocked speaker destination IP/,
+    );
+
+    await assert.rejects(
+      () => fetchPinnedRadioArt(`${base}/stalled.png`, {
+        allowLoopback: true,
+        maxBytes: 1024 * 1024,
+        signal: AbortSignal.timeout(80),
+      }),
+    );
+  } finally {
+    for (const res of stalledSockets) res.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

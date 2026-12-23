@@ -124,6 +124,9 @@ export const img = (url: string, opts?: { w?: number; fallback?: string | null }
 /** Tracks whether an artwork `src` failed to load, automatically resetting when `src` changes. */
 export function useImageFailed(src: string | null | undefined): [boolean, () => void] {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  useEffect(() => {
+    setFailedSrc((prev) => (prev && prev !== src ? null : prev));
+  }, [src]);
   const failed = Boolean(src && failedSrc === src);
   const onError = () => {
     if (src) setFailedSrc(src);

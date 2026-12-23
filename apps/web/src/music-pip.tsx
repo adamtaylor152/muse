@@ -524,12 +524,14 @@ export function useMusicMiniPlayer(
         const im = new Image();
         im.crossOrigin = 'anonymous';
         im.onload = () => {
+          if (artImgRef.current?.img !== im) return;
           if (snapRef.current && canvasRef.current) {
             const c2 = canvasRef.current.getContext('2d');
             if (c2) renderCanvasPipFrame(c2, snapRef.current, im);
           }
         };
         im.onerror = () => {
+          if (artImgRef.current?.img !== im) return;
           if (snapRef.current && canvasRef.current) {
             const c2 = canvasRef.current.getContext('2d');
             if (c2) renderCanvasPipFrame(c2, snapRef.current, null);
