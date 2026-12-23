@@ -1,7 +1,7 @@
 // Collaborative / shared music playlists & live household "Listening now" presence UI.
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, useApi } from './api.ts';
-import { img } from './data.ts';
+import { img, useImageFailed } from './data.ts';
 import { toast } from './library.ts';
 import { playMusicQueue, toggleMusicPreview, type PlayableTrack } from './music-extras.tsx';
 import { Icon, Shelf } from './ui.tsx';
@@ -93,6 +93,15 @@ async function copyText(text: string, label: string) {
   }
 }
 
+function ListeningArt({ coverUrl }: { coverUrl: string | null }) {
+  const src = coverUrl ? img(coverUrl, { w: 120 }) : null;
+  const [failed, onError] = useImageFailed(src);
+  if (src && !failed) {
+    return <img className="listening-art" src={src} alt="" onError={onError} />;
+  }
+  return <div className="listening-art listening-art-ph" aria-hidden="true">♪</div>;
+}
+
 /** Live household "Listening now" strip with 1-click Listen Along. */
 export function ListeningNowStrip() {
   const { data, reload } = useApi<{ listeners: LiveListener[] }>('/music/listening', ['activity']);
@@ -114,11 +123,7 @@ export function ListeningNowStrip() {
       <div className="listening-cards">
         {listeners.map((l) => (
           <div key={l.userId} className="listening-card">
-            {l.coverUrl ? (
-              <img className="listening-art" src={img(l.coverUrl, { w: 120 })} alt="" />
-            ) : (
-              <div className="listening-art listening-art-ph" aria-hidden="true">♪</div>
-            )}
+            <ListeningArt coverUrl={l.coverUrl} />
             <div className="listening-meta">
               <div className="listening-user">
                 <strong>{l.username}</strong>

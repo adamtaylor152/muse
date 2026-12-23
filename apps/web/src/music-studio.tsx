@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } 
 import { createPortal } from 'react-dom';
 import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { img } from './data.ts';
+import { img, useImageFailed } from './data.ts';
 import { toast } from './library.ts';
 import { Logo } from './logo.tsx';
 import {
@@ -1412,6 +1412,8 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
   const likes = useMusicLikes();
   const [tab, setTab] = useState<'lyrics' | 'queue' | 'signal'>('lyrics');
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
+  const nowArtSrc = cur?.coverUrl ? img(cur.coverUrl, { w: 640 }) : null;
+  const [nowArtFailed, onNowArtError] = useImageFailed(nowArtSrc);
 
   const playLikedQuick = async () => {
     try {
@@ -1456,10 +1458,10 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
         <div className="studio-context-body">
           <div className={`studio-now-card${tab === 'lyrics' ? ' is-large' : ''}`}>
             <button type="button" className="studio-now-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
-              {cur.coverUrl ? (
-                <img key={cur.coverUrl} className="studio-now-art" src={img(cur.coverUrl, { w: 640 })} alt="" />
+              {nowArtSrc && !nowArtFailed ? (
+                <img key={nowArtSrc} className="studio-now-art" src={nowArtSrc} alt="" onError={onNowArtError} />
               ) : (
-                <span className="studio-now-art studio-track-art-ph">♪</span>
+                <span className="studio-now-art studio-track-art-ph">{cur.isLiveRadio ? '📻' : '♪'}</span>
               )}
             </button>
             <div className="studio-now-meta">

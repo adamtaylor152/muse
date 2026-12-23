@@ -5,7 +5,7 @@ import { Link } from '@tanstack/react-router';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
-import { hue, img, type Status } from './data.ts';
+import { hue, img, useImageFailed, type Status } from './data.ts';
 import { reloadLibrary, toast } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import {
@@ -2739,6 +2739,11 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
   const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
   const analysis = cur.audioMeta?.analysis;
   const rg = resolveAppliedReplayGain(cur, cur.eq ?? eqConfig);
+  const stageBgSrc = cur.coverUrl ? img(cur.coverUrl, { w: 500 }) : null;
+  const stageArtSrc = cur.coverUrl ? img(cur.coverUrl, { w: 600 }) : null;
+  const [stageBgFailed, onStageBgError] = useImageFailed(stageBgSrc);
+  const [stageArtFailed, onStageArtError] = useImageFailed(stageArtSrc);
+  const fallbackGlyph = cur.isLiveRadio ? '📻' : '♪';
   return (
     <div
       ref={overlayRef}
@@ -2748,7 +2753,9 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
       aria-label={`Now playing ${cur.title}`}
       style={{ ['--player-accent' as string]: accentRgb }}
     >
-      {cur.coverUrl && <img className="music-stage-bg" src={img(cur.coverUrl, { w: 500 })} alt="" aria-hidden="true" />}
+      {stageBgSrc && !stageBgFailed && (
+        <img className="music-stage-bg" src={stageBgSrc} alt="" aria-hidden="true" onError={onStageBgError} />
+      )}
       <div className="music-stage-scrim" aria-hidden="true" />
       <div className="music-stage-top">
         <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -2773,10 +2780,10 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
       <div className="music-stage-body">
         <div className="music-stage-left">
           <div className="music-stage-art-wrap">
-            {cur.coverUrl ? (
-              <img className="music-stage-art" src={img(cur.coverUrl, { w: 600 })} alt="" />
+            {stageArtSrc && !stageArtFailed ? (
+              <img className="music-stage-art" src={stageArtSrc} alt="" onError={onStageArtError} />
             ) : (
-              <div className="music-stage-art music-stage-art-ph" aria-hidden="true">♪</div>
+              <div className="music-stage-art music-stage-art-ph" aria-hidden="true">{fallbackGlyph}</div>
             )}
           </div>
           <div className="music-stage-meta">
@@ -2897,6 +2904,9 @@ function MobilePlayerSheet({
   const hasNext = hasQueue && (cur.queueIndex + 1 < cur.queue.length || cur.repeat === 'all' || cur.shuffle);
   const analysis = cur.audioMeta?.analysis;
   const offlineCached = isTrackOfflineCached(cur.fileId);
+  const sheetArtSrc = cur.coverUrl ? img(cur.coverUrl, { w: 500 }) : null;
+  const [sheetArtFailed, onSheetArtError] = useImageFailed(sheetArtSrc);
+  const fallbackGlyph = cur.isLiveRadio ? '📻' : '♪';
 
   return (
     <div
@@ -2911,7 +2921,9 @@ function MobilePlayerSheet({
         transition: dragY > 0 ? 'none' : undefined,
       }}
     >
-      {cur.coverUrl && <img className="music-stage-bg" src={img(cur.coverUrl, { w: 500 })} alt="" aria-hidden="true" />}
+      {sheetArtSrc && !sheetArtFailed && (
+        <img className="music-stage-bg" src={sheetArtSrc} alt="" aria-hidden="true" onError={onSheetArtError} />
+      )}
       <div className="music-stage-scrim" aria-hidden="true" />
       <div
         className="mobile-sheet-head"
@@ -2961,10 +2973,10 @@ function MobilePlayerSheet({
         {tab === 'playing' && (
           <div className="mobile-sheet-playing">
             <div className="mobile-sheet-art-wrap">
-              {cur.coverUrl ? (
-                <img className="mobile-sheet-art" src={img(cur.coverUrl, { w: 500 })} alt="" />
+              {sheetArtSrc && !sheetArtFailed ? (
+                <img className="mobile-sheet-art" src={sheetArtSrc} alt="" onError={onSheetArtError} />
               ) : (
-                <div className="mobile-sheet-art music-stage-art-ph" aria-hidden="true">♪</div>
+                <div className="mobile-sheet-art music-stage-art-ph" aria-hidden="true">{fallbackGlyph}</div>
               )}
             </div>
             <div className="mobile-sheet-meta">
@@ -3073,6 +3085,8 @@ export function MusicPreviewBar() {
   const [idleConnectOpen, setIdleConnectOpen] = useState(false);
   const [connectInitialTab, setConnectInitialTab] = useState<'devices' | 'jam' | undefined>(undefined);
   const [carModeOpen, setCarModeOpen] = useState(false);
+  const barArtSrc = cur?.coverUrl ? img(cur.coverUrl, { w: 120 }) : null;
+  const [barArtFailed, onBarArtError] = useImageFailed(barArtSrc);
 
   const pauseLocal = () => {
     pauseMusicPlayback();
@@ -3349,6 +3363,7 @@ export function MusicPreviewBar() {
             queue: cur.queue,
             queueIndex: cur.queueIndex,
             isOfflineCached: isCached,
+            isLiveRadio: cur.isLiveRadio,
             error: cur.error,
           }}
           liked={liked}
@@ -3418,10 +3433,10 @@ export function MusicPreviewBar() {
             aria-label={`Expand player for ${cur.title}`}
             onClick={() => togglePlayerSheet(true)}
           >
-            {cur.coverUrl ? (
-              <img className="mobile-mini-art" src={img(cur.coverUrl, { w: 120 })} alt="" />
+            {barArtSrc && !barArtFailed ? (
+              <img className="mobile-mini-art" src={barArtSrc} alt="" onError={onBarArtError} />
             ) : (
-              <span className="mobile-mini-art preview-art-ph" aria-hidden="true">♪</span>
+              <span className="mobile-mini-art preview-art-ph" aria-hidden="true">{cur.isLiveRadio ? '📻' : '♪'}</span>
             )}
             <span className="mobile-mini-text">
               <strong>{cur.title}</strong>
@@ -3455,12 +3470,12 @@ export function MusicPreviewBar() {
         </div>
         <div className="preview-bar" role="region" aria-label="Music player">
           <div className="player-head">
-            {cur.coverUrl ? (
+            {barArtSrc && !barArtFailed ? (
               <button type="button" className="preview-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
-                <img className="preview-art" src={img(cur.coverUrl, { w: 120 })} alt="" />
+                <img className="preview-art" src={barArtSrc} alt="" onError={onBarArtError} />
               </button>
             ) : (
-              <button type="button" className="preview-art-btn preview-art preview-art-ph" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">♪</button>
+              <button type="button" className="preview-art-btn preview-art preview-art-ph" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">{cur.isLiveRadio ? '📻' : '♪'}</button>
             )}
             <div className="preview-meta">
               <div className="preview-title-row">
