@@ -2,6 +2,7 @@
 // saved favorite stations, custom Icecast/SHOUTcast/HLS streams, and one-click browser + multi-room playback).
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api } from './api.ts';
+import { img, useImageFailed } from './data.ts';
 import { toast } from './library.ts';
 import { playMusicQueue, stageTrackForCast, useMusicPreview, type PlayableTrack } from './music-extras.tsx';
 
@@ -57,6 +58,42 @@ function stationToTrack(st: RadioStationDto): PlayableTrack {
     bitrateKbps: st.bitrate ?? null,
     isLiveRadio: true,
   };
+}
+
+function RadioStationArt({ favicon }: { favicon?: string | null }) {
+  const src = favicon ? img(favicon) : null;
+  const [failed, onError] = useImageFailed(src);
+  if (src && !failed) {
+    return (
+      <img
+        src={src}
+        alt=""
+        width={38}
+        height={38}
+        loading="lazy"
+        decoding="async"
+        style={{ borderRadius: 8, objectFit: 'cover', flexShrink: 0, background: 'var(--surface-2)' }}
+        onError={onError}
+      />
+    );
+  }
+  return (
+    <div
+      aria-hidden="true"
+      style={{
+        width: 38,
+        height: 38,
+        borderRadius: 8,
+        display: 'grid',
+        placeItems: 'center',
+        background: 'var(--surface-2)',
+        flexShrink: 0,
+        fontSize: 18,
+      }}
+    >
+      📻
+    </div>
+  );
 }
 
 export function LiveRadioView() {
@@ -196,32 +233,7 @@ export function LiveRadioView() {
       <div key={key} className={`connect-device-card${isCurrent ? ' is-playing' : ''}`}>
         <div className="connect-device-top">
           <div className="toolbar" style={{ gap: 10, minWidth: 0 }}>
-            {st.favicon ? (
-              <img
-                src={st.favicon}
-                alt=""
-                width={38}
-                height={38}
-                style={{ borderRadius: 8, objectFit: 'cover', flexShrink: 0, background: 'var(--surface-2)' }}
-                onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
-              />
-            ) : (
-              <div
-                aria-hidden="true"
-                style={{
-                  width: 38,
-                  height: 38,
-                  borderRadius: 8,
-                  display: 'grid',
-                  placeItems: 'center',
-                  background: 'var(--surface-2)',
-                  flexShrink: 0,
-                  fontSize: 18,
-                }}
-              >
-                📻
-              </div>
-            )}
+            <RadioStationArt favicon={st.favicon} />
             <div className="connect-device-meta">
               <div className="toolbar" style={{ gap: 6, flexWrap: 'wrap' }}>
                 <strong>{st.name}</strong>

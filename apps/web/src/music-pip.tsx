@@ -2,6 +2,7 @@
 // and Muse 360 Desktop native Mini Player synchronization.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useImageFailed } from './data.ts';
 import { desktopBridge, type DesktopMusicCommand } from './desktop.ts';
 import {
   buildDesktopMusicPayload,
@@ -135,7 +136,7 @@ export function renderCanvasPipFrame(
     ctx.font = '600 56px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('♪', artX + artSize / 2, artY + artSize / 2);
+    ctx.fillText(snap.isLiveRadio ? '📻' : '♪', artX + artSize / 2, artY + artSize / 2);
   }
   ctx.restore();
 
@@ -207,6 +208,8 @@ function MusicPipPortalView({
   const canSeek = !snap.isLiveRadio && Number.isFinite(snap.durationSec) && snap.durationSec > 0 && !snap.error;
   const pct = Math.max(0, Math.min(100, (snap.progress || 0) * 100));
   const coverHref = resolveCoverHref(snap.coverUrl, 250);
+  const [coverFailed, onCoverError] = useImageFailed(coverHref);
+  const showCover = Boolean(coverHref && !coverFailed);
 
   const seekAtClientX = (clientX: number) => {
     if (!canSeek || !trackRef.current) return;
@@ -223,7 +226,7 @@ function MusicPipPortalView({
       aria-label="Muse Music mini player"
       style={{ ['--pip-accent' as string]: normalizeAccentRgb(snap.accentRgb) }}
     >
-      {coverHref && <img className="pip-backdrop" src={coverHref} alt="" aria-hidden="true" />}
+      {showCover && <img className="pip-backdrop" src={coverHref!} alt="" aria-hidden="true" onError={onCoverError} />}
       <div className="pip-top">
         <button
           type="button"
@@ -232,7 +235,7 @@ function MusicPipPortalView({
           aria-label="Return to Muse Music tab"
           onClick={onReturnToTab}
         >
-          {coverHref ? <img src={coverHref} alt="" /> : <span aria-hidden="true">♪</span>}
+          {showCover ? <img src={coverHref!} alt="" onError={onCoverError} /> : <span aria-hidden="true">{snap.isLiveRadio ? '📻' : '♪'}</span>}
         </button>
         <div className="pip-meta">
           <div className="pip-title-row">
@@ -524,6 +527,12 @@ export function useMusicMiniPlayer(
           if (snapRef.current && canvasRef.current) {
             const c2 = canvasRef.current.getContext('2d');
             if (c2) renderCanvasPipFrame(c2, snapRef.current, im);
+          }
+        };
+        im.onerror = () => {
+          if (snapRef.current && canvasRef.current) {
+            const c2 = canvasRef.current.getContext('2d');
+            if (c2) renderCanvasPipFrame(c2, snapRef.current, null);
           }
         };
         im.src = coverHref;

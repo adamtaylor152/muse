@@ -266,7 +266,7 @@ export function buildApp({
   // but fall back directly to Radio Browser mirrors if the aggregator route is unimplemented or down.
   const baseRadioFetch = fetchImpl ?? fetch;
   const radioFetch = agg ? agg.musicFetch(baseRadioFetch, { allowDirectFallback: true }) : baseRadioFetch;
-  musicRadioRoutes(app, { db, fetch: radioFetch, directFetch: baseRadioFetch, agg, allowLoopbackSpeakers });
+  musicRadioRoutes(app, { db, fetch: radioFetch, directFetch: baseRadioFetch, agg, allowLoopbackSpeakers, images });
   musicIntelligenceRoutes(app, { db, fetch: musicFetch, agg });
   musicMobileRoutes(app, { db, aggregatorUrl: agg?.url });
   musicRemoteRoutes(app, { db, fetch: fetchImpl });

@@ -1,5 +1,8 @@
 // Milestone 4C — Live Internet Radio (Radio Browser directory search, saved household/user stations,
 // custom Icecast/SHOUTcast/HLS streams, and SSRF-safe server-side live audio stream relay).
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
@@ -8,6 +11,59 @@ import { assertSafeSpeakerUrl, safeSpeakerFetch } from '@muse/players';
 import { can } from './auth.ts';
 
 const MAX_HLS_PLAYLIST_BYTES = 1024 * 1024; // 1 MiB cap for playlist rewriting
+const MAX_RADIO_ART_BYTES = 4 * 1024 * 1024; // 4 MiB cap for station favicons / cover art
+const RADIO_ART_TIMEOUT_MS = 8_000;
+const RADIO_ART_POSITIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const RADIO_ART_MISS_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+/** Sniffs safe binary raster image magic bytes (rejects HTML/SVG/scripts). */
+export function sniffRadioArtMime(b: Buffer): string | null {
+  if (b.length >= 2 && b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg';
+  if (b.length >= 8 && b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG') return 'image/png';
+  if (b.length >= 12 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  if (b.length >= 6 && (b.toString('latin1', 0, 6) === 'GIF87a' || b.toString('latin1', 0, 6) === 'GIF89a')) return 'image/gif';
+  if (b.length >= 12 && b.toString('latin1', 4, 8) === 'ftyp' && /^(?:avif|avis|mif1)$/.test(b.toString('latin1', 8, 12))) return 'image/avif';
+  if (b.length >= 4 && b[0] === 0x00 && b[1] === 0x00 && b[2] === 0x01 && b[3] === 0x00) return 'image/x-icon';
+  if (b.length >= 2 && b[0] === 0x42 && b[1] === 0x4d) return 'image/bmp';
+  return null;
+}
+
+async function readBoundedBuffer(res: Response, maxBytes: number): Promise<Buffer | null> {
+  const lenHeader = Number(res.headers.get('content-length'));
+  if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.length <= maxBytes ? buf : null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+type RadioArtResult =
+  | { status: 200; type: string; body: Buffer }
+  | { status: 400 | 404 | 502; error?: string };
+
+const SSRF_REJECTION_RE = /blocked IP|Blocked speaker destination|Unsupported speaker URL|must not contain credentials|Invalid speaker URL/i;
 
 const HLS_MIMES = new Set([
   'application/vnd.apple.mpegurl',
@@ -278,17 +334,125 @@ function serializeSavedStation(r: SavedStationRow) {
 
 export function musicRadioRoutes(
   app: FastifyInstance,
-  { db, fetch: fetchImpl, directFetch, agg, allowLoopbackSpeakers = false }: {
+  { db, fetch: fetchImpl, directFetch, agg, allowLoopbackSpeakers = false, images }: {
     db: pg.Pool;
     fetch?: typeof fetch;
     directFetch?: typeof fetch;
     agg?: Aggregator;
     allowLoopbackSpeakers?: boolean;
+    images?: string;
   },
 ) {
   const f = fetchImpl ?? fetch;
   const direct = directFetch ?? f;
   const cache = new Map<string, { expiresAt: number; data: RadioBrowserStation[] }>();
+  const artInflight = new Map<string, Promise<RadioArtResult>>();
+
+  async function persistRadioArtCache(file: string | null, body: Buffer): Promise<void> {
+    if (!file) return;
+    const part = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.part`;
+    try {
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(part, body);
+      await rename(part, file);
+    } catch {
+      await unlink(part).catch(() => undefined);
+    }
+  }
+
+  async function fetchRadioArt(targetUrl: string): Promise<RadioArtResult> {
+    let safeUrl: URL;
+    try {
+      safeUrl = await assertSafeSpeakerUrl(targetUrl.trim(), { allowLoopback: allowLoopbackSpeakers, publicOnly: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid radio artwork URL';
+      return SSRF_REJECTION_RE.test(msg) ? { status: 400, error: msg } : { status: 502 };
+    }
+
+    const href = safeUrl.href;
+    const existing = artInflight.get(href);
+    if (existing) return existing;
+
+    const task = (async (): Promise<RadioArtResult> => {
+      const hash = createHash('sha256').update(href).digest('hex');
+      const file = images ? join(images, 'radio', hash.slice(0, 2), hash) : null;
+
+      if (file) {
+        try {
+          const [hit, st] = await Promise.all([readFile(file), stat(file)]);
+          const ageMs = Date.now() - st.mtimeMs;
+          if (hit.length > 0 && ageMs < RADIO_ART_POSITIVE_TTL_MS) {
+            const type = sniffRadioArtMime(hit);
+            if (type) return { status: 200, type, body: hit };
+          } else if (hit.length === 0 && ageMs < RADIO_ART_MISS_TTL_MS) {
+            return { status: 404 };
+          }
+        } catch {
+          // Cache miss
+        }
+      }
+
+      try {
+        const { res } = await safeSpeakerFetch(href, {
+          method: 'GET',
+          headers: {
+            'user-agent': 'Muse360/1.0',
+            accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif,image/x-icon,image/*;q=0.8',
+          },
+          timeoutMs: RADIO_ART_TIMEOUT_MS,
+        }, { allowLoopback: allowLoopbackSpeakers, publicOnly: true, fetch: direct });
+
+        if (res.status === 404 || res.status === 410) {
+          await res.body?.cancel().catch(() => undefined);
+          await persistRadioArtCache(file, Buffer.alloc(0));
+          return { status: 404 };
+        }
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          return { status: 502 };
+        }
+        const body = await readBoundedBuffer(res, MAX_RADIO_ART_BYTES);
+        const type = body && body.length > 0 ? sniffRadioArtMime(body) : null;
+        if (!body || !type) {
+          await persistRadioArtCache(file, Buffer.alloc(0));
+          return { status: 404 };
+        }
+        await persistRadioArtCache(file, body);
+        return { status: 200, type, body };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to fetch radio artwork';
+        if (SSRF_REJECTION_RE.test(msg)) {
+          return { status: 400, error: msg };
+        }
+        return { status: 502 };
+      }
+    })();
+
+    artInflight.set(href, task);
+    try {
+      return await task;
+    } finally {
+      artInflight.delete(href);
+    }
+  }
+
+  function sendRadioArt(reply: FastifyReply, result: RadioArtResult) {
+    reply.header('content-security-policy', "sandbox; default-src 'none'");
+    reply.header('x-content-type-options', 'nosniff');
+    if (result.status === 200) {
+      return reply
+        .type(result.type)
+        .header('cache-control', 'public, max-age=86400')
+        .send(result.body);
+    }
+    if (result.status === 404) {
+      return reply.code(404).header('cache-control', 'public, max-age=3600').send();
+    }
+    if (result.status === 400) {
+      return reply.code(400).header('cache-control', 'no-store').send({ error: result.error ?? 'Invalid radio artwork URL' });
+    }
+    return reply.code(502).header('cache-control', 'no-store').send();
+  }
 
   function getCached(cacheKey: string): RadioBrowserStation[] | null {
     const cached = cache.get(cacheKey);
@@ -619,5 +783,43 @@ export function musicRadioRoutes(
       relayPrefix: '/api/music/radio/relay?url=',
       streamMode: 'radio-live',
     });
+  });
+
+  /**
+   * Authenticated SSRF-safe raster artwork proxy & disk cache for live radio station favicons.
+   * Avoids mixed-content blocks, hotlink/CORS failures, and `/api/img` host-allowlist rejections.
+   */
+  app.get<{ Querystring: { url: string } }>('/api/music/radio/art', {
+    schema: {
+      querystring: {
+        type: 'object',
+        required: ['url'],
+        properties: {
+          url: { type: 'string', minLength: 8, maxLength: 2048 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    return sendRadioArt(reply, await fetchRadioArt(req.query.url));
+  });
+
+  /** Authenticated SSRF-safe artwork proxy for a saved radio station's favicon. */
+  app.get<{ Params: { id: string } }>('/api/music/radio/art/:id', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    const uid = req.user?.id ?? 'local';
+    const isAdmin = !req.user || can(req.user, 'admin');
+    const { rows: [row] } = await db.query<SavedStationRow>(
+      `select * from music_radio_station where id = $1`,
+      [req.params.id],
+    );
+    if (!row) return reply.code(404).send({ error: 'Radio station not found' });
+    if (row.user_id !== uid && row.user_id !== 'local' && !isAdmin) {
+      return reply.code(403).send({ error: 'Not allowed to access another user’s station' });
+    }
+    if (!row.favicon) {
+      return sendRadioArt(reply, { status: 404 });
+    }
+    return sendRadioArt(reply, await fetchRadioArt(row.favicon));
   });
 }

@@ -81,6 +81,11 @@ function rewriteCdnWidth(url: string, width?: number): string {
   return url;
 }
 
+const PROXY_IMAGE_HOSTS = new Set([
+  ...CDN_IMAGE_HOSTS,
+  'plex.tv',
+]);
+
 function isDirectCdnEligible(url: string): boolean {
   try {
     const u = new URL(url);
@@ -90,16 +95,41 @@ function isDirectCdnEligible(url: string): boolean {
   }
 }
 
+function isServerImageHost(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' && PROXY_IMAGE_HOSTS.has(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /** Provider art: served directly from the aggregator / R2 edge CDN when enabled, otherwise cached on the MUSE server disk. */
 export const img = (url: string, opts?: { w?: number; fallback?: string | null }) => {
-  if (imageCdn.enabled && imageCdn.aggregatorUrl && !opts?.fallback && isDirectCdnEligible(url)) {
-    return `${imageCdn.aggregatorUrl}/v1/img?u=${encodeURIComponent(rewriteCdnWidth(url, opts?.w))}`;
+  const trimmed = url.trim();
+  if (trimmed.startsWith('/api/')) return trimmed.slice(1);
+  if (trimmed.startsWith('api/')) return trimmed;
+  if (imageCdn.enabled && imageCdn.aggregatorUrl && !opts?.fallback && isDirectCdnEligible(trimmed)) {
+    return `${imageCdn.aggregatorUrl}/v1/img?u=${encodeURIComponent(rewriteCdnWidth(trimmed, opts?.w))}`;
   }
-  const params = new URLSearchParams({ u: url });
+  if (!isServerImageHost(trimmed) && /^https?:\/\//i.test(trimmed)) {
+    return `api/music/radio/art?url=${encodeURIComponent(trimmed)}`;
+  }
+  const params = new URLSearchParams({ u: trimmed });
   if (opts?.w) params.set('w', String(opts.w));
-  if (opts?.fallback && opts.fallback !== url) params.set('fallback', opts.fallback);
+  if (opts?.fallback && opts.fallback !== trimmed) params.set('fallback', opts.fallback);
   return `api/img?${params}`;
 };
+
+/** Tracks whether an artwork `src` failed to load, automatically resetting when `src` changes. */
+export function useImageFailed(src: string | null | undefined): [boolean, () => void] {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const failed = Boolean(src && failedSrc === src);
+  const onError = () => {
+    if (src) setFailedSrc(src);
+  };
+  return [failed, onError];
+}
 export const tmdbImg = (size: string, path: string) =>
   path.startsWith('http://') || path.startsWith('https://') ? img(path) : img(`${IMG}/${size}${path}`);
 

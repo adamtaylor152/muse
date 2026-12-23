@@ -2,7 +2,7 @@
 // Screen Wake Lock management, and 2-tap Quick Mix switching (Daily Mixes, Liked Songs, Offline Bundles).
 import { useEffect, useState } from 'react';
 import { api } from './api.ts';
-import { img } from './data.ts';
+import { img, useImageFailed } from './data.ts';
 import { toast } from './library.ts';
 import { useMusicOffline } from './music-offline.ts';
 import type { PlayableTrack, RepeatMode } from './music-extras.tsx';
@@ -27,6 +27,7 @@ export type CarModeTrack = {
   queue: PlayableTrack[];
   queueIndex: number;
   isOfflineCached: boolean;
+  isLiveRadio?: boolean;
   error?: string | null;
 };
 
@@ -81,6 +82,8 @@ export function MusicCarModeOverlay({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [dailyMixes, setDailyMixes] = useState<DailyMixQuick[]>([]);
   const [loadingMixes, setLoadingMixes] = useState(false);
+  const carArtSrc = track.coverUrl ? img(track.coverUrl, { w: 500 }) : null;
+  const [carArtFailed, onCarArtError] = useImageFailed(carArtSrc);
 
   // Keep dashboard/mounted screen awake while Car Mode is open.
   useEffect(() => {
@@ -318,10 +321,11 @@ export function MusicCarModeOverlay({
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'center' }}>
-            {track.coverUrl ? (
+            {carArtSrc && !carArtFailed ? (
               <img
-                src={img(track.coverUrl, { w: 500 })}
+                src={carArtSrc}
                 alt=""
+                onError={onCarArtError}
                 style={{
                   width: 'min(320px, 42vh, 72vw)',
                   height: 'min(320px, 42vh, 72vw)',
@@ -343,7 +347,7 @@ export function MusicCarModeOverlay({
                   fontSize: 84,
                 }}
               >
-                ♪
+                {track.isLiveRadio ? '📻' : '♪'}
               </div>
             )}
           </div>
