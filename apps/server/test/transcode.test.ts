@@ -131,7 +131,7 @@ test('a copied picture: the playlist comes from the keyframes, and a seek starts
   assert.equal((await call('GET', `/api/video/transcodes/${t.id}/passwd`, 'ana')).statusCode, 400);
   assert.equal((await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana')).statusCode, 204);
   assert.equal((await call('GET', t.playlist, 'ana')).statusCode, 404);
-  assert.deepEqual(await readdir(join(dir, String(process.pid))), [], 'nothing is left on disk');
+  assert.deepEqual(await readdir(join(dir, `${process.pid}.0`)), [], 'nothing is left on disk');
 });
 
 test('a re-encoded picture: equal segments, H.264 at the height asked for, in step wherever ffmpeg starts', { skip }, async () => {
@@ -164,6 +164,15 @@ test('who may convert: the person it was started for, while their rules and acce
   assert.equal((await call('GET', t.playlist, 'ben')).statusCode, 404, 'someone else’s stream');
   assert.equal((await call('DELETE', `/api/video/transcodes/${t.id}`, 'ben')).statusCode, 404);
   assert.equal((await call('GET', t.playlist)).statusCode, 401);
+  // A title above the person's rating limit is not there for them, as everywhere else.
+  await db.query(`update app_user set rating_cap = 'PG' where id = $1`, [users.ben!.id]);
+  await db.query(`update work set metadata = '{"certification":"R"}' where id = (select work_id from file where id = $1)`, [encoded]);
+  assert.equal((await begin(encoded, 'ben')).statusCode, 404);
+  await db.query(`update app_user set rating_cap = null where id = $1`, [users.ben!.id]);
+  // A file that is gone from the disk is refused at once, not on the first segment.
+  await db.query(`update file set path = path || '.gone' where id = $1`, [encoded]);
+  assert.equal((await begin(encoded, 'ana')).statusCode, 404);
+  await db.query(`update file set path = replace(path, '.gone', '') where id = $1`, [encoded]);
 
   // The server's limit on conversions at once.
   await db.query(`insert into setting (key, value) values ('transcoder', '{"maxConcurrent":1}')`);
@@ -178,7 +187,7 @@ test('who may convert: the person it was started for, while their rules and acce
   assert.deepEqual([off.statusCode, off.json().code], [403, 'playback-policy']);
   const ended = await call('GET', bens.playlist, 'ben');
   assert.deepEqual([ended.statusCode, ended.json().code], [404, 'transcode-gone']);
-  assert.ok(!existsSync(join(dir, String(process.pid), bens.id)));
+  assert.ok(!existsSync(join(dir, `${process.pid}.0`, bens.id)));
   // Playback turned off altogether is refused by the same rule every play route has.
   await db.query(`update app_user set playback = '{"play":false}' where id = $1`, [users.ben!.id]);
   assert.equal((await begin(copied, 'ben')).json().code, 'playback-policy');
@@ -196,7 +205,7 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
   let clock = Date.now();
   const transcoder = createTranscoder({ root, now: () => clock, maxConcurrent: () => 1 });
   try {
-    assert.deepEqual(await readdir(root), [String(process.pid)]);
+    assert.match((await readdir(root)).join(), new RegExp(`^${process.pid}\\.\\d+$`));
     const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 1, video: 'h264', audio: 'aac', videoCodec: 'mpeg2video', audioCodec: 'ac3', height: 180, videoKbps: 500 };
     const file = { id: encoded, path: join(dir, 'encoded.mkv'), workId: '', unitIds: [], durationMs: 26_000, size: 1000 };
     const t = await transcoder.create({ userId: null, file, plan, segments: evenSegments(26) });
@@ -213,6 +222,26 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
     await transcoder.tick();
     assert.deepEqual([transcoder.count(), existsSync(t.dir)], [0, false]);
     assert.equal(await transcoder.segment(t, 0), 'gone');
+
+    // A segment behind the run that is no longer on disk (cleared behind the player) starts a new run there.
+    const back = await transcoder.create({ userId: null, file, plan, segments: evenSegments(26) });
+    assert.ok(back !== 'busy');
+    assert.ok(Array.isArray(await transcoder.segment(back, 3)));
+    await rm(join(back.dir, '0.m4s'));
+    const runs = back.run;
+    assert.ok(Array.isArray(await transcoder.segment(back, 0)));
+    assert.equal(back.run, runs + 1);
+    await transcoder.remove(back.id);
+    // Starts that arrive together cannot both take the last place, and one person's fourth stream ends their oldest.
+    const slow = createTranscoder({ root, now: () => clock, maxConcurrent: () => new Promise((r) => setTimeout(() => r(2), 20)) });
+    try {
+      const made = await Promise.all(Array.from({ length: 5 }, (_, i) => slow.create({ userId: `u${i}`, file, plan, segments: evenSegments(26) })));
+      assert.deepEqual([made.filter((m) => m !== 'busy').length, slow.running()], [2, 2]);
+      for (const m of made) if (m !== 'busy') await slow.remove(m.id);
+      const mine = [];
+      for (let i = 0; i < 4; i++) { clock += 1000; mine.push(await slow.create({ userId: 'ana', file, plan: { ...plan, video: 'copy' }, segments: evenSegments(26) })); slow.get((mine[i] as { id: string }).id)!.proc?.kill('SIGKILL'); await new Promise((r) => setTimeout(r, 50)); }
+      assert.deepEqual([slow.count(), slow.get((mine[0] as { id: string }).id)], [3, undefined]);
+    } finally { await slow.close(); }
   } finally {
     await transcoder.close();
     await rm(root, { recursive: true, force: true });

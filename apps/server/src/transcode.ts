@@ -153,6 +153,8 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
 
 type Transcode = {
   id: string; userId: string | null; file: PlayableFile; path: string; plan: TranscodePlan; segments: Segments; dir: string;
+  /** What it plays at, for a bitrate limit that starts to apply after it was made (the person went out). */
+  kbps: number | null;
   proc: ChildProcess | null; stopped: boolean; run: number;
   /** The segment the current run started at, and the next one it has not finished. */
   runFrom: number; next: number;
@@ -177,23 +179,30 @@ const AHEAD_PAUSE = 20, AHEAD_RESUME = 10;
 const WAIT_AHEAD = 3;
 /** Segments kept behind the player. */
 const KEEP_BEHIND = 10;
+/** Streams one person may have at once; starting another ends their least recently used. */
+const MAX_PER_PERSON = 3;
 const IDLE_KILL_MS = 45_000, IDLE_REMOVE_MS = 15 * 60_000, SEGMENT_TIMEOUT_MS = 60_000;
 
 export const transcodeRoot = () => process.env.MUSE_TRANSCODE_DIR?.trim() || join(tmpdir(), 'muse-transcode');
 
+let instances = 0;
+const swept = new Set<string>();
+
 export function createTranscoder(opts: TranscoderOptions = {}) {
   const now = opts.now ?? Date.now;
   const root = opts.root ?? transcodeRoot();
-  const mine = join(root, String(process.pid));
-  // Left behind by a server that crashed: folders of processes that no longer exist, and this process id's own.
-  // An ffmpeg that outlived such a server fails on its next write, once its folder is gone, and exits.
+  // Folders are named <process id>.<n>. Left behind by a server that crashed: those of processes that no longer exist,
+  // and those under this process's id from before it started. An ffmpeg that outlived such a server fails on its next
+  // write, once its folder is gone, and exits (one that was paused at the time stays until the machine restarts).
   mkdirSync(root, { recursive: true });
-  for (const name of readdirSync(root)) {
-    const pid = Number(name);
+  if (!swept.has(root)) for (const name of readdirSync(root)) {
+    const pid = Number(name.split('.')[0]);
     let alive = Number.isInteger(pid) && pid !== process.pid;
     if (alive) try { process.kill(pid, 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; }
     if (!alive) rmSync(join(root, name), { recursive: true, force: true });
   }
+  swept.add(root);
+  const mine = join(root, `${process.pid}.${instances++}`);
   mkdirSync(mine, { recursive: true });
 
   const all = new Map<string, Transcode>();
@@ -204,14 +213,20 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     return Array.from({ length: end - t.segments.first[i]! }, (_, k) => file(t, t.segments.first[i]! + k));
   };
   const made = (t: Transcode, i: number) => filesOf(t, i).every((f) => existsSync(f));
-  const signal = (t: Transcode, s: NodeJS.Signals) => { if (process.platform !== 'win32') try { t.proc?.kill(s); } catch { /* already gone */ } };
+  // ponytail: Windows cannot pause a process, so there ffmpeg runs on to the end of the file; segments behind the player are still cleared.
+  const canPause = process.platform !== 'win32';
+  const signal = (t: Transcode, s: NodeJS.Signals) => { try { t.proc?.kill(s); } catch { /* already gone */ } };
   const halt = (t: Transcode) => { t.proc?.kill('SIGKILL'); t.proc = null; t.stopped = false; };
 
   async function start(t: Transcode, from: number): Promise<'started' | 'busy'> {
+    const max = Math.max(1, await (opts.maxConcurrent?.() ?? 3));
+    // From here to the spawn nothing waits, so two starts cannot both take the last place.
+    if (!all.has(t.id)) return 'busy'; // removed while the limit was read
     halt(t);
-    const running = [...all.values()].filter((x) => x.proc).length;
-    if (running >= Math.max(1, await (opts.maxConcurrent?.() ?? 3))) return 'busy';
-    if (t.proc) return 'started'; // another request for this transcode started it while the limit was read
+    if ([...all.values()].filter((x) => x.proc).length >= max) return 'busy';
+    // Segments of an earlier run go: what is on disk is then exactly what this run has made, and a re-encoded
+    // picture never mixes runs (their cuts can differ by a frame when the frame rate is not a whole number).
+    for (const name of readdirSync(t.dir)) if (name.endsWith('.m4s') || name.endsWith('.tmp')) rmSync(join(t.dir, name), { force: true });
     const run = ++t.run;
     t.runFrom = t.next = from;
     t.error = null;
@@ -252,7 +267,8 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
       if (got) return got;
       if (!alive() || now() > deadline) return 'failed';
       const i = at();
-      const coming = t.proc && i >= t.runFrom && i <= t.next + WAIT_AHEAD;
+      // Being made, or about to be. A segment behind the run that is no longer kept needs a new run.
+      const coming = t.proc && i >= t.next && i <= t.next + WAIT_AHEAD;
       if (!coming) {
         if (started) return 'failed';
         if (await start(t, i) === 'busy') return 'busy';
@@ -271,11 +287,13 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     running: () => [...all.values()].filter((t) => t.proc).length,
 
     /** Makes a transcode and starts ffmpeg at the segment that holds `startSec`. 'busy' when as many are running as allowed. */
-    async create(input: { userId: string | null; file: PlayableFile; plan: TranscodePlan; segments: Segments; startSec?: number }): Promise<Transcode | 'busy'> {
+    async create(input: { userId: string | null; file: PlayableFile; plan: TranscodePlan; segments: Segments; startSec?: number; kbps?: number | null }): Promise<Transcode | 'busy'> {
+      const theirs = [...all.values()].filter((x) => x.userId === input.userId).sort((a, b) => a.usedAt - b.usedAt);
+      for (const old of theirs.slice(0, Math.max(0, theirs.length - MAX_PER_PERSON + 1))) await api.remove(old.id);
       const id = randomUUID();
       const t: Transcode = {
         id, userId: input.userId, file: input.file, path: input.file.path, plan: input.plan, segments: input.segments, dir: join(mine, id),
-        proc: null, stopped: false, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
+        kbps: input.kbps ?? null, proc: null, stopped: false, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
       };
       const at = Math.max(0, input.segments.starts.findLastIndex((s) => s <= (input.startSec ?? 0)));
       t.want = at;
@@ -307,7 +325,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
         if (idle > IDLE_KILL_MS) { halt(t); continue; }
         advance(t);
         const ahead = t.next - t.want;
-        if (!t.stopped && ahead > AHEAD_PAUSE) { signal(t, 'SIGSTOP'); t.stopped = true; }
+        if (canPause && !t.stopped && ahead > AHEAD_PAUSE) { signal(t, 'SIGSTOP'); t.stopped = true; }
         else if (t.stopped && ahead < AHEAD_RESUME) { signal(t, 'SIGCONT'); t.stopped = false; }
         for (let n = t.segments.first[Math.max(0, t.want - KEEP_BEHIND)]! - 1; n >= 0 && existsSync(file(t, n)); n--) rmSync(file(t, n), { force: true });
       }
@@ -362,11 +380,17 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const maxKbps = [req.body.maxKbps, limit].reduce<number | null>((low, k) => (k != null && (low == null || k < low) ? k : low), null);
     const video = streams.find((s) => s.idx === decision.videoStreamIndex);
     if (!video) return reply.code(409).send({ error: 'This file has no picture Muse can read.' });
-    const keyframes = await keyframesOf(db, file);
-    const plan = planTranscode(decision, streams, req.body.profile, { maxKbps, fileKbps: kbps, canCopyVideo: keyframes?.streamIdx === video.idx && keyframes.ptsMs.length > 0 })!;
+    if (!existsSync(file.path)) return reply.code(404).send({ error: 'The file is missing on disk' });
+    // The keyframe index is only read (and, for a file not indexed yet, made) when the picture would be copied.
+    let plan = planTranscode(decision, streams, req.body.profile, { maxKbps, fileKbps: kbps })!;
+    const keyframes = plan.video === 'copy' ? await keyframesOf(db, file) : null;
+    if (plan.video === 'copy' && !(keyframes?.streamIdx === video.idx && keyframes.ptsMs.length)) plan = planTranscode(decision, streams, req.body.profile, { maxKbps, fileKbps: kbps, canCopyVideo: false })!;
     const durationSec = file.durationMs / 1000;
     const segments = plan.video === 'copy' ? keyframeSegments(keyframes!.ptsMs, durationSec) : evenSegments(durationSec);
-    const t = await transcoder.create({ userId: req.user?.id ?? null, file, plan, segments, startSec: (req.body.startMs ?? 0) / 1000 });
+    const t = await transcoder.create({
+      userId: req.user?.id ?? null, file, plan, segments, startSec: (req.body.startMs ?? 0) / 1000,
+      kbps: plan.videoKbps ? plan.videoKbps + AUDIO_KBPS : kbps,
+    });
     if (t === 'busy') return reply.code(503).send(BUSY);
     return reply.code(201).send({
       id: t.id, playlist: `/api/video/transcodes/${t.id}/index.m3u8`, fileId: file.id, durationMs: file.durationMs,
@@ -378,7 +402,10 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const own = async (req: FastifyRequest, id: string) => {
     const t = transcoder.get(id);
     if (!t || t.userId !== (req.user?.id ?? null)) return undefined;
-    if (policyOf(req.user).transcode && await playableFile(db, req.user, t.file.id)) return t;
+    const policy = policyOf(req.user);
+    // A stream made at home at the file's own bitrate does not follow the person out past their limit away from home.
+    const over = isRemote(req) && policy.maxRemoteBitrateKbps != null && (t.kbps == null || t.kbps > policy.maxRemoteBitrateKbps);
+    if (policy.transcode && !over && await playableFile(db, req.user, t.file.id)) return t;
     await transcoder.remove(id); // their access or rules changed while it played
     return undefined;
   };

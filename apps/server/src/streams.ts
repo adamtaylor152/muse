@@ -230,13 +230,21 @@ async function indexKeyframes(db: pg.Pool, file: { id: string; path: string; pro
  * A file's keyframe times for its video stream, or null when they cannot be had.
  * ponytail: a file the background pass has not reached is read now, while the player waits (see defaultKeyframeRunner).
  */
+const indexing = new Map<string, Promise<unknown>>();
 export async function keyframesOf(db: pg.Pool, file: { id: string; path: string }): Promise<{ streamIdx: number; ptsMs: number[] } | null> {
   const read = async () => (await db.query<{ streamIdx: number; ptsMs: number[] }>(`select stream_idx as "streamIdx", pts_ms as "ptsMs" from file_keyframes where file_id = $1`, [file.id])).rows[0] ?? null;
   const have = await read();
   if (have) return have;
   const { rows: [f] } = await db.query<{ probedAt: string | null }>(`select streams_probed_at::text as "probedAt" from file where id = $1`, [file.id]);
   if (!f?.probedAt || !keyframeIndexEnabled()) return null;
-  await indexKeyframes(db, { ...file, probedAt: f.probedAt }, defaultKeyframeRunner);
+  // One read of a file at a time, however many players ask; a file that could not be read is not tried again for ten minutes.
+  if (!indexing.has(file.id)) {
+    indexing.set(file.id, indexKeyframes(db, { ...file, probedAt: f.probedAt }, defaultKeyframeRunner).catch(() => false).then((ok) => {
+      if (ok) indexing.delete(file.id);
+      else setTimeout(() => indexing.delete(file.id), 10 * 60_000).unref();
+    }));
+  }
+  await indexing.get(file.id);
   return read();
 }
 
