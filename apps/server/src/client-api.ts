@@ -203,9 +203,10 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
    * How to play a title on this client: the file, where to start, whether the client can play it as it is, and the
    * addresses to fetch. The decision itself is the existing route's answer, passed on as it is.
    */
-  app.post<{ Body: { titleId: string; episodeId?: string; profile: object; audioStreamIndex?: number | null; deviceId?: string } }>('/api/playback/plan', {
+  app.post<{ Body: { titleId: string; episodeId?: string; profile: object; audioStreamIndex?: number | null; burnSubtitleStreamIndex?: number | null; maxKbps?: number | null; startMs?: number; deviceId?: string } }>('/api/playback/plan', {
     schema: { body: { type: 'object', required: ['titleId', 'profile'], additionalProperties: false, properties: {
       titleId: uuid, episodeId: uuid, profile: { type: 'object' }, audioStreamIndex: { type: ['integer', 'null'] }, deviceId: { type: 'string', maxLength: 120 },
+      burnSubtitleStreamIndex: { type: ['integer', 'null'] }, maxKbps: { type: ['integer', 'null'], minimum: 200, maximum: 1_000_000 }, startMs: { type: 'integer', minimum: 0 },
     } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
@@ -216,31 +217,60 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (!target.file) return { ...what, playable: false, reason: 'no-file', message: 'Muse has no file for this yet.' };
     // The one place that decides, asked as this same caller from this same address, so every rule it applies (who may
     // play, from where, at what bitrate) applies here unchanged. Its answer, including a refusal, is passed on.
-    const { profile, audioStreamIndex, deviceId } = req.body;
+    const { profile, audioStreamIndex, burnSubtitleStreamIndex, maxKbps, deviceId } = req.body;
+    const tracks = { ...(audioStreamIndex !== undefined ? { audioStreamIndex } : {}), ...(burnSubtitleStreamIndex !== undefined ? { burnSubtitleStreamIndex } : {}) };
     // Only who is asking and how the request reached us go along: nothing about its encoding or length.
     const forward = Object.fromEntries(FORWARDED.flatMap((k) => (req.headers[k] === undefined ? [] : [[k, req.headers[k]]])));
     const answer = await app.inject({
       method: 'POST', url: '/api/playback/decision', headers: forward, remoteAddress: req.ip || '0.0.0.0', // no address: not at home
-      payload: { fileId: target.file.id, profile, ...(audioStreamIndex !== undefined ? { audioStreamIndex } : {}), ...(deviceId ? { deviceId } : {}) },
+      payload: { fileId: target.file.id, profile, ...tracks, ...(deviceId ? { deviceId } : {}) },
     });
     if (answer.statusCode !== 200) return reply.code(answer.statusCode).send(answer.json());
-    const decision = answer.json() as { decision: string; reasons: DecisionReason[]; refusal?: string | null };
-    const base = { ...what, fileId: target.file.id, durationMs: target.file.durationMs, startPositionMs: target.watched ? 0 : target.positionMs, decision };
-    // Only a file this client can play as it is has an address to play today (a file only the person's chosen quality
-    // would convert still plays as it is); converted streams are not offered through this route yet.
-    if (decision.refusal || !playsAsItIs(decision)) {
-      return { ...base, playable: false, reason: decision.refusal ? 'refused' : 'needs-converting', message: decision.refusal ?? 'This device cannot play this file as it is, and Muse cannot convert it yet.' };
+    const decision = answer.json() as { decision: string; reasons: DecisionReason[]; refusal?: string | null; convert?: object | null; bitrateKbps?: number | null; canEncode?: boolean; mayConvert?: boolean };
+    const startPositionMs = target.watched ? 0 : target.positionMs;
+    const base = { ...what, fileId: target.file.id, durationMs: target.file.durationMs, startPositionMs, decision };
+    if (decision.refusal) return { ...base, playable: false, reason: 'refused', message: decision.refusal };
+    const asItIs = playsAsItIs(decision);
+    const subtitlesUrl = `/api/v1/video/files/${target.file.id}/subtitles`;
+    const session = { startUrl: '/api/v1/playback/sessions', fileId: target.file.id, ...(target.unit ? { unitId: target.unit.id } : {}) };
+    // A converted stream when the decision says the file is converted for this client (it cannot play it as it is, or
+    // the person's saved quality is below it), or when this request asks for a quality below the file's.
+    const lower = maxKbps != null && decision.bitrateKbps != null && decision.bitrateKbps > maxKbps && !!decision.canEncode && !!decision.mayConvert;
+    // (`convert` alone says what converting would do, and is there for a file that direct plays too.)
+    if ((decision.decision !== 'direct play' && decision.convert) || lower) {
+      // Started by the one route that starts them, as this same caller: its rules, its limit on how many run at once.
+      const made = await app.inject({
+        method: 'POST', url: '/api/video/transcodes', headers: forward, remoteAddress: req.ip || '0.0.0.0',
+        payload: { fileId: target.file.id, profile, ...tracks, ...(maxKbps != null ? { maxKbps } : {}), startMs: req.body.startMs ?? startPositionMs },
+      });
+      if (made.statusCode === 201) {
+        const t = made.json() as { id: string; video: string; audio: string | null; height: number | null; videoKbps: number | null; audioStreamIndex: number | null; burnSubtitleStreamIndex: number | null; decision: string };
+        return {
+          ...base, playable: true,
+          stream: {
+            type: 'hls', url: `/api/v1/video/transcodes/${t.id}/index.m3u8`, transcodeId: t.id, stopUrl: `/api/v1/video/transcodes/${t.id}`,
+            how: t.decision, video: t.video, audio: t.audio, height: t.height, videoKbps: t.videoKbps, audioStreamIndex: t.audioStreamIndex, burnSubtitleStreamIndex: t.burnSubtitleStreamIndex,
+          },
+          subtitlesUrl, session: { ...session, transcodeId: t.id },
+        };
+      }
+      // No room to convert right now, or nothing Muse can make for this client. A file that plays as it is still plays.
+      if (!asItIs) {
+        if (made.statusCode === 409) return { ...base, playable: false, reason: 'needs-converting', message: (made.json() as { error?: string }).error ?? 'This device cannot play this file, and Muse cannot convert it for this device.' };
+        const retry = made.headers['retry-after'];
+        return reply.code(made.statusCode).headers(retry ? { 'retry-after': retry } : {}).send(made.json());
+      }
     }
+    if (!asItIs) return { ...base, playable: false, reason: 'needs-converting', message: decision.reasons.find((r) => r.code === 'client' || r.code === 'dolby-vision')?.message ?? 'This device cannot play this file, and Muse cannot convert it for this device.' };
     const signed = await signedStreamUrl(db, target.file.id, req.user.id);
     if (!signed) return reply.code(404).send({ error: 'Title not found' });
     return {
       ...base, playable: true,
       stream: {
         // With the device's token, or the signed address for a player that cannot send one with its media requests.
-        url: `/api/v1/video/files/${target.file.id}/stream`, signedUrl: signed.url.replace('/api/', '/api/v1/'), signedUrlExpiresAt: signed.expiresAt,
+        type: 'file', url: `/api/v1/video/files/${target.file.id}/stream`, signedUrl: signed.url.replace('/api/', '/api/v1/'), signedUrlExpiresAt: signed.expiresAt,
       },
-      subtitlesUrl: `/api/v1/video/files/${target.file.id}/subtitles`,
-      session: { startUrl: '/api/v1/playback/sessions', fileId: target.file.id, ...(target.unit ? { unitId: target.unit.id } : {}) },
+      subtitlesUrl, session,
     };
   });
 }
