@@ -145,8 +145,21 @@ export async function revokeHousehold(db: pg.Pool, accountId: string, keepTokenH
   const ids = rows.map((r) => r.id);
   await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
   await db.query(`update mobile_device set revoked_at = now() where user_id = any ($1::uuid[]) and revoked_at is null and access_token_hash <> $2`, [ids, keepTokenHash]);
+  await revokeLeftovers(db, ids);
   for (const id of ids) authEvents.emit('user-revoked', id);
 }
+
+/**
+ * What a signed-out device could still use to get back in or keep playing: app pairing codes its person made but
+ * nobody has used, and signed stream links (they are tied to the person, not the device, so all of theirs end).
+ */
+export async function revokeLeftovers(db: Q, userIds: string[]) {
+  await db.query(`delete from mobile_pairing_code where user_id = any ($1::uuid[]) and redeemed_at is null`, [userIds]);
+  await db.query(`update app_user set links_reset_at = now() where id = any ($1::uuid[])`, [userIds]);
+}
+
+/** Some text, with no control characters (Postgres refuses a NUL, and the rest have no place in a name). */
+export const PRINTABLE = '^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$';
 
 /** A browser by name, from its user agent: "Chrome on Mac". */
 export function describeAgent(ua: string | null | undefined): string {
@@ -156,11 +169,18 @@ export function describeAgent(ua: string | null | undefined): string {
   return os ? `${browser} on ${os}` : browser;
 }
 
-/** One line in the sign-in log (devices.ts). Never the reason a request fails: a log that cannot be written is skipped. */
-export async function recordAuthEvent(db: Q, e: { userId: string | null; kind: 'sign-in' | 'sign-in-failed' | 'sign-out' | 'signed-out'; device: string | null; address: string | null }) {
+/**
+ * One line in the sign-in log (devices.ts). Never the reason a request fails: a log that cannot be written is skipped.
+ * Give it the pool, never a client inside a transaction: a failed write there would spoil the transaction.
+ */
+export async function recordAuthEvent(db: pg.Pool, e: { userId: string | null; kind: 'sign-in' | 'sign-in-failed' | 'sign-out' | 'signed-out'; device: string | null; address: string | null }) {
+  // Failed sign-ins need no account, so anyone can cause them: past 30 a minute they are no longer written down.
   await db.query(
     `with old as (delete from auth_event where at < now() - interval '90 days')
-     insert into auth_event (user_id, kind, device, address) values ($1, $2, $3, $4)`,
+     insert into auth_event (user_id, kind, device, address)
+     select $1::uuid, $2::text, $3::text, $4::text
+      where $2::text <> 'sign-in-failed'
+         or (select count(*) from auth_event where kind = 'sign-in-failed' and at > now() - interval '1 minute') < 30`,
     [e.userId, e.kind, e.device?.slice(0, 120) ?? null, e.address],
   ).catch(() => undefined);
 }

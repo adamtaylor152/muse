@@ -56,9 +56,9 @@ const signingSecret = (db: pg.Pool) => (secret ??= (async () => {
   return made;
 })().catch((err) => { secret = undefined; throw err; }));
 
-/** What a link is tied to besides the file and time: the person, and their password as it was (changing it ends their links). */
+/** What a link is tied to besides the file and time: the person, their password as it was (changing it ends their links), and when one of their devices was last signed out (so does that). */
 const userStamp = async (db: pg.Pool, userId: string) => {
-  const { rows: [u] } = await db.query<User & { hash: string | null }>(`select ${USER_COLS}, password_hash as hash from app_user where id = $1`, [userId]);
+  const { rows: [u] } = await db.query<User & { hash: string | null }>(`select ${USER_COLS}, coalesce(password_hash, '') || coalesce(links_reset_at::text, '') as hash from app_user where id = $1`, [userId]);
   return u && { viewer: u, stamp: createHmac('sha256', 'muse-video-link').update(u.hash ?? '').digest('base64url') };
 };
 

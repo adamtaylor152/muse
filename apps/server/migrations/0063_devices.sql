@@ -10,7 +10,11 @@ alter table session add column last_seen_at timestamptz not null default now();
 -- What an admin told the viewer when ending their playback.
 alter table playback_session add column end_message text;
 
+-- Signing a device out also ends the signed stream links its person holds (video.ts): links made before this stop working.
+alter table app_user add column links_reset_at timestamptz;
+
 -- Sign-ins, failed sign-ins and sign-outs, for the activity log. No passwords, PINs or tokens; kept 90 days.
+-- Removing a person removes their lines too: the log is their data.
 create table auth_event (
   id      bigint generated always as identity primary key,
   at      timestamptz not null default now(),
@@ -20,3 +24,4 @@ create table auth_event (
   address text
 );
 create index auth_event_at on auth_event (at desc);
+create index auth_event_user on auth_event (user_id);

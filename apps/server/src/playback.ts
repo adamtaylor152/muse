@@ -3,7 +3,7 @@
 // read one place whether a stream ran on Muse, Plex or Jellyfin.
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
-import { can } from './auth.ts';
+import { can, PRINTABLE } from './auth.ts';
 import { withinAllowed } from './library.ts';
 import { enqueue } from './jobs.ts';
 import { refreshPlaysSoon } from './plays.ts';
@@ -26,6 +26,10 @@ type Report = {
   state?: PlaybackState; positionMs?: number; durationMs?: number; decision?: PlaybackSession['decision'];
   audioStreamIndex?: number | null; subtitleStreamIndex?: number | null;
 };
+
+/** Ends everything an account and its managed profiles are playing (they were signed out everywhere). */
+export const endPlaybackOf = (db: pg.Pool, accountId: string) =>
+  endSessions(db, `s.user_id in (select id from app_user where id = $1 or parent_id = $1)`, [accountId], 'now()');
 
 /** A session with no report for this long is taken to have ended (the player crashed or lost its connection). */
 export const STALE_AFTER_SEC = 180;
@@ -66,7 +70,7 @@ const eventInsert = (from: string, where: string, at: string) => `
  * so a player may report as often as it likes. Returns undefined when the session is not there (or not theirs), and the
  * stopped session untouched when it has already ended.
  */
-export async function reportPlayback(db: pg.Pool, sessionId: string, userId: string | null, r: Report): Promise<(PlaybackSession & { ended?: true }) | undefined> {
+export async function reportPlayback(db: pg.Pool, sessionId: string, userId: string | null, r: Report, end?: { message: string; by: string }): Promise<(PlaybackSession & { ended?: true }) | undefined> {
   const { rows: [session] } = await db.query<PlaybackSession>(
     `with upd as (
        update playback_session s set
@@ -79,13 +83,15 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
          subtitle_stream_idx = case when $9 then $10 else s.subtitle_stream_idx end,
          updated_at = now(),
          stopped_at = case when $3 = 'stopped' then now() end,
+         end_message = case when $3 = 'stopped' and s.user_id <> $13::uuid then $12::text end,
          event_at = case when coalesce($3, s.state) <> s.state or s.event_at < now() - make_interval(secs => $11) then now() else s.event_at end
        where s.id = $1 and ($2::uuid is null or s.user_id = $2) and s.stopped_at is null
        returning s.*
      ), ev as (${eventInsert('upd', 's.event_at = now()', 'now()')})
      select ${cols('')} from upd`,
     [sessionId, userId, r.state ?? null, r.positionMs ?? null, r.durationMs ?? null, r.decision ?? null,
-      r.audioStreamIndex !== undefined, r.audioStreamIndex ?? null, r.subtitleStreamIndex !== undefined, r.subtitleStreamIndex ?? null, EVENT_EVERY_SEC],
+      r.audioStreamIndex !== undefined, r.audioStreamIndex ?? null, r.subtitleStreamIndex !== undefined, r.subtitleStreamIndex ?? null, EVENT_EVERY_SEC,
+      end?.message ?? null, end?.by ?? null],
   );
   if (!session) {
     const { rows: [ended] } = await db.query<PlaybackSession>(
@@ -229,17 +235,14 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
   const report = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, r: Report, anyOwner = false, message?: string) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
-    const s = await reportPlayback(db, req.params.id, anyOwner && can(req.user, 'admin') ? null : req.user.id, r);
+    const admin = anyOwner && can(req.user, 'admin');
+    // An admin ending someone else's playback can say why; the viewer's player gets it with its next report.
+    const s = await reportPlayback(db, req.params.id, admin ? null : req.user.id, r, admin && message ? { message, by: req.user.id } : undefined);
     if (!s) return reply.code(404).send({ error: 'Playback session not found' });
     if (s.ended) {
       const { ended: _ended, ...session } = s;
       // Stopping twice is fine; anything else on a finished session tells the player to start a new one.
       return r.state === 'stopped' ? session : reply.code(409).send({ error: session.endMessage ?? 'This playback session has ended. Start a new one.', code: 'session-ended', session });
-    }
-    // An admin ending someone else's playback can say why; the viewer's player gets it with its next report.
-    if (message && r.state === 'stopped' && s.userId !== req.user.id && can(req.user, 'admin')) {
-      await db.query(`update playback_session set end_message = $2 where id = $1`, [s.id, message]);
-      s.endMessage = message;
     }
     return s;
   };
@@ -255,7 +258,7 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
   /** Ends the session. An admin may end anyone's, with a `message` for the viewer. */
   app.post<{ Params: { id: string }; Body?: Report & { message?: string } }>('/api/playback/sessions/:id/stop', {
-    schema: { params: uuidParam, body: reportBody({ message: { type: 'string', minLength: 1, maxLength: 200 } }, true) },
+    schema: { params: uuidParam, body: reportBody({ message: { type: 'string', minLength: 1, maxLength: 200, pattern: PRINTABLE } }, true) },
   }, (req, reply) => {
     const { message, ...r } = req.body ?? {};
     return report(req, reply, { ...r, state: 'stopped' }, true, message?.trim() || undefined);

@@ -43,7 +43,7 @@ import {
   type SyncTombstoneDto,
   type SyncTrackDto,
 } from '@muse/music-protocol';
-import { authClientIp, authEvents, can, checkPassword, hashToken, recordAuthEvent, USER_COLS, type User } from './auth.ts';
+import { authClientIp, authEvents, can, checkPassword, hashToken, recordAuthEvent, revokeLeftovers, USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { COVER, streamableAudioSql } from './music.ts';
 import { resolveLanBaseUrl } from './music-connect.ts';
@@ -325,8 +325,8 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
       ],
     );
 
-    // An app signing in goes in the sign-in log like a browser does (devices.ts).
-    if (opts.user) await recordAuthEvent(client, { userId: opts.user.id, kind: 'sign-in', device: opts.deviceName.trim().slice(0, 120), address: authClientIp(req) });
+    // An app signing in goes in the sign-in log like a browser does (devices.ts). Through the pool, not this transaction.
+    if (opts.user) await recordAuthEvent(db, { userId: opts.user.id, kind: 'sign-in', device: opts.deviceName.trim().slice(0, 120), address: authClientIp(req) });
 
     const server = await buildDiscoveryInfo(req, {
       serverName: opts.serverName,
@@ -378,6 +378,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
       [req.body.username.trim()],
     );
     if (!u || !(await checkPassword(req.body.password, u.password_hash))) {
+      await recordAuthEvent(db, { userId: u?.id ?? null, kind: 'sign-in-failed', device: req.body.deviceName?.trim().slice(0, 120) || 'App', address: authClientIp(req) });
       return reply.code(401).send({ error: 'Wrong username or password' });
     }
     const user: User = {
@@ -727,8 +728,12 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
     if (dev.owner_key !== ownerKey && !isAdmin) {
       return reply.code(403).send({ error: 'Not allowed to revoke another user’s device' });
     }
-    await db.query(`update mobile_device set revoked_at = now() where id = $1 and revoked_at is null`, [dev.id]);
+    const { rows: [gone] } = await db.query<{ user_id: string | null; device_name: string }>(`update mobile_device set revoked_at = now() where id = $1 and revoked_at is null returning user_id, device_name`, [dev.id]);
     authEvents.emit('session-revoked', dev.access_token_hash);
+    if (gone?.user_id) {
+      await revokeLeftovers(db, [gone.user_id]);
+      await recordAuthEvent(db, { userId: gone.user_id, kind: 'signed-out', device: gone.device_name, address: null });
+    }
     return { ok: true };
   });
 

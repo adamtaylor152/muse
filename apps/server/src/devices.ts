@@ -3,7 +3,8 @@
 // its sign-in at once: it must sign in again.
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { authEvents, can, describeAgent, recordAuthEvent, revokeHousehold } from './auth.ts';
+import { authEvents, can, describeAgent, PRINTABLE, recordAuthEvent, revokeHousehold, revokeLeftovers } from './auth.ts';
+import { endPlaybackOf } from './playback.ts';
 
 const idParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
@@ -40,7 +41,7 @@ export function deviceRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
 
   /** Rename a device, so "Chrome on Mac" can be "Living room laptop". */
   app.patch<{ Params: { id: string }; Body: { name: string } }>('/api/devices/:id', {
-    schema: { params: idParam, body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1, maxLength: 60, pattern: '\\S' } } } },
+    schema: { params: idParam, body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1, maxLength: 60, pattern: PRINTABLE } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
     const args = [req.params.id, scopeOf(req.user, true), req.body.name.trim()];
@@ -60,6 +61,7 @@ export function deviceRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
        select token, user_id as "userId", name, user_agent as agent from b union all select access_token_hash, user_id, device_name, null from a`, args);
     if (!gone) return reply.code(404).send({ error: 'Device not found' });
     authEvents.emit('session-revoked', gone.token);
+    await revokeLeftovers(db, [gone.userId]);
     await recordAuthEvent(db, { userId: gone.userId, kind: 'signed-out', device: gone.name ?? describeAgent(gone.agent), address: null });
     return { ok: true };
   });
@@ -69,7 +71,10 @@ export function deviceRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can do this' });
     if (!(await db.query(`select 1 from app_user where id = $1`, [req.params.id])).rowCount) return reply.code(404).send({ error: 'User not found' });
     // Signing yourself out everywhere keeps the browser you are doing it from.
-    await revokeHousehold(db, req.params.id, req.user?.id === req.params.id ? req.sessionTokenHash ?? '' : '');
+    const self = req.user?.id === req.params.id;
+    await revokeHousehold(db, req.params.id, self ? req.sessionTokenHash ?? '' : '');
+    // What they were playing stops counting against their stream limit now, not when it goes stale.
+    if (!self) await endPlaybackOf(db, req.params.id);
     await recordAuthEvent(db, { userId: req.params.id, kind: 'signed-out', device: 'Every device', address: null });
     return { ok: true };
   });
