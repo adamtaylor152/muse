@@ -620,62 +620,68 @@ test('on a phone: the controls fit, a tap shows and hides them, two taps skip, a
   await phone.close();
 });
 
-test('a file whose connection drops carries on from the same place, and after giving up it can be tried again', async ({ page }) => {
-  test.setTimeout(120_000);
-  await open(page, film);
-  await playing(page);
-  await page.keyboard.press('4');
-  await expect.poll(() => time(page)).toBeGreaterThan(11.5);
-  // The connection is cut and the browser lets go of the file.
-  const cut = async () => {
-    await page.route('**/api/video/files/*/stream', (r) => r.abort());
-    await video(page).evaluate((v: HTMLVideoElement) => v.load());
-  };
-  await cut();
-  const trying = page.getByRole('status').filter({ hasText: 'Trying again from the same place' });
-  await expect(trying).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
-  await page.unroute('**/api/video/files/*/stream');
-  await playing(page);
-  expect(await time(page)).toBeGreaterThan(11.5);
-  await expect(trying).toBeHidden();
+// These two cut the stream's requests from the test, which only reaches requests the page makes itself: once the
+// app's service worker has the page they go through it instead, so it is kept out.
+test.describe('when the stream breaks off', () => {
+  test.use({ serviceWorkers: 'block' });
 
-  // It stays cut: after a few tries the player says so, keeps the place, and one button starts it again there.
-  await cut();
-  await expect(page.getByRole('heading', { name: 'This stopped playing' })).toBeVisible({ timeout: 40_000 });
-  await page.unroute('**/api/video/files/*/stream');
-  await page.getByRole('button', { name: 'Try again' }).click();
-  await playing(page);
-  expect(await time(page)).toBeGreaterThan(11.5);
-});
+  test('a file whose connection drops carries on from the same place, and after giving up it can be tried again', async ({ page }) => {
+    test.setTimeout(120_000);
+    await open(page, film);
+    await playing(page);
+    await page.keyboard.press('4');
+    await expect.poll(() => time(page)).toBeGreaterThan(11.5);
+    // The connection is cut and the browser lets go of the file.
+    const cut = async () => {
+      await page.route('**/api/video/files/*/stream', (r) => r.abort());
+      await video(page).evaluate((v: HTMLVideoElement) => v.load());
+    };
+    await cut();
+    const trying = page.getByRole('status').filter({ hasText: 'Trying again from the same place' });
+    await expect(trying).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
+    await page.unroute('**/api/video/files/*/stream');
+    await playing(page);
+    expect(await time(page)).toBeGreaterThan(11.5);
+    await expect(trying).toBeHidden();
 
-test('a converted stream that dies part way is started again where it stopped', async ({ page }) => {
-  test.setTimeout(120_000); // it plays a piece, waits for the stream to give up on the next, and starts another
-  await signIn(page);
-  await page.goto('/');
-  test.skip(!(await converts(page)), 'this browser plays nothing Muse converts to');
-  // The first piece arrives and every later one fails, as when the converter dies under the stream.
-  let dead = true, first = 1;
-  const starts: number[] = [];
-  page.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/api/video/transcodes')) starts.push((r.postDataJSON() as { startMs: number }).startMs); });
-  await page.route(/\/api\/video\/transcodes\/[\w-]+\/\d+\.m4s/, (r) => (dead && first-- <= 0 ? r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Muse could not convert this part of the file."}' }) : r.continue()));
-  const seen: string[] = [];
-  page.on('response', (r) => { if (r.url().includes('/api/video/transcodes')) seen.push(`${r.request().method()} ${r.url().split('/api/video/transcodes')[1]} ${r.status()}`); });
-  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') seen.push(`console ${m.text().slice(0, 200)}`); });
-  await page.goto(`/#/play/${surround}`);
-  await playing(page);
-  await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 60_000 }).catch(async (e: Error) => {
-    // What the page was doing instead, for the log of a run that cannot be watched.
-    const v = await video(page).evaluate((el: HTMLVideoElement) => `t=${el.currentTime} ready=${el.readyState} paused=${el.paused} ended=${el.ended} dur=${el.duration} buffered=${el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0}`).catch((x: Error) => x.message);
-    throw new Error(`${e.message.split('\n')[0]} | the page said: ${(await page.locator('body').innerText()).replace(/\s+/g, ' ').slice(0, 400)} | video ${v} | starts ${starts.join(',')} | ${seen.join(' ; ')}`);
+    // It stays cut: after a few tries the player says so, keeps the place, and one button starts it again there.
+    await cut();
+    await expect(page.getByRole('heading', { name: 'This stopped playing' })).toBeVisible({ timeout: 40_000 });
+    await page.unroute('**/api/video/files/*/stream');
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await playing(page);
+    expect(await time(page)).toBeGreaterThan(11.5);
   });
-  dead = false;
-  // A new stream is asked for from where the last one stopped (an earlier test may have left a place to resume
-  // from, so that is measured from where this one began), and it plays.
-  await expect.poll(() => starts.length, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
-  expect(starts.at(-1)).toBeGreaterThan(starts[0]! + 1000);
-  await expect(video(page)).toHaveJSProperty('readyState', 4, { timeout: 60_000 });
-  await playing(page);
-  expect(await time(page)).toBeGreaterThan(starts[0]! / 1000 + 1);
-  await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
+
+  test('a converted stream that dies part way is started again where it stopped', async ({ page }) => {
+    test.setTimeout(120_000); // it plays a piece, waits for the stream to give up on the next, and starts another
+    await signIn(page);
+    await page.goto('/');
+    test.skip(!(await converts(page)), 'this browser plays nothing Muse converts to');
+    // The first piece arrives and every later one fails, as when the converter dies under the stream.
+    let dead = true, first = 1;
+    const starts: number[] = [];
+    page.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/api/video/transcodes')) starts.push((r.postDataJSON() as { startMs: number }).startMs); });
+    await page.route(/\/api\/video\/transcodes\/[\w-]+\/\d+\.m4s/, (r) => (dead && first-- <= 0 ? r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Muse could not convert this part of the file."}' }) : r.continue()));
+    const seen: string[] = [];
+    page.on('response', (r) => { if (r.url().includes('/api/video/transcodes')) seen.push(`${r.request().method()} ${r.url().split('/api/video/transcodes')[1]} ${r.status()}`); });
+    page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') seen.push(`console ${m.text().slice(0, 200)}`); });
+    await page.goto(`/#/play/${surround}`);
+    await playing(page);
+    await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 60_000 }).catch(async (e: Error) => {
+      // What the page was doing instead, for the log of a run that cannot be watched.
+      const v = await video(page).evaluate((el: HTMLVideoElement) => `t=${el.currentTime} ready=${el.readyState} paused=${el.paused} ended=${el.ended} dur=${el.duration} buffered=${el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0}`).catch((x: Error) => x.message);
+      throw new Error(`${e.message.split('\n')[0]} | the page said: ${(await page.locator('body').innerText()).replace(/\s+/g, ' ').slice(0, 400)} | video ${v} | starts ${starts.join(',')} | ${seen.join(' ; ')}`);
+    });
+    dead = false;
+    // A new stream is asked for from where the last one stopped (an earlier test may have left a place to resume
+    // from, so that is measured from where this one began), and it plays.
+    await expect.poll(() => starts.length, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
+    expect(starts.at(-1)).toBeGreaterThan(starts[0]! + 1000);
+    await expect(video(page)).toHaveJSProperty('readyState', 4, { timeout: 60_000 });
+    await playing(page);
+    expect(await time(page)).toBeGreaterThan(starts[0]! / 1000 + 1);
+    await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
+  });
 });
