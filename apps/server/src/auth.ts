@@ -142,18 +142,51 @@ export function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
 export const authClientIp = (req: FastifyRequest): string => clientAddress(req);
 
 /**
- * Signs out an account everywhere but `keepTokenHash`: its browsers and apps, and those on the managed profiles under
- * it (a lost tablet left on a child's profile must not outlive the account's password).
+ * Signs out an account everywhere but `keepTokenHash`: its browsers and apps, its API key, calendar link and
+ * OpenSubsonic app password, and those of the managed profiles under it (a lost tablet left on a child's profile must
+ * not outlive the account's password).
  */
-export async function revokeHousehold(db: pg.Pool, accountId: string, keepTokenHash: string) {
-  const { rows } = await db.query<{ id: string }>(`select id from app_user where id = $1 or parent_id = $1`, [accountId]);
+export async function revokeHousehold(pool: pg.Pool, accountId: string, keepTokenHash: string) {
+  const { rows } = await pool.query<{ id: string }>(`select id from app_user where id = $1 or parent_id = $1`, [accountId]);
   const ids = rows.map((r) => r.id);
-  // Leftovers first: a TV sign-in approved but not collected must be gone before the tokens are swept, or one collected in between would survive.
-  await revokeLeftovers(db, ids);
-  await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
-  await db.query(`update mobile_device set revoked_at = now() where user_id = any ($1::uuid[]) and revoked_at is null and access_token_hash <> $2`, [ids, keepTokenHash]);
+  // All of it or none: sessions ended with a key left working is the state this exists to prevent.
+  const db = await pool.connect();
+  try {
+    await db.query('begin');
+    // Leftovers first: a TV sign-in approved but not collected must be gone before the tokens are swept, or one collected in between would survive.
+    await revokeLeftovers(db, ids);
+    await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
+    await db.query(`update mobile_device set revoked_at = now() where user_id = any ($1::uuid[]) and revoked_at is null and access_token_hash <> $2`, [ids, keepTokenHash]);
+    // The ways in that are not a session: an API key, a calendar link and an OpenSubsonic app password. Each is made
+    // again from Muse in a browser. Someone who changes a password because it leaked expects all of them to stop.
+    await db.query(`update app_user set api_key = null, calendar_token_hash = null where id = any ($1::uuid[])`, [ids]);
+    await db.query(`delete from setting where key = any ($1::text[])`, [ids.map((id) => `subsonic-cred:${id}`)]);
+    await db.query('commit');
+  } catch (e) {
+    await db.query('rollback').catch(() => undefined);
+    throw e;
+  } finally {
+    db.release();
+  }
   for (const id of ids) authEvents.emit('user-revoked', id);
 }
+
+/**
+ * Devices paired from `deviceIds` are revoked with them by the database (migration 0073); this closes the event
+ * streams those devices hold open, which the database cannot.
+ */
+export async function endPairedStreams(db: Q, deviceIds: string[]) {
+  const { rows } = await db.query<{ hash: string }>(
+    `with recursive fam as (
+       select id, access_token_hash from mobile_device where paired_by = any ($1::uuid[])
+       union select m.id, m.access_token_hash from mobile_device m join fam on m.paired_by = fam.id)
+     select access_token_hash as hash from fam`, [deviceIds]);
+  for (const r of rows) authEvents.emit('session-revoked', r.hash);
+}
+
+/** An app whose sign-in has run out is signed out for good, which ends what it paired (migration 0073). Run daily. */
+export const signOutExpiredDevices = (db: Q) =>
+  db.query(`update mobile_device set revoked_at = now() where revoked_at is null and refresh_expires_at <= now()`);
 
 /**
  * What a signed-out device could still use to get back in or keep playing: app pairing codes its person made but
@@ -774,6 +807,23 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       authEvents.emit('session-revoked', tokenHash);
       if (gone) await recordAuthEvent(db, { userId: gone.userId, kind: 'sign-out', device: gone.name ?? describeAgent(gone.agent), address: authClientIp(req) });
     }
+    // An app's token that is no longer good (run out, or already signed out) ends nothing here: say so, so the app
+    // gets a new one and asks again instead of believing it signed out.
+    if (!cookie && /^bearer /i.test(req.headers.authorization ?? '') && !req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (req.mobileDeviceId) {
+      // An app signing out ends its own device (and what it paired), as removing it on the Devices page does.
+      const { rows: [gone] } = await db.query<{ hash: string; userId: string | null; name: string }>(
+        `update mobile_device set revoked_at = now() where id = $1 and revoked_at is null
+         returning access_token_hash as hash, user_id as "userId", device_name as name`, [req.mobileDeviceId]);
+      if (gone) {
+        authEvents.emit('session-revoked', gone.hash);
+        await endPairedStreams(db, [req.mobileDeviceId]);
+        if (gone.userId) {
+          await revokeLeftovers(db, [gone.userId]);
+          await recordAuthEvent(db, { userId: gone.userId, kind: 'sign-out', device: gone.name, address: authClientIp(req) });
+        }
+      }
+    }
     appendSetCookie(reply, `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
     return { ok: true };
   });
@@ -1173,6 +1223,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     // Revoke all other browser sessions and mobile device tokens on password change.
     const currentHash = req.sessionTokenHash ?? '';
     await revokeHousehold(db, req.user.id, currentHash);
+    await recordAuthEvent(db, { userId: req.user.id, kind: 'signed-out', device: 'Every other device (password changed)', address: authClientIp(req) });
     return { ok: true };
   });
 
