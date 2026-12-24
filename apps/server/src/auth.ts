@@ -145,9 +145,10 @@ export function authClientIp(req: FastifyRequest): string {
 export async function revokeHousehold(db: pg.Pool, accountId: string, keepTokenHash: string) {
   const { rows } = await db.query<{ id: string }>(`select id from app_user where id = $1 or parent_id = $1`, [accountId]);
   const ids = rows.map((r) => r.id);
+  // Leftovers first: a TV sign-in approved but not collected must be gone before the tokens are swept, or one collected in between would survive.
+  await revokeLeftovers(db, ids);
   await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
   await db.query(`update mobile_device set revoked_at = now() where user_id = any ($1::uuid[]) and revoked_at is null and access_token_hash <> $2`, [ids, keepTokenHash]);
-  await revokeLeftovers(db, ids);
   for (const id of ids) authEvents.emit('user-revoked', id);
 }
 

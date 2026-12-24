@@ -27,6 +27,8 @@ test('a TV signs in by code: asked for, approved by a signed-in person, collecte
   const [amy, bob] = [await signIn(app, 'amy'), await signIn(app, 'bob')];
 
   assert.equal((await call('POST', '/api/v1/auth/device/start', {}, { ...TV, platform: 'toaster' })).statusCode, 400);
+  for (const deviceName of ['   ', '\u200b\u202e', 'TV\u0007']) assert.equal((await call('POST', '/api/v1/auth/device/start', {}, { ...TV, deviceName })).statusCode, 400, 'a name with nothing to read is refused');
+  const sly = (await call('POST', '/api/v1/auth/device/start', {}, { ...TV, clientDeviceId: 'sly', deviceName: 'Kitchen\u202e TV\u200b' })).json() as { userCode: string };
   const started = await call('POST', '/api/v1/auth/device/start', {}, TV);
   assert.equal(started.statusCode, 201);
   const { userCode, deviceCode, approvePath, pollSeconds, expiresAt } = started.json() as { userCode: string; deviceCode: string; approvePath: string; pollSeconds: number; expiresAt: string };
@@ -48,6 +50,7 @@ test('a TV signs in by code: asked for, approved by a signed-in person, collecte
   const seen = (await call('POST', '/api/devices/sign-in/check', amy, { userCode: userCode.toLowerCase().replace('-', ' ') })).json();
   assert.deepEqual([seen.deviceName, seen.platform], ['Living room TV', 'tvos'], 'typed in any case, with or without the dash');
   assert.equal((await poll()).statusCode, 202, 'looking is not approving');
+  assert.equal((await call('POST', '/api/devices/sign-in/check', amy, { userCode: sly.userCode })).json().deviceName, 'Kitchen TV', 'nothing invisible or direction-changing reaches the person approving');
   assert.equal((await call('POST', '/api/devices/sign-in/approve', amy, { userCode })).statusCode, 200);
   assert.equal((await call('POST', '/api/devices/sign-in/approve', bob, { userCode })).statusCode, 404, 'a code is decided once');
 
@@ -56,11 +59,20 @@ test('a TV signs in by code: asked for, approved by a signed-in person, collecte
   const token = got.json() as { status: string; deviceId: string; accessToken: string; refreshToken: string; user: { username: string } };
   assert.deepEqual([token.status, token.user.username], ['approved', 'amy']);
   assert.equal((await poll()).statusCode, 410, 'the token is handed over once');
+  assert.equal((await call('POST', '/api/devices/sign-in/refuse', amy, { userCode })).statusCode, 404, 'and cannot be taken back once collected: sign the device out instead');
   assert.ok(!JSON.stringify((await db.query(`select * from mobile_device`)).rows).includes(token.accessToken), 'tokens are kept hashed');
 
   // The token is the device's own: it acts as amy, shows on her Devices page, refreshes, and ends when signed out there.
   const tv = { authorization: `Bearer ${token.accessToken}` };
   assert.equal((await call('GET', '/api/v1/me', tv)).json().username, 'amy');
+  // Only a browser session approves: not a device's own token, and not an API key.
+  const second = (await call('POST', '/api/auth/device/start', {}, { ...TV, clientDeviceId: 'tv-2' })).json() as { userCode: string; deviceCode: string };
+  assert.equal((await call('POST', '/api/devices/sign-in/approve', tv, { userCode: second.userCode })).statusCode, 403, 'a device cannot sign another in');
+  const key = (await call('POST', '/api/me/api-key', amy)).json().apiKey as string;
+  assert.ok(key);
+  assert.equal((await call('POST', '/api/devices/sign-in/approve', { 'x-api-key': key }, { userCode: second.userCode })).statusCode, 403, 'nor can an API key');
+  assert.equal((await call('POST', '/api/devices/sign-in/check', { 'x-api-key': key, ...amy }, { userCode: second.userCode })).statusCode, 403, 'even with a cookie beside it');
+  assert.equal((await poll(second.deviceCode)).statusCode, 202);
   const listed = (await call('GET', '/api/devices', amy)).json() as { id: string; kind: string; name: string; platform: string | null }[];
   assert.deepEqual(listed.filter((d) => d.kind === 'app').map((d) => [d.id, d.name, d.platform]), [[token.deviceId, 'Living room TV', 'tvos']]);
   assert.ok(!(await call('GET', '/api/devices', bob)).json().some((d: { id: string }) => d.id === token.deviceId));
@@ -93,6 +105,28 @@ test('a refused, expired or abandoned code signs nothing in', { skip }, async ()
   assert.equal((await call('POST', '/api/devices/sign-in/approve', amy, { userCode: late.userCode })).statusCode, 404);
   assert.equal((await poll(late.deviceCode)).statusCode, 410);
 
+  // Approved by mistake: the same person can take it back until the device collects.
+  const oops = await start('tv-oops');
+  assert.equal((await call('POST', '/api/devices/sign-in/approve', amy, { userCode: oops.userCode })).statusCode, 200);
+  assert.equal((await call('POST', '/api/devices/sign-in/refuse', await signIn(a, 'bob'), { userCode: oops.userCode })).statusCode, 404, 'not someone else’s approval to take back');
+  assert.equal((await call('POST', '/api/devices/sign-in/refuse', amy, { userCode: oops.userCode })).statusCode, 200);
+  assert.equal((await poll(oops.deviceCode)).statusCode, 410);
+
+  // Approved but never collected: it expires like any other code.
+  const stale = await start('tv-stale');
+  assert.equal((await call('POST', '/api/devices/sign-in/approve', amy, { userCode: stale.userCode })).statusCode, 200);
+  await db.query(`update device_sign_in set expires_at = now() - interval '1 second' where client_device_id = 'tv-stale'`);
+  assert.equal((await poll(stale.deviceCode)).statusCode, 410);
+
+  // The same device signing in again replaces its earlier token.
+  const tokens: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const again = await start('tv-again');
+    assert.equal((await call('POST', '/api/devices/sign-in/approve', amy, { userCode: again.userCode })).statusCode, 200);
+    tokens.push((await poll(again.deviceCode)).json().accessToken);
+  }
+  assert.deepEqual([(await call('GET', '/api/me', { authorization: `Bearer ${tokens[0]}` })).statusCode, (await call('GET', '/api/me', { authorization: `Bearer ${tokens[1]}` })).statusCode], [401, 200]);
+
   // Approved, but the person signs out everywhere before the device collects: nothing is left to collect.
   const left = await start('tv-left');
   assert.equal((await call('POST', '/api/devices/sign-in/approve', amy, { userCode: left.userCode })).statusCode, 200);
@@ -100,7 +134,7 @@ test('a refused, expired or abandoned code signs nothing in', { skip }, async ()
   const amyId = (await db.query<{ id: string }>(`select id from app_user where username = 'amy'`)).rows[0]!.id;
   assert.equal((await call('POST', `/api/users/${amyId}/sign-out`, await signIn(a, 'root'))).statusCode, 200);
   assert.equal((await poll(left.deviceCode)).statusCode, 410);
-  assert.equal((await db.query(`select 1 from mobile_device where client_device_id in ('tv-refused', 'tv-late', 'tv-left')`)).rowCount, 0);
+  assert.equal((await db.query(`select 1 from mobile_device where client_device_id in ('tv-refused', 'tv-late', 'tv-left', 'tv-oops', 'tv-stale')`)).rowCount, 0);
   assert.ok(root);
   await a.close();
 });
@@ -116,6 +150,8 @@ test('codes cannot be guessed or flooded', { skip }, async () => {
   assert.equal((await db.query(`select 1 from device_sign_in where client_device_id = 'tv-guess' and decided_at is not null`)).rowCount, 0);
 
   for (let i = 0; i < 9; i++) assert.equal((await call('POST', '/api/auth/device/start', {}, { ...TV, clientDeviceId: `tv-${i}` })).statusCode, 201);
+  const waiting = (await db.query<{ id: string }>(`select client_device_id as id from device_sign_in where decided_at is null and expires_at > now() and address = '127.0.0.1' order by created_at`)).rows.map((r) => r.id);
+  assert.deepEqual(waiting, ['tv-6', 'tv-7', 'tv-8'], 'one address keeps its newest three: codes left waiting cannot crowd out a real TV');
   assert.equal((await call('POST', '/api/auth/device/start', {}, { ...TV, clientDeviceId: 'tv-too-many' })).statusCode, 429, 'ten codes per address in ten minutes');
   await a.close();
 });

@@ -283,6 +283,7 @@ function DeviceSignIn({ reload }: { reload: () => void }) {
     e?.preventDefault();
     const found = await send<Omit<Asking, 'userCode'>>('check', code);
     if (found) setAsking({ ...found, userCode: code });
+    else if (fromLink) history.replaceState(null, '', '#/settings?s=devices'); // a code that did not work is not tried again on every reload
   };
   useEffect(() => { if (fromLink) void check(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const decide = async (what: 'approve' | 'refuse') => {
@@ -299,8 +300,9 @@ function DeviceSignIn({ reload }: { reload: () => void }) {
       {asking ? (
         <div className="row device-asking" role="group" aria-label="Device asking to sign in">
           <div className="row-main">
-            <span className="row-title">{asking.deviceName}</span>
-            <small className="muted">{[PLATFORM[asking.platform] ?? 'App', asking.address && `Asking from ${asking.address}`, 'It will be signed in as you, on the profile you’re using now.'].filter(Boolean).join(' · ')}</small>
+            <span className="row-title">{asking.deviceName}<StatusPill tone="info">{asking.userCode.toUpperCase()}</StatusPill></span>
+            <small className="muted">{[PLATFORM[asking.platform] ?? 'App', asking.address && `Asking from ${asking.address}`].filter(Boolean).join(' · ')}</small>
+            <small className="muted">Check that the device in front of you shows this code. It will be signed in as you, on the profile you’re using now, so only continue if you started this yourself.</small>
           </div>
           <div className="row-actions">
             <button type="button" className="pill pill-white pill-sm" disabled={busy} onClick={() => decide('approve')}>Sign it in</button>
