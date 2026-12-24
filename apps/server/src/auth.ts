@@ -200,25 +200,28 @@ const SIGN_IN_DEFAULTS = 'sign-in-defaults';
 const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
 
 /** Creates an account. Plex usernames may clash with local ones, so those get a number added instead of taking over the other account. */
-async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; oidcSub?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null; bySignIn?: boolean }) {
+async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; oidcSub?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null; uninvited?: boolean; noLibraries?: boolean }) {
   let name = u.username;
   for (let i = 2; !u.exactUsername && (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [name])).rowCount; i++) name = `${u.username}${i}`;
-  // An account nobody invited (a Plex share, a Jellyfin or single sign-on account signing in for the first time)
-  // starts with what the admin chose for such accounts (SIGN_IN_DEFAULTS), in the one statement that makes it: there
-  // is no moment at which it has more.
-  if (u.bySignIn && !u.roles.includes('admin')) {
+  // An account nobody invited (a Plex share, a Jellyfin or single sign-on account signing in for the first time, or
+  // one an admin brings in from Plex or Jellyfin in bulk) starts with what the admin chose for such accounts
+  // (SIGN_IN_DEFAULTS), in the one statement that makes it: there is no moment at which it has more. `noLibraries`
+  // (someone the other server limits to chosen folders) starts with none, whatever the choice. A stored value that
+  // is not what the route writes gives fewer, never more: anything but an absent `libraryIds` is "chosen libraries".
+  if (u.uninvited && !u.roles.includes('admin')) {
     const { rows: [made] } = await db.query<{ id: string }>(
       `with d as (select coalesce((select value from setting where key = '${SIGN_IN_DEFAULTS}'), '{}'::jsonb) as v),
        made as (
          insert into app_user (username, email, plex_id, jellyfin_id, oidc_sub, avatar, password_hash, roles, rating_cap, playback, library_access)
-         select $1, $2, $3, $4, $5, $6, $7, $8, $9, coalesce(d.v->'playback', '{}'::jsonb), case when jsonb_typeof(d.v->'libraryIds') = 'array' then 'selected' else 'all' end from d
+         select $1, $2, $3, $4, $5, $6, $7, $8, $9, case when jsonb_typeof(d.v->'playback') = 'object' then jsonb_strip_nulls(d.v->'playback') else '{}'::jsonb end,
+                case when $10::boolean or coalesce(jsonb_typeof(d.v->'libraryIds'), 'null') <> 'null' then 'selected' else 'all' end from d
          returning id),
        libs as (
          insert into user_library (user_id, library_id)
          select made.id, l.id from made, library l
-         where l.id::text in (select jsonb_array_elements_text(case when jsonb_typeof(d.v->'libraryIds') = 'array' then d.v->'libraryIds' else '[]'::jsonb end) from d))
+         where not $10::boolean and l.id::text in (select lower(x) from d, jsonb_array_elements_text(case when jsonb_typeof(d.v->'libraryIds') = 'array' then d.v->'libraryIds' else '[]'::jsonb end) x))
        select id from made`,
-      [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.oidcSub ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null],
+      [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.oidcSub ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null, !!u.noLibraries],
     );
     return made!.id;
   }
@@ -596,7 +599,7 @@ export async function importPlexPeople(db: pg.Pool, f: Fetch, dryRun = false): P
       continue;
     }
     if (await linkByEmail(db, p)) { act('link'); continue; }
-    await addUser(db, { username: p.username, email: p.email ?? null, plexId: String(p.id), avatar: p.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: plexRatingCap(p) });
+    await addUser(db, { username: p.username, email: p.email ?? null, plexId: String(p.id), avatar: p.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: plexRatingCap(p), uninvited: true });
     act('add');
   }
   return { added: people.filter((x) => x.action === 'add').length, linked: people.filter((x) => x.action === 'link').length, people };
@@ -636,8 +639,7 @@ export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: 
       [same?.id ?? null, ju.id, cap ?? null, avatarData],
     );
     if (r.rowCount) { await clampProfiles(db, r.rows[0].id, r.rows[0].cap); act('link'); continue; }
-    const id = await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap });
-    if (limited) await db.query(`update app_user set library_access = 'selected' where id = $1`, [id]);
+    await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true, noLibraries: limited });
     act('add');
   }
   return { added: people.filter((x) => x.action === 'add').length, linked: people.filter((x) => x.action === 'link').length, kind: srv.kind, people };
@@ -824,7 +826,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         const ownerToken = await accountToken(db);
         const shared = ownerToken ? (await plexPeople(ownerToken)).some((p) => p.id === pu.id) : false;
         if (!shared) return reply.code(403).send({ error: 'This Plex account doesn’t have access to the server. Ask the owner to share it with you, or for an invite link.' });
-        id = (await linkByEmail(db, pu)) ?? (await addUser(db, { ...plexAccount, roles: ['request', 'create_issues'], bySignIn: true }));
+        id = (await linkByEmail(db, pu)) ?? (await addUser(db, { ...plexAccount, roles: ['request', 'create_issues'], uninvited: true }));
       }
     }
     if (!id) return reply.code(500).send({ error: 'Could not resolve Plex account' });
@@ -1101,7 +1103,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const pu = await plexUser(token, { fetch: f });
     const cap = plexRatingCap(profile);
     let id = (await db.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)])).rows[0]?.id;
-    id ??= (await linkByEmail(db, pu)) ?? (await addUser(db, { username: pu.username || profile.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? profile.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: cap, bySignIn: true }));
+    id ??= (await linkByEmail(db, pu)) ?? (await addUser(db, { username: pu.username || profile.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? profile.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true }));
     // Plex's restriction tightens the limit here and never loosens it: a limit an admin set in Muse stays, or a
     // child could raise their own by switching to themselves with their own PIN.
     const { rows: [target] } = await db.query<{ roles: string[]; cap: string | null; parental: Parental | null }>(`select roles, rating_cap as cap, parental from app_user where id = $1`, [id]);
@@ -1233,10 +1235,10 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
           return redeemed ?? 'invite-gone';
         }
         try {
-          const id = await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, bySignIn: true });
-          // As on import: someone the server limits to chosen libraries starts with none here, until an admin chooses
-          // (whatever the admin's choice for new accounts gives: fewer, never more).
-          if (!auth.user.isAdmin && auth.user.enableAllFolders === false) await setLibraryAccess(db, id, 'selected', []);
+          const id = await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true,
+            // As on import: someone the server limits to chosen libraries starts with none here, until an admin chooses
+            // (whatever the admin's choice for new accounts gives: fewer, never more).
+            noLibraries: !auth.user.isAdmin && auth.user.enableAllFolders === false });
           return id;
         } catch (e) {
           if ((e as { code?: string }).code === '23505') {
@@ -1414,7 +1416,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         email: typeof claims.email === 'string' ? claims.email : null,
         oidcSub: String(claims.sub),
         roles: cfg.defaultRoles ?? ['request', 'create_issues'],
-        bySignIn: true,
+        uninvited: true,
       });
       u = { id: createdId };
     }
@@ -1440,19 +1442,27 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   app.get('/api/settings/sign-in-defaults', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can see this' });
     const d = await getSetting<{ libraryIds?: string[]; playback?: StoredPolicy }>(db, SIGN_IN_DEFAULTS);
-    return { libraryIds: d?.libraryIds ?? null, playback: d?.playback ?? {} };
+    // Libraries removed since are left out, as they are when an account is made, so what is read can be sent back.
+    const libraryIds = Array.isArray(d?.libraryIds) ? (await db.query<{ id: string }>(`select id from library where id::text = any ($1::text[]) order by id`, [d.libraryIds])).rows.map((r) => r.id) : null;
+    return { libraryIds, playback: d?.playback ?? {} };
   });
-  app.put<{ Body: { libraryIds?: string[] | null; playback?: StoredPolicy } }>('/api/settings/sign-in-defaults', {
-    schema: { body: { type: 'object', additionalProperties: false, properties: {
-      libraryIds: { type: ['array', 'null'], maxItems: 500, uniqueItems: true, items: { type: 'string', format: 'uuid' } }, playback: policySchema,
+  // Both are named every time: the whole choice is replaced, and one left out by mistake would open every library.
+  app.put<{ Body: { libraryIds: string[] | null; playback: StoredPolicy } }>('/api/settings/sign-in-defaults', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['libraryIds', 'playback'], properties: {
+      libraryIds: { type: ['array', 'null'], maxItems: 500, items: { type: 'string', pattern: '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' } }, playback: policySchema,
     } } },
   }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change this' });
-    const rules = cleanPolicy(req.body.playback ?? {});
-    if (typeof rules === 'string') return reply.code(400).send({ error: rules });
-    const libraryIds = req.body.libraryIds ?? null;
-    if (libraryIds?.length && (await db.query(`select 1 from library where id = any ($1::uuid[])`, [libraryIds])).rowCount !== libraryIds.length) {
-      return reply.code(400).send({ error: 'One of those libraries does not exist' });
+    const cleaned = cleanPolicy(req.body.playback);
+    if (typeof cleaned === 'string') return reply.code(400).send({ error: cleaned });
+    // A rule sent as null is "no such rule": nothing is stored for it, so no rules is always `{}`.
+    const rules = Object.fromEntries(Object.entries(cleaned).filter(([, v]) => v !== null));
+    let libraryIds: string[] | null = null;
+    if (req.body.libraryIds) {
+      const asked = new Set(req.body.libraryIds.map((id) => id.toLowerCase()));
+      // Stored as the database writes them, which is what they are compared with when an account is made.
+      libraryIds = (await db.query<{ id: string }>(`select id from library where id = any ($1::uuid[]) order by id`, [[...asked]])).rows.map((r) => r.id);
+      if (libraryIds.length !== asked.size) return reply.code(400).send({ error: 'One of those libraries does not exist' });
     }
     await setSetting(db, SIGN_IN_DEFAULTS, { ...(libraryIds ? { libraryIds } : {}), playback: rules });
     return { libraryIds, playback: rules };

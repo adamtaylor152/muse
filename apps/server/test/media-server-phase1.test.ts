@@ -193,11 +193,16 @@ test('Phase 1: Jellyfin sign-in supports first-run admin, username collision suf
   assert.deepEqual(await access('jf-teen'), { access: 'all', playback: {}, libs: [] });
   const { rows: [lib] } = await db.query<{ id: string }>(`insert into library (name, kind) values ('Guests', 'movie') returning id`);
   const put = (headers: Record<string, string>, payload: unknown) => app.inject({ method: 'PUT', url: '/api/settings/sign-in-defaults', headers, payload: payload as object });
-  assert.equal((await put(teenCookie, { libraryIds: [] })).statusCode, 403);
+  assert.equal((await put(teenCookie, { libraryIds: [], playback: {} })).statusCode, 403);
   assert.equal((await app.inject({ url: '/api/settings/sign-in-defaults', headers: teenCookie })).statusCode, 403);
-  assert.equal((await put(admin, { libraryIds: ['00000000-0000-4000-8000-000000000000'] })).statusCode, 400, 'a library that does not exist');
-  assert.equal((await put(admin, { playback: { maxStreams: 99 } })).statusCode, 400, 'a rule out of range');
-  assert.deepEqual((await put(admin, { libraryIds: [lib!.id], playback: { remote: false } })).json(), { libraryIds: [lib!.id], playback: { remote: false } });
+  assert.equal((await put(admin, { libraryIds: ['00000000-0000-4000-8000-000000000000'], playback: {} })).statusCode, 400, 'a library that does not exist');
+  assert.equal((await put(admin, { libraryIds: [`urn:uuid:${lib!.id}`], playback: {} })).statusCode, 400, 'only a plain id');
+  assert.equal((await put(admin, { libraryIds: null, playback: { maxStreams: 99 } })).statusCode, 400, 'a rule out of range');
+  // The whole choice is sent every time: one half left out, or misspelled, would otherwise open every library.
+  assert.equal((await put(admin, { playback: { remote: false } })).statusCode, 400);
+  assert.equal((await put(admin, { libraryids: [lib!.id], playback: {} })).statusCode, 400);
+  // An id in capitals is the same library, and a rule sent as null is no rule.
+  assert.deepEqual((await put(admin, { libraryIds: [lib!.id.toUpperCase()], playback: { remote: false, download: null } })).json(), { libraryIds: [lib!.id], playback: { remote: false } });
   assert.deepEqual((await app.inject({ url: '/api/settings/sign-in-defaults', headers: admin })).json(), { libraryIds: [lib!.id], playback: { remote: false } });
   activeUser = { Id: 'jf-guest', Name: 'guest', Policy: { IsAdministrator: false } };
   assert.equal((await app.inject({ method: 'POST', url: '/api/auth/jellyfin', payload: { username: 'guest', password: 'pw' } })).statusCode, 200);
@@ -212,8 +217,14 @@ test('Phase 1: Jellyfin sign-in supports first-run admin, username collision suf
   activeUser = { Id: 'jf-later', Name: 'later', Policy: { IsAdministrator: false } };
   assert.equal((await app.inject({ method: 'POST', url: '/api/auth/jellyfin', payload: { username: 'later', password: 'pw' } })).statusCode, 200);
   assert.deepEqual(await access('jf-later'), { access: 'selected', playback: { remote: false }, libs: [] });
+  assert.deepEqual((await app.inject({ url: '/api/settings/sign-in-defaults', headers: admin })).json(), { libraryIds: [], playback: { remote: false } }, 'what is read can be sent back');
+  // No libraries at all is a choice too, and not the same as every library.
+  assert.deepEqual((await put(admin, { libraryIds: [], playback: {} })).json(), { libraryIds: [], playback: {} });
+  activeUser = { Id: 'jf-none', Name: 'none', Policy: { IsAdministrator: false } };
+  assert.equal((await app.inject({ method: 'POST', url: '/api/auth/jellyfin', payload: { username: 'none', password: 'pw' } })).statusCode, 200);
+  assert.deepEqual(await access('jf-none'), { access: 'selected', playback: {}, libs: [] });
   // Every library again.
-  assert.deepEqual((await put(admin, { libraryIds: null })).json(), { libraryIds: null, playback: {} });
+  assert.deepEqual((await put(admin, { libraryIds: null, playback: {} })).json(), { libraryIds: null, playback: {} });
   await app.close();
 });
 
