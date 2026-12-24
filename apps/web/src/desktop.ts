@@ -24,6 +24,9 @@ export type DesktopMusicState = {
   qualityLabel: string;
   queuePosition: string | null;
   isLiveRadio?: boolean;
+  artistMbid?: string | null;
+  albumMbid?: string | null;
+  mbid?: string | null;
 };
 
 export type DesktopMusicCommand =
@@ -38,7 +41,8 @@ export type DesktopMusicCommand =
   | { action: 'cycleRepeat' }
   | { action: 'setVolume'; volume: number }
   | { action: 'toggleMute' }
-  | { action: 'stop' };
+  | { action: 'stop' }
+  | { action: 'navigate'; path: string };
 
 export type MuseDesktopInfo = {
   version: string;

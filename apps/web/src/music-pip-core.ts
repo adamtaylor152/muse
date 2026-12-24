@@ -27,6 +27,9 @@ export type MusicPipTrackSnapshot = {
   queueIndex: number;
   isLiveRadio?: boolean;
   accentRgb: string;
+  artistMbid?: string | null;
+  albumMbid?: string | null;
+  mbid?: string | null;
 };
 
 export type PipOpenSource = 'auto' | 'manual' | null;
@@ -221,6 +224,9 @@ export function buildDesktopMusicPayload(
     qualityLabel: snap.qualityLabel,
     queuePosition: snap.queueLength > 1 ? `${snap.queueIndex + 1} / ${snap.queueLength}` : null,
     isLiveRadio: Boolean(snap.isLiveRadio),
+    artistMbid: snap.artistMbid ?? null,
+    albumMbid: snap.albumMbid ?? null,
+    mbid: snap.mbid ?? null,
   };
 }
 
@@ -347,6 +353,23 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.pip-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pip-link:hover {
+  text-decoration: underline;
+  color: #ffffff;
 }
 .pip-top-actions {
   flex: 0 0 auto;

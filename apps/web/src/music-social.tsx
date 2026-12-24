@@ -75,6 +75,9 @@ const toPlayable = (t: PlaylistTrackRow): PlayableTrack => ({
   album: t.albumTitle,
   coverUrl: t.coverUrl,
   fileId: t.fileId,
+  workId: t.workId,
+  mbid: t.mbid,
+  albumMbid: t.albumMbid,
   durationMs: t.durationMs,
 });
 

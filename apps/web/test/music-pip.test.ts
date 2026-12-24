@@ -254,5 +254,42 @@ describe('Muse Music Picture-in-Picture & Desktop Mini Player helpers', () => {
     assert.doesNotMatch(PIP_STYLES, /rgba\(var\(--pip-accent\)/);
     assert.match(PIP_STYLES, /@media \(min-height: 290px\)/);
     assert.match(PIP_STYLES, /:focus-visible/);
+    assert.match(PIP_STYLES, /\.pip-link/);
+  });
+
+  it('propagates artistMbid, albumMbid, and mbid into Desktop Mini Player payload for deep-link navigation', () => {
+    const payload = buildDesktopMusicPayload(
+      {
+        key: 'file:abc',
+        title: 'Nude',
+        artist: 'Radiohead',
+        album: 'In Rainbows',
+        coverUrl: 'https://coverartarchive.org/release-group/rg-1/front-500',
+        playing: true,
+        loading: false,
+        currentTimeSec: 45,
+        durationSec: 255,
+        progress: 45 / 255,
+        liked: true,
+        hasPrev: true,
+        hasNext: true,
+        shuffle: false,
+        repeat: 'off',
+        volume: 0.8,
+        muted: false,
+        qualityLabel: 'FLAC 24/96',
+        queueLength: 10,
+        queueIndex: 2,
+        accentRgb: '100 210 255',
+        artistMbid: 'a74b1b7f-71a5-4011-9441-d0b5e4122711',
+        albumMbid: '6e335887-60ba-38f0-95af-fae7774336bf',
+        mbid: '11111111-1111-1111-1111-111111111111',
+      },
+      'https://muse.example/',
+    );
+    assert.ok(payload);
+    assert.equal(payload.artistMbid, 'a74b1b7f-71a5-4011-9441-d0b5e4122711');
+    assert.equal(payload.albumMbid, '6e335887-60ba-38f0-95af-fae7774336bf');
+    assert.equal(payload.mbid, '11111111-1111-1111-1111-111111111111');
   });
 });
