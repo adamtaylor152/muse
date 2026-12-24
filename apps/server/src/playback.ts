@@ -9,7 +9,7 @@ import { enqueue, logActivity } from './jobs.ts';
 import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, refreshPlaysSoon } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
-import { streamLimitRefusal } from './playback-policy.ts';
+import { HOURS_OVER, streamLimitRefusal, withinHours } from './playback-policy.ts';
 import type { Transcoder } from './transcode.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
@@ -297,6 +297,9 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
   const report = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, r: Report, anyOwner = false, message?: string) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const admin = anyOwner && can(req.user, 'admin');
+    // Hours are looked at on every report, not only when a stream is asked for: something started inside the hours
+    // ends when they do. The player hears why with this report (409, session-ended) and stops.
+    if (r.state !== 'stopped' && !withinHours(req.user)) await endSessions(db, `s.id = $1 and s.user_id = $2`, [req.params.id, req.user.id], 'now()', HOURS_OVER);
     // A report that names a converted stream moves the session to it; one that reports direct play clears the reasons.
     // A stop never needs its stream, and a session that has ended answers for itself below (409 with why), whatever
     // became of the stream.
