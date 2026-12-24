@@ -46,7 +46,10 @@
   font-size: 14px; font-weight: 400; text-align: left;
 }
 .addto-end { left: auto; right: 0; }
-.addto-panel h3 { padding: 6px 8px 2px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.addto-sheet { position: fixed; top: auto; bottom: 88px; left: 12px; right: 12px; width: auto; }
+.addto-panel:focus { outline: none; }
+.addto-panel p { margin: 0; padding: 6px 8px; }
+.addto-panel .addto-head { padding: 6px 8px 2px; font-size: 12px; font-weight: 600; color: var(--muted); }
 .addto-panel > button { padding: 8px; border-radius: 6px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .addto-panel > button:hover, .addto-panel > button:focus-visible { background: var(--surface-3); }
 .addto-new { display: flex; gap: 8px; align-items: center; padding: 6px 8px; }

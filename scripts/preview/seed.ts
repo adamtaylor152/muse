@@ -576,7 +576,7 @@ await db.query(
   `with c as (insert into collection (name, description) values ('Blender open films', 'Short films made in the open by the Blender studio, in the order they were released.') returning id)
    insert into collection_item (collection_id, work_id, position) select c.id, t.work_id, t.n from c, unnest($1::uuid[]) with ordinality as t (work_id, n)`, [openFilms]);
 await db.query(
-  `with p as (insert into video_playlist (owner_id, name) select id, 'Friday night shorts' from app_user where username = $1 returning id)
+  `with p as (insert into video_playlist (owner_id, name) select id, 'Friday night' from app_user where username = $1 returning id)
    insert into video_playlist_item (playlist_id, work_id, position) select p.id, t.work_id, t.n from p, unnest($2::uuid[]) with ordinality as t (work_id, n)`,
   [owner, [openFilms[1], openFilms[2], await workByTmdb(20529), await workByTmdb(33050)]]);
 

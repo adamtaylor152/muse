@@ -169,9 +169,23 @@ function TitlePicker({ has, onPick, hint }: { has: (workId: string) => boolean; 
   );
 }
 
+/** The page for one that cannot be shown: gone (or hidden from this person), or a load that failed for another reason. */
+function NotThere({ what, error }: { what: 'collection' | 'playlist'; error: string }) {
+  const gone = /not found/i.test(error);
+  return (
+    <div className="page">
+      <h1 className="page-title">{gone ? `${what === 'collection' ? 'Collection' : 'Playlist'} not found` : `This ${what} could not be opened`}</h1>
+      <p className="muted">
+        {gone ? (what === 'collection' ? 'It may have been removed, or nothing in it is available to you. ' : 'It may have been removed. ') : `${error} `}
+        {what === 'collection' ? <Link to="/collections">All collections</Link> : <Link to="/playlists">Your playlists</Link>}
+      </p>
+    </div>
+  );
+}
+
 /** One row of an ordered list being edited. */
-function OrderRow({ title, sub, poster, index, last, movable, onMove, onRemove, children }: {
-  title: string; sub?: string | null; poster: string | null; index: number; last: boolean; movable: boolean;
+function OrderRow({ title, sub, poster, index, last, movable, busy = false, onMove, onRemove, children }: {
+  title: string; sub?: string | null; poster: string | null; index: number; last: boolean; movable: boolean; busy?: boolean;
   onMove: (by: -1 | 1) => void; onRemove: () => void; children?: ReactNode;
 }) {
   return (
@@ -185,10 +199,10 @@ function OrderRow({ title, sub, poster, index, last, movable, onMove, onRemove, 
       <div className="row-actions">
         {children}
         {movable && <>
-          <button className="pill pill-glass" aria-label={`Move ${title} up`} disabled={index === 0} onClick={() => onMove(-1)}>↑</button>
-          <button className="pill pill-glass" aria-label={`Move ${title} down`} disabled={last} onClick={() => onMove(1)}>↓</button>
+          <button className="pill pill-glass" aria-label={`Move ${title} up`} disabled={busy || index === 0} onClick={() => onMove(-1)}>↑</button>
+          <button className="pill pill-glass" aria-label={`Move ${title} down`} disabled={busy || last} onClick={() => onMove(1)}>↓</button>
         </>}
-        <button className="pill pill-glass" onClick={onRemove}>Remove<span className="sr-only"> {title}</span></button>
+        <button className="pill pill-glass" disabled={busy} onClick={onRemove}>Remove<span className="sr-only"> {title}</span></button>
       </div>
     </li>
   );
@@ -207,17 +221,31 @@ export function CollectionPage() {
   const playAll = usePlayAll();
   const [editing, setEditing] = useState(() => /[?&]edit=1/.test(location.hash));
   const [form, setForm] = useState<{ name: string; description: string; sort: string }>();
-  useEffect(() => { if (c) setForm({ name: c.name, description: c.description ?? '', sort: c.sort }); }, [c]);
-  if (error) return <div className="page"><h1 className="page-title">Collection not found</h1><p className="muted">It may have been removed, or nothing in it is available to you. <Link to="/collections">All collections</Link></p></div>;
+  // Filled once per collection and again after a save: adding or moving a title must not wipe what is being typed.
+  const loaded = c?.id;
+  useEffect(() => { if (c) setForm({ name: c.name, description: c.description ?? '', sort: c.sort }); }, [loaded]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [busy, setBusy] = useState(false);
+  if (error) return <NotThere what="collection" error={error} />;
   if (!c || !form) return <div className="page"><p className="empty">Loading…</p></div>;
 
-  const run = async (fn: () => Promise<unknown>) => { try { await fn(); await reload(); } catch (e) { toast((e as Error).message); } };
+  // One change at a time: the next one is worked out from the order this one leaves behind.
+  const run = async (fn: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    try { await fn(); await reload(); } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+  };
+  const editingNow = editing && c.editable;
+  const toggleEdit = () => {
+    setEditing(!editing);
+    if (editing) void navigate({ to: '/collections/$id', params: { id }, replace: true }); // drops ?edit=1, so a refresh stays out of the editor
+  };
   const setOrder = (ids: string[]) => run(() => api(`/collections/${id}/items`, { method: 'PUT', json: { workIds: ids } }));
   const ids = c.items.map((m) => m.id);
   const dirty = form.name.trim() !== c.name || form.description.trim() !== (c.description ?? '') || form.sort !== c.sort;
   const save = (e: FormEvent) => {
     e.preventDefault();
     if (form.name.trim()) void run(() => api(`/collections/${id}`, { method: 'PATCH', json: { name: form.name.trim(), description: form.description.trim() || null, sort: form.sort } }));
+    // What was saved is what the form holds, so it stays as typed.
   };
   const remove = async () => {
     if (!window.confirm(`Remove the collection “${c.name}”? The films and shows in it stay in your library.`)) return;
@@ -236,13 +264,13 @@ export function CollectionPage() {
           {c.items.some((m) => m.playable) && (
             <button className="pill pill-white" onClick={() => playAll(c.name, c.items.map((m) => ({ workId: m.id, title: m.title, playable: m.playable })))}><Icon.play /> Play all</button>
           )}
-          {c.editable && <button className="pill pill-glass" aria-pressed={editing} onClick={() => setEditing(!editing)}>{editing ? 'Done' : 'Edit'}</button>}
+          {c.editable && <button className="pill pill-glass" aria-pressed={editingNow} onClick={toggleEdit}>{editingNow ? 'Done' : 'Edit'}</button>}
         </div>
       </div>
 
-      {!editing ? (
+      {!editingNow ? (
         c.items.length ? <div className="grid">{c.items.map((m) => <PosterCard key={m.id} item={toItem(m)} />)}</div>
-          : <p className="empty">Nothing in this collection yet. Choose Edit to add films and shows.</p>
+          : <p className="empty">{c.editable ? 'Nothing in this collection yet. Choose Edit to add films and shows.' : 'Nothing in this collection yet.'}</p>
       ) : (
         <div className="col-edit">
           <form className="col-details" onSubmit={save}>
@@ -257,7 +285,7 @@ export function CollectionPage() {
           {c.items.length > 0 && (
             <ol className="rows col-order">
               {c.items.map((m, i) => (
-                <OrderRow key={m.id} title={m.title} sub={m.year ? String(m.year) : null} poster={m.posterPath} index={i} last={i === c.items.length - 1} movable={c.sort === 'manual'}
+                <OrderRow key={m.id} title={m.title} sub={m.year ? String(m.year) : null} poster={m.posterPath} index={i} last={i === c.items.length - 1} movable={c.sort === 'manual'} busy={busy}
                   onMove={(by) => void setOrder(moved(ids, i, by))} onRemove={() => void run(() => api(`/collections/${id}/items/${m.id}`, { method: 'DELETE' }))} />
               ))}
             </ol>
@@ -276,10 +304,15 @@ export function PlaylistPage() {
   const navigate = useNavigate();
   const playAll = usePlayAll();
   const [name, setName] = useState<string>();
-  if (error) return <div className="page"><h1 className="page-title">Playlist not found</h1><p className="muted">It may have been removed. <Link to="/playlists">Your playlists</Link></p></div>;
+  const [busy, setBusy] = useState(false);
+  if (error) return <NotThere what="playlist" error={error} />;
   if (!p) return <div className="page"><p className="empty">Loading…</p></div>;
 
-  const run = async (fn: () => Promise<unknown>) => { try { await fn(); await reload(); } catch (e) { toast((e as Error).message); } };
+  const run = async (fn: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    try { await fn(); await reload(); } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+  };
   const itemIds = p.items.map((i) => i.itemId);
   const setOrder = (order: string[]) => run(() => api(`/playlists/${id}/items`, { method: 'PUT', json: { itemIds: order } }));
   const rename = (e: FormEvent) => {
@@ -335,19 +368,24 @@ export function AddToButton({ workId, unitId, small = false }: { workId: string;
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const box = useRef<HTMLSpanElement>(null);
-  // The menu hangs from the button's left edge, unless that would run it off the right of the screen.
-  const end = open && (box.current?.getBoundingClientRect().left ?? 0) + 268 > window.innerWidth;
+  const panel = useRef<HTMLDivElement>(null);
+  // The menu hangs from the button's left edge; from its right edge when that would run off the screen; and across
+  // the bottom of a screen too narrow for either.
+  const rect = open ? box.current?.getBoundingClientRect() : undefined;
+  const place = !rect || rect.left + 268 <= window.innerWidth ? '' : rect.right - 268 >= 0 ? ' addto-end' : ' addto-sheet';
+  const close = (refocus = true) => { setOpen(false); if (refocus) box.current?.querySelector('button')?.focus(); };
+  useEffect(() => { if (open) panel.current?.focus(); }, [open]);
   const lists = useApi<PlaylistSummary[]>(open ? '/playlists' : null);
   const cols = useApi<Summary[]>(open && admin && !unitId ? '/collections' : null);
   useEffect(() => {
     if (!open) return;
     const away = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') { setOpen(false); box.current?.querySelector('button')?.focus(); } };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
     document.addEventListener('mousedown', away);
     document.addEventListener('keydown', esc);
     return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', esc); };
   }, [open]);
-  const done = (where: string) => { toast(`Added to ${where}`); setOpen(false); setName(''); };
+  const done = (where: string) => { toast(`Added to ${where}`); close(); setName(''); };
   const add = async (path: string, where: string) => {
     try { await api(path, { json: path.startsWith('/collections') ? { workId } : { workId, ...(unitId ? { unitId } : {}) } }); done(where); } catch (e) { toast((e as Error).message); }
   };
@@ -358,20 +396,20 @@ export function AddToButton({ workId, unitId, small = false }: { workId: string;
   };
   const manual = cols.data?.filter((c) => c.editable) ?? [];
   return (
-    <span className="addto" ref={box}>
+    <span className="addto" ref={box} onBlur={(e) => { if (open && e.relatedTarget && !box.current?.contains(e.relatedTarget as Node)) close(false); }}>
       <button className={small ? 'link-btn small' : 'pill pill-glass pill-lg'} aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}>
         {!small && <Icon.plus />} Add to
       </button>
       {open && (
-        <div className={end ? 'addto-panel addto-end' : 'addto-panel'} role="dialog" aria-label="Add to a playlist or collection">
-          <h3>Your playlists</h3>
-          {!lists.data ? <p className="muted">Loading…</p> : lists.data.map((l) => <button key={l.id} onClick={() => void add(`/playlists/${l.id}/items`, l.name)}>{l.name}</button>)}
+        <div className={`addto-panel${place}`} role="dialog" aria-label="Add to a playlist or collection" tabIndex={-1} ref={panel}>
+          <p className="addto-head">Your playlists</p>
+          {lists.error ? <p className="muted">Your playlists could not be loaded. {lists.error}</p> : !lists.data ? <p className="muted">Loading…</p> : lists.data.map((l) => <button key={l.id} onClick={() => void add(`/playlists/${l.id}/items`, l.name)}>{l.name}</button>)}
           <form className="addto-new" onSubmit={create}>
             <input aria-label="New playlist name" placeholder="New playlist" value={name} maxLength={120} onChange={(e) => setName(e.target.value)} />
             <button className="link-btn" disabled={!name.trim()}>Make</button>
           </form>
           {manual.length > 0 && <>
-            <h3>Collections</h3>
+            <p className="addto-head">Collections</p>
             {manual.map((c) => <button key={c.id} onClick={() => void add(`/collections/${c.id}/items`, c.name)}>{c.name}</button>)}
           </>}
         </div>

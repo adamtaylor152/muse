@@ -6,7 +6,7 @@ import { useNavigate, useParams } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api, ApiError } from './api.ts';
-import { placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue } from './play-queue.tsx';
+import { currentQueue, placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue, useQueueEndsWithPlayer } from './play-queue.tsx';
 import { browserProfile } from './player-profile.ts';
 
 type Target = {
@@ -90,6 +90,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
     app?.setAttribute('inert', '');
     return () => app?.removeAttribute('inert');
   }, []);
+  useQueueEndsWithPlayer();
   const navigate = useNavigate();
   const close = useCallback(() => {
     if (window.history.length > 1) window.history.back();
@@ -123,7 +124,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   }, []);
 
   const { target, decision, subs, links, error } = load;
-  if (error) return <Blocked heading="This could not be opened" lines={[error]} links={[]} onClose={close} />;
+  if (error) return <Blocked heading="This could not be opened" lines={[error]} links={[]} onClose={close} at={{ workId, unitId }} />;
   if (!target) return <div className="pl" aria-busy="true"><p className="pl-loading">Opening…</p></div>;
   const name = target.unit ? `${target.title} — ${episodeLabel(target.unit)}` : target.title;
   if (!target.file || !decision) {
@@ -346,11 +347,12 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const place = placeOf(queue, target.workId, target.unit?.id);
   const queued = place >= 0 ? queue!.items[place + 1] : undefined;
   const jumpTo = useCallback((index: number) => {
-    const item = queue?.items[index];
-    if (!item) return;
-    setQueue({ ...queue, index });
+    const q = currentQueue(); // read when it is used: moving on changes the queue, and must not rebuild this handler
+    const item = q?.items[index];
+    if (!q || !item) return;
+    setQueue({ ...q, index });
     void navigate({ ...playLink(item), replace: true });
-  }, [navigate, queue]);
+  }, [navigate]);
   const next = place >= 0 ? (queued ? { label: queueLabel(queued) } : null) : target.next ? { label: episodeLabel(target.next) } : null;
   const goNext = useCallback(() => {
     if (place >= 0) jumpTo(place + 1);
@@ -399,7 +401,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   // ----- Up next -----
   useEffect(() => {
     if (countdown === null) return;
-    if (countdown <= 0) { goNext(); return; }
+    if (countdown <= 0) { setCountdown(null); goNext(); return; } // once: moving on must not count as another tick
     const t = setTimeout(() => setCountdown((c) => (c === null ? null : c - 1)), 1000);
     return () => clearTimeout(t);
   }, [countdown, goNext]);

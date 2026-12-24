@@ -1,7 +1,7 @@
 // The play queue for Muse's own video player: what plays after the film or episode on screen. A collection's or a
 // playlist's Play fills it; the player moves through it and lets the person rearrange what is still to come.
 // ponytail: kept in this tab (sessionStorage), not on the server; a queue that follows a person across devices when someone asks.
-import { useSyncExternalStore } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 
 export type QueueItem = { workId: string; unitId?: string | null; title: string; sub?: string | null };
 export type PlayQueue = { name: string; items: QueueItem[]; index: number };
@@ -32,13 +32,26 @@ export const playLink = (i: QueueItem) =>
   (i.unitId ? { to: '/play/$id/$unit' as const, params: { id: i.workId, unit: i.unitId } } : { to: '/play/$id' as const, params: { id: i.workId } });
 export const queueLabel = (i: QueueItem) => (i.sub ? `${i.title}: ${i.sub}` : i.title);
 
+/** The queue as it is now, for a handler that must not be rebuilt each time the queue changes. */
+export const currentQueue = () => queue;
+
 // A show queued without an episode plays whichever of its episodes is next, so any episode of it counts.
 const same = (i: QueueItem, workId: string, unitId?: string) => i.workId === workId && (!i.unitId || i.unitId === unitId);
-/** Where in the queue the title on screen is, or -1 when the person has opened something the queue does not hold. */
+/**
+ * Where in the queue the title on screen is, or -1 when it is not the one the queue is at: something opened from its
+ * own page plays as it always does, even when an old queue happens to hold it.
+ */
 export function placeOf(q: PlayQueue | null, workId: string, unitId?: string) {
-  if (!q) return -1;
-  const at = q.items[q.index];
-  return at && same(at, workId, unitId) ? q.index : q.items.findIndex((i) => same(i, workId, unitId));
+  const at = q?.items[q.index];
+  return q && at && same(at, workId, unitId) ? q.index : -1;
+}
+
+/** The queue ends when the person leaves the player. Moving between its items stays inside the player, and keeps it. */
+export function useQueueEndsWithPlayer() {
+  useEffect(() => () => {
+    // After the move, not during it: the address is what says whether this was a move to the next item or a way out.
+    setTimeout(() => { if (!location.hash.startsWith('#/play/')) setQueue(null); }, 0);
+  }, []);
 }
 
 /** The queue inside the player's menu: jump to an item, or move and remove the ones still to come. */

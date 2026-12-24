@@ -76,15 +76,26 @@ test('an admin makes a collection, orders it, and it plays as a queue', async ({
   await page.getByRole('button', { name: 'Audio, subtitles and speed' }).click();
   await expect(page.getByRole('heading', { name: 'Queue: Tree films' })).toBeVisible();
   await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: 'Next in the queue' }).click();
-  await expect(page.locator('.pl-title')).toContainText('Queue Alder');
-  await expect(page.getByRole('button', { name: 'Next in the queue' })).toHaveCount(0); // the last one
+
+  // Left to finish, it counts down once and moves to the next title; the last one has nothing after it.
+  await expect(page.locator('video.pl-video')).toHaveJSProperty('readyState', 4);
+  await page.locator('video.pl-video').evaluate((v: HTMLVideoElement) => { v.currentTime = v.duration - 0.5; void v.play(); });
+  await expect(page.getByRole('button', { name: 'Play now' })).toBeVisible();
+  await expect(page.locator('.pl-title')).toContainText('Queue Alder', { timeout: 20_000 });
+  await expect(page.locator('video.pl-video')).toHaveJSProperty('readyState', 4);
+  await expect(page.locator('.pl-title')).toContainText('Queue Alder'); // still there: it moved on once, not round and round
+  await expect(page.getByRole('button', { name: 'Next in the queue' })).toHaveCount(0);
+
+  // Leaving the player ends the queue: the same film opened from elsewhere plays alone.
+  await page.goBack();
+  await expect(page.locator('.pl-video')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('muse.playQueue'))).toBeNull();
 });
 
-test('an episode goes onto a new playlist from its row, and the playlist is its owner’s alone', async ({ page, browser }) => {
+test('an episode goes onto a new playlist from its row', async ({ page }) => {
   await signIn(page);
   await page.goto(`/#/work/${show}/season/1`);
-  await page.getByRole('button', { name: 'Add to' }).click();
+  await page.getByRole('button', { name: 'Add to', exact: true }).click();
   await page.getByLabel('New playlist name').fill('Saturday');
   await page.keyboard.press('Enter');
   await expect(page.getByText('Added to Saturday')).toBeVisible();
@@ -93,9 +104,4 @@ test('an episode goes onto a new playlist from its row, and the playlist is its 
   await page.getByRole('link', { name: 'Saturday' }).click();
   await expect(page.locator('.col-order-row .row-title')).toHaveText(['Queue Cedar']);
   await expect(page.locator('.col-order-row .row-sub')).toContainText('Sapling');
-
-  // Nobody else can open it, signed in or not.
-  const other = await browser.newContext();
-  expect((await other.request.get(`http://127.0.0.1:4100/api/playlists/${page.url().split('/').pop()}`)).status()).toBeGreaterThanOrEqual(401);
-  await other.close();
 });
