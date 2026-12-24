@@ -57,10 +57,17 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   };
 
   /** The ratings a limit can be set to: US ones, and each other country's system (a limit there is written "GB:12"). */
-  app.get('/api/ratings', async () => ({
-    us: RATING_LIMITS,
-    systems: Object.entries(RATING_SYSTEMS).map(([country, s]) => ({ country, name: s.name, ratings: s.ratings.map(([r]) => r) })),
-  }));
+  // `within`: only the limits that are not looser than that one (what a holder with a limit may give a profile).
+  app.get<{ Querystring: { within?: string } }>('/api/ratings', { schema: { querystring: { type: 'object', properties: { within: { type: 'string', maxLength: 12 } } } } }, async (req) => {
+    const within = req.query.within && isRatingLimit(req.query.within) ? req.query.within : null;
+    const ok = (limit: string) => !within || !overCap(limit, within);
+    return {
+      us: RATING_LIMITS.filter(ok),
+      systems: Object.entries(RATING_SYSTEMS)
+        .map(([country, s]) => ({ country, name: s.name, ratings: s.ratings.map(([r]) => r).filter((r) => ok(`${country}:${r}`)) }))
+        .filter((s) => s.ratings.length),
+    };
+  });
 
   /** The profiles someone on this device can switch between. */
   app.get('/api/profiles', async (req, reply) => {
