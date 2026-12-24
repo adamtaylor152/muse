@@ -423,7 +423,7 @@ const defaultDurationRunner: DurationRunner = async (filePath) => {
   try {
     const { stdout } = await execFileAsync(
       resolveBin('ffprobe'),
-      ['-v', 'quiet', '-print_format', 'json', '-show_entries', 'format=duration', filePath],
+      ['-v', 'quiet', '-print_format', 'json', '-show_entries', 'format=duration', '-protocol_whitelist', 'file', filePath],
       { timeout: 4000, maxBuffer: 64 * 1024 },
     );
     const dur = Number((JSON.parse(stdout) as { format?: { duration?: string } }).format?.duration);
@@ -443,7 +443,7 @@ const defaultTagRunner: TagRunner = async (filePath) => {
   try {
     const { stdout } = await execFileAsync(
       resolveBin('ffprobe'),
-      ['-v', 'quiet', '-print_format', 'json', '-show_entries', 'format_tags:stream_tags', filePath],
+      ['-v', 'quiet', '-print_format', 'json', '-show_entries', 'format_tags:stream_tags', '-protocol_whitelist', 'file', filePath],
       { timeout: 4000, maxBuffer: 512 * 1024 },
     );
     const data = JSON.parse(stdout) as { format?: { tags?: Record<string, string> }; streams?: { tags?: Record<string, string> }[] };

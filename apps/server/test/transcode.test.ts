@@ -531,11 +531,14 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
   const transcoder = createTranscoder({ root, now: () => clock, maxConcurrent: () => 1 });
   if (process.platform !== 'win32') {
     assert.equal(statSync(root).mode & 0o777, 0o700, 'the converting folder is the server’s alone');
-    // A link left where the folder should be is refused, not followed; and only folders named as ours are ever removed.
+    // A link left where the folder should be is not followed (a private folder is used instead, and the server
+    // carries on); and only folders named as ours are ever removed.
     const other = await mkdtemp(join(tmpdir(), 'muse-transcode-other-'));
     await run('mkdir', ['-p', join(other, 'not-ours')]);
     await run('ln', ['-s', other, join(other, 'trap')]);
-    assert.throws(() => createTranscoder({ root: join(other, 'trap') }), /link or belongs to someone else/);
+    const wary = createTranscoder({ root: join(other, 'trap') });
+    assert.deepEqual((await readdir(other)).sort(), ['not-ours', 'trap'], 'nothing was written through the link');
+    await wary.close();
     await (createTranscoder({ root: other })).close();
     assert.ok(existsSync(join(other, 'not-ours')));
     await rm(other, { recursive: true, force: true });

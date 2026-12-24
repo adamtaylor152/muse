@@ -177,7 +177,7 @@ export const keyframeIndexEnabled = () => process.env.MUSE_KEYFRAME_INDEX !== 'o
 const defaultKeyframeRunner: KeyframeRunner = (filePath, streamIdx) => new Promise((resolve) => {
   const child = spawn(
     resolveBin('ffprobe'),
-    ['-v', 'error', '-select_streams', String(streamIdx), '-show_entries', 'packet=pts_time,dts_time,flags:format=start_time', '-of', 'csv=p=1', filePath],
+    ['-v', 'error', '-select_streams', String(streamIdx), '-show_entries', 'packet=pts_time,dts_time,flags:format=start_time', '-of', 'csv=p=1', '-protocol_whitelist', 'file', filePath],
     { stdio: ['ignore', 'pipe', 'ignore'], timeout: 30 * 60_000 },
   );
   const kill = () => child.kill();

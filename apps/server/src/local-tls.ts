@@ -183,6 +183,7 @@ export function localTlsRoutes(app: FastifyInstance, { db, tls: lt }: { db: pg.P
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
     // The first address may come from anyone signed in; moving the name to another one is the admin's to do, or one
     // member could point everybody's HTTPS name at another machine on the network.
+    await lt.ready; // the saved address is read at start: until it is, there is nothing to compare with
     const now = lt.address();
     if (now && now !== req.body.ip && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change the address this server is reached on' });
     return lt.report(req.body.ip);

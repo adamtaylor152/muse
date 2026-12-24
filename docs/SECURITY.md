@@ -12,8 +12,14 @@ To report a problem, open a private security advisory on the repository rather t
   admin role only to people you would give a shell.
 - **Before the first account exists the server is open** (setup mode). Finish setup before the server is reachable from
   anywhere but your own network.
-- Everyone else needs a session, an app token or an API key. A non-admin may write only to a short list of routes
-  (their own account, requests, problems, watch state, playlists, playback).
+- Everyone else needs a session, an app token or an API key. A non-admin may write only to a fixed list of routes:
+  their own account, requests, problems, watch state, playlists, playback, and the shared household features (players,
+  listening together, movie night, notifications).
+- **An admin's API key is the admin.** It can do everything the admin can, including making accounts and
+  invitations and setting passwords.
+- **Anyone the connected Plex server is shared with, or who has an account on the connected Jellyfin or Emby server,
+  can sign in** and is given an account, with the libraries and rules chosen for such accounts. A Plex sign-in is
+  matched to an existing account by email address.
 
 ## What a person may see
 
@@ -33,41 +39,44 @@ exactly as an id that does not exist.
   again on every segment of a converted stream, so a limit set mid-film takes effect.
 - A converted stream belongs to the person who started it. Its id is random and another person's answers 404.
 - A signed stream address is an HMAC over the file, the person, a per-person reset time and an expiry, valid six
-  hours. Changing a password, signing out, signing out everywhere, switching profile and removing the person all end
-  the addresses already made. The person is looked up on every use.
+  hours. Changing a password, signing out of a browser, removing a device, signing out everywhere, switching profile
+  and removing the person all end the addresses already made. The person is looked up on every use.
 - Playback sessions belong to their owner. Stream limits are counted under a database lock.
-- Requests are not logged, and pages are sent with `Referrer-Policy: no-referrer`, so stream addresses do not end up
-  in logs or other sites' referrers. The in-memory log an admin can read redacts secrets.
+- Requests are not logged, and a file is sent with `Referrer-Policy: no-referrer`, so stream addresses do not end up
+  in Muse's logs or other sites' referrers. The in-memory log an admin can read redacts secrets.
 
 ## ffmpeg
 
 - ffmpeg and ffprobe are always started with an argument list, never through a shell.
 - Inputs are absolute paths taken from the database, inside library folders. Stream numbers, heights and bitrates from
   a request are integers checked against what the file was found to hold. Filter graphs are built from numbers only.
-- Inputs for conversion, scrub previews and subtitles are limited to the `file` protocol, so a crafted file cannot make
-  ffmpeg fetch from the network. External subtitle files are also size-limited and given a fixed format.
+- Reading a file when it is scanned (its streams, tags, keyframes, intro and credits), conversion, scrub previews and
+  subtitles are limited to the `file` protocol, so a crafted file cannot make those runs fetch from the network.
+  External subtitle files are also size-limited and given a fixed format.
 - Converted video is written under a folder only the server's user can read, in a subfolder with a random name. The
-  server refuses a converting folder that is a link or belongs to another user, and at start removes only folders it
-  named itself.
+  default folder, in the shared temporary folder, is used only when it is a real folder of the server's own; otherwise
+  a fresh private one is. At start only folders the server named itself are removed.
 - A backup file written during a restore is readable by the server's user only.
 
 ## Signing in
 
 | Credential | Strength and life |
 | --- | --- |
-| Password | scrypt. 20 tries per address in 15 minutes. |
+| Password | scrypt. Tries are limited per address (20 in 15 minutes in a browser; apps and Jellyfin sign-in have limits of their own), not per account. |
 | Browser session | 32 random bytes, stored hashed, 30 days. |
 | App token | Access token for 15 days with a rotating refresh token for 180; reusing an old refresh token signs the device out. |
 | TV code | 8 characters, 10 minutes, approved only from a browser session. The device collects with a separate 32-byte secret. |
 | Pairing code (QR) | 8 characters, 5 minutes, single use. Made only from a browser session or a signed-in app, never with an API key. |
-| Invitation | 24 random bytes, single use, 1 to 90 days, carried in the part of the link that is not sent to servers. |
+| Invitation | 24 random bytes, single use, 1 to 90 days. The link carries it in the part a browser does not send; accepting it sends it to Muse in the address of one request. |
 | Profile PIN | 4 to 8 digits, scrypt. A wait after 5 wrong tries, locked after 10. |
 | API key | 24 random bytes, stored hashed. Can be replaced or removed. |
 
 - Limits count the connection's own address. A forwarding header is believed only from a reverse proxy named in
   `MUSE_TRUSTED_PROXIES`.
-- An API key or an app's token cannot be turned into something that outlives it: approving a TV, moving a session to
-  the local HTTPS name and setting a first password all need the person's own browser session.
+- These need the person's own browser session, so an API key or an app's token cannot be turned into another way in
+  that outlives it: approving a TV, moving a session to the local HTTPS name, setting a first password, linking a Plex
+  or Jellyfin account, switching Plex Home profile, and making an API key, an OpenSubsonic app password or a calendar
+  link. What is left is under "Knowingly left open".
 - A device removed on the Devices page is signed out at once; its tokens and its event stream stop.
 - Tokens other services give Muse (Plex, Jellyfin, indexers, download clients) are stored encrypted with AES-256-GCM;
   the key is kept in a file outside the database, so a database backup alone does not reveal them.
@@ -80,17 +89,18 @@ exactly as an id that does not exist.
   pointed at another host.
 - A connection from outside is served with the server's own certificate. Apps trust it by the fingerprint they learned
   when paired at home, not by a certificate authority.
-- A viewer is "at home" only from a private address that did not come through a proxy. Carrier and overlay ranges
-  (including Tailscale's IPv4 and IPv6 ranges) count as away.
+- A viewer is "at home" only from a private address that did not come through a proxy. The carrier range
+  (100.64.0.0/10, which Tailscale uses) and Tailscale's IPv6 range count as away.
 - No route allows other sites to call the API from a browser (no CORS), except one that only answers "ok".
 
 ## Limits on load
 
-- Converted streams: a server-wide number of slots, and one person holds at most one fewer than the server has.
+- Converted streams: a server-wide number of slots, and one person holds at most three, and at most one fewer than
+  the server has when it has more than one.
   ffmpeg is stopped 45 seconds after the last segment was asked for, and the stream removed after 15 minutes.
 - Subtitle conversion, keyframe reading and scrub previews each run a small fixed number at a time.
 - Sign-in, TV codes, pairing, sign-in starts with other services, and wrong passwords on `/rest` are rate limited, and
-  the limiter itself holds a bounded number of keys.
+  the sign-in limiter itself holds a bounded number of keys. Limits are kept in memory and start again with the server.
 - Request bodies are limited to 1 MiB unless a route says otherwise. Each person may hold 20 live event streams.
 
 ## Knowingly left open
@@ -100,6 +110,15 @@ exactly as an id that does not exist.
   and treat proxy logs as sensitive.
 - **Credentials that survive a password change.** API keys, calendar links and OpenSubsonic app passwords keep working
   after a password change or "sign out everywhere". Remove or replace each on its own.
+- **A signed-in app can pair another device** (the QR code), which then has tokens of its own. Someone holding a
+  stolen app token can do the same until the device is removed on the Devices page; removing it does not remove what
+  it paired.
+- **Other overlay networks look like home.** ZeroTier, WireGuard, a Tailscale subnet router and any VPN or NAT that
+  gives the viewer a private address are treated as the home network.
+- **ffmpeg runs outside scanning and playing** (subtitle extraction to a file, the optimizer, music conversion) are
+  not limited to the `file` protocol.
+- **Servers sharing one converting folder** remove each other's leftovers by process id; give each its own
+  `MUSE_TRANSCODE_DIR`.
 - **Signing out ends the person's stream addresses on all their devices**, not only the one signed out. Players ask
   for a new plan.
 - **Plain HTTP.** The server answers plain HTTP on its port, including from outside when the port is mapped. Sign-in

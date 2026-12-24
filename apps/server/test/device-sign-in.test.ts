@@ -96,6 +96,16 @@ test('a TV signs in by code: asked for, approved by a signed-in person, collecte
   assert.equal((await call('POST', '/api/me/password', amy, { password: 'a-first-password-1' })).statusCode, 200);
   // A key can be ended, not only replaced.
   assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 200);
+  // Nor can a key add another way in as the person: a linked Plex or Jellyfin account, a Plex Home switch (which
+  // hands back a browser session), a second key, an app password for /rest or a calendar link.
+  for (const [path, body] of [['/api/me/plex', undefined], ['/api/me/plex/1', undefined], ['/api/me/jellyfin', { username: 'amy', password: 'x' }],
+    ['/api/me/plex-home/1', {}], ['/api/me/api-key', undefined], ['/api/me/subsonic-credentials', {}], ['/api/calendar/subscribe-key', undefined]] as const) {
+    const refused = await call('POST', path, { 'x-api-key': key }, body);
+    assert.equal(refused.statusCode, 403, `${path} ${refused.body}`);
+    assert.match(refused.json().error, /in a browser/);
+  }
+  assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 200, 'and the key was not replaced');
+  assert.equal((await call('POST', '/api/calendar/subscribe-key', amy)).statusCode, 200, 'the person themself still can');
   assert.equal((await call('DELETE', '/api/me/api-key', amy)).statusCode, 200);
   assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 401);
   // Signing out ends the stream addresses signed for the person (they are tied to this time, video.ts).

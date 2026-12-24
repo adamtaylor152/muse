@@ -5,7 +5,7 @@
 // In this process for now; everything goes through the object createTranscoder returns, so it can move to a worker.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
+import { recordLog } from './diagnostics.ts';
 import { createHardware, HARDWARE, testEncode, type HardwareChoice, type HardwareId, type HardwareState } from './hwaccel.ts';
 import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
@@ -218,16 +219,30 @@ const swept = new Set<string>();
 
 export function createTranscoder(opts: TranscoderOptions = {}) {
   const now = opts.now ?? Date.now;
-  const root = opts.root ?? transcodeRoot();
+  let root = opts.root ?? transcodeRoot();
   // Folders are named <process id>.<n>. Left behind by a server that crashed: those of processes that no longer exist,
   // and those under this process's id from before it started. An ffmpeg that outlived such a server fails on its next
   // write, once its folder is gone, and exits (one that was paused at the time stays until the machine restarts).
-  // The folder holds what people are watching: ours alone (0700), a real folder and not a link someone left in the
-  // shared temporary folder, and only folders with our own kind of name are ever removed from it.
+  // The folder holds what people are watching, and only folders with our own kind of name are ever removed from it.
+  // One the admin named (MUSE_TRANSCODE_DIR) is theirs to arrange: it may be a link or a share with its own owner.
+  // The default sits in the shared temporary folder, where anyone can leave something under that name first, so it
+  // must be a real folder of ours alone (0700); when it is not, a fresh private one is used instead and the server
+  // carries on.
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  const rootStat = lstatSync(root);
-  if (!rootStat.isDirectory() || (typeof process.getuid === 'function' && rootStat.uid !== process.getuid())) throw new Error(`The converting folder ${root} is a link or belongs to someone else. Remove it, or set MUSE_TRANSCODE_DIR to a folder of Muse's own.`);
-  if (process.platform !== 'win32') chmodSync(root, 0o700);
+  if (opts.root === undefined && process.env.MUSE_TRANSCODE_DIR?.trim()) {
+    try { chmodSync(root, 0o700); } catch { /* a share that keeps its own permissions */ }
+  } else {
+    const made = lstatSync(root);
+    const ours = made.isDirectory() && (typeof process.getuid !== 'function' || made.uid === process.getuid());
+    try {
+      if (!ours) throw new Error('not ours');
+      if (process.platform !== 'win32') chmodSync(root, 0o700);
+    } catch {
+      const was = root;
+      root = mkdtempSync(join(tmpdir(), 'muse-transcode-'));
+      recordLog('warn', 'transcode', `The converting folder ${was} is a link, belongs to someone else or cannot be made private. Using ${root} instead; set MUSE_TRANSCODE_DIR to a folder of Muse's own.`);
+    }
+  }
   if (!swept.has(root)) for (const name of readdirSync(root)) {
     if (!/^\d+(\.\d+)?$/.test(name)) continue;
     const pid = Number(name.split('.')[0]);

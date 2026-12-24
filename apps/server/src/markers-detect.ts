@@ -87,7 +87,7 @@ export function commonRun(a: Uint32Array, b: Uint32Array, minPoints = Math.round
 function fingerprint(path: string, startSec: number, lengthSec: number): Promise<Uint32Array | null> {
   return new Promise((done) => {
     // One thread each and the lowest priority: this runs behind everything else the machine is doing.
-    const decode = spawn(resolveBin('ffmpeg'), ['-nostdin', '-v', 'error', '-threads', '1', '-ss', String(startSec), '-t', String(lengthSec), '-i', path,
+    const decode = spawn(resolveBin('ffmpeg'), ['-nostdin', '-v', 'error', '-threads', '1', '-ss', String(startSec), '-t', String(lengthSec), '-protocol_whitelist', 'file', '-i', path,
       '-map', '0:a:0', '-vn', '-sn', '-dn', '-ac', '1', '-ar', '11025', '-f', 'wav', '-'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 10 * 60_000 });
     const print = spawn(resolveBin('fpcalc'), ['-raw', '-json', '-length', String(Math.ceil(lengthSec) + 1), '-'], { stdio: ['pipe', 'pipe', 'ignore'], timeout: 10 * 60_000 });
     for (const child of [decode, print]) try { if (child.pid) setPriority(child.pid, 19); } catch { /* not allowed here: it runs at the usual priority */ }

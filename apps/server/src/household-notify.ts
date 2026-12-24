@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { can } from './auth.ts';
+import { BROWSER_ONLY, can, isBrowserSession } from './auth.ts';
 import { listFranchises } from './franchises.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { certification, createRequest, overCap, quotaLeft, withinCap } from './routes-people.ts';
@@ -626,6 +626,7 @@ export function householdNotifyAndAutopilotRoutes(
   // ---------- 4. Personal Subscribable .ics Calendar Feed Key ----------
   app.post('/api/calendar/subscribe-key', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    if (!isBrowserSession(req)) return reply.code(403).send({ error: BROWSER_ONLY });
     const token = `muse_cal_${randomBytes(18).toString('base64url')}`;
     const hash = createHash('sha256').update(token).digest('hex');
     await db.query(`update app_user set calendar_token_hash = $2 where id = $1`, [req.user.id, hash]);
