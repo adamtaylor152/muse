@@ -105,3 +105,22 @@ test('an episode goes onto a new playlist from its row', async ({ page }) => {
   await expect(page.locator('.col-order-row .row-title')).toHaveText(['Queue Cedar']);
   await expect(page.locator('.col-order-row .row-sub')).toContainText('Sapling');
 });
+
+// Home from the library (Settings → Libraries → Home screen). Here for the shared sign-in, like the test above.
+test('Home is built from library titles once an admin turns that on', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/settings?s=libraries');
+  const toggle = page.getByRole('switch', { name: 'Build Home from your libraries' });
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+
+  await page.goto('/#/');
+  await expect(page.getByRole('heading', { name: 'Films', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Recently added' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Trending this week' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Coming soon' })).toHaveCount(0);
+
+  // Off again, for the specs that follow.
+  expect((await page.request.put('/api/settings/home', { data: { libraryOnly: false } })).ok()).toBeTruthy();
+});

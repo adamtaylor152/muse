@@ -175,6 +175,11 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   // Their own devices are theirs to see and sign out; the sign-in log and signing others out are not.
   assert.equal((await get('/api/devices', guest)).statusCode, 200);
   assert.equal((await get('/api/activity/sign-ins', guest)).statusCode, 403);
+  // Whether Home is built from the library is one yes or no: a restricted person reads it, only an admin sets it.
+  assert.deepEqual((await get('/api/settings/home', guest)).json(), { libraryOnly: false });
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/settings/home', headers: guest, payload: { libraryOnly: true } })).statusCode, 403);
+  assert.deepEqual((await app.inject({ method: 'PUT', url: '/api/settings/home', headers: admin, payload: { libraryOnly: true } })).json(), { libraryOnly: true });
+  assert.deepEqual((await get('/api/settings/home', guest)).json(), { libraryOnly: true });
   assert.equal((await app.inject({ method: 'POST', url: `/api/users/${guestId}/sign-out`, headers: guest })).statusCode, 403);
   assert.equal(restrictedMayCall('GET', '/api/some/new/route'), 'deny', 'a new route is closed until it is listed');
   assert.equal(restrictedMayCall('HEAD', '/api/library'), 'allow');

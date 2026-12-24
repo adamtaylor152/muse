@@ -251,7 +251,7 @@ export async function canUseMusic(db: Db, user: Viewer | undefined | null): Prom
 // Adding a route here is a security decision: read its handler first, and extend test/access.test.ts.
 const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
   GET: [
-    '/api/health', '/api/me', '/api/profiles', '/api/ratings', '/api/devices', '/api/me/logins', '/api/me/views', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id',
+    '/api/health', '/api/me', '/api/profiles', '/api/ratings', '/api/devices', '/api/me/logins', '/api/me/views', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id', '/api/settings/home',
     '/api/library', '/api/library/index', '/api/library/search', '/api/library/page', '/api/library/ids',
     '/api/works/:id', '/api/works/:id/streams', '/api/works/:id/watch-state', '/api/works/:id/rating',
     '/api/files/:id/streams', '/api/files/:id/keyframes',

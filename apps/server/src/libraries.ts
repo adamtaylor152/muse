@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type pg from 'pg';
 import { scopeFor } from './access.ts';
 import { can } from './auth.ts';
+import { getSetting, setSetting } from './jobs.ts';
 
 export type LibraryKind = 'movie' | 'series' | 'music';
 export type Library = {
@@ -41,6 +42,16 @@ export async function listLibraries(db: pg.Pool, opts: { id?: string; admin?: bo
 
 export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   // Writes are admin-only through the auth guard (anything outside MEMBER_WRITES); reads hide options and disk paths from members.
+  // Home from the library: the featured titles and rows on Home come from titles here, not from what is trending
+  // elsewhere. One yes or no for the whole household; everyone signed in reads it, an admin sets it.
+  app.get('/api/settings/home', async () => ({ libraryOnly: (await getSetting<boolean>(db, 'home.libraryOnly')) === true }));
+  app.put<{ Body: { libraryOnly: boolean } }>('/api/settings/home', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['libraryOnly'], properties: { libraryOnly: { type: 'boolean' } } } },
+  }, async (req) => {
+    await setSetting(db, 'home.libraryOnly', req.body.libraryOnly);
+    return { libraryOnly: req.body.libraryOnly };
+  });
+
   app.get('/api/libraries', async (req) => listLibraries(db, { admin: can(req.user, 'admin'), only: scopeFor(req.user)?.libraries }));
 
   app.get<{ Params: { id: string } }>('/api/libraries/:id', { schema: { params: uuidParam } }, async (req, reply) => {

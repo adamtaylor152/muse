@@ -17,7 +17,7 @@ export type SettingsPage = {
 
 export const GROUPS = [
   ['Library', [
-    { id: 'libraries', label: 'Libraries', description: 'Named groups of folders, such as Movies and Family films. A title belongs to the library its folder is in.' },
+    { id: 'libraries', label: 'Libraries', description: 'Named groups of folders, such as Movies and Family films. A title belongs to the library its folder is in.', panels: ['Home screen'] },
     { id: 'folders', label: 'Folders', description: 'Where your movies, shows and music are stored. Muse 360 reads these folders and never deletes your files.' },
     { id: 'servers', label: 'Plex and Jellyfin', description: 'The media servers Muse 360 reads watch history from and keeps up to date.', panels: ['Plex, Jellyfin and Navidrome', 'Poster overlays'] },
     { id: 'files', label: 'Naming and files', description: 'How files and folders are named, and what happens to a file when it is imported.', panels: ['Naming', 'Importing files', 'Music import post-processing'] },

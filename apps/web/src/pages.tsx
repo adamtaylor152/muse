@@ -53,7 +53,6 @@ const when = (iso: string) => {
 };
 
 export function Home() {
-  const c = useCatalog();
   const lib = useLibrary();
   const me = useMe();
   const admin = canDo(me, 'admin');
@@ -62,15 +61,16 @@ export function Home() {
   const { data: calendar } = useApi<CalRow[]>(`/calendar?from=${today}`, ['activity']);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
   const { data: recent } = useApi<Entry[]>('/library/search?limit=20', ['activity']);
-  const { data: movieGenres } = useApi<LibPage>('/library/page?type=movie&limit=1');
-  const { data: tvGenres } = useApi<LibPage>('/library/page?type=tv&limit=1');
+  // Home from the library (Settings → Libraries): the featured titles and the rows come from titles here, and nothing
+  // is asked of the catalogue of what is trending elsewhere.
+  const { data: home, error: homeError } = useApi<{ libraryOnly: boolean }>('/settings/home');
+  const own = home?.libraryOnly === true;
+  const { data: movieGenres } = useApi<LibPage>(`/library/page?type=movie&limit=${own ? 20 : 1}`);
+  const { data: tvGenres } = useApi<LibPage>(`/library/page?type=tv&limit=${own ? 20 : 1}`);
   const { data: musicGenres } = useApi<LibPage>('/library/page?type=music&limit=1');
-  const lists = useFeaturedLists();
   useEffect(() => { if (recent) remember(recent); }, [recent]);
-  if (!c) return <div className="hero hero-loading" aria-busy="true" />;
+  if ((!home && !homeError) || (own && !recent)) return <div className="hero hero-loading" aria-busy="true" />;
 
-  const list = (id: string) => lists?.find((l) => l.id === id && l.items?.length);
-  const heroItems = c.trending.filter((i) => i.backdrop || !c.live).slice(0, 5);
   const library = (recent ?? []).map(entryToItem);
   // One card per show: its next episode, and how many more are coming after it.
   const upNext = [...Map.groupBy((calendar ?? []).filter((r) => !r.hasFile), (r) => r.workId).values()].slice(0, 10);
@@ -79,7 +79,7 @@ export function Home() {
 
   return (
     <>
-      <Hero items={heroItems} />
+      {own ? <Hero items={library.filter((i) => i.backdrop && i.type !== 'music').slice(0, 5)} /> : <CatalogHero />}
       <div className="shelves">
         <SetupChecklist />
         {cont?.some((x) => entryOf(x.workId, lib)) && (
@@ -111,19 +111,48 @@ export function Home() {
         {admin && <AttentionBanner />}
         <WatchlistShelf />
         {me && <RecommendedShelf />}
-        <SubscriptionShelves skip={ON_HOME} />
-        <MusicHomeShelves />
-        <TraktShelves />
-        {list('muse-trending-movie') ? <><ListShelf list={list('muse-trending-movie')!} />{list('muse-trending-tv') && <ListShelf list={list('muse-trending-tv')!} />}</>
-          : <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
-        {c.popular.length > 0 && <Shelf title="Popular on Muse 360 this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
-        {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
-        {list('muse-top-movie') && <ListShelf list={list('muse-top-movie')!} />}
-        <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} music={musicGenres?.genres ?? []} />
-        {list('muse-coming-movie') ? <ListShelf list={list('muse-coming-movie')!} title="Coming soon" />
-          : <Shelf title="Coming soon">{c.upcoming.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
-        <ListCardsShelf title="Lists to explore" lists={(lists ?? []).filter((l) => !ON_HOME.includes(l.id))} />
+        {own ? (
+          <>
+            {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+            {(movieGenres?.items.length ?? 0) > 0 && <Shelf title="Films" more={{ to: '/movies', label: 'All films' }}>{movieGenres!.items.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</Shelf>}
+            {(tvGenres?.items.length ?? 0) > 0 && <Shelf title="Shows" more={{ to: '/tv', label: 'All shows' }}>{tvGenres!.items.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</Shelf>}
+            <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} music={musicGenres?.genres ?? []} />
+          </>
+        ) : (
+          <CatalogShelves recent={library} genres={<GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} music={musicGenres?.genres ?? []} />} />
+        )}
       </div>
+    </>
+  );
+}
+
+/** The featured titles from what is trending this week. Not used when Home is built from the library. */
+function CatalogHero() {
+  const c = useCatalog();
+  if (!c) return <div className="hero hero-loading" aria-busy="true" />;
+  return <Hero items={c.trending.filter((i) => i.backdrop || !c.live).slice(0, 5)} />;
+}
+
+/** The rows that come from outside the library: followed lists, what is trending, popular and coming soon. */
+function CatalogShelves({ recent, genres }: { recent: Item[]; genres: ReactNode }) {
+  const c = useCatalog();
+  const lists = useFeaturedLists();
+  const list = (id: string) => lists?.find((l) => l.id === id && l.items?.length);
+  if (!c) return null;
+  return (
+    <>
+      <SubscriptionShelves skip={ON_HOME} />
+      <MusicHomeShelves />
+      <TraktShelves />
+      {list('muse-trending-movie') ? <><ListShelf list={list('muse-trending-movie')!} />{list('muse-trending-tv') && <ListShelf list={list('muse-trending-tv')!} />}</>
+        : <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+      {c.popular.length > 0 && <Shelf title="Popular on Muse 360 this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+      {recent.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{recent.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+      {list('muse-top-movie') && <ListShelf list={list('muse-top-movie')!} />}
+      {genres}
+      {list('muse-coming-movie') ? <ListShelf list={list('muse-coming-movie')!} title="Coming soon" />
+        : <Shelf title="Coming soon">{c.upcoming.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
+      <ListCardsShelf title="Lists to explore" lists={(lists ?? []).filter((l) => !ON_HOME.includes(l.id))} />
     </>
   );
 }

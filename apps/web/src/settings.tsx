@@ -23,7 +23,7 @@ import { ConfigPanel } from './settings/config.tsx';
 import { Files } from './settings/files.tsx';
 import { Folders } from './settings/folders.tsx';
 import { Indexers } from './settings/indexers.tsx';
-import { Libraries } from './settings/libraries.tsx';
+import { HomeScreen, Libraries } from './settings/libraries.tsx';
 import { ListSettings } from './settings/lists.tsx';
 import { MetadataKeys } from './settings/keys.tsx';
 import { Notifications } from './settings/notifications.tsx';
@@ -56,7 +56,7 @@ function NotificationsPage() {
 }
 
 const BODY: Record<SectionId, () => ReactNode> = {
-  libraries: Libraries,
+  libraries: () => <><Libraries /><HomeScreen /></>,
   folders: Folders,
   servers: Servers,
   files: Files,
