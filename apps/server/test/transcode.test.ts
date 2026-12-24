@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -432,12 +432,13 @@ test('HDR is tone-mapped to SDR when the picture is re-encoded, where this ffmpe
 });
 
 test('scrub previews: asking for them makes them, the background pass makes the rest and clears what is left of files that are gone', { skip }, async () => {
-  const ask = async () => (await call('GET', `/api/video/files/${long}/trickplay`, 'ana')).json() as { ready: boolean; height?: number };
+  const ask = async () => (await call('GET', `/api/video/files/${long}/trickplay`, 'ana')).json() as { ready: boolean; height?: number; sheetUrl?: string };
   assert.deepEqual(await ask(), { ready: false, pending: true });
   let previews = await ask();
   for (let i = 0; i < 150 && !previews.ready; i++) { await new Promise((r) => setTimeout(r, 100)); previews = await ask(); }
   // A picture every ten seconds on one sheet of ten by ten: nine for the ninety seconds, and one for the moment past them that the file runs on.
-  assert.deepEqual(previews, { ready: true, intervalSec: 10, width: 240, height: previews.height, cols: 10, rows: 10, sheets: 1, count: 10, sheetUrl: `/api/video/files/${long}/trickplay/{n}.jpg` });
+  assert.deepEqual(previews, { ready: true, intervalSec: 10, width: 240, height: previews.height, cols: 10, rows: 10, sheets: 1, count: 10, sheetUrl: previews.sheetUrl });
+  assert.match(previews.sheetUrl!, new RegExp(`^/api/video/files/${long}/trickplay/\\{n\\}\\.jpg\\?v=\\d+$`));
   assert.ok(previews.height! >= 134 && previews.height! <= 136, `a 16:9 picture: ${previews.height}`);
   const sheet = await call('GET', `/api/video/files/${long}/trickplay/0.jpg`, 'ana');
   assert.deepEqual([sheet.statusCode, sheet.headers['content-type'], sheet.rawPayload.subarray(0, 2).toString('hex')], [200, 'image/jpeg', 'ffd8']);
@@ -462,7 +463,7 @@ test('scrub previews: asking for them makes them, the background pass makes the 
   assert.deepEqual(await sweepTrickplay(db), { made: 0, remaining: false }, 'nothing is made twice');
 
   // A file that cannot be read is marked, so it is not tried on every play (nor by the next pass), and says that none are coming.
-  await run('cp', [join(dir, 'copied.mkv'), join(dir, 'broken.mkv')]);
+  await copyFile(join(dir, 'copied.mkv'), join(dir, 'broken.mkv'));
   const { rows: [b] } = await db.query<{ id: string }>(`with w as (insert into work (kind, title, added_at) values ('movie', 'A broken file', now()) returning id) insert into file (work_id, path, size) select id, $1, 1000 from w returning id`, [join(dir, 'broken.mkv')]);
   await probeFileStreams(db, { id: b!.id, path: join(dir, 'broken.mkv') });
   await writeFile(join(dir, 'broken.mkv'), 'not a video any more');

@@ -188,7 +188,7 @@ function Blocked({ title, heading, lines, note, links, onClose, at }: { title?: 
 }
 
 // ---------- The seek bar ----------
-type Previews = { ready: boolean; pending?: boolean; intervalSec: number; width: number; height: number; cols: number; rows: number; sheets: number; count: number };
+type Previews = { ready: boolean; pending?: boolean; intervalSec: number; width: number; height: number; cols: number; rows: number; sheets: number; count: number; sheetUrl: string };
 
 function Seek({ fileId, time, duration, buffered, onSeek }: { fileId: string; time: number; duration: number; buffered: number; onSeek: (sec: number) => void }) {
   const bar = useRef<HTMLDivElement>(null);
@@ -215,7 +215,8 @@ function Seek({ fileId, time, duration, buffered, onSeek }: { fileId: string; ti
     const i = Math.min(previews.count - 1, Math.floor(sec / previews.intervalSec));
     const [col, row] = [(i % per) % previews.cols, Math.floor((i % per) / previews.cols)];
     return {
-      width: previews.width, height: previews.height, backgroundImage: `url(/api/video/files/${fileId}/trickplay/${Math.floor(i / per)}.jpg)`,
+      width: previews.width, height: previews.height, // Without its first slash: Muse may be served under a path (https://host/muse/), as the `api` helper allows for.
+      backgroundImage: `url(${previews.sheetUrl.slice(1).replace('{n}', String(Math.floor(i / per)))})`,
       backgroundPosition: `-${col * previews.width}px -${row * previews.height}px`,
     };
   };

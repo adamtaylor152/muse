@@ -53,10 +53,10 @@ async function generate(file: Source, hdr: boolean): Promise<Trickplay | null> {
   // One picture for every ten seconds of the file's length, started or whole: where the keyframes run out before the
   // end, the last picture is repeated, so no time on the bar is without one.
   const count = file.durationMs ? Math.max(1, Math.ceil(file.durationMs / 1000 / INTERVAL_SEC)) : null;
-  // Fewer frames first, then smaller (by the shape it is shown in, not the shape it is stored in), then HDR to
+  // Fewer frames first (round=up: each picture is the last keyframe at or before its time, not the nearest), then smaller (by the shape it is shown in, not the shape it is stored in), then HDR to
   // ordinary colours where this ffmpeg can, then onto the sheet. ponytail: a portrait video gets tall pictures.
   const filters = [
-    `fps=1/${INTERVAL_SEC}:eof_action=pass`, `scale=w=${WIDTH}:h=trunc(${WIDTH}/dar/2)*2`, 'setsar=1', ...(hdr && await canTonemap() ? [TONEMAP] : []),
+    `fps=1/${INTERVAL_SEC}:round=up:eof_action=pass`, `scale=w=${WIDTH}:h=trunc(${WIDTH}/dar/2)*2`, 'setsar=1', ...(hdr && await canTonemap() ? [TONEMAP] : []),
     ...(count ? ['tpad=stop_mode=clone:stop=-1', `trim=end_frame=${count}`] : []), `tile=${COLS}x${ROWS}`,
   ].join(',');
   const made = await run('ffmpeg', ['-nostdin', '-v', 'error', '-skip_frame', 'nokey', '-i', file.path, '-map', '0:V:0', '-an', '-sn', '-dn',
@@ -120,7 +120,10 @@ export async function sweepTrickplay(db: pg.Pool, budgetMs = 5 * 60_000): Promis
   for (const name of await readdir(root()).catch(() => [])) {
     const [id, ...rest] = name.split('.');
     const kind = rest.at(-1);
-    if (!ids.has(id!) || (kind === 'tmp' && await age(join(root(), name)) > 2 * 60 * 60_000)) await rm(join(root(), name), { recursive: true, force: true });
+    // Not in the list: gone, unless it was added (and played) since the list was read.
+    const gone = () => db.query(`select 1 from file where id::text = $1`, [id]).then((r) => !r.rowCount);
+    if ((!ids.has(id!) && await gone()) || (kind === 'tmp' && await age(join(root(), name)) > 2 * 60 * 60_000)) await rm(join(root(), name), { recursive: true, force: true });
+    else if (!ids.has(id!)) continue;
     else if (!kind || (kind === 'failed' && await age(join(root(), name)) < RETRY_MS)) have.add(id!);
   }
   let made = 0;
@@ -133,7 +136,7 @@ export async function sweepTrickplay(db: pg.Pool, budgetMs = 5 * 60_000): Promis
 }
 
 export function trickplayRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
-  const params = { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, n: { type: 'integer', minimum: 0, maximum: 9999 } } } as const;
+  const id = { type: 'string', format: 'uuid' } as const;
   // Pictures of a film are part of playing it: the same file check, and the same playback rules (hours, home only, …).
   const refused = (req: FastifyRequest, reply: FastifyReply, file: PlayableFile) => {
     const why = playbackRefusal(req, req.user, { file });
@@ -141,19 +144,20 @@ export function trickplayRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   };
   // Where a file's previews are, for any client that may play it. Not made yet: asking starts them, and says whether
   // asking again is worth it.
-  app.get<{ Params: { id: string } }>('/api/video/files/:id/trickplay', { schema: { params } }, async (req, reply) => {
+  app.get<{ Params: { id: string } }>('/api/video/files/:id/trickplay', { schema: { params: { type: 'object', properties: { id } } } }, async (req, reply) => {
     const found = await streamsFor(db, req.user, req.params.id); // its tracks are read now if they never were
     if (!found) return reply.code(404).send({ error: 'File not found' });
     const { file, streams } = found;
     const no = refused(req, reply, file);
     if (no) return no;
     const have = await trickplayOf(file);
-    if (have) return { ready: true, ...have, sheetUrl: `/api/video/files/${file.id}/trickplay/{n}.jpg` };
+    // `v` changes when the pictures are made again (the file changed), so a sheet a client kept is not shown for the new ones.
+    if (have) return { ready: true, ...have, sheetUrl: `/api/video/files/${file.id}/trickplay/{n}.jpg?v=${file.size ?? 0}` };
     const pending = streams.some((s) => s.kind === 'video') && await trickplayComing(file.id);
     if (pending) void makeTrickplay(db, file);
     return { ready: false, pending };
   });
-  app.get<{ Params: { id: string; n: number } }>('/api/video/files/:id/trickplay/:n.jpg', { schema: { params } }, async (req, reply) => {
+  app.get<{ Params: { id: string; n: number } }>('/api/video/files/:id/trickplay/:n.jpg', { schema: { params: { type: 'object', properties: { id, n: { type: 'integer', minimum: 0, maximum: 9999 } } } } }, async (req, reply) => {
     const file = await playableFile(db, req.user, req.params.id);
     const have = file && await trickplayOf(file);
     if (!file || !have || req.params.n >= have.sheets) return reply.code(404).send({ error: 'Not found' });
