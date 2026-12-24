@@ -2741,19 +2741,19 @@ export function formatName(fmt: string, v: Record<string, string | number | unde
 export function previewNaming(input: Partial<NamingFormat>, colons: Config['media']['colonReplacement'] = 'smart') {
   const n = { ...DEFAULT_NAMING, ...input };
   const movieVars = {
-    title: 'Dune: Part Two', year: 2024, quality: '2160p WEB-DL Dolby Vision', resolution: '2160p', source: 'WEB-DL',
-    hdr: 'Dolby Vision', videoCodec: 'H.265', audioCodec: 'Atmos', audioChannels: '5.1', edition: 'IMAX',
-    releaseGroup: 'GROUP', tmdbId: '693134', imdbId: 'tt15239678', museId: 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0K1',
+    title: 'Tears of Steel', year: 2012, quality: '2160p WEB-DL Dolby Vision', resolution: '2160p', source: 'WEB-DL',
+    hdr: 'Dolby Vision', videoCodec: 'H.265', audioCodec: 'Atmos', audioChannels: '5.1', edition: 'Extended',
+    releaseGroup: 'GROUP', tmdbId: '133701', imdbId: 'tt2285752', museId: 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0K1',
   };
   const tvVars = {
-    title: 'Severance', year: 2022, season: 2, episode: 1, episodeTitle: 'Hello, Ms. Cobel',
+    title: 'Pioneer One', year: 2010, season: 1, episode: 1, episodeTitle: 'Earthfall',
     quality: '2160p WEB-DL HDR10', resolution: '2160p', source: 'WEB-DL', hdr: 'HDR10',
     videoCodec: 'H.265', audioCodec: 'DD+', audioChannels: '5.1', releaseGroup: 'GROUP',
-    tmdbId: '95396', tvdbId: '371980', imdbId: 'tt11280740', museId: 'ms_s_01KCH8A2B3C4D5E6F7G8H9J0K2',
+    tmdbId: '33050', tvdbId: '170551', imdbId: 'tt1748166', museId: 'ms_s_01KCH8A2B3C4D5E6F7G8H9J0K2',
   };
   const musicVars = {
-    artist: 'Radiohead', album: 'In Rainbows', title: 'In Rainbows', year: 2007,
-    track: 1, trackTitle: '15 Step', audioFormat: 'FLAC 24-bit', museId: 'ms_ar_01KCH8A2B3C4D5E6F7G8H9J0K3',
+    artist: 'Chris Zabriskie', album: 'Cylinders', title: 'Cylinders', year: 2012,
+    track: 1, trackTitle: 'Cylinder One', audioFormat: 'FLAC 24-bit', museId: 'ms_ar_01KCH8A2B3C4D5E6F7G8H9J0K3',
   };
   return {
     movie: `${formatName(n.movieFolder, movieVars, colons)}/${formatName(n.movieFile, movieVars, colons)}.mkv`,

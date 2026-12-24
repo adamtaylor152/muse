@@ -24,13 +24,13 @@ async function withDb(name: string, fn: (db: pg.Pool) => Promise<void>) {
 test('Naming Format Studio 2.0: Plex/Jellyfin/MediaInfo presets, live preview, and library bulk rename', { skip }, () =>
   withDb('naming_studio', async (db) => {
     const plexPreview = previewNaming(NAMING_PRESETS.plex!.format, 'smart');
-    assert.match(plexPreview.movie, /\{tmdb-693134\}/);
-    assert.match(plexPreview.movie, /\{edition-IMAX\}/);
-    assert.match(plexPreview.episode, /\{tvdb-371980\}/);
+    assert.match(plexPreview.movie, /\{tmdb-133701\}/);
+    assert.match(plexPreview.movie, /\{edition-Extended\}/);
+    assert.match(plexPreview.episode, /\{tvdb-170551\}/);
 
     const jfPreview = previewNaming(NAMING_PRESETS.jellyfin!.format, 'smart');
-    assert.match(jfPreview.movie, /\[tmdbid-693134\]/);
-    assert.match(jfPreview.episode, /\[tvdbid-371980\]/);
+    assert.match(jfPreview.movie, /\[tmdbid-133701\]/);
+    assert.match(jfPreview.episode, /\[tvdbid-170551\]/);
 
     const dir = await mkdtemp(join(tmpdir(), 'muse-naming-'));
     try {

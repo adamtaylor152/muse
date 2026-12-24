@@ -6459,8 +6459,8 @@ export function PlaylistImportPanel() {
         rows={4}
         aria-label={admin ? 'Playlist tracks or URL' : 'Playlist tracks'}
         placeholder={admin
-          ? 'Paste a public playlist URL, M3U text, or one song per line:\nRadiohead - Weird Fishes/Arpeggi\nDaft Punk - Instant Crush\nKhruangbin - White Gloves'
-          : 'Paste M3U text or one song per line:\nRadiohead - Weird Fishes/Arpeggi\nDaft Punk - Instant Crush\nKhruangbin - White Gloves'}
+          ? 'Paste a public playlist URL, M3U text, or one song per line:\nChris Zabriskie - Cylinder Two\nJosh Woodward - Saturday\nBrad Sucks - Fake It'
+          : 'Paste M3U text or one song per line:\nChris Zabriskie - Cylinder Two\nJosh Woodward - Saturday\nBrad Sucks - Fake It'}
         value={input}
         onChange={(e) => setInput(e.target.value)}
       />

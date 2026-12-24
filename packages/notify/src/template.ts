@@ -60,9 +60,9 @@ export const defaultTemplates: Record<EventType, Template> = {
 };
 
 const SAMPLES: Record<'movie' | 'series' | 'album', NotifyEvent> = {
-  movie: { type: 'test', kind: 'movie', title: 'Arrival', year: 2016, quality: 'Bluray-1080p' },
-  series: { type: 'test', kind: 'series', title: 'Severance', year: 2022, episode: 'S02E01', quality: 'WEB-DL 2160p' },
-  album: { type: 'test', kind: 'album', title: 'Random Access Memories', year: 2013, quality: 'FLAC' },
+  movie: { type: 'test', kind: 'movie', title: 'Sintel', year: 2010, quality: 'Bluray-1080p' },
+  series: { type: 'test', kind: 'series', title: 'Pioneer One', year: 2010, episode: 'S01E01', quality: 'WEB-DL 2160p' },
+  album: { type: 'test', kind: 'album', title: 'Cylinders', year: 2012, quality: 'FLAC' },
 };
 
 /** A realistic example event for previewing templates of the given type. */
@@ -76,7 +76,7 @@ export function sampleEvent(type: EventType): NotifyEvent {
   if (type === 'playback.started') e.message = 'Apple TV 4K · Direct play (LAN)';
   if (type === 'playback.transcode') e.message = '4K HEVC → 1080p H.264 (WAN, 24 Mbps, HW)';
   if (type === 'playback.concurrent') e.message = '3 active streams on Living Room Plex.';
-  if (type === 'media.digest') Object.assign(e, { title: 'Recently added', message: '4 movies and 12 episodes arrived this week: Arrival (2016), Severance S02E01…', kind: undefined, year: undefined, episode: undefined, quality: undefined });
+  if (type === 'media.digest') Object.assign(e, { title: 'Recently added', message: '4 movies and 12 episodes arrived this week: Sintel (2010), Pioneer One S01E01…', kind: undefined, year: undefined, episode: undefined, quality: undefined });
   if (type === 'health') Object.assign(e, { title: 'Download client unreachable', message: "MUSE can't reach qBittorrent.", kind: undefined, year: undefined, episode: undefined, quality: undefined });
   if (type === 'test') return { type: 'test', title: 'Test' };
   return e;

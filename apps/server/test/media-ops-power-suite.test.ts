@@ -491,7 +491,7 @@ test('Media Ops Power Suite: Optimizer, Aggregator Subtitles, H&R + Indexer Heal
     const whTest = await app.inject({ method: 'POST', url: `/api/hooks/${whId}/test`, payload: {} });
     assert.equal(whTest.statusCode, 200);
     assert.equal(whTest.json().status, 'ok');
-    assert.equal(webhookCalls[0]?.body, '{"text":"Imported Dune: Part Two (2024)"}');
+    assert.equal(webhookCalls[0]?.body, '{"text":"Imported Tears of Steel (2012)"}');
 
     // Tag filter reads real work.tags column (['4k']); targetIds filter rejects works with null target_id
     const tagHook = await app.inject({
