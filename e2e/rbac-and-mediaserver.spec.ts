@@ -262,6 +262,47 @@ test('Multi-user RBAC & non-admin flows: Settings, Music, Queue redaction, Calen
   expect(pageErrors).toEqual([]);
 });
 
+test('Profiles and devices: a member adds a profile with a PIN, switches to it and back, and sees this device', async ({ page }) => {
+  const pin = String(1000 + Math.floor(Math.random() * 9000));
+  const kid = `E2E Kid ${crypto.randomUUID().slice(0, 6)}`;
+  const me = async () => ((await (await page.request.get('/api/me')).json()) as { username: string }).username;
+  try {
+    await login(page, memberUser, memberPass);
+    await freshGotoAndDismissOnboarding(page, '/#/settings?s=profiles');
+    await page.getByRole('button', { name: 'Add a profile' }).click();
+    await page.getByLabel('Name', { exact: true }).fill(kid);
+    await page.getByPlaceholder('4 to 8 digits').fill(pin);
+    await page.getByRole('button', { name: 'Add profile' }).click();
+
+    // The picker appears once there is someone to switch to; a profile with a PIN asks for it, and a wrong one is refused.
+    await page.locator('.profile-tile', { hasText: kid }).click();
+    await page.getByLabel(`PIN for ${kid}`).fill(pin === '0000' ? '1111' : '0000');
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.getByLabel(`PIN for ${kid}`)).toHaveValue('', { timeout: 10_000 });
+    expect(await me()).toBe(memberUser);
+    await page.getByLabel(`PIN for ${kid}`).fill(pin);
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect.poll(me, { timeout: 15_000 }).toBe(kid);
+    await page.waitForLoadState('load');
+
+    // The profile sees its own device, and cannot manage profiles.
+    await freshGotoAndDismissOnboarding(page, '/#/settings?s=devices');
+    await expect(page.getByText('This device')).toBeVisible({ timeout: 15_000 });
+    await freshGotoAndDismissOnboarding(page, '/#/settings?s=profiles');
+    await expect(page.locator('.profile-tile', { hasText: kid })).toContainText('In use', { timeout: 15_000 });
+    await expect(page.getByRole('button', { name: 'Add a profile' })).toHaveCount(0);
+
+    // Going back to the account's own profile takes the account password.
+    await page.locator('.profile-tile', { hasText: memberUser }).click();
+    await page.getByLabel(/Account password/).fill(memberPass);
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect.poll(me, { timeout: 15_000 }).toBe(memberUser);
+  } finally {
+    // Whatever happened above, the profile made here does not outlive the test.
+    await withDb((db) => db.query(`delete from app_user where username = $1 and parent_id is not null`, [kid]));
+  }
+});
+
 test('Media Server Phases 1–4: Jellyfin Quick Connect, Favorites sync UI, Plex Fix Match, Labels, Multi-Server Sharing & Webhooks', async ({ page }) => {
   const pageErrors: string[] = [];
   const forbiddenResponses: string[] = [];
