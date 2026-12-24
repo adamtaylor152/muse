@@ -272,7 +272,8 @@ export function buildApp({
   libraryRoutes(app, { db });
   migrationRoutes(app, { db, fetch: fetchImpl });
   streamRoutes(app, { db });
-  playbackRoutes(app, { db });
+  const transcoder = transcodeRoutes(app, { db });
+  playbackRoutes(app, { db, transcoder });
   coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });
@@ -301,7 +302,6 @@ export function buildApp({
   watchStateRoutes(app, { db });
   videoRoutes(app, { db });
   videoSubtitleRoutes(app, { db });
-  transcodeRoutes(app, { db });
   ratingsRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: musicFetch, agg });
   musicDiscoverRoutes(app, { db, fetch: musicFetch, agg });

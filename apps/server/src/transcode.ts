@@ -14,55 +14,16 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
 import { getSetting } from './jobs.ts';
-import { decidePlayback, type CapabilityProfile, type PlaybackDecision } from './playback-decision.ts';
+import { AUDIO_KBPS, capToQuality, conversionKind, decidePlayback, type CapabilityProfile, type Conversion, type PlaybackDecision } from './playback-decision.ts';
 import { applyPolicy, fileKbps, isRemote, policyOf } from './playback-policy.ts';
 import { keyframesOf, type FileStream } from './streams.ts';
 import { playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
 
 /** Length of a segment in seconds: exact when the picture is re-encoded, the least when it is copied (cuts fall on keyframes). */
 export const SEGMENT_SEC = 6;
-const AUDIO_KBPS = 192;
-/** Codecs that can be copied into fragmented MP4 as they are. */
-const COPY_VIDEO = ['h264', 'hevc', 'av1'];
-const COPY_AUDIO = ['aac', 'ac3', 'eac3'];
 
-export type TranscodePlan = {
-  videoStreamIndex: number;
-  audioStreamIndex: number | null;
-  video: 'copy' | 'h264';
-  /** Null when the file has no sound. */
-  audio: 'copy' | 'aac' | null;
-  videoCodec: string | null;
-  audioCodec: string | null;
-  /** For a re-encoded picture: its height and the most it may use. */
-  height: number | null;
-  videoKbps: number | null;
-};
-
-/** The picture height that suits a bitrate. */
-export const heightFor = (kbps: number) => (kbps >= 8000 ? 1080 : kbps >= 4000 ? 720 : kbps >= 2000 ? 480 : 360);
-
-/**
- * The cheapest conversion that makes a file playable: copy what the client can play, re-encode what it cannot.
- * `maxKbps` (a quality the viewer chose, or a limit on their account) forces the picture to be re-encoded when the
- * file is above it. `canCopyVideo` is false when the file has no keyframe index to cut a copied picture by.
- */
-export function planTranscode(decision: PlaybackDecision, streams: FileStream[], profile: CapabilityProfile, opts: { maxKbps?: number | null; fileKbps?: number | null; canCopyVideo?: boolean } = {}): TranscodePlan | undefined {
-  const video = streams.find((s) => s.idx === decision.videoStreamIndex);
-  if (!video) return undefined;
-  const audio = streams.find((s) => s.idx === decision.audioStreamIndex) ?? null;
-  const over = opts.maxKbps != null && (opts.fileKbps == null || opts.fileKbps > opts.maxKbps);
-  const encode = over || opts.canCopyVideo === false || !COPY_VIDEO.includes(video.codec ?? '') || decision.reasons.some((r) => r.needs === 'video');
-  const audioPlays = audio && !decision.reasons.some((r) => r.needs === 'audio') && COPY_AUDIO.includes(audio.codec ?? '') && profile.audio.some((a) => a.codec === audio.codec);
-  // ponytail: a re-encoded picture is H.264 at 1080p or less, sound that cannot be copied becomes stereo AAC. HEVC out and 5.1 AAC when a client asks.
-  const kbps = Math.max(300, (opts.maxKbps ?? 12_000) - AUDIO_KBPS);
-  const height = Math.min(video.height ?? 1080, heightFor(opts.maxKbps ?? 12_000));
-  return {
-    videoStreamIndex: video.idx, audioStreamIndex: audio?.idx ?? null,
-    video: encode ? 'h264' : 'copy', audio: audio ? (audioPlays ? 'copy' : 'aac') : null, videoCodec: video.codec, audioCodec: audio?.codec ?? null,
-    height: encode ? height - (height % 2) : null, videoKbps: encode ? kbps : null,
-  };
-}
+/** What one transcode does: the decision's conversion, and the streams it applies to. */
+export type TranscodePlan = Conversion & { videoStreamIndex: number; audioStreamIndex: number | null; videoCodec: string | null; audioCodec: string | null };
 
 /** Where each segment starts (seconds) and which of ffmpeg's numbered files it begins with. */
 export type Segments = { starts: number[]; first: number[]; files: number; durationSec: number };
@@ -155,6 +116,10 @@ type Transcode = {
   id: string; userId: string | null; file: PlayableFile; path: string; plan: TranscodePlan; segments: Segments; dir: string;
   /** What it plays at, for a bitrate limit that starts to apply after it was made (the person went out). */
   kbps: number | null;
+  /** How it is converted and why, for the playback session that plays it. */
+  decision: PlaybackDecision['decision']; reasons: string[];
+  /** The playback session playing it, once one has started, and segments sent before then. */
+  sessionId: string | null; served: Set<number>;
   proc: ChildProcess | null; stopped: boolean; run: number;
   /** The segment the current run started at, and the next one it has not finished. */
   runFrom: number; next: number;
@@ -181,6 +146,8 @@ const WAIT_AHEAD = 3;
 const KEEP_BEHIND = 10;
 /** Streams one person may have at once; starting another ends their least recently used. */
 const MAX_PER_PERSON = 3;
+/** Segments a stream gives out before a playback session has to be playing it (a player fills its buffer before the viewer presses play). */
+const FREE_SEGMENTS = 12;
 const IDLE_KILL_MS = 45_000, IDLE_REMOVE_MS = 15 * 60_000, SEGMENT_TIMEOUT_MS = 60_000;
 
 export const transcodeRoot = () => process.env.MUSE_TRANSCODE_DIR?.trim() || join(tmpdir(), 'muse-transcode');
@@ -283,17 +250,22 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   const api = {
     root: mine,
     get: (id: string) => all.get(id),
+    /** Ties a stream to the playback session playing it. A session plays one stream: the one it had before ends. */
+    async attach(t: Transcode, sessionId: string) {
+      t.sessionId = sessionId;
+      for (const other of [...all.values()]) if (other !== t && other.sessionId === sessionId) await api.remove(other.id);
+    },
     count: () => all.size,
     running: () => [...all.values()].filter((t) => t.proc).length,
 
     /** Makes a transcode and starts ffmpeg at the segment that holds `startSec`. 'busy' when as many are running as allowed. */
-    async create(input: { userId: string | null; file: PlayableFile; plan: TranscodePlan; segments: Segments; startSec?: number; kbps?: number | null }): Promise<Transcode | 'busy'> {
+    async create(input: { userId: string | null; file: PlayableFile; plan: TranscodePlan; segments: Segments; startSec?: number; kbps?: number | null; decision?: PlaybackDecision['decision']; reasons?: string[] }): Promise<Transcode | 'busy'> {
       const theirs = [...all.values()].filter((x) => x.userId === input.userId).sort((a, b) => a.usedAt - b.usedAt);
       for (const old of theirs.slice(0, Math.max(0, theirs.length - MAX_PER_PERSON + 1))) await api.remove(old.id);
       const id = randomUUID();
       const t: Transcode = {
         id, userId: input.userId, file: input.file, path: input.file.path, plan: input.plan, segments: input.segments, dir: join(mine, id),
-        kbps: input.kbps ?? null, proc: null, stopped: false, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
+        kbps: input.kbps ?? null, decision: input.decision ?? 'transcode', reasons: input.reasons ?? [], sessionId: null, served: new Set(), proc: null, stopped: false, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
       };
       const at = Math.max(0, input.segments.starts.findLastIndex((s) => s <= (input.startSec ?? 0)));
       t.want = at;
@@ -374,26 +346,36 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (wanted != null && !streams.some((x) => x.kind === 'audio' && x.idx === wanted)) return reply.code(400).send({ error: 'This file has no audio track with that index' });
     if (!file.durationMs) return reply.code(409).send({ error: 'Muse has not been able to read this file yet, so it cannot convert it.' });
     const kbps = fileKbps(file);
-    const decision = applyPolicy(decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted }), policy, { remote: isRemote(req), kbps });
-    // The lower of what the viewer asked for and what their account allows away from home.
-    const limit = isRemote(req) ? policy.maxRemoteBitrateKbps : null;
-    const maxKbps = [req.body.maxKbps, limit].reduce<number | null>((low, k) => (k != null && (low == null || k < low) ? k : low), null);
+    const remote = isRemote(req);
+    // The decision every client gets (playback-decision.ts), under the person's rules, held to the quality they asked
+    // for when that is lower than any limit on their account.
+    const decide = (canCopyVideo: boolean) => {
+      const d = applyPolicy(decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted, canCopyVideo }), policy, { remote, kbps });
+      const chosen = req.body.maxKbps;
+      return chosen != null && !(remote && policy.maxRemoteBitrateKbps != null && policy.maxRemoteBitrateKbps <= chosen) ? capToQuality(d, chosen, kbps) : d;
+    };
+    let decision = decide(true);
     const video = streams.find((s) => s.idx === decision.videoStreamIndex);
-    if (!video) return reply.code(409).send({ error: 'This file has no picture Muse can read.' });
+    if (!video || !decision.convert) return reply.code(409).send({ error: 'This file has no picture Muse can read.' });
     if (!existsSync(file.path)) return reply.code(404).send({ error: 'The file is missing on disk' });
     // The keyframe index is only read (and, for a file not indexed yet, made) when the picture would be copied.
-    let plan = planTranscode(decision, streams, req.body.profile, { maxKbps, fileKbps: kbps })!;
-    const keyframes = plan.video === 'copy' ? await keyframesOf(db, file) : null;
-    if (plan.video === 'copy' && !(keyframes?.streamIdx === video.idx && keyframes.ptsMs.length)) plan = planTranscode(decision, streams, req.body.profile, { maxKbps, fileKbps: kbps, canCopyVideo: false })!;
+    const keyframes = decision.convert.video === 'copy' ? await keyframesOf(db, file) : null;
+    if (decision.convert.video === 'copy' && !(keyframes?.streamIdx === video.idx && keyframes.ptsMs.length)) decision = decide(false);
+    const audio = streams.find((s) => s.idx === decision.audioStreamIndex);
+    const plan: TranscodePlan = { ...decision.convert!, videoStreamIndex: video.idx, audioStreamIndex: audio?.idx ?? null, videoCodec: video.codec, audioCodec: audio?.codec ?? null };
     const durationSec = file.durationMs / 1000;
     const segments = plan.video === 'copy' ? keyframeSegments(keyframes!.ptsMs, durationSec) : evenSegments(durationSec);
     const t = await transcoder.create({
       userId: req.user?.id ?? null, file, plan, segments, startSec: (req.body.startMs ?? 0) / 1000,
-      kbps: plan.videoKbps ? plan.videoKbps + AUDIO_KBPS : kbps,
+      // (A stream made under a limit is as low as Muse goes: it is not then ended for being over that limit.)
+      kbps: plan.videoKbps ? Math.min(plan.videoKbps + AUDIO_KBPS, (remote ? policy.maxRemoteBitrateKbps : null) ?? Infinity) : kbps,
+      // A file that would direct play, converted because the client asked (another audio track, say).
+      decision: conversionKind(decision.convert!), reasons: decision.reasons.map((r) => r.code),
     });
     if (t === 'busy') return reply.code(503).send(BUSY);
     return reply.code(201).send({
       id: t.id, playlist: `/api/video/transcodes/${t.id}/index.m3u8`, fileId: file.id, durationMs: file.durationMs,
+      decision: t.decision, reasons: decision.reasons,
       video: plan.video, audio: plan.audio, height: plan.height, videoKbps: plan.videoKbps, audioStreamIndex: plan.audioStreamIndex,
     });
   });
@@ -405,7 +387,11 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const policy = policyOf(req.user);
     // A stream made at home at the file's own bitrate does not follow the person out past their limit away from home.
     const over = isRemote(req) && policy.maxRemoteBitrateKbps != null && (t.kbps == null || t.kbps > policy.maxRemoteBitrateKbps);
-    if (policy.transcode && !over && await playableFile(db, req.user, t.file.id)) return t;
+    // Tied to a playback session, it ends with it: stopped by the viewer, by an admin, by a rule, or gone quiet.
+    const session = t.sessionId;
+    // (Read again after the query: a new session may have taken the stream over while it ran.)
+    const ended = session != null && !(await db.query(`select 1 from playback_session where id = $1 and stopped_at is null`, [session])).rowCount && t.sessionId === session;
+    if (policy.transcode && !over && !ended && await playableFile(db, req.user, t.file.id)) return t;
     await transcoder.remove(id); // their access or rules changed while it played
     return undefined;
   };
@@ -421,6 +407,10 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (name === 'index.m3u8') return reply.header('cache-control', 'private, no-store').type('application/vnd.apple.mpegurl').send(playlist(t.segments));
     const i = name === 'init.mp4' ? null : Number.parseInt(name, 10);
     if (i != null && i >= t.segments.starts.length) return reply.code(404).send({ error: 'No such segment' });
+    // The limit on streams at once is counted in playback sessions, so a stream cannot go far without one.
+    if (i != null && req.user && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS) {
+      return reply.code(409).send({ error: 'Start a playback session for this stream to keep playing it.', code: 'no-session' });
+    }
     let open = true;
     reply.raw.once('close', () => { open = false; });
     const got = i == null ? await transcoder.init(t, () => open) : await transcoder.segment(t, i, () => open);
@@ -431,6 +421,7 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       return reply.code(t.error ? 500 : 503).send({ error: 'Muse could not convert this part of the file.', code: 'transcode-failed' });
     }
     const files = typeof got === 'string' ? [got] : got;
+    if (i != null) t.served.add(i);
     let length = 0;
     try { for (const f of files) length += statSync(f).size; } catch { return reply.code(404).send({ error: 'This part is no longer kept. Ask for it again.' }); }
     const body = Readable.from((async function* () { for (const f of files) yield* createReadStream(f); })());
