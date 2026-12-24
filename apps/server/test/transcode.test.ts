@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -72,6 +72,14 @@ test('hardware: the choice picks from what was found, and an encoder that failed
   assert.equal(runs, 1, 'found once');
   await hardware.refresh();
   assert.deepEqual([await hardware.pick('auto'), runs], ['nvenc', 2]);
+  // A list asked for while a detection runs, which a newer detection then replaces, answers with the newer one.
+  let release!: (d: Detected[]) => void;
+  const answers = [new Promise<Detected[]>((r) => { release = r; }), Promise.resolve(found('qsv'))];
+  const slow = createHardware(() => answers.shift()!);
+  const pending = slow.list();
+  await slow.refresh();
+  release(found('nvenc'));
+  assert.deepEqual((await pending).filter((d) => d.ok).map((d) => d.id), ['qsv']);
   assert.equal(await createHardware(async () => { throw new Error('no ffmpeg'); }).pick('auto'), null, 'detection that fails means software');
 });
 
@@ -289,7 +297,7 @@ test('a hardware encoder that fails hands the stream to software without ending 
   const file = { id: encoded, path: join(dir, 'encoded.mkv'), workId: '', unitIds: [], durationMs: 26_000, size: 1000 };
   const probe = async (t: { dir: string; init: string | null }, n: number) => {
     const path = join(dir, `hw-${n}.mp4`);
-    await run('sh', ['-c', `cat "${t.init}" "${join(t.dir, `${n}.m4s`)}" > "${path}"`]);
+    await writeFile(path, Buffer.concat([await readFile(t.init!), await readFile(join(t.dir, `${n}.m4s`))]));
     const { stdout } = await run(resolveBin('ffprobe'), ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,flags:stream=codec_name,height', '-of', 'json', path]);
     const out = JSON.parse(stdout) as { packets: { pts_time: string; flags: string }[]; streams: { codec_name: string; height: number }[] };
     // `key`: it starts on a keyframe and has no other, so it plays on its own and no bits go on extra ones.

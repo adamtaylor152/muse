@@ -236,7 +236,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
         t.blame = { id: hardware, why };
         t.restarting = true;
         // ponytail: another stream can take this one's place while it restarts; then this one fails and the player asks again.
-        void start(t, t.runFrom, run).then((r) => { if (r === 'busy') t.error = why; }, (e: Error) => { t.error = e.message; }).finally(() => { t.restarting = false; });
+        void start(t, t.runFrom, run).then((r) => { if (r === 'busy') t.error = why; }, (e: Error) => { if (t.run === run) t.error = e.message; }).finally(() => { t.restarting = false; });
         return;
       }
       t.error = why;

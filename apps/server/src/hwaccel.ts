@@ -84,8 +84,10 @@ export function createHardware(detect: () => Promise<Detected[]> = detectHardwar
     /** Detects again, forgetting earlier failures. */
     refresh() { failed.clear(); found = detect().catch(() => []); return found; },
     async list(): Promise<Detected[]> {
-      found ??= detect().catch(() => []);
-      return (await found).map((d) => (failed.has(d.id) ? { ...d, ok: false, error: failed.get(d.id)! } : d));
+      // A detection replaced while this waited for it is out of date: wait for the one that replaced it.
+      let asked: Promise<Detected[]>, got: Detected[];
+      do { asked = found ??= detect().catch(() => []); got = await asked; } while (asked !== found);
+      return got.map((d) => (failed.has(d.id) ? { ...d, ok: false, error: failed.get(d.id)! } : d));
     },
     /** The encoder to use for a choice: null means software. */
     async pick(choice: HardwareChoice): Promise<HardwareId | null> {
