@@ -44,7 +44,7 @@ import {
   type SyncTombstoneDto,
   type SyncTrackDto,
 } from '@muse/music-protocol';
-import { authClientIp, authEvents, can, checkPassword, hashToken, isBrowserSession, recordAuthEvent, revokeLeftovers, USER_COLS, type User } from './auth.ts';
+import { authClientIp, authEvents, can, checkPassword, endPairedStreams, hashToken, isBrowserSession, recordAuthEvent, revokeLeftovers, USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { COVER, streamableAudioSql } from './music.ts';
 import { resolveLanBaseUrl } from './music-connect.ts';
@@ -282,6 +282,8 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
       lanUrl?: string;
       publicUrl?: string | null;
       serverName?: string;
+      /** The signed-in app whose code this device used, if one made it: this device ends when that one does. */
+      pairedBy?: string | null;
     },
   ): Promise<MobileAuthSessionResponse> {
     // Revoke any previous active session for the same (owner_key, client_device_id) so re-pairing stays 1:1.
@@ -307,11 +309,12 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
     }>(
       `insert into mobile_device (
          user_id, owner_key, client_device_id, device_name, platform, app_version,
-         access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at
+         access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at, paired_by
        ) values (
          $1, $2, $3, $4, $5, $6, $7, $8,
          now() + make_interval(days => $9),
-         now() + make_interval(days => $10)
+         now() + make_interval(days => $10),
+         (select id from mobile_device where id = $11 and revoked_at is null)
        )
        returning id, access_expires_at, refresh_expires_at`,
       [
@@ -325,6 +328,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
         refreshHash,
         ACCESS_TOKEN_TTL_DAYS,
         REFRESH_TOKEN_TTL_DAYS,
+        opts.pairedBy ?? null,
       ],
     );
 
@@ -439,10 +443,10 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
 
     const { rows: [row] } = await db.query<{ expires_at: string }>(
       `insert into mobile_pairing_code (
-         code_hash, user_id, owner_key, server_name, lan_url, public_url, expires_at
-       ) values ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7))
+         code_hash, user_id, owner_key, server_name, lan_url, public_url, expires_at, made_by_device
+       ) values ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7), $8)
        returning expires_at`,
-      [normalizedHash, req.user?.id ?? null, ownerKey, info.serverName, info.lanUrl, info.publicUrl, PAIR_TTL_MINUTES],
+      [normalizedHash, req.user?.id ?? null, ownerKey, info.serverName, info.lanUrl, info.publicUrl, PAIR_TTL_MINUTES, req.mobileDeviceId ?? null],
     );
 
     const certificate = await certificatePin();
@@ -499,8 +503,9 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
         server_name: string;
         lan_url: string;
         public_url: string | null;
+        made_by_device: string | null;
       }>(
-        `select id, user_id, owner_key, server_name, lan_url, public_url
+        `select id, user_id, owner_key, server_name, lan_url, public_url, made_by_device
            from mobile_pairing_code
           where code_hash = $1 and redeemed_at is null and expires_at > now()
           for update`,
@@ -541,6 +546,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
         lanUrl: pairRow.lan_url,
         publicUrl: pairRow.public_url,
         serverName: pairRow.server_name,
+        pairedBy: pairRow.made_by_device,
       });
 
       await client.query(
@@ -602,8 +608,11 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
             returning access_token_hash`,
           [dev.token_family],
         );
+        // Someone else holds this device's tokens: the stream addresses made for its person end too.
+        if (dev.user_id) await client.query(`update app_user set links_reset_at = now() where id = $1`, [dev.user_id]);
         await client.query('commit');
         for (const r of revoked.rows) authEvents.emit('session-revoked', r.access_token_hash);
+        await endPairedStreams(db, [dev.id]);
         return reply.code(401).send({ error: 'Refresh token reuse detected — device session revoked' });
       }
 
@@ -741,6 +750,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
     }
     const { rows: [gone] } = await db.query<{ user_id: string | null; device_name: string }>(`update mobile_device set revoked_at = now() where id = $1 and revoked_at is null returning user_id, device_name`, [dev.id]);
     authEvents.emit('session-revoked', dev.access_token_hash);
+    await endPairedStreams(db, [dev.id]);
     if (gone?.user_id) {
       await revokeLeftovers(db, [gone.user_id]);
       await recordAuthEvent(db, { userId: gone.user_id, kind: 'signed-out', device: gone.device_name, address: null });

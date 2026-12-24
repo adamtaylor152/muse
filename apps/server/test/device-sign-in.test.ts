@@ -68,7 +68,7 @@ test('a TV signs in by code: asked for, approved by a signed-in person, collecte
   // Only a browser session approves: not a device's own token, and not an API key.
   const second = (await call('POST', '/api/auth/device/start', {}, { ...TV, clientDeviceId: 'tv-2' })).json() as { userCode: string; deviceCode: string };
   assert.equal((await call('POST', '/api/devices/sign-in/approve', tv, { userCode: second.userCode })).statusCode, 403, 'a device cannot sign another in');
-  const key = (await call('POST', '/api/me/api-key', amy)).json().apiKey as string;
+  let key = (await call('POST', '/api/me/api-key', amy)).json().apiKey as string;
   assert.ok(key);
   assert.equal((await call('POST', '/api/devices/sign-in/approve', { 'x-api-key': key }, { userCode: second.userCode })).statusCode, 403, 'nor can an API key');
   assert.equal((await call('POST', '/api/devices/sign-in/check', { 'x-api-key': key, ...amy }, { userCode: second.userCode })).statusCode, 403, 'even with a cookie beside it');
@@ -94,7 +94,9 @@ test('a TV signs in by code: asked for, approved by a signed-in person, collecte
   await db.query(`update app_user set password_hash = null where username = 'amy'`);
   assert.equal((await call('POST', '/api/me/password', { 'x-api-key': key }, { password: 'a-first-password-1' })).statusCode, 403);
   assert.equal((await call('POST', '/api/me/password', amy, { password: 'a-first-password-1' })).statusCode, 200);
-  // A key can be ended, not only replaced.
+  // A password set or changed ends the keys made before it; a new one is made from the browser.
+  assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 401);
+  key = (await call('POST', '/api/me/api-key', amy)).json().apiKey as string;
   assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 200);
   // Nor can a key add another way in as the person: a linked Plex or Jellyfin account, a Plex Home switch (which
   // hands back a browser session), a second key, an app password for /rest or a calendar link.
