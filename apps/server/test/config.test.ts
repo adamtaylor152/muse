@@ -197,6 +197,19 @@ test('per-indexer and per-client options: search kinds, preferred client, priori
   state = 'stoppedUP';
   await checkQueue(db, qbit);
   assert.deepEqual(removed, [hash], 'removed once seeding stopped');
+
+  // Usenet clients default removeCompleted to true in GET /api/download-clients while torrents default to false (MUSE-139).
+  const { rows: [sab] } = await db.query<{ id: string }>(
+    `insert into download_client (name, implementation, settings, category) values ('SAB', 'sabnzbd', $1, 'muse') returning id`,
+    [{ url: 'http://sab:8080', apiKey: 'k' }],
+  );
+  const clientsList = (await app.inject({ url: '/api/download-clients' })).json() as { id: string; options: { removeCompleted: boolean } }[];
+  assert.equal(clientsList.find((c) => c.id === sab!.id)?.options.removeCompleted, true, 'SABnzbd defaults removeCompleted to true');
+  assert.equal(clientsList.find((c) => c.id === second)?.options.removeCompleted, false, 'qBittorrent defaults removeCompleted to false');
+  await patch(`/api/download-clients/${sab!.id}`, { removeCompleted: false });
+  const clientsAfter = (await app.inject({ url: '/api/download-clients' })).json() as { id: string; options: { removeCompleted: boolean } }[];
+  assert.equal(clientsAfter.find((c) => c.id === sab!.id)?.options.removeCompleted, false, 'explicit false override is respected');
+
   await db.query(`delete from grab`);
   await db.query(`delete from download_client`);
   await db.query(`delete from indexer where id = $1`, [ix.id]);

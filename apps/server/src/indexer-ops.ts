@@ -4,7 +4,7 @@ import { parse } from '@muse/parser';
 import { evaluate, type QualityTarget } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { defaultQualityTargets, engineOptions, indexerFor, indexerOptions, refreshIndexerCaps, wrapIndexerFetch, type IntegrationRow } from './acquire.ts';
+import { defaultQualityTargets, engineOptions, indexerFor, indexerOptions, refreshIndexerCaps, resolveIndexerCategories, wrapIndexerFetch, type IntegrationRow } from './acquire.ts';
 export { wrapIndexerFetch };
 import { can } from './auth.ts';
 import { listIndexerHealth, recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
@@ -535,7 +535,7 @@ export function indexerOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: p
     const perLimit = req.body.limit ?? 8;
 
     const { rows: indexers } = await db.query<IntegrationRow>(
-      `select id, name, implementation, settings, options, enabled from indexer
+      `select id, name, implementation, settings, options, enabled, caps, caps_fetched_at from indexer
        where enabled and ($1::uuid[] is null or id = any ($1::uuid[]))
        order by priority, name`,
       [req.body.indexerIds?.length ? req.body.indexerIds : null],
@@ -570,9 +570,15 @@ export function indexerOpsRoutes(app: FastifyInstance, { db, fetch: f }: { db: p
       }
 
       const client = indexerFor(row, f);
+      const hadCachedCaps = Boolean(row.caps && row.caps_fetched_at && (Date.now() - new Date(row.caps_fetched_at).getTime() < 24 * 3_600_000));
       const t0 = Date.now();
       try {
-        const hits = await client.search({ type: searchType, q: req.body.query.trim(), limit: 40 });
+        const liveCaps = client instanceof NewznabIndexer ? await client.caps(false) : null;
+        const categories = resolveIndexerCategories(row, kind, liveCaps);
+        const hits = await client.search({ type: searchType, q: req.body.query.trim(), limit: 40, ...(categories ? { categories } : {}) });
+        if (!hadCachedCaps && liveCaps) {
+          await db.query(`update indexer set caps = $2::jsonb, caps_fetched_at = now() where id = $1`, [row.id, JSON.stringify(liveCaps)]).catch(() => undefined);
+        }
         const latencyMs = client.lastLatencyMs ?? Math.max(1, Date.now() - t0);
         await recordIndexerOutcome(db, row.id, { ok: true, latencyMs }).catch(() => undefined);
 

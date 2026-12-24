@@ -442,28 +442,50 @@ export async function refreshIndexerCaps(
   return caps;
 }
 
-/** Resolves Newznab/Torznab category IDs for a search kind, honoring per-indexer custom categories when set. */
-export function resolveIndexerCategories(row: IntegrationRow, kind?: string | null): number[] | undefined {
+function mediaKindCategoryRange(kind?: string | null): number {
+  if (!kind) return 0;
+  const k = kind.toLowerCase();
+  if (k === 'movie') return 2000;
+  if (k === 'series' || k === 'tv' || k === 'episode') return 5000;
+  if (k === 'music' || k === 'album' || k === 'track') return 3000;
+  return 0;
+}
+
+/** Resolves Newznab/Torznab category IDs for a search kind, honoring per-indexer custom categories or media-kind defaults. */
+export function resolveIndexerCategories(row: IntegrationRow, kind?: string | null, caps?: IndexerCaps | null): number[] | undefined {
   const opts = indexerOptions(row);
   const configured = Array.isArray(opts.categories)
     ? opts.categories.map(Number).filter((n) => Number.isInteger(n) && n > 0)
     : [];
+  const minCat = mediaKindCategoryRange(kind);
   if (configured.length > 0) {
-    if (!kind) return configured;
-    const k = kind.toLowerCase();
-    const minCat = k === 'movie' ? 2000 : (k === 'series' || k === 'tv' || k === 'episode') ? 5000 : (k === 'music' || k === 'album' || k === 'track') ? 3000 : 0;
     if (minCat > 0) {
       const scoped = configured.filter((c) => c >= minCat && c < minCat + 1000);
       if (scoped.length > 0) return scoped;
     }
     return configured;
   }
-  return undefined;
+  if (minCat === 0) return undefined;
+  const effectiveCaps = caps ?? row.caps;
+  if (effectiveCaps?.categories?.length) {
+    if (effectiveCaps.categories.some((c) => c.id === minCat)) return [minCat];
+    const inRange: number[] = [];
+    for (const c of effectiveCaps.categories) {
+      if (c.id >= minCat && c.id < minCat + 1000) inRange.push(c.id);
+      for (const s of c.subcategories ?? []) {
+        if (s.id >= minCat && s.id < minCat + 1000) inRange.push(s.id);
+      }
+    }
+    if (inRange.length > 0) return [...new Set(inRange)];
+    return undefined;
+  }
+  return row.implementation?.toLowerCase() === 'newznab' ? [minCat] : undefined;
 }
 export const indexerOptions = (r: IntegrationRow): IndexerOptions => ({ ...INDEXER_OPTIONS, ...r.options });
 export const clientOptions = (r: IntegrationRow): ClientOptions => ({
   ...CLIENT_OPTIONS,
   ...r.options,
+  removeCompleted: effectiveRemoveCompleted(r),
   categories: normalizeClientCategories(r.options?.categories),
 });
 
@@ -864,7 +886,8 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
     const hadCachedCaps = Boolean(row.caps && row.caps_fetched_at && (Date.now() - new Date(row.caps_fetched_at).getTime() < CAPS_TTL_MS));
     const t0 = Date.now();
     try {
-      const categories = resolveIndexerCategories(row, text ? null : w.kind);
+      const liveCaps = idx instanceof NewznabIndexer ? await idx.caps(false) : null;
+      const categories = resolveIndexerCategories(row, text ? null : w.kind, liveCaps);
       const q = text ? { type: 'search' as const, q: text, limit: 100, ...(categories ? { categories } : {}) }
         : w.kind === 'album'
         ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined, album: w.title, limit: 100, ...(categories ? { categories } : {}) }
@@ -876,11 +899,8 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
       const found = await idx.search(q);
       for (const r of found) r.indexerId = row.id;
       out.push(...found);
-      if (!hadCachedCaps && idx instanceof NewznabIndexer) {
-        const fresh = await idx.caps(false).catch(() => null);
-        if (fresh) {
-          await db.query(`update indexer set caps = $2::jsonb, caps_fetched_at = now() where id = $1`, [row.id, JSON.stringify(fresh)]).catch(() => undefined);
-        }
+      if (!hadCachedCaps && liveCaps) {
+        await db.query(`update indexer set caps = $2::jsonb, caps_fetched_at = now() where id = $1`, [row.id, JSON.stringify(liveCaps)]).catch(() => undefined);
       }
       const lat = idx.lastLatencyMs ?? Math.max(1, Date.now() - t0);
       await recordIndexerOutcome(db, row.id, { ok: true, latencyMs: lat }).catch(() => undefined);
@@ -3694,7 +3714,9 @@ export async function importDownload(db: pg.Pool, grabId: string, path: string |
       // Immediate Usenet history cleanup after verified import so SABnzbd/NZBGet history never balloons.
       if (isUsenet && g.client_id && g.client_item_id && g.client_impl && g.client_settings && effectiveRemoveCompleted({ implementation: g.client_impl, options: g.client_options ?? undefined })) {
         const cli = clientFor({ id: g.client_id, name: g.client ?? g.client_impl, implementation: g.client_impl, settings: g.client_settings, options: g.client_options ?? undefined, enabled: Boolean(g.client_enabled) }, opts?.fetch);
-        await cli.remove(g.client_item_id, false).catch(() => undefined);
+        await cli.remove(g.client_item_id, false).catch((err: unknown) => {
+          logHook.record?.('warn', 'downloads', `Could not remove completed job ${g.client_item_id} from ${g.client ?? g.client_impl}: ${err instanceof Error ? err.message : String(err)}`);
+        });
       }
       await logActivity(db, { kind: 'imported', workId: w.id, message: `Imported ${g.release.title}${unpacked ? ` (unpacked ${unpacked.archives} archive${unpacked.archives === 1 ? '' : 's'})` : ''}`, data: { files: imported } });
       await notifyHook.send?.(db, { type: 'imported', workId: w.id, quality: qualityLabel(releaseFacts) });
