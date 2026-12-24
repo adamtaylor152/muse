@@ -356,6 +356,26 @@ test('a TV signed in by someone with limits reaches nothing outside them through
   // And a device token is no way round the routes a limited person may not call at all.
   assert.equal((await get('/api/v1/users', kidTv)).statusCode, 403);
   assert.equal((await get('/api/v1/me/continue', kidTv)).statusCode, 403, 'the unscoped shelf stays closed to them');
+  // A rating limit alone leaves most of the server open to the teen, so the routes that take no account of limits are
+  // closed to them, and the ones that take a title by id treat a hidden one as an id that does not exist.
+  for (const u of ['/api/franchises', '/api/household/dropping-today', '/api/tv/season-pack-candidates', '/api/tags', '/api/history', '/api/now-playing', '/api/stats', '/api/stats/wrapped', '/api/smart-collections']) {
+    assert.equal((await get(`/api/v1${u.slice(4)}`, teenTv)).statusCode, 403, `teen ${u}`);
+    assert.notEqual((await get(`/api/v1${u.slice(4)}`, parentTv)).statusCode, 403, `parent ${u}`);
+  }
+  assert.equal((await post('/api/v1/franchises/1/request-missing', teenTv, {})).statusCode, 403);
+  await db.query(`update app_user set roles = '{request,create_issues}' where username = 'tv-teen'`);
+  assert.equal((await post('/api/v1/issues', teenTv, { workId: harsh.id, kind: 'video', message: 'what is this?' })).statusCode, 404, 'a report cannot be used to learn a hidden title');
+  assert.equal((await post('/api/v1/issues', teenTv, { workId: gentle.id, kind: 'video', message: 'it stutters' })).statusCode, 201);
+  assert.ok(!(await get('/api/v1/issues', teenTv)).body.includes(HIDDEN));
+  const night = await post('/api/v1/movie-night/sessions', teenTv, { candidateWorkIds: [gentle.id, harsh.id] });
+  assert.deepEqual([night.statusCode, night.body.includes(HIDDEN)], [400, false], 'a hidden title is not a candidate and is not named back');
+  // A library's count is of what the person may see: the teen's Lounge has one film, the parent's has the hidden ones too.
+  const counts = async (tv: Tv) => ((await get('/api/v1/libraries', tv)).json() as { id: string; works: number }[]).find((l) => l.id === lounge)!.works;
+  assert.equal(await counts(teenTv), 1);
+  assert.ok(await counts(parentTv) > 1);
+  // Scrub previews are open to someone limited by library, for a file they may play (404 here: none made for this one).
+  assert.notEqual((await get(`/api/v1/video/files/${gentle.fileId}/trickplay`, kidTv)).statusCode, 403);
+  assert.equal((await get(`/api/v1/video/files/${epFile}/trickplay`, kidTv)).statusCode, 404);
   // Someone given no libraries at all sees none, not all of them.
   await user('tv-nobody');
   await db.query(`update app_user set library_access = 'selected' where username = 'tv-nobody'`);

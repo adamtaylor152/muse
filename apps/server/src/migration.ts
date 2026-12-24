@@ -96,7 +96,8 @@ async function people({ db, fetch: f, row, apply, jf }: Ctx): Promise<Line[]> {
   const done = row.kind === 'plex' ? await importPlexPeople(db, f ?? fetch, !apply) : await importJellyfinPeople(db, f ?? fetch, { dryRun: !apply, serverId: row.id, client: jf });
   if (!done) return [{ action: 'skip', text: 'Sign in to Plex under Plex and Jellyfin first: Muse 360 reads who the server is shared with from the owner’s Plex account.' }];
   const on = KIND_NAME[row.kind];
-  return done.people.map((p): Line => p.action === 'add' ? { action: 'add', text: `${p.name}: a new person in Muse 360, linked to their ${on} account. They may request titles and report problems; change that under People.` }
+  return done.people.map((p): Line => p.action === 'add' ? { action: 'add', text: `${p.name}: a new person in Muse 360, linked to their ${on} account. They may request titles and report problems. ${p.limited ? `${on} limited which libraries they saw, so they start with none here: choose theirs under People.` : `They see every library here, whatever ${on} shared with them: limit that under People.`}` }
+    : p.action === 'clash' ? { action: 'skip', text: `${p.name}: Muse 360 already has an account with this name that is not linked to ${on}. Nothing was changed, because a name alone does not show it is the same person: link it under People.` }
     : p.action === 'link' ? { action: 'update', text: `${p.name}: already in Muse 360, now linked to their ${on} account.` }
       : { action: 'keep', text: `${p.name}: already in Muse 360 and linked.` });
 }

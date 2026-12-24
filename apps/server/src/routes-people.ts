@@ -15,7 +15,7 @@ import type pg from 'pg';
 import { addToBlocklist, notifyHook, qualityLabel, recycle, type NotifyPayload } from './acquire.ts';
 import { parse } from '@muse/parser';
 import { can, USER_COLS, type User } from './auth.ts';
-import { allowedRatings, capLabel, capTop, overCap, scopeFor, withinCap } from './access.ts';
+import { allowedRatings, canAccessWork, capLabel, capTop, overCap, scopeFor, withinCap } from './access.ts';
 export { allowedRatings, capTop, overCap, withinCap };
 import { resolveBin } from './bins.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
@@ -1039,6 +1039,8 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, agg, fetch: f, mu
     schema: { body: { type: 'object', required: ['workId', 'kind', 'message'], additionalProperties: false, properties: { workId: { type: 'string', format: 'uuid' }, unitId: { type: 'string', format: 'uuid' }, kind: { enum: ['video', 'audio', 'subtitles', 'wrong', 'other'] }, message: { type: 'string', minLength: 1, maxLength: 2000 } } } },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'create_issues')) return reply.code(403).send({ error: 'Your account can’t report problems' });
+    // A title they may not see answers as one that does not exist: the report would otherwise hand back its name and file.
+    if (!(await canAccessWork(db, req.user, req.body.workId))) return reply.code(404).send({ error: 'Title not found' });
     // Linked to the file (and through it the release) that caused it.
     const { rows: [file] } = await db.query<{ id: string }>(`select id from file where work_id = $1 and ($2::uuid is null or $2 = any (unit_ids)) order by imported_at desc limit 1`, [req.body.workId, req.body.unitId ?? null]);
     const { rows: [i] } = await db.query(`insert into issue (work_id, unit_id, file_id, user_id, kind, message) values ($1, $2, $3, $4, $5, $6) returning id`,

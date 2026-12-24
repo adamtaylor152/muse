@@ -30,7 +30,7 @@ const servers = (films: string) => (async (input: string | URL | Request, init: 
       { ItemId: 'lib-photos', Name: 'Holiday photos', CollectionType: 'homevideos', Locations: ['/srv/photos'] },
       { ItemId: 'lib-kids', Name: 'Kids', CollectionType: 'tvshows', Locations: ['/srv/films'] },
     ]);
-    if (u.pathname === '/Users') return Response.json([{ Id: 'jf-sam', Name: 'sam' }, { Id: 'jf-new', Name: 'Robin' }]);
+    if (u.pathname === '/Users') return Response.json([{ Id: 'jf-sam', Name: 'sam', Policy: { IsAdministrator: true } }, { Id: 'jf-new', Name: 'Robin' }]);
     if (u.pathname === '/Items' && u.searchParams.get('IncludeItemTypes') === 'BoxSet') return items([{ Id: 'box-1', Name: 'Tree films', ChildCount: 3 }, { Id: 'box-2', Name: 'Leaving Soon', ChildCount: 1 }, { Id: 'box-3', Name: 'Not here', ChildCount: 1 }]);
     if (u.pathname === '/Items' && u.searchParams.get('Ids')) return items([{ Id: u.searchParams.get('Ids') }]);
     if (u.pathname === '/Items' && u.searchParams.get('ParentId') === 'box-1') return items([{ Id: 'k-birch' }, { Id: 'k-unmatched' }, { Id: 'k-alder' }]);
@@ -58,7 +58,7 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   const user = async (name: string, roles: string, jellyfinId: string | null = null) =>
     (await db.query(`insert into app_user (username, password_hash, roles, jellyfin_id) values ($1, $2, $3, $4) returning id`, [name, pw, roles, jellyfinId])).rows[0].id as string;
   await user('admin', '{admin}');
-  const samId = await user('sam', '{request}'); // on Jellyfin too, under the same name, not linked yet
+  const samId = await user('sam', '{admin}'); // the owner: an admin on Jellyfin too, under the same name, not linked yet (only admins are linked by name)
   const as = async (who: string) => ({ cookie: String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: who, password: 'a password' } })).headers['set-cookie']).split(';')[0]! });
   const admin = await as('admin');
   const call = (method: string, path: string, headers: { cookie: string }, payload?: object) => app.inject({ method: method as 'GET', url: path, headers, payload });
@@ -89,7 +89,8 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   const texts = (r: Report, key: string, action: string) => part(r, key).lines.filter((l) => l.action === action).map((l) => l.text);
 
   // ----- only an admin, and only a server Muse can move in from -----
-  const sam = await as('sam');
+  await user('guest', '{request}');
+  const sam = await as('guest');
   assert.equal((await call('GET', `/api/migration/${jf}/plan`, sam)).statusCode, 403);
   assert.equal((await call('POST', `/api/migration/${jf}/run`, sam, {})).statusCode, 403);
   assert.equal((await call('GET', '/api/migration/sources', sam)).statusCode, 403);

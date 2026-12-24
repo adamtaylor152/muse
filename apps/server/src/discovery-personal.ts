@@ -5,6 +5,7 @@ import { cachedJson } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { scopeFor, visibleWorks } from './access.ts';
 import { metadataCooldownRemainingMs, publish } from './jobs.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
 import { allowedRatings, capTop, certification, withinCap } from './routes-people.ts';
@@ -448,7 +449,8 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       },
     },
   }, async (req, reply) => {
-    const ids = [...new Set(req.body.candidateWorkIds)];
+    // Titles the caller may not see are not candidates: they count as ids that do not exist, and are never named back.
+    const ids = [...(await visibleWorks(db, [...new Set(req.body.candidateWorkIds)], scopeFor(req.user)))];
     const participantIds = [...new Set(req.body.participantIds ?? [])];
     const { rows: pUsers } = participantIds.length
       ? await db.query<{ rating_cap: string | null }>(`select rating_cap from app_user where id = any ($1::uuid[])`, [participantIds])
