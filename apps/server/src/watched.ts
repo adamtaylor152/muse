@@ -153,7 +153,7 @@ async function pushToPeers(db: pg.Pool, f: Fetch | undefined, userId: string, u:
           plexOk++;
         } catch (e) {
           if (e instanceof HttpError && e.status === 401) invalidateServerToken(token, f);
-          if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+          if (!peerFailed(e)) throw e;
           failed = true;
           notes.push(`Marked in MUSE, but Plex didn’t take it: ${e.message}`);
         }
@@ -176,7 +176,7 @@ async function pushToPeers(db: pg.Pool, f: Fetch | undefined, userId: string, u:
         jfOk++;
       } catch (e) {
         if (e instanceof HttpError && e.status === 404 && grouped.size > 1) continue; // user may belong to another JF/Emby server
-        if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+        if (!peerFailed(e)) throw e;
         failed = true;
         notes.push(`Marked in MUSE, but ${row.name} didn’t take it: ${e.message}`);
       }
@@ -194,6 +194,8 @@ async function pushToPeers(db: pg.Pool, f: Fetch | undefined, userId: string, u:
  * all); after that it is tried hourly until a day has passed since the mark, and then given up as failed. While it
  * waits, the watched sync leaves that title's marks alone (see syncPlexWatched).
  */
+/** A server that answered with an error, could not be reached, or did not answer in time: worth another try. */
+const peerFailed = (e: unknown): e is Error => e instanceof HttpError || e instanceof TypeError || (e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError'));
 export const PUSH_GIVE_UP_MS = 24 * 3_600_000;
 export async function pushWatchedJob(db: pg.Pool, f: Fetch | undefined, payload: Record<string, unknown> | undefined, meta?: HandlerMeta): Promise<HandlerResult> {
   const { userId, workId, unitId, season, since } = (payload ?? {}) as { userId?: string; workId?: string; unitId?: string | null; season?: number; since?: number };
@@ -365,6 +367,9 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
              where not exists (select 1 from play p where p.server_id = $1 and p.item_key = mi.key and p.account = $3 and p.complete)
                -- Already watched in MUSE (played here and told to the server): no second finished play.
                and not exists (select 1 from watch_state ws where ws.user_id = ($2::text)::uuid and ws.item_id = coalesce(mi.unit_id, mi.work_id) and ws.watched)
+               -- Nor while a mark of theirs is still on its way to this server: its old state is not a new play.
+               and not exists (select 1 from job j where j.kind = 'push-watched' and j.status in ('queued', 'running')
+                                and j.payload->>'userId' = $2 and j.payload->>'workId' = mi.work_id::text)
              on conflict do nothing`,
             [row.id, u.id, u.plexId, u.username, keys, keys.map((k) => seen.get(k) ?? null)]);
           const gone = await db.query(
@@ -431,6 +436,9 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
              where not exists (select 1 from play p where p.server_id = $1 and p.item_key = mi.key and p.account = $3 and p.complete)
                -- Already watched in MUSE (played here and told to the server): no second finished play.
                and not exists (select 1 from watch_state ws where ws.user_id = ($2::text)::uuid and ws.item_id = coalesce(mi.unit_id, mi.work_id) and ws.watched)
+               -- Nor while a mark of theirs is still on its way to this server: its old state is not a new play.
+               and not exists (select 1 from job j where j.kind = 'push-watched' and j.status in ('queued', 'running')
+                                and j.payload->>'userId' = $2 and j.payload->>'workId' = mi.work_id::text)
              on conflict do nothing`,
             [row.id, u.id, u.jellyfinId, u.username, keys, keys.map((k) => seen.get(k) ?? null)],
           );

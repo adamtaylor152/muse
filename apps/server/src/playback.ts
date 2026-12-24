@@ -157,8 +157,11 @@ export async function enforcePlaybackPolicy(db: pg.Pool): Promise<number> {
   let stopped = 0;
   for (const r of rows) {
     if (policy.dryRun) {
-      await db.query(`update playback_session set policy_previewed_at = now() where id = $1`, [r.id]);
-      await logActivity(db, { kind: 'playback-policy', workId: r.workId, message: `[Dry run] Would stop ${r.who}’s stream of ${r.title} (${trigger})`, data: { trigger, dryRun: true, sessionId: r.id } });
+      // Still paused that long: one that started playing again in between is not marked (its next pause is written down afresh).
+      const { rowCount } = await db.query(
+        `update playback_session set policy_previewed_at = now() where id = $1 and state = 'paused' and paused_at < now() - make_interval(mins => $2)`,
+        [r.id, policy.autoStopPausedMinutes]);
+      if (rowCount) await logActivity(db, { kind: 'playback-policy', workId: r.workId, message: `[Dry run] Would stop ${r.who}’s stream of ${r.title} (${trigger})`, data: { trigger, dryRun: true, sessionId: r.id } });
     // Still paused that long when it is ended: one that started playing again in between is left alone.
     } else if (await endSessions(db, `s.id = $1 and s.state = 'paused' and s.paused_at < now() - make_interval(mins => $2)`, [r.id, policy.autoStopPausedMinutes], 'now()', policy.pausedMessage)) {
       stopped++;

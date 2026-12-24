@@ -251,15 +251,17 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     setHalted(undefined);
     const durationMs = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration * 1000) : undefined;
     const sub = subId?.startsWith('e') ? Number(subId.slice(1)) : undefined;
-    session.current = api<{ id: string }>('/playback/sessions', { json: {
+    const mine: Promise<string | undefined> = api<{ id: string }>('/playback/sessions', { json: {
       fileId: target.file.id, ...(target.unit ? { unitId: target.unit.id } : {}), positionMs: Math.round(v.currentTime * 1000), ...(durationMs ? { durationMs } : {}),
       state: 'playing', decision: 'direct play', ...(audioIdx !== null ? { audioStreamIndex: audioIdx } : {}), ...(sub !== undefined ? { subtitleStreamIndex: sub } : {}),
       device: { id: deviceId(), name: 'Web browser', app: 'Muse Web', platform: (navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform },
     } }).then((r) => r.id, (e: unknown) => {
+      if (session.current !== mine) return undefined; // an earlier play's start: a newer one is under way
       if (e instanceof ApiError && e.status === 429 && (e.body as { code?: string } | undefined)?.code === 'stream-limit') halt(e.message);
       session.current = undefined; // a start that failed is tried again by the next report
       return undefined;
     });
+    session.current = mine;
   }, [target, audioIdx, subId, halt]);
   const report = useCallback((kind: 'progress' | 'pause' | 'stop' | 'heartbeat') => {
     const open = session.current;

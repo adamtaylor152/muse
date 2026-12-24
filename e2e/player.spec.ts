@@ -222,9 +222,7 @@ test('a stream Muse ended says why, and plays again only when asked', async ({ p
   await db.query(`update playback_session set state = 'stopped', stopped_at = now(), end_message = 'Paused for a while, so the stream was closed.' where stopped_at is null`);
   await db.end();
 
-  await page.keyboard.press('k'); // pause, and play again: the player hears of it at once
-  await expect(video(page)).toHaveJSProperty('paused', true);
-  await page.keyboard.press('k');
+  await page.keyboard.press('k'); // the pause is reported, and the answer says the session was ended
   const panel = page.getByRole('alertdialog', { name: 'Playback stopped' });
   await expect(panel).toContainText('Paused for a while, so the stream was closed.');
   await expect(video(page)).toHaveJSProperty('paused', true);

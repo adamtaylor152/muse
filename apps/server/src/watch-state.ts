@@ -118,7 +118,7 @@ export async function foldPeerPlays(db: pg.Pool, upTo: string): Promise<number> 
          watched = ws.watched or excluded.watched, watched_at = coalesce(excluded.watched_at, ws.watched_at),
          -- A late play never moves the resume point or the clock back.
          position_ms = case when excluded.updated_at >= ws.updated_at then excluded.position_ms else ws.position_ms end,
-         duration_ms = coalesce(excluded.duration_ms, ws.duration_ms), updated_at = greatest(ws.updated_at, excluded.updated_at)`,
+         duration_ms = case when excluded.updated_at >= ws.updated_at then coalesce(excluded.duration_ms, ws.duration_ms) else ws.duration_ms end, updated_at = greatest(ws.updated_at, excluded.updated_at)`,
       [cur.last, upTo],
     );
     await c.query(`update watch_state_cursor set last_event_id = greatest(last_event_id, $1)`, [upTo]);

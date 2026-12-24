@@ -15,6 +15,7 @@ after(async () => { if (url) await drop(); });
 // plex.tv gives each account its own token for the server M1; the server records who marked what.
 const marks: string[] = [];
 let pmsDown = false;
+let pmsSlow = false;
 // What the kid's own Plex account says they've watched: rating key → lastViewedAt (seconds).
 const onPlex = new Map<string, number>();
 const reads: string[] = [];
@@ -26,6 +27,7 @@ const fake = (async (input: string | URL, init?: RequestInit) => {
     return Response.json([{ name: 'Home', provides: 'server', clientIdentifier: 'M1', owned: false, ...(access ? { accessToken: access } : {}), connections: [{ uri: 'http://pms:32400', protocol: 'http', local: true, relay: false }] }]);
   }
   if (u.host === 'pms:32400' && (u.pathname === '/:/scrobble' || u.pathname === '/:/unscrobble')) {
+    if (pmsSlow) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
     if (pmsDown) return new Response('no', { status: 503 });
     assert.equal(u.searchParams.get('identifier'), 'com.plexapp.plugins.library');
     marks.push(`${token} ${u.pathname.slice(3)} ${u.searchParams.get('key')}`);
@@ -100,6 +102,10 @@ test('marking watched: MUSE shows it, Plex gets it with the person’s own token
   const bare = ({ since: _since, ...p }: Record<string, unknown>) => p;
   assert.deepEqual((await queued()).map(bare), [{ userId: kid.id, workId: show.id, unitId: eps[2] }]);
   await assert.rejects(pushWatchedJob(db, fake, (await queued())[0]), /tried again/);
+  // A server that does not answer in time is away too, not an error of MUSE's.
+  pmsSlow = true;
+  await assert.rejects(pushWatchedJob(db, fake, (await queued())[0]), /tried again/);
+  pmsSlow = false;
   // Out of quick tries: hourly from then on, until a day has passed since the mark.
   const last = { attempts: 5, maxAttempts: 5 };
   assert.deepEqual(await pushWatchedJob(db, fake, (await queued())[0], last), { rescheduleAfterMs: 3_600_000 });
