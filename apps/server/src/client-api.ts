@@ -239,7 +239,7 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     // What the decision settled on goes to the stream, which knows nothing of saved choices: the quality this person
     // saved for where they are (when the request names none), and the audio track they prefer (when it names none).
     const quality = maxKbps ?? (decision.quality?.over ? decision.quality.maxKbps : null);
-    const audio = audioStreamIndex !== undefined ? audioStreamIndex : decision.selected?.audioStreamIndex;
+    const audio = audioStreamIndex ?? decision.selected?.audioStreamIndex;
     // (`convert` alone says what converting would do, and is there for a file that direct plays too.)
     if ((decision.decision !== 'direct play' && decision.convert) || lower) {
       // Started by the one route that starts them, as this same caller: its rules, its limit on how many run at once.
