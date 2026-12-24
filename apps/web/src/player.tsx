@@ -246,8 +246,11 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const [subId, setSubId] = useState<string | null>(() => {
     const here = tabSub();
     if (here !== null) return here === 'off' ? null : textSubs.find((t) => t.language === here)?.id ?? null;
+    // (A picture track is only picked there when this person lets Muse draw subtitles into the video, and is only
+    // followed here when Muse can.)
     const want = decision.selected.subtitleStreamIndex;
-    return want === null ? null : textSubs.find((t) => t.id === `e${want}`)?.id ?? null;
+    const picked = want === null ? undefined : subs.find((t) => t.id === `e${want}`);
+    return picked && ((picked.isText && picked.url) || (picked.isImage && decision.convert && decision.mayConvert && decision.canEncode)) ? picked.id : null;
   });
 
   // ----- What plays: the file itself, or a stream Muse converts -----
@@ -264,7 +267,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   // An audio track the browser cannot switch to inside the file: Muse sends a stream with that track instead.
   const [audioConvert, setAudioConvert] = useState(false);
   // Subtitles that are pictures (from a disc) cannot be laid over the video by the browser: Muse draws the chosen
-  // track into the picture, which means converting it. Only by the viewer's own choice in the menu, never on its own.
+  // track into the picture, which means converting it.
   const canBurn = converts && decision.canEncode;
   const chosenSub = subs.find((t) => t.id === subId);
   const burn = canBurn && chosenSub?.isImage && chosenSub.source === 'embedded' ? Number(chosenSub.id.slice(1)) : null;
