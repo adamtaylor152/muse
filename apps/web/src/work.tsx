@@ -421,7 +421,13 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                     const who = (watched ?? []).filter((w) => w.unitId === ep.id);
                     return (
                       <li key={ep.id} id={`episode-${ep.number}`} className={ep.status === 'orphaned' ? 'orphaned' : ''} {...(admin && unmatched.length ? drop(ep.id) : {})}>
-                        {ep.still ? <img className="ep-still" src={tmdbImg('w300', ep.still)} alt="" loading="lazy" /> : <span className="ep-still ep-still-none" aria-hidden="true">{ep.number}</span>}
+                        {(() => {
+                          const still = ep.still ? <img className="ep-still" src={tmdbImg('w300', ep.still)} alt="" loading="lazy" /> : <span className="ep-still ep-still-none" aria-hidden="true">{ep.number}</span>;
+                          // An episode Muse has a file for plays from its picture (for everyone: only admins are sent the file list).
+                          return ep.hasFile
+                            ? <Link className="ep-play" to="/play/$id/$unit" params={{ id: workId, unit: ep.id }} aria-label={`Play episode ${ep.number}${ep.title ? `: ${ep.title}` : ''}`}>{still}<span className="ep-play-mark" aria-hidden="true"><Icon.play /></span></Link>
+                            : still;
+                        })()}
                         <div className="ep-main">
                           <span className="ep-title"><span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span> {ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
                           <small className="muted">{[ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date', ep.runtime && `${ep.runtime} min`].filter(Boolean).join(' · ')}</small>
@@ -878,7 +884,7 @@ function FileFacts({ f }: { f: FileRow }) {
   const said = [res, src && `${SOURCE_SAY[src] ?? SOURCE_LABEL[src] ?? src} (${SOURCE_LABEL[src] ?? src})`, hdr && (HDR_LABEL[hdr] ?? hdr), codec && `${codec} video`, bytes(f.size)].filter(Boolean).join(' · ');
   const icon = src ? SOURCE_ICON[src] : undefined;
   return (
-    <span className="ep-file" title={`${said}\n${f.path.split('/').pop()}`}>
+    <span className="ep-file" title={f.path ? `${said}\n${f.path.split('/').pop()}` : said}>
       <span className="sr-only">{said}</span>
       <span className="ep-have" aria-hidden="true">{Icon.check()}</span>
       {res && <span className={`q-chip${res === '4K' ? ' q-chip-4k' : ''}`} aria-hidden="true">{res}</span>}

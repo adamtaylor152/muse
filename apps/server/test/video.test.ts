@@ -230,3 +230,33 @@ test('what to play: the film, or the episode this person is on, with where they 
   await seen(ep['2x1']!, true, 0);
   assert.deepEqual((await at()).slice(0, 1), ['S0E1'], 'everything seen but the special');
 });
+
+test('play links: Muse’s own player when Muse has the file, in the order this person prefers', { skip }, async () => {
+  const workOf = async (fileId: string) => (await db.query(`select work_id from file where id = $1`, [fileId])).rows[0].work_id as string;
+  const [bunny, restricted] = [await workOf(film), await workOf(adult)];
+  const { rows: [noFile] } = await db.query(`insert into work (kind, title, metadata, added_at) values ('movie', 'Elephants Dream', '{"certification":"G"}', now()) returning id`);
+  const { rows: [jf] } = await db.query(`insert into media_server (kind, name, settings) values ('jellyfin', 'Jelly', '{"url":"http://jf.local:8096","token":"t"}') returning id`);
+  for (const [w, key] of [[bunny, 'b1'], [restricted, 'r1'], [noFile.id, 'n1']]) await db.query(`insert into external_id (provider, namespace, value, work_id) values ('jellyfin', $1, $2, $3)`, [jf.id, key, w]);
+  const links = async (workId: string, who = 'ana') => ((await get(`/api/works/${workId}/play`, who)).json() as { kind: string; url: string }[]).map((l) => l.kind);
+  assert.deepEqual(await links(bunny), ['muse', 'jellyfin']);
+  assert.equal(((await get(`/api/works/${bunny}/play`, 'ana')).json() as { url: string }[])[0]!.url, `#/play/${bunny}`);
+  assert.deepEqual(await links(noFile.id), ['jellyfin'], 'nothing for Muse to play');
+  assert.deepEqual(await links(restricted, 'kid'), ['jellyfin'], 'the route’s old answer for a capped person, without Muse’s player');
+
+  const put = (target: string, who = 'ana') => app.inject({ method: 'PUT', url: '/api/me/play-target', headers: users[who]!.headers, payload: { target } });
+  assert.deepEqual((await get('/api/me/play-target', 'ana')).json(), { target: 'muse' });
+  assert.equal((await put('jellyfin')).statusCode, 200, 'a member sets their own');
+  assert.deepEqual((await get('/api/me/play-target', 'ana')).json(), { target: 'jellyfin' });
+  assert.deepEqual([await links(bunny), await links(bunny, 'kid')], [['jellyfin', 'muse'], ['muse', 'jellyfin']], 'each person’s own choice');
+  assert.equal((await put('vlc')).statusCode, 400);
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/me/play-target', payload: { target: 'plex' } })).statusCode, 401);
+
+  // Continue watching says which entries Muse can play itself.
+  const at = (workId: string, positionMs: number) => db.query(
+    `insert into watch_state (user_id, work_id, position_ms, duration_ms) values ($1, $2, $3, 600000)
+     on conflict (user_id, item_id) do update set position_ms = excluded.position_ms, duration_ms = excluded.duration_ms, updated_at = now()`, [users.ana!.id, workId, positionMs]);
+  await at(bunny, 120_000);
+  await at(noFile.id, 240_000);
+  const cont = (await get('/api/me/continue', 'ana')).json() as { workId: string; playable: boolean }[];
+  assert.deepEqual([cont.find((c) => c.workId === bunny)?.playable, cont.find((c) => c.workId === noFile.id)?.playable], [true, false]);
+});

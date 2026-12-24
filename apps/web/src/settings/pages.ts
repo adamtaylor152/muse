@@ -25,6 +25,7 @@ export const GROUPS = [
     { id: 'cleanup', label: 'Storage and clean-up', description: 'See what uses the most space and remove titles everyone has finished watching.', panels: ['Remove watched titles', 'Disk space', 'Free up space automatically'] },
   ]],
   ['Playback', [
+    { id: 'player', label: 'Player', description: 'How Muse 360 plays films and shows for you.', member: true },
     { id: 'streams', label: 'Stream rules', description: 'Limits and alerts for what people play on your media servers.' },
     { id: 'directplay', label: 'Direct play', description: 'Find files that force your media server to transcode, and fix them.' },
   ]],

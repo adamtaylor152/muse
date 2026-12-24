@@ -94,7 +94,8 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
     (async () => {
       try {
         const target = await api<Target>(`/video/play/${workId}${unitId ? `?unit=${unitId}` : ''}`);
-        const links = await api<PlayLink[]>(`/works/${workId}/play`).catch(() => []);
+        // Other places to play it, for when this player cannot: not Muse itself.
+        const links = (await api<(PlayLink & { kind?: string })[]>(`/works/${workId}/play`).catch(() => [])).filter((l) => l.kind !== 'muse');
         if (!target.file) { if (live) setLoad({ target, subs: [], links }); return; }
         // One after the other: the decision reads a file Muse has not looked inside yet, and its subtitle tracks come from that.
         const decision = await api<Decision>('/playback/decision', { json: { fileId: target.file.id, profile: browserProfile() } });

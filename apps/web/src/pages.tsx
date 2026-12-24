@@ -34,7 +34,7 @@ function Meta({ item, extra = [] }: { item: Item; extra?: (string | undefined)[]
 // ---------- Home ----------
 /** Lists Home shows as shelves of their own; the rest appear as cards under "Lists to explore". */
 /** GET /me/continue: something you stopped partway through, or the next episode of a show you're watching. */
-type Continue = { workId: string; kind: 'resume' | 'next'; unitId: string | null; season: number | null; episode: number | null; episodeTitle: string | null; positionMs: number | null; durationMs: number | null };
+type Continue = { workId: string; kind: 'resume' | 'next'; unitId: string | null; season: number | null; episode: number | null; episodeTitle: string | null; positionMs: number | null; durationMs: number | null; playable?: boolean };
 function continueLabel(c: Continue) {
   const ep = c.season !== null && c.episode !== null ? `S${c.season} E${c.episode}` : null;
   if (c.kind === 'next') return `Next: ${[ep, c.episodeTitle].filter(Boolean).join(' · ')}`;
@@ -85,7 +85,8 @@ export function Home() {
           <Shelf title="Continue watching">
             {cont.map((x) => {
               const e = entryOf(x.workId, lib);
-              return e && <WideCard key={x.workId} item={entryToItem(e)} label={continueLabel(x)} progress={x.positionMs !== null && x.durationMs ? x.positionMs / x.durationMs : undefined} />;
+              // A title Muse has a file for opens straight in the player; one that only a media server has opens its page.
+              return e && <WideCard key={x.workId} item={entryToItem(e)} label={continueLabel(x)} progress={x.positionMs !== null && x.durationMs ? x.positionMs / x.durationMs : undefined} play={x.playable ? { id: x.workId, unit: x.unitId ?? undefined } : undefined} />;
             })}
           </Shelf>
         )}
@@ -925,6 +926,11 @@ export function Title() {
   }, [type, tmdbId, validTmdb, lang]);
 
   const { data: play } = useApi<{ server: string; kind: string; url: string }[]>(entry ? `/works/${entry.id}/play` : null);
+  // In Muse's own player: what Play would start, to say "Resume" or which episode.
+  const inMuse = play?.some((l) => l.kind === 'muse');
+  const { data: target } = useApi<{ unit: { season: number; episode: number } | null; positionMs: number }>(entry && inMuse ? `/video/play/${entry.id}` : null, ['activity']);
+  const playLabel = `${target && target.positionMs > 0 ? 'Resume' : 'Play'}${target?.unit ? ` S${target.unit.season} · E${target.unit.episode}` : ''}`;
+  const servers = play?.filter((l) => l.kind !== 'muse').length ?? 0;
   const artworkPath = !validTmdb
     ? null
     : type === 'movie'
@@ -1022,7 +1028,10 @@ export function Title() {
             </p>
           ))}
           <div className="hero-actions">
-            {play?.map((l) => <a key={l.url} className="pill pill-white pill-lg" href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {play.length > 1 ? l.server : serverName(l.kind)}</a>)}
+            {/* The first is the person's own choice of player (Settings → Player); the rest stay beside it. */}
+            {play?.map((l, i) => l.kind === 'muse'
+              ? <Link key={l.url} className={`pill ${i ? 'pill-glass' : 'pill-white'} pill-lg`} to="/play/$id" params={{ id: entry!.id }}><Icon.play /> {playLabel}</Link>
+              : <a key={l.url} className={`pill ${i ? 'pill-glass' : 'pill-white'} pill-lg`} href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {servers > 1 ? l.server : serverName(l.kind)}</a>)}
             {stream && <a className="pill pill-white pill-lg" href={info!.watch!.link} target="_blank" rel="noreferrer"><Icon.play /> Watch on {stream.provider_name}</a>}
             {/* Play says "ready to watch" by itself; the plain label is for a title no media server has. */}
             {status === 'available' && entry ? play && !play.length && <PrimaryAction item={item} large /> : <PrimaryAction item={item} large />}

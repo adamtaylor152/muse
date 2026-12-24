@@ -200,9 +200,11 @@ export function PosterCard({ item, sub }: { item: Item; sub?: string }) {
   );
 }
 
-export function WideCard({ item, label, progress, stalled }: { item: Item; label: string; progress?: number; stalled?: boolean }) {
+export function WideCard({ item, label, progress, stalled, play }: { item: Item; label: string; progress?: number; stalled?: boolean; play?: { id: string; unit?: string } }) {
+  // `play`: the card starts Muse's player (that film, or that episode) instead of opening the title's page.
+  const link = play ? (play.unit ? { to: '/play/$id/$unit', params: { id: play.id, unit: play.unit } } : { to: '/play/$id', params: { id: play.id } }) : detailLink(item);
   return (
-    <Link {...detailLink(item)} className="card wide-card">
+    <Link {...link} className="card wide-card" aria-label={play ? `Play ${item.title}: ${label}` : undefined}>
       <div className="card-frame">
         <Art item={item} kind="backdrop" />
         <div className="wide-scrim" />
@@ -210,6 +212,7 @@ export function WideCard({ item, label, progress, stalled }: { item: Item; label
           <span className="wide-title">{item.title}</span>
           <span className={stalled ? 'wide-label warn' : 'wide-label'}>{label}</span>
         </div>
+        {play && <span className="wide-play" aria-hidden="true"><Icon.play /></span>}
         {progress !== undefined && (
           <div className={stalled ? 'bar bar-stalled' : 'bar'} role="progressbar" aria-label={`${item.title}: ${label}`} aria-valuenow={Math.round(progress * 100)} aria-valuemin={0} aria-valuemax={100}>
             <span style={{ width: `${progress * 100}%` }} />
