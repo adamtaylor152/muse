@@ -1,6 +1,7 @@
 // The playback decision: can this client play this file as it is (direct play), or does something have to be changed
 // first? One capability profile format for every Muse client (web, mobile, TV); the server compares it with the file's
 // stream rows. Pure: no database, no ffmpeg.
+import { isImageSubtitle } from './mediainfo.ts';
 import type { FileStream } from './streams.ts';
 
 /** What a client can play. Codec and container names are ffmpeg's (h264, hevc, av1, aac, eac3, mkv, mp4, …). */
@@ -19,7 +20,7 @@ export type CapabilityProfile = {
  * `remux` (new container, streams copied), `audio` (re-encode sound only) or `video` (re-encode the picture).
  */
 export type DecisionReason = {
-  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'video-copy' | 'audio-copy' | 'client' | 'bitrate-limit' | 'quality';
+  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'video-copy' | 'audio-copy' | 'client' | 'bitrate-limit' | 'quality' | 'subtitle-burn' | 'dolby-vision';
   needs: 'remux' | 'audio' | 'video';
   streamIndex?: number;
   message: string;
@@ -33,6 +34,10 @@ export type Conversion = {
   /** For a re-encoded picture: its height and the most it may use, in kbps. */
   height: number | null;
   videoKbps: number | null;
+  /** The file's picture is HDR: when it is re-encoded it is tone-mapped to SDR. Nothing happens to a copied one. */
+  tonemap: boolean;
+  /** The image subtitle track drawn into the picture (which is then always re-encoded), or null. */
+  burnSubtitleStreamIndex: number | null;
 };
 
 export type PlaybackDecision = {
@@ -50,13 +55,15 @@ export type PlaybackDecision = {
   container: string;
   videoStreamIndex: number | null;
   videoHeight: number | null;
-  /** This client plays H.264, which is what Muse re-encodes a picture to. Without it a picture can only be sent as it is. */
+  /** This client plays H.264, which is what Muse re-encodes a picture to, and the picture can be re-encoded. Without it a picture can only be sent as it is. */
   canEncode: boolean;
+  /** The picture is Dolby Vision with no HDR10 or HLG layer (profile 5). Muse cannot re-encode it with the right colours, so it never does. */
+  dolbyVisionOnly: boolean;
   audioStreamIndex: number | null;
   /** Each audio track, and whether this client could play it as the file stands. */
   audio: { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean }[];
   /** Each subtitle track. Text tracks are served as WebVTT; image tracks (PGS, VobSub) need the picture re-encoded. */
-  subtitles: { index: number; codec: string | null; language: string | null; title: string | null; isDefault: boolean; isForced: boolean; isHearingImpaired: boolean; isText: boolean }[];
+  subtitles: { index: number; codec: string | null; language: string | null; title: string | null; isDefault: boolean; isForced: boolean; isHearingImpaired: boolean; isText: boolean; isImage: boolean }[];
 };
 
 const NAMES: Record<string, string> = {
@@ -116,11 +123,13 @@ export function capBitrate<D extends PlaybackDecision>(d: D, maxKbps: number, fi
   const reasons = [...d.reasons, { ...reason, needs: 'video' as const }];
   // Fitting it means re-encoding the picture, which a client without H.264 cannot be sent: nothing to offer, and why.
   if (!d.canEncode && d.videoStreamIndex !== null) {
-    if (!reasons.some((r) => r.code === 'client')) reasons.push({ code: 'client', needs: 'video', message: cannotPlayConverted('H.264 video') });
+    if (d.dolbyVisionOnly) { if (!reasons.some((r) => r.code === 'dolby-vision')) reasons.push({ code: 'dolby-vision', needs: 'video', message: DV_ONLY }); }
+    else if (!reasons.some((r) => r.code === 'client')) reasons.push({ code: 'client', needs: 'video', message: cannotPlayConverted('H.264 video') });
     return { ...d, decision: 'transcode', needs: 'video', reasons, convert: null };
   }
   return { ...d, decision: 'transcode', needs: 'video', reasons, convert: smaller };
 }
+const DV_ONLY = 'The picture is Dolby Vision without an HDR10 layer (profile 5). Muse cannot convert its colours correctly, so it is not converted.';
 const cannotPlayConverted = (what: string) => `Muse would convert this to ${what}, which this browser cannot play either.`;
 
 const mbps = (kbps: number) => `${(kbps / 1000).toFixed(kbps < 10_000 ? 1 : 0)} Mbps`;
@@ -135,8 +144,10 @@ export const capToQuality = <D extends PlaybackDecision>(d: D, maxKbps: number, 
  * Decides for one file. `audioStreamIndex` is the track the viewer asked for; without it, the track the client would
  * play on its own (the default one if it can switch tracks, else the first). With no stream rows the file could not be read, and the honest answer is that Muse does not know.
  * `canCopyVideo: false` says the file has no keyframe index to cut a copied picture by, so converting re-encodes it.
+ * `burnSubtitleStreamIndex` is an image subtitle track the viewer chose: it is drawn into the picture, which is then
+ * re-encoded. (A text track is ignored here: clients show those themselves.)
  */
-export function decidePlayback(file: { path: string }, streams: FileStream[], profile: CapabilityProfile, opts: { audioStreamIndex?: number | null; canCopyVideo?: boolean } = {}): PlaybackDecision {
+export function decidePlayback(file: { path: string }, streams: FileStream[], profile: CapabilityProfile, opts: { audioStreamIndex?: number | null; canCopyVideo?: boolean; burnSubtitleStreamIndex?: number | null } = {}): PlaybackDecision {
   const container = containerOf(file.path);
   const reasons: DecisionReason[] = [];
   const video = streams.find((s) => s.kind === 'video') ?? null;
@@ -145,6 +156,10 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
   // A client that cannot switch tracks plays the first one, whatever the file marks as default.
   const audio = audios.find((s) => s.idx === opts.audioStreamIndex) ?? (profile.audioTrackSwitching ? audios.find((s) => s.isDefault) : undefined) ?? firstAudio;
 
+  const burn = streams.find((s) => s.kind === 'subtitle' && s.idx === opts.burnSubtitleStreamIndex && isImageSubtitle(s.codec)) ?? null;
+  // Dolby Vision with nothing under it (profile 5): the colours cannot be worked out without Dolby's own processing.
+  // Where the profile was not read, a picture marked as Dolby Vision and nothing else is taken to be one.
+  const dolbyVisionOnly = Boolean(video) && (video!.dvProfile === 5 || (video!.dvProfile == null && video!.hdr.includes('dv') && video!.hdr.every((h) => h === 'dv')));
   const audioOk = (s: FileStream) => {
     const can = profile.audio.find((a) => a.codec === s.codec);
     return Boolean(can) && !(can!.maxChannels && s.channels && s.channels > can!.maxChannels);
@@ -168,6 +183,9 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
       else if (!can.some((v) => fits(v) && deep(v))) reason('video-bit-depth', `The picture is ${video.bitDepth}-bit ${name(video.codec)}, which this browser cannot play.`);
       else if (!can.some((v) => fits(v) && deep(v) && hdrOk(v))) reason('hdr', `The picture is ${video.hdr.map((h) => HDR_NAMES[h] ?? h).join(' and ')}, which this browser or screen cannot show.`);
     }
+    if (video && burn) {
+      reasons.push({ code: 'subtitle-burn', needs: 'video', streamIndex: burn.idx, message: `These subtitles are pictures (${{ hdmv_pgs_subtitle: 'PGS', dvd_subtitle: 'VobSub', dvb_subtitle: 'DVB' }[burn.codec ?? ''] ?? 'from a disc'}), so Muse draws them into the picture.` });
+    }
     if (audio) {
       const can = profile.audio.find((a) => a.codec === audio.codec);
       if (!can) reasons.push({ code: 'audio-codec', needs: 'audio', streamIndex: audio.idx, message: `The sound is ${name(audio.codec)}, which this browser cannot play.` });
@@ -183,16 +201,19 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
   const copyVideo = video && playable('video') && opts.canCopyVideo !== false && COPY_VIDEO.includes(video.codec ?? '');
   const copyAudio = audio && playable('audio') && COPY_AUDIO.includes(audio.codec ?? '') && audioOk(audio);
   const plan: Conversion | null = video
-    ? { ...(copyVideo ? { video: 'copy', height: null, videoKbps: null } : encodeAt(video.height, null)), audio: audio ? (copyAudio ? 'copy' : 'aac') : null }
+    ? { ...(copyVideo ? { video: 'copy', height: null, videoKbps: null } : encodeAt(video.height, null)), audio: audio ? (copyAudio ? 'copy' : 'aac') : null, tonemap: video.hdr.length > 0, burnSubtitleStreamIndex: burn?.idx ?? null }
     : null;
   // ponytail: Muse converts to H.264 and AAC only, so a client that plays neither (a browser without licensed codecs)
   // gets no converted stream. VP9 and Opus output when such clients matter.
-  const canEncode = profile.video.some((v) => v.codec === 'h264');
+  const h264 = profile.video.some((v) => v.codec === 'h264');
+  const canEncode = h264 && !dolbyVisionOnly;
+  // Only for a file that has to be converted: one that plays as it is stays direct play, with nothing to convert it to.
+  if (reasons.length && plan?.video === 'h264' && dolbyVisionOnly) reasons.push({ code: 'dolby-vision', needs: 'video', streamIndex: video!.idx, message: DV_ONLY });
   const lacks = [
-    plan?.video === 'h264' && !canEncode && 'H.264 video',
+    plan?.video === 'h264' && !h264 && !dolbyVisionOnly && 'H.264 video',
     plan?.audio === 'aac' && !profile.audio.some((a) => a.codec === 'aac') && 'AAC sound',
   ].filter(Boolean);
-  const convert = lacks.length ? null : plan;
+  const convert = lacks.length || (plan?.video === 'h264' && dolbyVisionOnly) ? null : plan;
   // A file that has to be converted anyway, with a stream this client plays but the converted stream cannot carry as it
   // is: say so, so the reasons account for everything the decision does.
   if (reasons.length && video && playable('video') && !copyVideo) {
@@ -219,6 +240,7 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
     videoStreamIndex: video?.idx ?? null,
     videoHeight: video?.height ?? null,
     canEncode,
+    dolbyVisionOnly,
     audioStreamIndex: audio?.idx ?? null,
     audio: audios.map((s) => ({
       index: s.idx, codec: s.codec, language: s.language, title: s.title, channels: s.channels, isDefault: s.isDefault,
@@ -226,7 +248,7 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
     })),
     subtitles: streams.filter((s) => s.kind === 'subtitle').map((s) => ({
       index: s.idx, codec: s.codec, language: s.language, title: s.title, isDefault: s.isDefault, isForced: s.isForced,
-      isHearingImpaired: s.isHearingImpaired, isText: s.isText === true,
+      isHearingImpaired: s.isHearingImpaired, isText: s.isText === true, isImage: isImageSubtitle(s.codec),
     })),
   };
 }

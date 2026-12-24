@@ -189,6 +189,8 @@ export function isPictureStream(s: FfprobeStream, all: FfprobeStream[]): boolean
   return still(s) && all.some((x) => x.codec_type === 'video' && !x.disposition?.attached_pic && !still(x));
 }
 export const isTextSubtitle = (codec?: string) => TEXT_SUB_CODECS.has((codec ?? '').toLowerCase());
+/** Subtitles that are pictures (PGS, VobSub, DVB): a player cannot lay them over the video as text, so they are drawn into it. */
+export const isImageSubtitle = (codec?: string | null) => IMAGE_SUB_CODECS.has((codec ?? '').toLowerCase());
 export const isAtmos = (s: FfprobeStream) => /atmos|joc/i.test(s.profile ?? '');
 
 /** Converts raw ffprobe JSON into structured MediaInfo facts. */

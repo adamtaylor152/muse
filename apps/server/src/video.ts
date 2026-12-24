@@ -13,6 +13,7 @@ import { DEVICE, pickAudio, pickSubtitle, preferencesFor } from './playback-pref
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { isSealed, seal, unseal } from './secrets.ts';
+import { isImageSubtitle } from './mediainfo.ts';
 import { keyframeIndexEnabled, probeFileStreams, STREAM_COLS, type FileStream } from './streams.ts';
 
 const VIDEO_MIME: Record<string, string> = {
@@ -233,9 +234,10 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
    * Can this client play this file as it is? The client sends what it can play; the answer is direct play, or what
    * stands in the way, in words a viewer can read. A file not read yet is read now.
    */
-  app.post<{ Body: { fileId: string; profile: CapabilityProfile; audioStreamIndex?: number | null; deviceId?: string } }>('/api/playback/decision', {
+  app.post<{ Body: { fileId: string; profile: CapabilityProfile; audioStreamIndex?: number | null; burnSubtitleStreamIndex?: number | null; deviceId?: string } }>('/api/playback/decision', {
     schema: { body: { type: 'object', required: ['fileId', 'profile'], additionalProperties: false, properties: {
-      fileId: uuid, profile: profileSchema, audioStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 }, deviceId: DEVICE,
+      fileId: uuid, profile: profileSchema, audioStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 },
+      burnSubtitleStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 }, deviceId: DEVICE,
     } } },
   }, async (req, reply) => {
     const found = await streamsFor(db, req.user, req.body.fileId);
@@ -249,10 +251,12 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     // only if this client can play that track as it is and switch to it: a preference never makes a file need converting.
     // Converting copies the picture only with a keyframe index to cut it by: there is one, or one is made on first play.
     const canCopyVideo = keyframeIndexEnabled() || Boolean((await db.query(`select 1 from file_keyframes where file_id = $1`, [file.id])).rowCount);
-    let decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted, canCopyVideo });
+    const burnSubtitleStreamIndex = req.body.burnSubtitleStreamIndex;
+    if (burnSubtitleStreamIndex != null && !streams.some((x) => x.kind === 'subtitle' && x.idx === burnSubtitleStreamIndex && isImageSubtitle(x.codec))) return reply.code(400).send({ error: 'This file has no image subtitle track with that index' });
+    let decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted, canCopyVideo, burnSubtitleStreamIndex });
     const preferred = wanted == null ? pickAudio(streams, preferences) : null;
     if (preferred != null && preferred !== decision.audioStreamIndex && decision.audio.find((a) => a.index === preferred)?.selectable) {
-      const withPreferred = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: preferred, canCopyVideo });
+      const withPreferred = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: preferred, canCopyVideo, burnSubtitleStreamIndex });
       if (withPreferred.reasons.length <= decision.reasons.length) decision = withPreferred;
     }
     const selected = { audioStreamIndex: decision.audioStreamIndex, subtitleStreamIndex: pickSubtitle(streams, preferences, decision.audioStreamIndex) };

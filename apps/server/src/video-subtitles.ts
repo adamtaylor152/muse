@@ -10,6 +10,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
 import { cacheDir } from './paths.ts';
+import { isImageSubtitle } from './mediainfo.ts';
 import { probeFileStreams } from './streams.ts';
 import { playableFile, type PlayableFile } from './video.ts';
 
@@ -23,8 +24,10 @@ export type SubtitleTrack = {
   source: 'embedded' | 'file';
   language: string | null; title: string | null; codec: string | null;
   isDefault: boolean; isForced: boolean; isHearingImpaired: boolean;
-  /** False for image subtitles: listed so a player can say they are there, but there is nothing to fetch yet. */
+  /** False for subtitles Muse cannot send as text: listed so a player can say they are there. */
   isText: boolean;
+  /** Subtitles that are pictures (PGS, VobSub): shown by having Muse draw them into the video (`burnSubtitleStreamIndex`). */
+  isImage: boolean;
   /** Where the WebVTT is, for text tracks. */
   url: string | null;
 };
@@ -68,9 +71,9 @@ export async function subtitleTracks(db: pg.Pool, file: PlayableFile): Promise<S
     await probeFileStreams(db, file).catch(() => null);
     rows = await read();
   }
-  const embedded = rows.map((r): SubtitleTrack => ({ ...r, id: `e${r.idx}`, source: 'embedded', isText: r.isText === true, url: r.isText === true ? url(`e${r.idx}`) : null }));
+  const embedded = rows.map((r): SubtitleTrack => ({ ...r, id: `e${r.idx}`, source: 'embedded', isText: r.isText === true, isImage: isImageSubtitle(r.codec), url: r.isText === true ? url(`e${r.idx}`) : null }));
   const files = (await sidecars(file.path)).map((s): SubtitleTrack => ({
-    id: s.id, source: 'file', title: null, codec: extname(s.name).slice(1).toLowerCase(), isDefault: false, isText: true, url: url(s.id),
+    id: s.id, source: 'file', title: null, codec: extname(s.name).slice(1).toLowerCase(), isDefault: false, isText: true, isImage: false, url: url(s.id),
     language: s.language, isForced: s.isForced, isHearingImpaired: s.isHearingImpaired,
   }));
   return [...files, ...embedded];
