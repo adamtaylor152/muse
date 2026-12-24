@@ -147,8 +147,10 @@ export function playbackPreferenceRoutes(app: FastifyInstance, { db }: { db: pg.
     const device = req.query.device ?? '';
     if (device) {
       // ponytail: counted, then written. Requests racing each other can overshoot by a few small rows; lock per person if that ever matters.
-      const { rows: [n] } = await db.query<{ n: number }>(`select count(*)::int as n from playback_preference where user_id = $1 and device not in ('', $2)`, [req.user.id, device]);
-      if (n!.n >= MAX_DEVICES) return reply.code(400).send({ error: `Choices can be kept for up to ${MAX_DEVICES} devices. Clear one first.` });
+      // Only a device not kept yet is turned away, so one already kept can always be changed or cleared.
+      const { rows: [n] } = await db.query<{ n: number; known: boolean | null }>(
+        `select count(*)::int as n, bool_or(device = $2) as known from playback_preference where user_id = $1 and device <> ''`, [req.user.id, device]);
+      if (n!.n >= MAX_DEVICES && !n!.known) return reply.code(400).send({ error: `Choices can be kept for up to ${MAX_DEVICES} devices. Clear one first.` });
     }
     await db.query(
       `insert into playback_preference (user_id, device, prefs) values ($1, $2, jsonb_strip_nulls($3::jsonb))

@@ -135,6 +135,10 @@ test('each person keeps their own choices, a device can override them, and the p
   for (let i = 0; i < 48; i++) assert.equal((await call('PATCH', `${P}?device=d${i}`, ann, { autoPlayNext: false })).statusCode, 200);
   assert.equal((await call('PATCH', `${P}?device=one-too-many`, ann, { autoPlayNext: false })).statusCode, 400, 'projector, den and 48 more: full');
   assert.equal((await call('PATCH', `${P}?device=den`, ann, { autoPlayNext: false })).statusCode, 200, 'a device already kept can still change');
+  // Even over the limit (requests that raced each other), a kept device can be cleared.
+  await db.query(`insert into playback_preference (user_id, device, prefs) select id, 'raced-in', '{"autoPlayNext": false}' from app_user where username = 'ann'`);
+  assert.deepEqual((await call('PATCH', `${P}?device=den`, ann, { autoPlayNext: null, audioLanguage: null, subtitleMode: null })).json().device, {});
+  assert.equal((await call('PATCH', `${P}?device=one-too-many`, ann, { autoPlayNext: false })).statusCode, 400);
   assert.equal((await call('PATCH', P, ann, [] as unknown as object)).statusCode, 400);
 
   await app.close();
