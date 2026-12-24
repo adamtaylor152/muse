@@ -8,7 +8,7 @@ import { parse } from '@muse/parser';
 import { waitForBulkAttention } from '../src/attention-bulk.ts';
 import { applyChanges, feedSync, rematchWork, reportRuleTags } from '../src/changes.ts';
 import { raise } from '../src/jobs.ts';
-import { BUILTIN_QUALITY_PACKS } from '../src/quality-packs.ts';
+import { BUILTIN_QUALITY_PACKS, fetchQualityPacks } from '../src/quality-packs.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -92,12 +92,20 @@ test('a reordered series re-syncs its episodes', { skip }, async () => {
   assert.equal((await db.query(`select count(*)::int as n from job where kind = 'sync-episodes' and payload->>'workId' = $1`, [id])).rows[0].n, 1);
 });
 
-test('MUSE ships no named release groups and serves no group lists', { skip }, async () => {
-  const app = buildApp({ db });
-  assert.equal((await app.inject({ url: '/api/quality/group-lists' })).statusCode, 404);
+test('MUSE ships no named release groups', async () => {
   const pack = JSON.parse(await readFile(new URL('../packs/attributes.json', import.meta.url), 'utf8'));
   assert.equal(pack.groupLists, undefined);
   assert.ok(BUILTIN_QUALITY_PACKS.every((p) => !p.target.groups));
+  // Packs from the aggregator lose any groups they carry.
+  const agg = { qualityPacks: async () => ({ version: '9', packs: [{ ...BUILTIN_QUALITY_PACKS[0]!, target: { ...BUILTIN_QUALITY_PACKS[0]!.target, groups: { trusted: ['ZQREMOTE'] } } }] }) };
+  const remote = await fetchQualityPacks(agg as never);
+  assert.equal(remote.source, 'aggregator');
+  assert.equal(remote.packs[0]!.target.groups, undefined);
+});
+
+test('the group-lists endpoint is gone', { skip }, async () => {
+  const app = buildApp({ db });
+  assert.equal((await app.inject({ url: '/api/quality/group-lists' })).statusCode, 404);
   await app.close();
 });
 

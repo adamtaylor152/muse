@@ -86,7 +86,7 @@ test('radarr: quality list, size definitions and language', () => {
 test('radarr: formats needed to reach the minimum score become Must', () => {
   const t = radarr.target;
   assert.deepEqual(t.hdr, { dv: 'must', hdr10plus: 'prefer', hdr10: 'prefer', hdr: 'prefer' });
-  assert.deepEqual(t.groups, { trusted: ['ZqMiXeDa', 'HQMUX'] });
+  assert.deepEqual(t.groups, { trusted: ['ZqMiXeDa', 'ZQHA'] });
   assert.deepEqual(t.editions, { IMAX: 'prefer' });
   assert.deepEqual(t.streamingServices, { DSNP: 'prefer' });
   assert.deepEqual(t.indexerFlags, { internal: 'prefer', freeleech: 'prefer' });

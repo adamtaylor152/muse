@@ -10,7 +10,7 @@ import { engineOptions } from './acquire.ts';
 import { can } from './auth.ts';
 import { logActivity, publish } from './jobs.ts';
 
-export const BUILTIN_PACKS_VERSION = '2026.12.1';
+export const BUILTIN_PACKS_VERSION = '2026.12.2';
 
 export type QualityPack = {
   id: string;
@@ -314,6 +314,8 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
     }
 
     const incoming: QualityTarget = { ...structuredClone(pack.target), name: req.body?.name?.trim() || existing?.name || pack.target.name };
+    // Packs carry no release groups; the admin's own lists survive a sync.
+    if (existing?.config.groups) incoming.groups = existing.config.groups;
     const diffs = diffQualityTargets(existing?.config ?? null, incoming);
     return {
       pack: { id: pack.id, name: pack.name, version: pack.version },
@@ -350,19 +352,22 @@ export function qualityPackRoutes(app: FastifyInstance, { db, agg }: { db: pg.Po
     const client = await db.connect();
     let targetId = req.body?.targetId ?? null;
     let targetName = req.body?.name?.trim() || pack.target.name;
+    let keptGroups: QualityTarget['groups'];
     try {
       await client.query('begin');
 
       if (targetId) {
-        const { rows: [cur] } = await client.query<{ id: string; name: string }>(`select id, name from quality_target where id = $1 for update`, [targetId]);
+        const { rows: [cur] } = await client.query<{ id: string; name: string; config: QualityTarget }>(`select id, name, config from quality_target where id = $1 for update`, [targetId]);
         if (!cur) {
           await client.query('rollback');
           return reply.code(404).send({ error: 'Quality target not found' });
         }
         targetName = req.body?.name?.trim() || cur.name;
+        keptGroups = cur.config.groups;
       }
 
       const config: QualityTarget = { ...structuredClone(pack.target), name: targetName };
+      if (keptGroups) config.groups = keptGroups;
       const currentHash = packConfigHash(pack.version, config);
       if (req.body?.expectedHash && req.body.expectedHash !== currentHash) {
         await client.query('rollback');

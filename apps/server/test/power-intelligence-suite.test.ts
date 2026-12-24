@@ -145,6 +145,14 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     assert.equal(applyRes.statusCode, 200);
     const targetId = applyRes.json().targetId as string;
 
+    // An admin's own release groups survive a re-sync: packs carry none of their own.
+    await db.query(`update quality_target set config = jsonb_set(config::jsonb, '{groups}', '{"blocked":["ZQOWN"]}')::json where id = $1`, [targetId]);
+    const resyncPreview = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-4k-remux-hdr/preview', payload: { targetId } });
+    assert.ok(!resyncPreview.json().diffs.some((d: { field: string }) => d.field === 'groups'));
+    const resync = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-4k-remux-hdr/apply', payload: { targetId, expectedHash: resyncPreview.json().configHash } });
+    assert.equal(resync.statusCode, 200);
+    assert.deepEqual((await db.query(`select config->'groups' as g from quality_target where id = $1`, [targetId])).rows[0].g, { blocked: ['ZQOWN'] });
+
     // Duplicate create without targetId returns 409 instead of silently overwriting
     const dupApply = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-4k-remux-hdr/apply', payload: {} });
     assert.equal(dupApply.statusCode, 409);

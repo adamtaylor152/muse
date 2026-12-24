@@ -949,7 +949,9 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     const candidateYear = Number(last[1]);
     if (candidateYear >= 1900 && candidateYear <= maxYear) {
       year = candidateYear;
-      work = (work.slice(0, last.index) + ' ' + work.slice(last.index + last[0].length)).trim();
+      // A lone all-caps token after "(year)" is a tag, never part of the title ("Film (2010) TAG").
+      const tail = work.slice(last.index + last[0].length);
+      work = (work.slice(0, last.index) + ' ' + (/^\s*(?=[A-Z0-9.-]*[A-Z])[A-Z0-9][A-Z0-9.-]{1,11}\s*$/.test(tail) ? '' : tail)).trim();
     }
   }
 

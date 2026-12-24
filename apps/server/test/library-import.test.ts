@@ -103,6 +103,13 @@ test('parseNfoContent extracts Kodi/Plex/Jellyfin XML tags and bare provider URL
   ]);
 });
 
+test('extractFolderMeta drops a lone tag after the year without knowing any names', () => {
+  assert.deepEqual(extractFolderMeta('Big Buck Bunny (2008) ZQTAG', 'movie'), { title: 'Big Buck Bunny', year: 2008, country: null, altTitles: [] });
+  assert.equal(extractFolderMeta('Big Buck Bunny (2008) ZQ.TAG', 'movie').title, 'Big Buck Bunny');
+  // Real words and multi-word tails after the year are kept for the normal cleaners.
+  assert.equal(extractFolderMeta('Sintel (2010) Second draft', 'movie').title, 'Sintel Second draft');
+});
+
 test('extractFolderMeta handles trailing articles, years in titles, editions, country tags, dual titles, and filename rescue', () => {
   assert.deepEqual(extractFolderMeta('Godfather, The (1972)', 'movie'), {
     title: 'The Godfather', year: 1972, country: null, altTitles: [],

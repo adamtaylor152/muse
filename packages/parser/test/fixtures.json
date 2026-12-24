@@ -101,14 +101,14 @@
   }
  },
  {
-  "name": "The.Daily.Roundup.2024.03.15.1080p.WEB.h264-EDITH",
+  "name": "The.Daily.Roundup.2024.03.15.1080p.WEB.h264-ZQEB",
   "expect": {
    "title": "The Daily Roundup",
    "airDate": "2024-03-15",
    "resolution": "1080p",
    "source": "web",
    "videoCodec": "h264",
-   "releaseGroup": "EDITH"
+   "releaseGroup": "ZQEB"
   }
  },
  {

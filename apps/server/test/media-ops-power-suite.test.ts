@@ -114,6 +114,9 @@ test('pure helpers: subtitle HI/ad cleaning, ±ms timestamp shifting, and safe Z
   assert.ok(!cleaned.content.includes('PAUL:'));
   assert.ok(!cleaned.content.includes('[music playing]'));
   assert.ok(!cleaned.content.includes('OpenSubtitles.org'));
+  const ad = cleanSubtitleContent(['1', '00:00:01,000 --> 00:00:02,000', 'Downloaded from ExampleSite Subtitles', '', '2', '00:00:03,000 --> 00:00:04,000', 'Hello there.', ''].join('\n'));
+  assert.equal(ad.removedCues, 1);
+  assert.ok(ad.content.includes('Hello there.'));
   assert.ok(cleaned.content.includes('Fear is the mind-killer.'));
 
   const shifted = shiftSubtitleContent(cleaned.content, 1500);

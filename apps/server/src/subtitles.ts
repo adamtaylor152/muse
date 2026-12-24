@@ -137,7 +137,7 @@ async function writeSubtitleSafely(
 
 // ---------- Subtitle Cleaning & Timestamp Shifting Utilities ----------
 
-const AD_CUE_RE = /(opensubtitles\.org|subscene\.com|addic7ed\.com|podnapisi\.net|subdl\.com|sync(?:ed)?\s*(?:&|and)\s*correct(?:ed)?\s*by|subtitles?\s*by\b|advertise your product|support us and become vip)/i;
+const AD_CUE_RE = /(opensubtitles\.org|subscene\.com|addic7ed\.com|podnapisi\.net|subdl\.com|sync(?:ed)?\s*(?:&|and)\s*correct(?:ed)?\s*by|subtitles?\s*by\b|downloaded\s+from\s+\S+|advertise your product|support us and become vip)/i;
 
 /** Strips hearing-impaired sound/speaker cues (`[music playing]`, `(sighs)`, `♪ ... ♪`) and watermark/ad cues from an SRT. */
 export function cleanSubtitleContent(raw: string): { content: string; removedCues: number; cleanedLines: number } {
