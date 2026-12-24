@@ -263,7 +263,7 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     '/api/collections', '/api/collections/:id', '/api/works/:id/collections', '/api/playlists', '/api/playlists/:id',
   ],
   POST: [
-    '/api/me/password', '/api/me/api-key', '/api/profiles', '/api/profiles/:id/switch', '/api/library/lookup', '/api/playback/decision', '/api/video/files/:id/stream-url',
+    '/api/me/password', '/api/me/api-key', '/api/profiles', '/api/profiles/:id/switch', '/api/devices/sign-in/check', '/api/devices/sign-in/approve', '/api/devices/sign-in/refuse', '/api/library/lookup', '/api/playback/decision', '/api/video/files/:id/stream-url',
     '/api/playback/sessions', '/api/playback/sessions/:id/progress', '/api/playback/sessions/:id/pause',
     '/api/playback/sessions/:id/stop', '/api/playback/sessions/:id/heartbeat',
     '/api/playlists', '/api/playlists/:id/items', // their own playlists; a title they may not see cannot be added
