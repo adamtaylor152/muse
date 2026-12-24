@@ -47,6 +47,8 @@ import { pruneOrphanStagedImports } from './import-queue.ts';
 import { ffprobeAvailable, mediaInfoPatch } from './mediainfo.ts';
 import { indexStreamsJob, probeFileStreams } from './streams.ts';
 import { sweepTrickplay, trickplayEnabled } from './trickplay.ts';
+import { sweepChapters } from './markers.ts';
+import { canDetectMarkers, markerDetectionEnabled, sweepMarkers } from './markers-detect.ts';
 import { enforcePlaybackPolicy, reapStalePlayback } from './playback.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
@@ -498,7 +500,14 @@ export function coreHandlers(
     // Scrub previews go after the stream facts they depend on, and only once those are all in.
     'index-streams': async () => {
       const more = await indexStreamsJob(db);
-      if (more || !trickplayEnabled() || !(await ffprobeAvailable())) return more;
+      if (more || !(await ffprobeAvailable())) return more;
+      if (await sweepChapters(db)) return { rescheduleAfterMs: 1000 };
+      // Intros and credits before scrub previews: a season takes seconds, a library's previews take days.
+      if (markerDetectionEnabled() && await canDetectMarkers()) {
+        const markers = await sweepMarkers(db);
+        if (markers.remaining && markers.seasons > 0) return { rescheduleAfterMs: 1000 };
+      }
+      if (!trickplayEnabled()) return;
       const previews = await sweepTrickplay(db);
       if (previews.remaining && previews.made > 0) return { rescheduleAfterMs: 1000 };
     },
