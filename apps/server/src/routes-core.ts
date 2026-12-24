@@ -1613,6 +1613,7 @@ export function coreRoutes(
   // Server-sent events: activity, attention, queue progress. No refresh buttons.
   let sseClosing = false;
   const activeSse = new Set<() => void>();
+  const sseOpen = new Map<string, number>(); // open event streams per person
   app.addHook('preClose', (done) => {
     sseClosing = true;
     for (const closeStream of [...activeSse]) closeStream();
@@ -1622,6 +1623,10 @@ export function coreRoutes(
 
   app.get('/api/events', (req, reply) => {
     if (sseClosing) return reply.code(503).send({ error: 'Server is shutting down' });
+    // Twenty open streams a person (every tab and device has one): past that, the newest is refused.
+    const who = req.user?.id ?? 'local';
+    if ((sseOpen.get(who) ?? 0) >= 20) return reply.code(429).send({ error: 'Too many open connections for this account. Close a tab and try again.' });
+    sseOpen.set(who, (sseOpen.get(who) ?? 0) + 1);
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     reply.raw.write(': connected\n\n');
     const isAdmin = !req.user || can(req.user, 'admin');
@@ -1650,6 +1655,7 @@ export function coreRoutes(
     }, 25_000);
     ping.unref();
     let closed = false;
+    let counted = true;
     const onSessionRevoked = (revokedHash: string) => {
       if (sessionHash && revokedHash === sessionHash) closeStream();
     };
@@ -1668,6 +1674,9 @@ export function coreRoutes(
       authEvents.off('user-revoked', onUserRevoked);
       authEvents.off('setup-complete', onSetupComplete);
       activeSse.delete(closeStream);
+      if (!counted) return;
+      counted = false;
+      if ((sseOpen.get(who) ?? 1) <= 1) sseOpen.delete(who); else sseOpen.set(who, sseOpen.get(who)! - 1);
     };
     const closeStream = () => {
       cleanup();
@@ -1679,6 +1688,8 @@ export function coreRoutes(
     authEvents.on('user-revoked', onUserRevoked);
     authEvents.on('setup-complete', onSetupComplete);
     req.raw.on('close', cleanup);
+    // A connection that went away while the request was being checked has already said so: nothing would ever tidy it.
+    if (req.raw.destroyed || reply.raw.destroyed) cleanup();
   });
 }
 

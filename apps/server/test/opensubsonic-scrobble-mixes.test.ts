@@ -73,6 +73,17 @@ test('OpenSubsonic API, two-way scrobbling, and Daily Mixes work end-to-end', as
     const badPing = await app.inject({ method: 'GET', url: `/rest/ping.view?u=${username}&p=wrong&f=json` });
     assert.equal(badPing.json()['subsonic-response'].status, 'failed');
 
+    // Wrong passwords are counted per address and name: after 30 in ten minutes, even the right one waits there.
+    // Other addresses, other names at that address, and requests that name nobody are not held up.
+    const elsewhere = { remoteAddress: '203.0.113.50' };
+    for (let i = 0; i < 40; i++) await app.inject({ method: 'GET', url: '/rest/ping.view?f=json', ...elsewhere });
+    for (let i = 0; i < 30; i++) await app.inject({ method: 'GET', url: `/rest/ping.view?u=${username}&p=wrong${i}&f=json`, ...elsewhere });
+    const held = await app.inject({ method: 'GET', url: `/rest/ping.view?${authQs}&f=json`, ...elsewhere });
+    assert.deepEqual([held.statusCode, held.json()['subsonic-response'].status, Number(held.headers['retry-after']) > 0], [429, 'failed', true]);
+    assert.equal((await app.inject({ method: 'GET', url: '/rest/ping.view?u=someone-else&p=x&f=json', ...elsewhere })).statusCode, 200);
+    // Sent together, guesses are not all answered before the first is counted: at most 60 are looked at.
+    const burst = await Promise.all(Array.from({ length: 200 }, (_, i) => app.inject({ method: 'GET', url: `/rest/ping.view?u=burst&p=g${i}&f=json`, remoteAddress: '203.0.113.51' })));
+    assert.ok(burst.filter((r) => r.statusCode !== 429).length <= 60, `${burst.filter((r) => r.statusCode !== 429).length} answered`);
     const jsonPing = await app.inject({ method: 'GET', url: `/rest/ping.view?${authQs}&f=json` });
     assert.equal(jsonPing.statusCode, 200);
     assert.equal(jsonPing.json()['subsonic-response'].status, 'ok');

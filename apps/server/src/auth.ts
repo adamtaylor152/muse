@@ -91,12 +91,22 @@ function hashEqual(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
+/** Keys one limiter remembers. Past this the oldest are forgotten: a flood of made-up keys cannot grow it without end. */
+const LIMITER_KEYS = 20_000;
 export function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
   const hits = new Map<string, number[]>();
+  let swept = 0;
   return {
+    /** Seconds until `key` may try again, 0 when it may now. Counts nothing. */
+    blocked(key: string, now = Date.now()): number {
+      const arr = (hits.get(key) ?? []).filter((ts) => ts > now - windowMs);
+      return arr.length >= maxAttempts ? Math.max(1, Math.ceil(((arr[0] ?? now) + windowMs - now) / 1000)) : 0;
+    },
     check(key: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
       const cutoff = now - windowMs;
       const arr = (hits.get(key) ?? []).filter((ts) => ts > cutoff);
+      // Put back at the end, so the keys forgotten first are the ones unused longest, never one being hammered now.
+      hits.delete(key);
       if (arr.length >= maxAttempts) {
         const oldest = arr[0] ?? now;
         const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
@@ -105,11 +115,14 @@ export function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
       }
       arr.push(now);
       hits.set(key, arr);
-      if (hits.size > 2000) {
+      // Swept at most every ten seconds: walking every key on every request is itself a way to stall the server.
+      if (hits.size > 2000 && now - swept > 10_000) {
+        swept = now;
         for (const [k, v] of hits) {
           if (v.every((ts) => ts <= cutoff)) hits.delete(k);
         }
       }
+      for (const k of hits.keys()) { if (hits.size <= LIMITER_KEYS) break; hits.delete(k); }
       return { allowed: true, retryAfterSec: 0 };
     },
   };
@@ -613,6 +626,17 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   const f = fx ?? fetch;
   authGuard(app, db);
   const loginLimiter = createAuthRateLimiter(20, 15 * 60_000);
+  // Starting a sign-in with Plex, Jellyfin or single sign-on needs no account and makes Muse call another service:
+  // 30 starts per address in ten minutes, so nobody can queue calls to it without end.
+  const startLimiter = createAuthRateLimiter(30, 10 * 60_000);
+  // Asking how a started sign-in is going also reaches the other service, and a waiting page asks every second or two.
+  const askLimiter = createAuthRateLimiter(600, 10 * 60_000);
+  const tooManyStarts = (req: FastifyRequest, reply: FastifyReply, limiter = startLimiter): boolean => {
+    const rate = limiter.check(`start:${authClientIp(req)}`);
+    if (rate.allowed) return false;
+    void reply.header('retry-after', String(rate.retryAfterSec)).code(429).send({ error: 'Too many sign-in attempts. Please try again later.' });
+    return true;
+  };
   const pinLimiter = createAuthRateLimiter(10, 15 * 60_000);
   const authPinNonces = new Map<number, { nonceHash: string; expiresAt: number }>();
   const mePinOwners = new Map<number, { userId: string; expiresAt: number }>();
@@ -653,6 +677,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   app.post<{ Body: { username: string; password: string } }>('/api/auth/setup', {
     schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string', minLength: 1 }, password: { type: 'string', minLength: 8 } } } },
   }, async (req, reply) => {
+    // Checked before the password is hashed: once Muse is set up this route is a cheap "no", not free work for anyone who asks.
+    if ((await userCount(db)) > 0) return reply.code(409).send({ error: 'MUSE is already set up. Sign in instead.' });
     const pwHash = await hashPassword(req.body.password);
     const c = await db.connect();
     let userId: string | undefined;
@@ -714,6 +740,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   // Plex sign-in: the owner becomes admin on first run; afterwards, people the owner shares their server with can sign in.
   const plexClientId = () => installClientId(db);
   app.post('/api/auth/plex', async (req, reply) => {
+    if (tooManyStarts(req, reply)) return reply;
     prunePins();
     const pin = await createPin({ clientId: await plexClientId(), product: 'MUSE', fetch: f });
     const pinNonce = b64url(randomBytes(24));
@@ -727,6 +754,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   /** People the owner shares Plex with: friends plus Plex Home members. */
   const plexPeople = (ownerToken: string) => plexPeopleOf(ownerToken, f);
   app.post<{ Params: { id: string }; Querystring: { invite?: string } }>('/api/auth/plex/:id', async (req, reply) => {
+    if (tooManyStarts(req, reply, askLimiter)) return reply;
     prunePins();
     const pinId = Number(req.params.id);
     const pinEntry = Number.isInteger(pinId) ? authPinNonces.get(pinId) : undefined;
@@ -865,6 +893,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   app.post<{ Params: { token: string }; Body: { username: string; password: string } }>('/api/auth/invite/:token', {
     schema: { body: { type: 'object', required: ['username', 'password'], properties: { username: { type: 'string', minLength: 1, maxLength: 60 }, password: { type: 'string', minLength: 8 } } } },
   }, async (req, reply) => {
+    // The invite first: without a valid one this route says nothing about which usernames exist.
+    if (!(await db.query(`select 1 from invite where token_hash = $1 and used_at is null and expires_at > now()`, [hashToken(req.params.token)])).rowCount) return reply.code(410).send({ error: INVITE_GONE });
     const taken = (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [req.body.username])).rowCount;
     if (taken) return reply.code(409).send({ error: 'That username is taken. Pick another.' });
     const id = await redeemInvite(db, req.params.token, async (c, inv) =>
@@ -1020,8 +1050,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
     // A Plex Home profile is a separate account here, without this person's playback rules: not a way around them.
     if (Object.keys(req.user.playback ?? {}).length) return reply.code(403).send({ error: 'Your account has playback limits, so it cannot switch to a Plex Home profile here.' });
-    const rate = pinLimiter.check(`plex-home:${req.user.id}:${authClientIp(req)}`);
+    // The person's own count first: once it is spent, no further address is remembered for them.
     const userRate = pinLimiter.check(`plex-home-user:${req.user.id}`);
+    const rate = userRate.allowed ? pinLimiter.check(`plex-home:${req.user.id}:${authClientIp(req)}`) : { allowed: true, retryAfterSec: 0 };
     if (!rate.allowed || !userRate.allowed) {
       reply.header('retry-after', String(Math.max(rate.retryAfterSec, userRate.retryAfterSec)));
       return reply.code(429).send({ error: 'Too many PIN attempts. Please wait a few minutes.' });
@@ -1241,7 +1272,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   });
 
   // ---------- Jellyfin Quick Connect sign-in ----------
-  app.get('/api/auth/jellyfin/quick-connect', async () => {
+  app.get('/api/auth/jellyfin/quick-connect', async (req, reply) => {
+    if (tooManyStarts(req, reply, askLimiter)) return reply;
     const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; name: string; settings: { url: string } }>(
       `select kind, name, settings from media_server where kind = 'jellyfin' order by created_at limit 1`,
     );
@@ -1251,7 +1283,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     return { enabled, ...(enabled ? { serverName: srv.name } : {}) };
   });
 
-  app.post('/api/auth/jellyfin/quick-connect', async (_req, reply) => {
+  app.post('/api/auth/jellyfin/quick-connect', async (req, reply) => {
+    if (tooManyStarts(req, reply)) return reply;
     const { rows: [srv] } = await db.query<{ kind: 'jellyfin'; name: string; settings: { url: string } }>(
       `select kind, name, settings from media_server where kind = 'jellyfin' order by created_at limit 1`,
     );
@@ -1281,6 +1314,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       },
     },
   }, async (req, reply) => {
+    if (tooManyStarts(req, reply, askLimiter)) return reply;
     const { rows: [srv] } = await db.query<{ kind: 'jellyfin'; settings: { url: string } }>(
       `select kind, settings from media_server where kind = 'jellyfin' order by created_at limit 1`,
     );
@@ -1305,8 +1339,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   });
 
   app.get('/api/auth/oidc/start', async (req, reply) => {
+    if (tooManyStarts(req, reply)) return reply;
     const cfg = await getSetting<OidcConfig>(db, 'oidc');
     if (!cfg?.issuer) return reply.code(400).send({ error: 'Single sign-on isn’t set up' });
+    // A sign-in that was started and never finished leaves its state behind: gone after ten minutes, as its cookie is.
+    await db.query(`delete from setting where key like 'oidc:state:%' and jsonb_typeof(value->'at') = 'number' and (value->>'at')::bigint < $1`, [Date.now() - 10 * 60_000]);
     const d = await discover(cfg, f);
     const state = b64url(randomBytes(16));
     const nonce = b64url(randomBytes(16));

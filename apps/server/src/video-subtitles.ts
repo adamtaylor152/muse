@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
+import { gate, GateFull } from './gate.ts';
 import { cacheDir } from './paths.ts';
 import { isImageSubtitle } from './mediainfo.ts';
 import { probeFileStreams } from './streams.ts';
@@ -80,6 +81,7 @@ export async function subtitleTracks(db: pg.Pool, file: PlayableFile): Promise<S
 }
 
 const run = promisify(execFile);
+const converting = gate(2, 20, 30_000); // nobody waits more than half a minute for a place
 const pending = new Map<string, Promise<string>>();
 
 /**
@@ -109,9 +111,9 @@ async function webvtt(source: string, streamIdx: number | null): Promise<string>
       }
       try {
         // -nostdin and no shell: the path is an argument, never a command.
-        // ponytail: one ffmpeg per track asked for, no queue; a limit when a busy server shows it needs one.
-        await run(resolveBin('ffmpeg'), ['-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file', ...input, '-i', source, '-map', streamIdx === null ? '0:s:0' : `0:${streamIdx}`, '-c:s', 'webvtt', '-f', 'webvtt', tmp],
-          { timeout: 5 * 60_000, maxBuffer: 1024 * 1024 });
+        // Two conversions at a time for the whole server, twenty waiting; past that the request is refused (503).
+        await converting(() => run(resolveBin('ffmpeg'), ['-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file', ...input, '-i', source, '-map', streamIdx === null ? '0:s:0' : `0:${streamIdx}`, '-c:s', 'webvtt', '-f', 'webvtt', tmp],
+          { timeout: 5 * 60_000, maxBuffer: 1024 * 1024 }));
         await rename(tmp, out);
         return await readFile(out, 'utf8');
       } finally {
@@ -159,6 +161,7 @@ export function videoSubtitleRoutes(app: FastifyInstance, { db }: { db: pg.Pool 
       // no-cache: asked again each time, so a change of rating cap or a replaced file takes effect at once.
       return reply.header('content-type', 'text/vtt; charset=utf-8').header('cache-control', 'private, no-cache').header('x-content-type-options', 'nosniff').send(vtt);
     } catch (err) {
+      if (err instanceof GateFull) return reply.code(503).header('retry-after', '10').send({ error: err.message });
       req.log.warn({ err, fileId: file.id, track: id }, 'subtitle conversion failed');
       return reply.code(502).send({ error: 'Muse could not read these subtitles.' });
     }

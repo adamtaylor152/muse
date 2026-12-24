@@ -206,7 +206,7 @@ const WAIT_AHEAD = 3;
 export type Tuning = { tonemap: boolean; preset: Preset; throttle: boolean; keepBehindSec: number };
 const TUNING: Tuning = { tonemap: true, preset: 'veryfast', throttle: true, keepBehindSec: 60 };
 /** Streams one person may have at once; starting another ends their least recently used. */
-const MAX_PER_PERSON = 3;
+const MAX_PER_PERSON = 3; // and never every slot the server has: see create()
 /** Segments a stream gives out before a playback session has to be playing it (a player fills its buffer before the viewer presses play). */
 const FREE_SEGMENTS = 12;
 const IDLE_KILL_MS = 45_000, IDLE_REMOVE_MS = 15 * 60_000, SEGMENT_TIMEOUT_MS = 60_000;
@@ -348,8 +348,19 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
 
     /** Makes a transcode and starts ffmpeg at the segment that holds `startSec`. 'busy' when as many are running as allowed. */
     async create(input: { userId: string | null; file: PlayableFile; plan: TranscodePlan; segments: Segments; startSec?: number; kbps?: number | null; decision?: PlaybackDecision['decision']; reasons?: string[] }): Promise<Transcode | 'busy'> {
-      const theirs = [...all.values()].filter((x) => x.userId === input.userId).sort((a, b) => a.usedAt - b.usedAt);
-      for (const old of theirs.slice(0, Math.max(0, theirs.length - MAX_PER_PERSON + 1))) await api.remove(old.id);
+      // Read before counting: nothing may wait between counting this person's streams and adding the new one, or
+      // several asked for together would each see none.
+      const slots = Math.max(1, await (opts.maxConcurrent?.() ?? 3));
+      // One person never holds every slot: with three slots (the default) that is two streams each, so someone else
+      // can always start one. Their oldest stream ends to make room for the new one.
+      // (A server with a single slot has nothing to share out: there the slot itself is the limit.)
+      const perPerson = slots > 1 ? Math.min(MAX_PER_PERSON, slots - 1) : MAX_PER_PERSON;
+      // Counted again after each one ends, because ending one waits and another of theirs may have started meanwhile.
+      for (;;) {
+        const theirs = [...all.values()].filter((x) => x.userId === input.userId).sort((a, b) => a.usedAt - b.usedAt);
+        if (theirs.length < perPerson) break;
+        await api.remove(theirs[0]!.id);
+      }
       const id = randomUUID();
       const t: Transcode = {
         id, userId: input.userId, file: input.file, path: input.file.path, plan: input.plan, segments: input.segments, dir: join(mine, id),
