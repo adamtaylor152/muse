@@ -113,6 +113,13 @@ Gives the server its own HTTPS name on the LAN (`<id>.lan.muse360.tv`, same port
 | GET | `/api/auth/local-https/ping` | Public, `Access-Control-Allow-Origin: *`. `{ ok: true }`: the web app checks the HTTPS name reaches us before moving over. |
 | POST | `/api/auth/local-https/claim` | Public, HTTPS only. `{ code }`: trades a hand-off code for a session cookie. 400 over plain HTTP or for a used/expired code. |
 
+### Server certificate (`server-cert.ts`)
+The server makes one long-lived key and a self-signed certificate (20 years; renewed around the same key a year before it ends), keeps the key sealed, and shows the certificate to TLS clients that connect by address on the usual port. Clients that name the local HTTPS host get that certificate instead. Apps pin it at pairing: see "Connecting from outside" under the Muse Playback API.
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/auth/server-certificate` | Public. `{ sha256, spkiSha256, notAfter, pem }`: the certificate's SHA-256 (hex), its public key's SHA-256 (base64), when it ends, and the certificate itself. |
+
 ### Library (`app.ts`, `routes-core.ts`)
 | Method | Path | What it does |
 |---|---|---|
@@ -210,7 +217,7 @@ Gives the server its own HTTPS name on the LAN (`<id>.lan.muse360.tv`, same port
 | POST | `/api/v1/music/offline/manifest/batch` | `{ items: [{ kind: liked\|playlist\|album, id?, mbid? }], profile?, format?: aac\|opus\|mp3\|flac }`: Multi-collection mobile offline download planner returning per-bundle track IDs, deduplicated track download assets with deterministic `etag`s, and total byte estimates. |
 | GET | `/api/v1/music/mobile/discovery` | Public. Server discovery payload (`protocolVersion`, `serverId`, `serverName`, `lanUrl`, `publicUrl`, `authRequired`, `authMethods`) used by native mobile clients for LAN/WAN auto-routing. |
 | POST | `/api/v1/auth/mobile/login` | Public (rate-limited). `{ username, password, clientDeviceId, deviceName, platform, appVersion? }`: authenticate a native mobile device and issue revocable Bearer access + rotating refresh tokens. |
-| POST | `/api/v1/music/mobile/pair` | Authenticated. `{ serverName?, lanUrl?, publicUrl? }`: generate a 5-minute single-use QR pairing code and `musemusic://pair?...` URI for the signed-in user. |
+| POST | `/api/v1/music/mobile/pair` | Authenticated. `{ serverName?, lanUrl?, publicUrl? }`: generate a 5-minute single-use QR pairing code and `musemusic://pair?...` URI (which carries `pin`, the server certificate's fingerprint; the answer has it as `certificate: { sha256, spkiSha256 }`) for the signed-in user. |
 | POST | `/api/v1/auth/mobile/pair/redeem` | Public (rate-limited). `{ code, clientDeviceId, deviceName, platform, appVersion? }`: atomically redeem a single-use QR pairing code for scoped mobile Bearer + refresh tokens. |
 | POST | `/api/v1/auth/mobile/refresh` | Public. `{ refreshToken, deviceName?, appVersion? }`: rotate mobile access and refresh tokens with replay/theft detection (reusing an already-rotated token revokes the device family). |
 | GET, DELETE | `/api/v1/music/mobile/devices`, `/api/v1/music/mobile/devices/:id` | List connected native mobile devices (`?all=1` for admins) or revoke a device immediately (invalidating its Bearer token and terminating active SSE streams). |
@@ -504,12 +511,14 @@ The API that Muse's own TV and mobile apps are built against. Everything an app 
 | Step | Request | Answer |
 |---|---|---|
 | Ask for a code | `POST /api/v1/auth/device/start` `{ clientDeviceId, deviceName, platform, appVersion? }`. `clientDeviceId`: an id the app makes once and keeps (1 to 120 characters). `platform`: `tvos`, `androidtv`, `firetv`, `ios`, `ipados`, `android`, `other`. | 201 `{ userCode, deviceCode, approvePath, expiresAt, pollSeconds }`. Show `userCode` (like `ABCD-2345`) and tell the person to open Muse in a browser, Settings, Devices. `approvePath` added to the server's address makes a link or QR code that opens that page with the code filled in. Keep `deviceCode` secret. |
-| Wait | `POST /api/v1/auth/device/poll` `{ deviceCode }` every `pollSeconds`. | 202 `{ status: "pending", pollSeconds }` until decided. 200 once: `{ status: "approved", deviceId, accessToken, accessExpiresAt, refreshToken, refreshExpiresAt, user: { id, username, avatar } }`. 410 `{ code: "device-code-gone" }`: refused, expired (ten minutes) or already collected; start again. |
+| Wait | `POST /api/v1/auth/device/poll` `{ deviceCode }` every `pollSeconds`. | 202 `{ status: "pending", pollSeconds }` until decided. 200 once: `{ status: "approved", deviceId, accessToken, accessExpiresAt, refreshToken, refreshExpiresAt, user: { id, username, avatar }, server: { certificate: { sha256, spkiSha256 } } }`. Keep `server.certificate`: it is how the device recognises this server from outside the home (see "Connecting from outside" below). 410 `{ code: "device-code-gone" }`: refused, expired (ten minutes) or already collected; start again. |
 | Use | Send `Authorization: Bearer <accessToken>` on every request. | |
 | Renew | `POST /api/v1/auth/mobile/refresh` `{ refreshToken }` before `accessExpiresAt` or after a 401. | `{ accessToken, accessExpiresAt, refreshToken, refreshExpiresAt }`. Each refresh token works once: store the new pair. A 401 here means the device was signed out; go back to asking for a code. |
 | Profiles | `GET /api/v1/profiles`, `POST /api/v1/profiles/:id/switch` `{ pin? }` | The household's profiles, and moving this device to one of them. |
 
 The person can rename the device or sign it out on the Devices page (`/api/devices`); a signed-out device's tokens and signed addresses stop working at once.
+
+**Connecting from outside.** The server answers TLS on its usual port with its own self-signed certificate when a client connects by address. Nothing vouches for that certificate except pairing: an app that learned `server.certificate` at home connects with `https://<address>:<port>`, turns off the usual certificate checks for that connection only, and accepts it only if the certificate shown has that fingerprint. `sha256` is the SHA-256 of the certificate (lower-case hex); `spkiSha256` is the SHA-256 of its public key (base64) and stays the same when the certificate is renewed, so pin that one. On a mismatch, do not connect and do not send the token. A phone pairing by QR code gets the same value as `pin` in the code (base64url of `spkiSha256`) and as `certificate` in the answers of `POST /api/music/mobile/pair` and `POST /api/auth/mobile/pair/redeem`. `GET /api/v1/auth/server-certificate` (public) gives `{ sha256, spkiSha256, notAfter, pem }` for showing or checking, but take the fingerprint to trust from pairing, done on the home network, never from this route over a network you do not trust. A browser cannot do this, so the web app away from home still needs a domain or Tailscale.
 
 **2. Browse.**
 

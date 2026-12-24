@@ -49,6 +49,16 @@ export type MobilePairingCreateResponse = {
   serverName: string;
   lanUrl: string;
   publicUrl: string | null;
+  /** The server's own certificate, for an app to pin (also in the QR code as `pin`). */
+  certificate?: ServerCertificatePin;
+};
+
+/** How an app recognises the server it paired with when it connects from outside: either value identifies the certificate. */
+export type ServerCertificatePin = {
+  /** SHA-256 of the certificate, lower-case hex. */
+  sha256: string;
+  /** SHA-256 of the certificate's public key (SubjectPublicKeyInfo), base64. */
+  spkiSha256: string;
 };
 
 export type MobilePairingPayload = {
@@ -57,6 +67,8 @@ export type MobilePairingPayload = {
   publicUrl: string | null;
   serverName: string | null;
   serverId: string | null;
+  /** SHA-256 of the server certificate's public key, base64url: trust only a connection that shows it. */
+  pin?: string | null;
 };
 
 export type MobileAuthSessionResponse = {
