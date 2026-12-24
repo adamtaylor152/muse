@@ -648,6 +648,8 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     { kind: 'page', id: 's-setup', label: 'First-time setup wizard', sub: 'Guided onboarding', path: '/setup' },
     { kind: 'page', id: 's-health', label: 'Health, disk space & tasks', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=health' },
     { kind: 'page', id: 's-quality', label: 'Quality targets', sub: 'Settings → Quality and downloads', path: '/settings', hash: '#/settings?s=quality' },
+    { kind: 'page', id: 's-devices', label: 'Devices and sign-in history', sub: 'Settings → People and access', path: '/settings', hash: '#/settings?s=devices' },
+    { kind: 'page', id: 's-profiles', label: 'Profiles: who’s watching', sub: 'Settings → You', path: '/settings', hash: '#/settings?s=profiles' },
     { kind: 'page', id: 's-libraries', label: 'Libraries', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=libraries' },
     { kind: 'page', id: 's-files', label: 'Naming and importing files', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=files' },
     { kind: 'page', id: 's-subtitles', label: 'Subtitles', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=subtitles' },

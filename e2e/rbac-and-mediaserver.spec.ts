@@ -262,6 +262,39 @@ test('Multi-user RBAC & non-admin flows: Settings, Music, Queue redaction, Calen
   expect(pageErrors).toEqual([]);
 });
 
+test('Profiles and devices: a member adds a profile with a PIN, switches to it and back, and sees this device', async ({ page }) => {
+  const pin = String(1000 + Math.floor(Math.random() * 9000));
+  const me = async () => ((await (await page.request.get('/api/me')).json()) as { username: string }).username;
+  await login(page, memberUser, memberPass);
+  await freshGotoAndDismissOnboarding(page, '/#/settings?s=profiles');
+  await page.getByRole('button', { name: 'Add a profile' }).click();
+  await page.getByLabel('Name', { exact: true }).fill('E2E Kid');
+  await page.getByPlaceholder('4 to 8 digits').fill(pin);
+  await page.getByRole('button', { name: 'Add profile' }).click();
+
+  // The picker appears once there is someone to switch to; a profile with a PIN asks for it.
+  await page.locator('.profile-tile', { hasText: 'E2E Kid' }).click();
+  await page.getByLabel('PIN for E2E Kid').fill(pin);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect.poll(me, { timeout: 15_000 }).toBe('E2E Kid');
+
+  // The profile sees its own device, and cannot manage profiles.
+  await freshGotoAndDismissOnboarding(page, '/#/settings?s=devices');
+  await expect(page.getByText('This device')).toBeVisible({ timeout: 15_000 });
+  await freshGotoAndDismissOnboarding(page, '/#/settings?s=profiles');
+  await expect(page.locator('.profile-tile', { hasText: 'E2E Kid' })).toContainText('In use', { timeout: 15_000 });
+  await expect(page.getByRole('button', { name: 'Add a profile' })).toHaveCount(0);
+
+  // Going back to the account's own profile takes the account password.
+  await page.locator('.profile-tile', { hasText: memberUser }).click();
+  await page.getByLabel(/Account password/).fill(memberPass);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await expect.poll(me, { timeout: 15_000 }).toBe(memberUser);
+
+  const profiles = (await (await page.request.get('/api/profiles')).json()) as { id: string; managed: boolean }[];
+  for (const p of profiles.filter((x) => x.managed)) expect((await page.request.delete(`/api/profiles/${p.id}`)).ok()).toBeTruthy();
+});
+
 test('Media Server Phases 1–4: Jellyfin Quick Connect, Favorites sync UI, Plex Fix Match, Labels, Multi-Server Sharing & Webhooks', async ({ page }) => {
   const pageErrors: string[] = [];
   const forbiddenResponses: string[] = [];
