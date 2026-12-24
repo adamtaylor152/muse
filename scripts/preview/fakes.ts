@@ -258,11 +258,11 @@ createServer(async (req, res) => {
         : PLEX_FILMS.map(plexFilm).map((m) => (plexRatings.has(String(m.ratingKey)) ? { ...m, userRating: plexRatings.get(String(m.ratingKey)) } : m));
       return json(res, { MediaContainer: { totalSize: PLEX_FILMS.length, size: list.length, Metadata: list } });
     }
-    // Sam is watching Dune: Part Two in the living room, until someone stops it (it starts again 5 minutes later).
+    // Sam is watching Sita Sings the Blues in the living room, until someone stops it (it starts again 5 minutes later).
     if (url.pathname === '/plex/status/sessions') {
       const on = Date.now() - plexStoppedAt > 5 * 60_000;
-      const duration = 166 * 60_000;
-      return json(res, { MediaContainer: { size: on ? 1 : 0, Metadata: on ? [{ sessionKey: '1', ratingKey: 'm693134', type: 'movie', title: 'Dune: Part Two', duration, viewOffset: (Date.now() - PLEX_STARTED) % duration,
+      const duration = 82 * 60_000;
+      return json(res, { MediaContainer: { size: on ? 1 : 0, Metadata: on ? [{ sessionKey: '1', ratingKey: 'm20529', type: 'movie', title: 'Sita Sings the Blues', duration, viewOffset: (Date.now() - PLEX_STARTED) % duration,
         Session: { id: 'preview-stream' }, User: { id: '9002', title: 'sam' }, Player: { state: 'playing', title: 'Living Room', product: 'Plex for Apple TV', platform: 'tvOS', local: true } }] : [] } });
     }
     if (url.pathname === '/plex/status/sessions/terminate') { plexStoppedAt = Date.now(); return res.writeHead(200).end(); }

@@ -33,6 +33,6 @@ test('every event type has a default template that previews cleanly', () => {
     assert.doesNotMatch(r.title + r.body, /\{\{|undefined|null/, type);
     assert.equal(sampleEvent(type).type, type);
   }
-  assert.equal(preview(defaultTemplates.failed, 'failed').title, 'Download failed: Severance (2022) S02E01');
+  assert.equal(preview(defaultTemplates.failed, 'failed').title, 'Download failed: Pioneer One (2010) S01E01');
   assert.match(preview(defaultTemplates['request.created'], 'request.created').body, /Requested by: Alex/);
 });

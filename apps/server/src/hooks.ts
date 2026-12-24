@@ -502,11 +502,11 @@ export function hookRoutes(
     };
     const sampleEvent: HookEventPayload = {
       event: req.body?.event ?? hook.events[0] ?? 'import',
-      title: 'Dune: Part Two',
-      year: 2024,
+      title: 'Tears of Steel',
+      year: 2012,
       kind: 'movie',
       quality: '2160p WEB-DL',
-      path: '/media/movies/Dune Part Two (2024)/Dune Part Two (2024).mkv',
+      path: '/media/movies/Tears of Steel (2012)/Tears of Steel (2012).mkv',
       tags: ['4k', 'sample'],
       message: 'Sample test event from Muse 360',
     };
