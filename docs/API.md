@@ -40,7 +40,7 @@ Until the first account exists MUSE runs open (setup mode); after that every cal
 ### Health and API description
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/health` | Liveness & DB readiness (`SELECT 1`), public. Returns `200 { ok: true, db: true, tmdb }` or `503 { ok: false, db: false, error: 'database_unavailable' }`. |
+| GET | `/api/health` | Public. `200 { ok: true, db: true, tmdb, ffmpeg, disk }` or `503 { ok: false, db: false, ffmpeg, disk, error: 'database_unavailable' }`. `ffmpeg`: whether ffmpeg can be run (checked once per start). `disk`: `ok`, `low` (under 2 GiB free where converted video is written) or `unknown`. Only the database decides `ok` and the status: a container health check restarts on it, and a restart mends neither of the others. See [OPERATIONS.md](OPERATIONS.md). |
 | GET | `/api/openapi.json` | OpenAPI 3.1 description of every route. |
 | GET | `/api/events` | Live updates as Server-Sent Events. Event names: `activity`, `queue`, `attention`. The web app reloads the matching data when one arrives. |
 

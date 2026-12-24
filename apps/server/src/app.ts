@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { statfs } from 'node:fs/promises';
 import { HttpError, Tvdb, type Tmdb } from '@muse/metadata';
 import Fastify from 'fastify';
 import pg from 'pg';
@@ -35,7 +37,7 @@ import { subtitleRoutes, type SubtitleToolRunner } from './subtitles.ts';
 import { collectionRoutes } from './smart-collections.ts';
 import { nativeCollectionRoutes } from './native-collections.ts';
 import { videoSubtitleRoutes } from './video-subtitles.ts';
-import { transcodeRoutes } from './transcode.ts';
+import { transcodeRoot, transcodeRoutes } from './transcode.ts';
 import { trickplayRoutes } from './trickplay.ts';
 import { markerRoutes } from './markers.ts';
 import { videoRoutes } from './video.ts';
@@ -83,7 +85,7 @@ import { newsletterRoutes } from './newsletter.ts';
 import { issueRemediationRoutes } from './issue-remediation.ts';
 import { indexerOpsRoutes } from './indexer-ops.ts';
 import { integrationHealthRoutes } from './integration-health.ts';
-import { recordLog } from './diagnostics.ts';
+import { ffmpegAvailable, recordLog } from './diagnostics.ts';
 import { enqueue, getSetting, metadataCooldownRemainingMs, setSetting } from './jobs.ts';
 import {
   aggregator,
@@ -109,6 +111,30 @@ pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
 pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v)));
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
+/** Less free space than this where converted video is written and health says the disk is low (2 GiB: a few minutes of 4K). */
+const LOW_DISK_BYTES = 2 * 2 ** 30;
+type DiskState = 'ok' | 'low' | 'unknown';
+let disk: { at: number; state: DiskState } = { at: 0, state: 'unknown' };
+let readingDisk: Promise<DiskState> | undefined;
+/**
+ * Free space where converted video is written (the first place a full disk stops playback), for the public health
+ * answer: read at most twice a minute and one read at a time, and never waited on for more than two seconds, so a
+ * folder on a network share that has stopped answering cannot hold the health check or pile up waiting reads.
+ */
+function diskState(): Promise<DiskState> {
+  if (Date.now() - disk.at < 30_000) return Promise.resolve(disk.state);
+  readingDisk ??= statfs(transcodeRoot())
+    // Not made yet (nothing has been converted since the start): the disk it will be made on.
+    .catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? statfs(tmpdir()) : Promise.reject(e)))
+    .then((s): DiskState => (s.bavail * s.bsize < LOW_DISK_BYTES ? 'low' : 'ok'), (): DiskState => 'unknown')
+    .then((state) => {
+      disk = { at: Date.now(), state };
+      readingDisk = undefined;
+      return state;
+    });
+  return Promise.race([readingDisk, new Promise<DiskState>((r) => setTimeout(r, 2000, 'unknown').unref())]);
+}
+
 export function buildApp({
   db, tmdb, hasDirectTmdbKey, fetch: fetchImpl, probeFetch, dockerTransport, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers, alexaFetchCert, localTls, serverCert: givenCert, remoteAccess: remote,
 }: {
@@ -189,13 +215,16 @@ export function buildApp({
   const agg = typeof aggUrl === 'string' ? aggregator(aggUrl, { token: aggregatorToken, fetch: fetchImpl }) : aggUrl;
   const canDirectTmdb = hasDirectTmdbKey ?? Boolean(tmdb);
 
+  // Public, so it says only whether each thing is there, never versions, paths or sizes. `ok` follows the database
+  // alone: the container's health check restarts on it, and a restart mends neither a missing ffmpeg nor a full disk.
   app.get('/api/health', async (_req, reply) => {
-    try {
-      await db.query('select 1');
-      return { ok: true, db: true, tmdb: Boolean(tmdb) };
-    } catch {
-      return reply.code(503).send({ ok: false, db: false, error: 'database_unavailable' });
-    }
+    const [dbOk, ffmpeg, disk] = await Promise.all([
+      db.query('select 1').then(() => true, () => false),
+      ffmpegAvailable(),
+      diskState(),
+    ]);
+    if (!dbOk) return reply.code(503).send({ ok: false, db: false, ffmpeg, disk, error: 'database_unavailable' });
+    return { ok: true, db: true, tmdb: Boolean(tmdb), ffmpeg, disk };
   });
 
   // Someone with a rating cap sees only the films and shows rated within it or limited to chosen libraries sees only what their scope allows (access.ts), here as everywhere.
