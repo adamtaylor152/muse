@@ -257,6 +257,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
       device: { id: deviceId(), name: 'Web browser', app: 'Muse Web', platform: (navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform },
     } }).then((r) => r.id, (e: unknown) => {
       if (e instanceof ApiError && e.status === 429 && (e.body as { code?: string } | undefined)?.code === 'stream-limit') halt(e.message);
+      session.current = undefined; // a start that failed is tried again by the next report
       return undefined;
     });
   }, [target, audioIdx, subId, halt]);

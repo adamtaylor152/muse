@@ -228,8 +228,8 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       }
       ({ rows: [s] } = await c.query<PlaybackSession>(
         `with ins as (
-           insert into playback_session (user_id, file_id, work_id, unit_id, state, position_ms, duration_ms, decision, audio_stream_idx, subtitle_stream_idx, player)
-           values ($1, $2, $3, $4, $5, least($6::int, coalesce($7::int, 2147483647)), $7, $8, $9, $10, $11)
+           insert into playback_session (user_id, file_id, work_id, unit_id, state, position_ms, duration_ms, decision, audio_stream_idx, subtitle_stream_idx, player, paused_at)
+           values ($1, $2, $3, $4, $5, least($6::int, coalesce($7::int, 2147483647)), $7, $8, $9, $10, $11, case when $5 = 'paused' then now() end)
            returning *
          ), ev as (${eventInsert('ins', 'true', 'now()')})
          select ${cols('')} from ins`,

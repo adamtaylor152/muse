@@ -183,7 +183,7 @@ test('playback rules cover Muse’s own streams: paused too long, dry run, exemp
   const get = async (id: string, who: string) => (await app.inject({ url: `/api/playback/sessions/${id}`, headers: users[who]!.headers })).json();
 
   // Paused too long, in dry run (the default): nothing ends, and it is written down once per pause.
-  await setSetting(db, 'playback.policy', { autoStopPausedMinutes: 10, pausedMessage: 'Paused for a while, so the stream was closed.', concurrentLimit: 0 });
+  await setSetting(db, 'playback.policy', { autoStopPausedMinutes: 10, pausedMessage: 'Paused for a while, so the stream was closed.' });
   const s = (await post('', 'ana', { fileId: movieFile, device: { id: 'tv' } })).json();
   assert.equal(s.endMessage, null);
   await post(`/${s.id}/pause`, 'ana', { positionMs: 60_000 });
@@ -200,7 +200,7 @@ test('playback rules cover Muse’s own streams: paused too long, dry run, exemp
   assert.equal((await db.query(`select paused_at > now() - interval '1 minute' as fresh, policy_previewed_at from playback_session where id = $1`, [s.id])).rows[0].fresh, true);
 
   // For real: the session ends with the rule's message, and the player's next report is told why.
-  await setSetting(db, 'playback.policy', { autoStopPausedMinutes: 10, pausedMessage: 'Paused for a while, so the stream was closed.', concurrentLimit: 0, dryRun: false, exemptUserIds: [users.ben!.id] });
+  await setSetting(db, 'playback.policy', { autoStopPausedMinutes: 10, pausedMessage: 'Paused for a while, so the stream was closed.', dryRun: false, exemptUserIds: [users.ben!.id] });
   const exempt = (await post('', 'ben', { fileId: movieFile, state: 'paused' })).json();
   await post(`/${exempt.id}/heartbeat`, 'ben');
   await longPause(s.id);
