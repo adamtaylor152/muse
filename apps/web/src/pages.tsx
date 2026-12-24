@@ -17,6 +17,7 @@ import { WatchlistButton, WatchlistShelf } from './watchlist.tsx';
 import { ListCardsShelf, ListShelf, SubscriptionShelves, TraktShelves, useFeaturedLists } from './lists.tsx';
 import { MusicHomeShelves } from './music.tsx';
 import { FranchisesView, SetupChecklist } from './franchises.tsx';
+import { ScanStatus } from './scan-status.tsx';
 import { ForYouShelf } from './power-intelligence-panels.tsx';
 import { certification, crew, facts, links, scores, trailer, viewerRegion, whereToWatch, withMuse, type About, type Provider } from './title-facts.ts';
 
@@ -77,7 +78,7 @@ export function Home() {
   // Featured from the library: films and shows there is a file for and a backdrop to show, newest first.
   const featured = [...new Map([...(recent ?? []), ...(movieGenres?.items ?? []), ...(tvGenres?.items ?? [])].map((e) => [e.id, e])).values()]
     .filter((e) => e.type !== 'music' && e.status === 'available' && e.backdropPath).slice(0, 5).map(entryToItem);
-  const nothingYet = own && !admin && recent?.length === 0;
+  const nothingYet = own && recent?.length === 0;
   // One card per show: its next episode, and how many more are coming after it.
   const upNext = [...Map.groupBy((calendar ?? []).filter((r) => !r.hasFile), (r) => r.workId).values()].slice(0, 10);
   const downloading = (queue ?? []).filter((q) => ['grabbed', 'downloading', 'importing'].includes(q.status));
@@ -88,7 +89,10 @@ export function Home() {
       {own ? <Hero items={featured} /> : <CatalogHero />}
       <div className={own && !featured.length ? 'shelves shelves-plain' : 'shelves'}>
         <SetupChecklist />
-        {nothingYet && <p className="muted home-empty">Nothing is in the library yet. Films and shows appear here as they are added.</p>}
+        <ScanStatus />
+        {nothingYet && (admin
+          ? <p className="muted home-empty">Nothing is in the library yet. <Link to="/settings" search={{ s: 'folders' }}>Add a folder</Link> of films, shows or music and Muse scans it, matches each title and plays the files.</p>
+          : <p className="muted home-empty">Nothing is in the library yet. Films and shows appear here as they are added.</p>)}
         {cont?.some((x) => entryOf(x.workId, lib)) && (
           <Shelf title="Continue watching">
             {cont.map((x) => {
@@ -168,8 +172,9 @@ function CatalogShelves({ recent, genres }: { recent: Item[]; genres: ReactNode 
 function RecommendedShelf() {
   const { data } = useApi<{ workId: string; type: 'movie' | 'tv'; tmdbId: string | null; title: string; year: number | null; posterPath: string | null; backdropPath: string | null; rating: number | null; reason: string }[]>('/me/recommended', ['activity', 'watched']);
   if (!data?.length) return null;
+  // Home already has a "Picked for you" row (from what you watch); this one is the library's unwatched titles.
   return (
-    <Shelf title="Picked for you">
+    <Shelf title="Not watched yet">
       {data.map((r) => (
         <PosterCard
           key={r.workId}
@@ -225,6 +230,7 @@ function Hero({ items }: { items: Item[] }) {
 
   const item = items[Math.min(index, items.length - 1)]; // the list can shrink under a high index
   if (!item) return null;
+  const heroEntry = item.tmdbId ? entryOf(item.id, lib) : null;
   return (
     <section className="hero" aria-roledescription="carousel" aria-label="Featured" onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)} onFocus={() => setPaused(true)} onBlur={() => setPaused(false)}>
       {items.map((it, i) => (
@@ -238,7 +244,10 @@ function Hero({ items }: { items: Item[] }) {
         <Meta item={item} />
         <p className="hero-overview">{item.overview}</p>
         <div className="hero-actions">
-          <PrimaryAction item={item} large />
+          {/* A title with its files here plays from Home; anything else gets its library action. */}
+          {heroEntry?.status === 'available' && item.type !== 'music'
+            ? <Link className="pill pill-white pill-lg" to="/play/$id" params={{ id: heroEntry.id }}><Icon.play /> Play</Link>
+            : <PrimaryAction item={item} large />}
           <Link {...detailLink(item)} className="round-btn" aria-label={`More about ${item.title}`}><Icon.info /></Link>
           <Badge status={statusOf(item, lib)} resolution={resolutionOf(item, lib)} />
         </div>
@@ -401,7 +410,8 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
   const loading = !offline && (!c || (!sample && !page));
   const emptyText = filtered ? 'Nothing matches these filters. Clear them to see everything.'
     : type === 'music' ? 'No artists yet. Find one above, or add your music folder in Settings.'
-    : `Your ${noun} library is empty. Add ${type === 'movie' ? 'films' : 'shows'} from Home or search with ⌘K.`;
+    : canDo(me, 'admin') ? `Your ${noun} library is empty. Add the folder your ${type === 'movie' ? 'films' : 'shows'} are in and Muse scans it, matches each title and plays the files.`
+    : `No ${type === 'movie' ? 'films' : 'shows'} here yet. They appear as they are added to the library.`;
   return (
     <div className="page">
       <div className="page-head">
@@ -519,10 +529,12 @@ export function Library({ type }: { type: 'movie' | 'tv' | 'music' }) {
             <LogoMark size={30} />
             <p className="empty">{emptyText}</p>
             {!filtered && canDo(me, 'admin') && (
-              <a className="pill pill-brand" href={`#/library-import?kind=${type === 'tv' ? 'series' : type}`}>
-                Import existing {type === 'movie' ? 'movies' : type === 'tv' ? 'TV shows' : 'music'} from disk
-              </a>
+              <div className="toolbar">
+                <Link className="pill pill-brand" to="/settings" search={{ s: 'folders' }}>Add a folder</Link>
+                <a className="pill pill-glass" href={`#/library-import?kind=${type === 'tv' ? 'series' : type}`}>Review matches as it scans</a>
+              </div>
             )}
+            {!filtered && <ScanStatus kind={type === 'tv' ? 'series' : type} />}
           </div>
           {page && !filtered && type !== 'music' && canDo(me, 'admin') && <AddFromServers kinds={[type === 'movie' ? 'movie' : 'show']} />}
         </>

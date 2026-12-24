@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { api, bytes, useApi } from '../api.ts';
+import { announce, api, bytes, useApi } from '../api.ts';
 import { desktopBridge } from '../desktop.ts';
 import { reloadLibrary, toast } from '../library.ts';
 import { Empty, Form, KindTag, LoadError, Panel, StatusPill } from '../settings-primitives.tsx';
+import { scanText, useScans } from '../scan-status.tsx';
 import { del } from './shared.ts';
 
 // ---------- Library folders ----------
@@ -26,6 +27,8 @@ export function Folders() {
   }>('/storage/overview', ['activity']);
   const [adding, setAdding] = useState(false);
   const [scanningId, setScanningId] = useState<string | null>(null);
+  const scans = useScans();
+  const scanOf = (id: string) => scans?.folders.find((f) => f.rootId === id);
   const [remapping, setRemapping] = useState<RootFolderRow | null>(null);
   const [remapBusyId, setRemapBusyId] = useState<string | null>(null);
   const [remapPatch, setRemapPatch] = useState<{ seq: number; values: Record<string, string> }>();
@@ -118,7 +121,9 @@ export function Folders() {
                   {r.readable === false && <StatusPill tone="bad">{r.exists === false ? 'Not mounted' : 'Unreadable'}</StatusPill>}
                   {r.readable !== false && r.writable === false && <StatusPill tone="warn">Read-only</StatusPill>}
                 </span>
-                <small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}, {r.works} {r.works === 1 ? 'title' : 'titles'}</small>
+                {scanOf(r.id)
+                  ? <small className="muted" role="status">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}. {scanText(scanOf(r.id)!)}</small>
+                  : <small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}, {r.works} {r.works === 1 ? 'title' : 'titles'}</small>}
                 {r.error && <small className="s-problem">{r.error}</small>}
               </div>
               <div className="row-actions">
@@ -133,7 +138,7 @@ export function Folders() {
                 )}
                 <button className="pill pill-glass pill-sm" disabled={scanningId === r.id || r.readable === false} onClick={async () => {
                   setScanningId(r.id);
-                  try { await api(`/root-folders/${r.id}/scan`, { method: 'POST' }); toast(`Scanning ${r.path}.`); }
+                  try { await api(`/root-folders/${r.id}/scan`, { method: 'POST' }); announce('activity'); }
                   catch (e) { toast((e as Error).message); }
                   finally { setScanningId((cur) => (cur === r.id ? null : cur)); }
                 }}>{scanningId === r.id ? 'Scanning…' : 'Scan now'}</button>
@@ -160,10 +165,11 @@ export function Folders() {
           ))}
         </ul>
       ) : data ? (
-        <Empty>No folders yet. Add a folder, or import a library you already have.</Empty>
+        <Empty>No folders yet. Add the folder your films, shows or music are in. Muse scans it, matches each title and plays the files.</Empty>
       ) : error ? (
         <LoadError what="your library folders" error={error} retry={reload} />
       ) : null}
+      {scans && scans.matching > 0 && <p className="muted" role="status">Fetching details and artwork for {scans.matching} {scans.matching === 1 ? 'title' : 'titles'}.</p>}
       {remapping && (
         <div className="settings-subcard">
           <div className="subcard-head">
@@ -221,7 +227,7 @@ export function Folders() {
               { name: 'path', label: 'Folder', placeholder: desktop ? 'Choose a folder or type its full path' : '/media/movies', required: true, mono: true },
               { name: 'kind', label: 'Holds', type: 'select', options: [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']] },
             ]}
-            onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); setPathPatch(undefined); reload(); void reloadLibrary(); }}
+            onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); setPathPatch(undefined); reload(); void reloadLibrary(); announce('activity'); }}
           />
         </div>
       )}

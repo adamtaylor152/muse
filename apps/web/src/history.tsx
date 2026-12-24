@@ -101,12 +101,12 @@ export function Face({ name, avatar, size = 32 }: { name: string; avatar: string
   return <span className="avatar avatar-mono" style={style} aria-hidden="true">{label}</span>;
 }
 
-/** Mark a movie, a season or one episode watched (or not) for yourself, here and on Plex. Says what happened, and everything showing who watched what reloads. */
+/** Mark a movie, a season or one episode watched (or not) for yourself, here and on any connected server. Says what happened, and everything showing who watched what reloads. */
 export async function markWatched(workId: string, body: { watched: boolean; season?: number; unitId?: string }) {
   try {
     const r = await api<{ marked: number; onPlex: boolean; onJellyfin?: boolean; note?: string }>(`/works/${workId}/watched`, { method: 'PUT', json: body });
-    const where = r.onPlex && r.onJellyfin ? 'on your media servers' : r.onJellyfin ? 'on Jellyfin/Emby' : 'on Plex';
-    toast(r.note ?? `Marked ${body.watched ? 'watched' : 'unwatched'}, here and ${where}.`);
+    const where = r.onPlex && r.onJellyfin ? ', here and on your media servers' : r.onJellyfin ? ', here and on Jellyfin/Emby' : r.onPlex ? ', here and on Plex' : '';
+    toast(r.note ?? `Marked ${body.watched ? 'watched' : 'unwatched'}${where}.`);
     announce('watched');
   } catch (e) {
     toast((e as Error).message);
@@ -433,7 +433,7 @@ export function History() {
       {plays && !plays.length && (
         <div className="empty-card">
           <LogoMark size={28} />
-          <p className="empty">Nothing watched yet. Plays show up here as people watch on your Plex servers; you can also bring in Plex’s own history from Settings, Plex and Jellyfin.</p>
+          <p className="empty">Nothing watched yet. Plays show up here as people watch in Muse. If you connect Plex or Jellyfin, what is watched there shows here too.</p>
         </div>
       )}
       {plays && plays.length > 0 && (

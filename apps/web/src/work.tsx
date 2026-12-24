@@ -238,6 +238,7 @@ export function WorkPage() {
           <h1 className="page-title">{e.title}</h1>
           <p className="muted">{[e.kind === 'track' ? 'Song' : e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.artistName, e.year, e.contentRating, e.rating ? `★ ${e.rating.toFixed(1)}` : null].filter(Boolean).join(' · ')}</p>
           <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album' && e.kind !== 'track'} rate />
+          <PlainPlay workId={id} />
         </div>
       </div>
       <WorkPanel workId={id} standalone />
@@ -245,11 +246,21 @@ export function WorkPage() {
   );
 }
 
+/** Play for a title no catalogue could name: the file is there, so it plays all the same. */
+function PlainPlay({ workId }: { workId: string }) {
+  const { data: play } = useApi<{ kind: string }[]>(`/works/${workId}/play`);
+  if (!play?.some((l) => l.kind === 'muse')) return null;
+  return <p><Link className="pill pill-white" to="/play/$id" params={{ id: workId }}><Icon.play /> Play</Link></p>;
+}
+
 /** Everything about a title that only the library knows. */
 /** `season`: show just that season's episodes (the season page) instead of the whole title. */
 export function WorkPanel({ workId, standalone = false, between, season }: { workId: string; standalone?: boolean; between?: ReactNode; season?: number }) {
   const me = useMe();
   const admin = canDo(me, 'admin');
+  // The Plex tab is for a household that runs Plex beside Muse; without one it would only say nothing is matched.
+  const { data: mediaServers } = useApi<{ kind: string }[]>(admin ? '/media-servers' : null);
+  const hasPlex = mediaServers?.some((m) => m.kind === 'plex') ?? false;
   const { data, reload } = useApi<WorkDetail>(`/works/${workId}`, ['activity', 'queue']);
   const { data: targets } = useApi<Target[]>(admin ? '/quality/targets' : null);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
@@ -570,7 +581,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                     Scene numbering
                   </button>
                 )}
-                {admin && (
+                {admin && hasPlex && (
                   <button role="tab" aria-selected={activeTab === 'plex'} onClick={() => setHubTab('plex')}>
                     Plex
                   </button>

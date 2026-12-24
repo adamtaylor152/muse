@@ -9,13 +9,17 @@ test.describe.configure({ mode: 'serial' });
 const username = 'owner';
 const password = `e2e-${crypto.randomUUID()}`; // throwaway account in a throwaway database
 let movies: string;
+let films: string;
 
 test.beforeAll(async () => {
   movies = await mkdtemp(join(tmpdir(), 'muse-e2e-'));
   await mkdir(join(movies, 'Paper Lanterns (2001)'));
   await writeFile(join(movies, 'Paper Lanterns (2001)', 'Paper.Lanterns.2001.1080p.WEB-DL.mkv'), Buffer.alloc(1024));
+  films = await mkdtemp(join(tmpdir(), 'muse-e2e-films-'));
+  await mkdir(join(films, 'Quiet Meridian (2021)'));
+  await writeFile(join(films, 'Quiet Meridian (2021)', 'Quiet Meridian (2021).mkv'), Buffer.alloc(1024));
 });
-test.afterAll(async () => rm(movies, { recursive: true, force: true }));
+test.afterAll(async () => Promise.all([movies, films].map((d) => rm(d, { recursive: true, force: true }))));
 
 test('first run creates the owner account', async ({ page }) => {
   await page.goto('/');
@@ -40,6 +44,30 @@ test('adding a folder scans it, and an unknown title shows in library health', a
   const health = page.getByRole('region', { name: 'Library health' });
   await expect(health.getByText('Not identified (1)')).toBeVisible();
   await expect(health.getByRole('link', { name: 'Paper Lanterns (2001)' })).toBeVisible();
+
+  // The setup wizard, for someone with only folders of files: a folder, then every other step skipped, then Play.
+  await page.goto('/#/setup?step=start');
+  await page.getByRole('button', { name: /Start with your folders/ }).click();
+  await expect(page.getByRole('heading', { name: 'Add your folders' })).toBeVisible();
+  await page.getByLabel('Library folder path').fill(films);
+  await page.getByRole('button', { name: 'Add folder' }).click();
+  await expect(page.locator('.wizard-shell').getByText('1 title', { exact: true })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: /^Continue/ }).click();
+  await expect(page.getByRole('heading', { name: 'Connect Plex or Jellyfin, if you run one' })).toBeVisible();
+  await page.getByRole('button', { name: /^Skip for now/ }).click();
+  await page.getByRole('button', { name: 'Skip downloads' }).click();
+  await expect(page.getByRole('heading', { name: 'Review and finish' })).toBeVisible();
+  await page.getByRole('button', { name: /^Open Muse 360/ }).click();
+  // No catalogue is configured here, so the film is kept under its folder name, and it still plays.
+  await page.goto('/#/movies');
+  await page.getByRole('link', { name: /Quiet Meridian/ }).first().click();
+  await expect(page.getByRole('link', { name: 'Play', exact: true })).toBeVisible();
+  // The tests after this one expect the single folder and title added above.
+  await page.evaluate(async (path) => {
+    const roots = await (await fetch('/api/root-folders')).json() as { id: string; path: string }[];
+    await fetch(`/api/root-folders/${roots.find((r) => r.path === path)!.id}`, { method: 'DELETE' });
+    await fetch(`/api/library/${location.hash.split('/').pop()}`, { method: 'DELETE' });
+  }, films);
 });
 
 test('libraries can be added, renamed and removed, and a folder moves between them', async ({ page }) => {

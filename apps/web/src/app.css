@@ -295,6 +295,11 @@ img.avatar { object-fit: cover; flex: none; background: var(--surface-2); }
 /* Home from the library with nothing to feature yet: no hero above, so the rows start below the bar. */
 .shelves-plain { margin-top: 0; padding-top: calc(var(--nav-h) + 40px); }
 .home-empty { margin: 0; padding: 0 var(--gutter); max-width: 60ch; }
+/* Folder scans in progress: one plain line a folder, so a library that is still filling does not look empty. */
+.scan-status { display: grid; gap: 4px; padding: 0 var(--gutter); font-size: 14px; line-height: 1.5; }
+.scan-status p { margin: 0; overflow-wrap: anywhere; }
+.scan-status code { margin-right: 6px; }
+.empty-card .scan-status, .settings .scan-status, .wizard-shell .scan-status { padding: 0; }
 .shelf-head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 var(--gutter); margin-bottom: 12px; }
 .genre-row { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: baseline; gap: 12px; padding: 0 var(--gutter); margin-bottom: 12px; }
 .shelf h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }

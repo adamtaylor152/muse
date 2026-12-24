@@ -176,7 +176,11 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await get('/api/devices', guest)).statusCode, 200);
   assert.equal((await get('/api/activity/sign-ins', guest)).statusCode, 403);
   // Whether Home is built from the library is one yes or no: a restricted person reads it, only an admin sets it.
-  assert.deepEqual((await get('/api/settings/home', guest)).json(), { libraryOnly: false });
+  // Never chosen: a server with nothing to fetch titles with shows its own library.
+  assert.deepEqual((await get('/api/settings/home', guest)).json(), { libraryOnly: true });
+  // Folder scans in progress are the admin's to watch.
+  assert.equal((await get('/api/library/scans', guest)).statusCode, 403);
+  assert.deepEqual(Object.keys((await get('/api/library/scans', admin)).json()), ['folders', 'matching']);
   assert.equal((await app.inject({ method: 'PUT', url: '/api/settings/home', headers: guest, payload: { libraryOnly: true } })).statusCode, 403);
   assert.deepEqual((await app.inject({ method: 'PUT', url: '/api/settings/home', headers: admin, payload: { libraryOnly: true } })).json(), { libraryOnly: true });
   assert.deepEqual((await get('/api/settings/home', guest)).json(), { libraryOnly: true });

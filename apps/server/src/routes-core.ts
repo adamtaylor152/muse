@@ -12,14 +12,14 @@ import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
 import { libraryMismatch } from './libraries.ts';
-import { entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, removeFromLibrary, runMuseIdLinkTick, upsertWork } from './library.ts';
+import { entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, removeFromLibrary, runMuseIdLinkTick, upsertWork, workForAliases, attachAliases } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch } from './mediainfo.ts';
 import { probeFileStreams } from './streams.ts';
 import { exportLibraryNfoSidecars, writeWorkNfoSidecars } from './nfo.ts';
 import { isAbsoluteCrossPlatform, isRunningInContainer, normalizeRootPath } from './paths.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
 import { forgetWanted } from './routes-wanted.ts';
-import { mapFileUnits, withScannerExclusion } from './scanner.ts';
+import { mapFileUnits, scanProgress, withScannerExclusion } from './scanner.ts';
 import { formatPathProbeError, probeLocalDirectory, suggestLocalPathForRemote } from './storage-audit.ts';
 import { scopeFor } from './access.ts';
 
@@ -77,7 +77,17 @@ export const attentionActions: Record<string, (db: pg.Pool, payload: Record<stri
   'match-folder': async (db, p) => {
     const { dir, rootId, type, tmdbId } = p as { dir: string; rootId: string; type: 'movie' | 'tv'; tmdbId: number };
     const kind = type === 'movie' ? 'movie' : 'series';
-    const w = await upsertWork(db, { kind, title: basename(dir), aliases: [{ provider: 'tmdb', namespace: type, value: String(tmdbId) }], path: dir, rootFolderId: rootId });
+    const aliases = [{ provider: 'tmdb', namespace: type, value: String(tmdbId) }];
+    // A film kept under its folder name takes the match, or folds into the title the library already has.
+    const { rows: [held] } = await db.query<{ id: string }>(
+      `select w.id from work w where w.path = $1 and w.status = 'active' and not exists (select 1 from external_id e where e.work_id = w.id and e.provider in ('tmdb', 'tvdb', 'imdb', 'muse'))`, [dir]);
+    const owner = held && await workForAliases(db, aliases);
+    if (held && owner) {
+      // Imported here: changes.ts registers its undo handlers on this module as it loads.
+      await (await import('./changes.ts')).mergeWorks(db, held.id, owner, 'Matched by hand');
+      await db.query(`update work set path = null where id = $1`, [held.id]);
+    } else if (held) await attachAliases(db, held.id, aliases);
+    const w = await upsertWork(db, { kind, title: basename(dir), aliases, path: dir, rootFolderId: rootId });
     await enqueue(db, 'refresh-metadata', { workId: w.id }, { dedupeKey: `refresh-metadata:${w.id}` });
     await enqueue(db, 'scan-folder', { rootId, dir }, { dedupeKey: `scan-folder:${dir}` });
     return 'Matched. MUSE is reading the folder now.';
@@ -314,6 +324,26 @@ export function coreRoutes(
     return reply.code(202).send({ queued: true });
   });
 
+  // Which folders are being scanned now and how far each has got, with how many titles are still waiting for their details.
+  // The pages that would otherwise show an empty library poll this while a first scan runs.
+  app.get('/api/library/scans', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can see folder scans' });
+    const { rows } = await db.query<{ rootId: string; path: string; kind: string; state: 'queued' | 'running'; titles: number }>(
+      `select r.id as "rootId", r.path, r.kind,
+              case when bool_or(j.status = 'running') then 'running' else 'queued' end as state,
+              (select count(*)::int from work w where w.root_folder_id = r.id) as titles
+         from root_folder r
+         join job j on j.status in ('queued', 'running') and j.run_after <= now()
+                   and (j.kind = 'scan-all' or (j.kind = 'scan-root' and j.payload->>'rootId' = r.id::text))
+        group by r.id order by r.path`);
+    const { rows: [m] } = await db.query<{ n: number }>(
+      `select count(*)::int as n from job where status in ('queued', 'running') and kind in ('refresh-metadata', 'sync-episodes', 'identify-artist', 'sync-albums')`);
+    return {
+      folders: rows.map((r) => ({ ...r, done: r.state === 'running' ? scanProgress.get(r.rootId)?.done ?? null : null, total: r.state === 'running' ? scanProgress.get(r.rootId)?.total ?? null : null })),
+      matching: m!.n,
+    };
+  });
+
   // ---------- Works ----------
   app.get<{ Params: { id: string } }>('/api/works/:id', { schema: { params: uuidParam } }, async (req) => {
     const allowed = scopeFor(req.user);
@@ -542,6 +572,10 @@ export function coreRoutes(
   });
 
   app.post<{ Params: { id: string } }>('/api/works/:id/search', { schema: { params: uuidParam } }, async (req, reply) => {
+    // Said plainly instead of queueing a search that can find nothing.
+    if (!(await db.query(`select 1 from indexer limit 1`)).rowCount) {
+      return reply.code(409).send({ error: 'No indexer is set up, so there is nowhere to search. Muse plays the files already in your folders; to have it look for titles, add an indexer in Settings.' });
+    }
     await enqueue(db, 'search-work', { workId: req.params.id, manual: true }, { dedupeKey: `search-work:${req.params.id}` });
     return reply.code(202).send({ queued: true });
   });

@@ -44,7 +44,13 @@ export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   // Writes are admin-only through the auth guard (anything outside MEMBER_WRITES); reads hide options and disk paths from members.
   // Home from the library: the featured titles and rows on Home come from titles here, not from what is trending
   // elsewhere. One yes or no for the whole household; everyone signed in reads it, an admin sets it.
-  app.get('/api/settings/home', async () => ({ libraryOnly: (await getSetting<boolean>(db, 'home.libraryOnly')) === true }));
+  // Never chosen: a server with no indexer and no download client cannot add what a catalogue would offer, so Home shows its own library.
+  app.get('/api/settings/home', async () => {
+    const chosen = await getSetting<boolean>(db, 'home.libraryOnly');
+    if (typeof chosen === 'boolean') return { libraryOnly: chosen };
+    const { rows: [r] } = await db.query<{ fetches: boolean }>(`select exists (select 1 from indexer) or exists (select 1 from download_client) as fetches`);
+    return { libraryOnly: !r!.fetches };
+  });
   app.put<{ Body: { libraryOnly: boolean } }>('/api/settings/home', {
     schema: { body: { type: 'object', additionalProperties: false, required: ['libraryOnly'], properties: { libraryOnly: { type: 'boolean' } } } },
   }, async (req) => {
