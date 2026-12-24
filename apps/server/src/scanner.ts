@@ -252,7 +252,7 @@ async function mapFileUnitsUnlocked(db: pg.Pool | pg.ClientBase, workId: string)
   if (mappings.length > 0) {
     const [filesRes, unitsRes, workRes] = await Promise.all([
       db.query<{ id: string; facts: { season?: number; episodes?: number[]; absoluteEpisodes?: number[]; manual?: boolean } }>(
-        `select id, facts from file where work_id = $1 and (facts ? 'episodes' or facts ? 'absoluteEpisodes') and not coalesce((facts->>'manual')::boolean, false)`,
+        `select id, facts from file where work_id = $1 and extra is null and (facts ? 'episodes' or facts ? 'absoluteEpisodes') and not coalesce((facts->>'manual')::boolean, false)`,
         [workId],
       ),
       db.query<{ id: string; aired_s: number | null; aired_e: number | null; dvd_s: number | null; dvd_e: number | null; abs: number | null }>(
@@ -315,7 +315,7 @@ async function mapFileUnitsUnlocked(db: pg.Pool | pg.ClientBase, workId: string)
        end
      ), '{}')
      from (select coalesce(metadata->>'ordering', 'aired') as o, case when metadata->>'ordering' = 'dvd' then 'dvd' else 'aired' end as k from work where id = $1) w
-     where f.work_id = $1 and (f.facts ? 'episodes' or f.facts ? 'absoluteEpisodes') and not coalesce((f.facts->>'manual')::boolean, false)`,
+     where f.work_id = $1 and f.extra is null and (f.facts ? 'episodes' or f.facts ? 'absoluteEpisodes') and not coalesce((f.facts->>'manual')::boolean, false)`,
     [workId],
   );
 }
@@ -361,6 +361,9 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
     if (SAMPLE.test(basename(p)) && s.size < 300 * 2 ** 20) continue;
     files.push({ path: p, size: s.size, mtime: s.mtime, extra: root.kind === 'music' ? null : extraOf(root.kind, dir, p) });
   }
+  // A film whose own name ends like an extra's (“…-Short”) is still the film: with nothing else in the folder to be
+  // the film, a file called an extra only by how its name ends is not one.
+  if (!files.some((f) => !f.extra)) for (const f of files) if (dirname(f.path) === dir) f.extra = null;
 
   let workId = (await db.query<{ id: string }>(`select id from work where path = $1`, [dir])).rows[0]?.id;
   if (workId && isWorkExcludedFromScan(workId)) return result;
@@ -443,7 +446,9 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   // Extras are marked on every scan, not only for new files, so a library scanned before this existed catches up.
   if (root.kind !== 'music' && files.length) {
     await db.query(
-      `update file f set extra = t.e from unnest($1::text[], $2::text[]) as t(p, e) where f.path = t.p and f.extra is distinct from t.e`,
+      // An extra is nobody's episode: a deleted scene named S01E03 must not make that episode look present.
+      `update file f set extra = t.e, unit_ids = case when t.e is null then f.unit_ids else '{}' end
+       from unnest($1::text[], $2::text[]) as t(p, e) where f.path = t.p and (f.extra is distinct from t.e or (t.e is not null and f.unit_ids <> '{}'))`,
       [files.map((f) => f.path), files.map((f) => f.extra)],
     );
   }

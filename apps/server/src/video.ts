@@ -51,6 +51,8 @@ export type PlayTarget = {
   file: { id: string; durationMs: number | null } | null;
   /** Where this person left off, and whether they have already seen it. */
   positionMs: number; watched: boolean;
+  /** Set when what plays is one of the title's extras: no watched state, no history, nothing after it. */
+  extra?: true;
   /** The episode after this one that has a file. */
   next: { unitId: string; season: number; episode: number; title: string | null } | null;
 };
@@ -73,7 +75,7 @@ export async function playTarget(db: pg.Pool, user: (Viewer & { id?: string }) |
   if (unitId) {
     const { rows: [x] } = await db.query<{ id: string; path: string; durationMs: number | null }>(
       `select id, path, duration_ms::float8 as "durationMs" from file where id = $1 and work_id = $2 and extra is not null`, [unitId, work.id]);
-    if (x) return { ...base, title: `${work.title}: ${extraName(x.path)}`, unit: null, file: { id: x.id, durationMs: x.durationMs }, positionMs: 0, watched: false, next: null };
+    if (x) return { ...base, title: `${work.title}: ${extraName(x.path)}`, unit: null, file: { id: x.id, durationMs: x.durationMs }, positionMs: 0, watched: false, next: null, extra: true };
   }
   const me = user?.id ?? null;
   if (work.kind === 'movie') {

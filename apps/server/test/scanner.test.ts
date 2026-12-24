@@ -62,6 +62,7 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   await touch(join(movies, 'Arrival (2016)', 'notes.txt'));
   await touch(join(movies, 'Arrival (2016)', 'Trailers', 'Teaser.mkv'));
   await touch(join(tv, 'Night Harbor (2024) {tvdb-1001}', 'Featurettes', 'The cast.mkv'));
+  await touch(join(tv, 'Night Harbor (2024) {tvdb-1001}', 'Deleted Scenes', 'Night.Harbor.S01E02.cut.mkv')); // numbered like the episode it was cut from
   await touch(join(movies, 'Unknowable Film (2003)', 'x.mkv'));
   await touch(join(tv, 'Night Harbor (2024) {tvdb-1001}', 'Season 01', 'Night.Harbor.S01E01.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv'));
 
@@ -88,7 +89,7 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
 
   // Files in a Trailers or Featurettes folder are the title's extras, not more copies of it and not episodes to match.
   const { rows: extras } = await db.query(`select extra, cardinality(unit_ids) as units from file where extra is not null order by extra`);
-  assert.deepEqual(extras, [{ extra: 'featurette', units: 0 }, { extra: 'trailer', units: 0 }]);
+  assert.deepEqual(extras, [{ extra: 'deleted-scene', units: 0 }, { extra: 'featurette', units: 0 }, { extra: 'trailer', units: 0 }], 'a deleted scene numbered S01E02 is not episode 2');
   assert.equal((await db.query(`select count(*)::int as n from file where extra is null`)).rows[0].n, 4);
   const { rows: facts } = await db.query(`select facts from file where path like '%Fight.Club%'`);
   assert.equal(facts[0].facts.resolution, '1080p');

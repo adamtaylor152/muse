@@ -446,7 +446,7 @@ export async function findCrossSeeds(db: pg.Pool, workId: string, f?: typeof fet
   if (!work) throw Object.assign(new Error('Work not found'), { statusCode: 404 });
 
   const { rows: [file] } = await db.query<{ id: string; path: string; size: string; release_title: string | null }>(
-    `select id, path, size::text, release_title from file where work_id = $1 order by size desc limit 1`,
+    `select id, path, size::text, release_title from file where work_id = $1 and extra is null order by size desc limit 1`,
     [workId],
   );
   if (!file) throw Object.assign(new Error('This title has no library file to cross-seed'), { statusCode: 400 });
@@ -678,7 +678,7 @@ export function seedingRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       if (!resolvedSavePath) {
         const { rows: [file] } = req.body.fileId
           ? await db.query<{ id: string; work_id: string; path: string }>(`select id, work_id, path from file where id = $1 limit 1`, [req.body.fileId])
-          : await db.query<{ id: string; work_id: string; path: string }>(`select id, work_id, path from file where work_id = $1 order by size desc limit 1`, [req.body.workId]);
+          : await db.query<{ id: string; work_id: string; path: string }>(`select id, work_id, path from file where work_id = $1 and extra is null order by size desc limit 1`, [req.body.workId]);
         if (file?.path) {
           const mappings = await pathMappings(db);
           const clientMappings = mappings.filter((m) => !m.clientId || m.clientId === target.id);

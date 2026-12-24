@@ -18,6 +18,7 @@ type Target = {
   unit: { id: string; season: number; episode: number; title: string | null } | null;
   file: { id: string; durationMs: number | null } | null;
   positionMs: number; watched: boolean;
+  extra?: boolean; // a trailer or other extra of the title: it has no watched state of its own
   next: { unitId: string; season: number; episode: number; title: string | null } | null;
 };
 type AudioTrack = { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean };
@@ -1207,7 +1208,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
               </label>
             )}
             <button type="button" aria-pressed={info} onClick={() => setInfo((on) => !on)}><i>{info && I.check}</i><span>Playback information</span></button>
-            <button type="button" onClick={() => void toggleWatched()}><i>{watched && I.check}</i><span>{watched ? 'Watched' : 'Mark as watched'}</span></button>
+            {!target.extra && <button type="button" onClick={() => void toggleWatched()}><i>{watched && I.check}</i><span>{watched ? 'Watched' : 'Mark as watched'}</span></button>}
           </section>
           <p className="pl-keys"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> skip · <kbd>↑</kbd><kbd>↓</kbd> volume · <kbd>M</kbd> mute · <kbd>C</kbd> subtitles · <kbd>F</kbd> full screen · <kbd>P</kbd> picture-in-picture · <kbd>I</kbd> information · <kbd>S</kbd> skip intro or credits · <kbd>N</kbd> next · <kbd>0</kbd>–<kbd>9</kbd> jump</p>
         </div>

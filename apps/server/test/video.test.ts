@@ -346,7 +346,7 @@ test('extras: found by folder or name ending, played by file id, and never the f
   const making = await add('Making of-featurette.mkv', 500, 'featurette');
   const play = async (unit?: string) => (await get(`/api/video/play/${w.id}${unit ? `?unit=${unit}` : ''}`, 'ana')).json();
   assert.equal((await play()).file.id, main, 'the larger extra does not win');
-  assert.deepEqual(await play(making), { workId: w.id, kind: 'movie', title: 'Grey Card: Making of', year: 2024, unit: null, file: { id: making, durationMs: 60000 }, positionMs: 0, watched: false, next: null });
+  assert.deepEqual(await play(making), { workId: w.id, kind: 'movie', title: 'Grey Card: Making of', year: 2024, unit: null, file: { id: making, durationMs: 60000 }, positionMs: 0, watched: false, next: null, extra: true });
   const listed = (await get(`/api/works/${w.id}/streams`, 'ana')).json() as { fileId: string; extra: string | null; name: string | null; path?: string }[];
   assert.deepEqual(listed.map((f) => [f.fileId, f.extra, f.name, 'path' in f]).sort(), [[main, null, null, false], [making, 'featurette', 'Making of', false]].sort());
 
