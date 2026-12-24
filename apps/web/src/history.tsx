@@ -1,6 +1,6 @@
 // What people watch: faces on each title, a title's watch history, and the History page with what's playing now.
 import { Link } from '@tanstack/react-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ago, announce, api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { img } from './data.ts';
@@ -27,7 +27,7 @@ export type Play = {
 };
 type Watcher = { account: string; name: string; avatar: string | null; userId: string | null; plays: number; finished: number; watchedMs: number; lastAt: string };
 type Live = {
-  id: string; serverId: string; serverName?: string; serverKind: string; sessionId?: string | null; account: string; name: string; avatar: string | null;
+  id: string; serverId: string | null; serverName?: string; serverKind: string; sessionId?: string | null; account: string; name: string; avatar: string | null;
   mediaType: string; title: string; showTitle: string | null; albumTitle?: string | null; season: number | null; episode: number | null;
   workId: string | null; workKind?: string | null; versions?: string[]; state: string; positionMs: number; durationMs: number | null;
   decision: string | null; player: Play['player']; stream?: StreamInfo;
@@ -274,16 +274,22 @@ function NowPlaying() {
   // A stream Muse serves itself: its own session API ends it, and there is no player message to send. Anyone may stop their own.
   const isNative = (n: Live) => n.serverKind === 'muse';
   const mine = (n: Live) => !!me && n.account === `muse:${me.id}`;
+  const [ending, setEnding] = useState<string>();
+  const heading = useRef<HTMLHeadingElement>(null);
   const stopNative = async (n: Live) => {
-    setBusy(true);
+    const what = `${itemLabel(n)}${n.player?.title ? ` on ${n.player.title}` : ''}`;
+    // Someone else's stream gets a question first, as the Plex flow does; your own just stops.
+    if (!mine(n) && !confirm(`Stop ${n.name}’s stream of ${what}? Their player stops the next time it reports in, within a few seconds.`)) return;
+    setEnding(n.id);
     try {
       await api(`/playback/sessions/${n.id}/stop`, { method: 'POST' });
-      toast(mine(n) ? `Stopped ${n.title}.` : `Stopped ${n.name}’s stream of ${n.title}.`);
+      toast(mine(n) ? `Stopped ${what}.` : `Stopped ${n.name}’s stream of ${what}.`);
+      heading.current?.focus(); // the card (and its button) is about to go
       reload();
     } catch (e) {
       toast((e as Error).message);
     } finally {
-      setBusy(false);
+      setEnding(undefined);
     }
   };
 
@@ -316,7 +322,7 @@ function NowPlaying() {
 
   return (
     <section aria-labelledby="now-playing">
-      <h2 id="now-playing" className="section-title">Playing now</h2>
+      <h2 id="now-playing" className="section-title" tabIndex={-1} ref={heading}>Playing now</h2>
       <ul className="now-playing">
         {data.map((n) => {
           const pct = n.durationMs ? Math.min(100, (n.positionMs / n.durationMs) * 100) : 0;
@@ -347,7 +353,7 @@ function NowPlaying() {
                   {['plex', 'jellyfin', 'emby'].includes(n.serverKind) && (
                     <button className="pill pill-glass pill-sm" aria-label={`Stop ${n.name}’s stream`} onClick={() => { setStopping(n); setReason(transcoding4k ? STOP_PRESETS[0][1] : STOP_PRESETS[1][1]); }}>Stop stream</button>
                   )}
-                  {isNative(n) && <button className="pill pill-glass pill-sm" disabled={busy} aria-label={mine(n) ? `Stop ${n.title}` : `Stop ${n.name}’s stream of ${n.title}`} onClick={() => void stopNative(n)}>Stop stream</button>}
+                  {isNative(n) && <button className="pill pill-glass pill-sm" disabled={ending === n.id} aria-label={`Stop stream: ${itemLabel(n)}${n.player?.title ? ` on ${n.player.title}` : ''}${mine(n) ? '' : `, ${n.name}`}`} onClick={() => void stopNative(n)}>{ending === n.id ? 'Stopping…' : 'Stop stream'}</button>}
                 </div>
               )}
             </li>
