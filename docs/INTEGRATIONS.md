@@ -187,6 +187,7 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | `MUSE_DATA_DIR`, `MUSE_LOG_DIR` | Persistent desktop data/embedded Postgres directory and log directory (OS-standard defaults) |
 | `MUSE_APP_DIR`, `MUSE_BIN_DIR` | Packaged server asset root (`migrations/`, `packs/`, `web/`) and bundled sidecar CLI tools directory |
 | `MUSE_FFMPEG`, `MUSE_FFPROBE`, `MUSE_FFPLAY`, `MUSE_7Z`, `MUSE_UNRAR` | Explicit single-executable path overrides (take precedence over `MUSE_BIN_DIR` and `PATH`; `MUSE_FFPROBE=off` disables probing) |
+| `MUSE_FFMPEG_CHECK` | Docker image only: set to `off` to skip the startup `muse-ffmpeg-check` log lines (bundled ffmpeg encoders and GPU usability; see [FFMPEG.md](FFMPEG.md)) |
 | `PG_BIN`, `MUSE_PG_BIN` | Directory containing the PostgreSQL client tools `pg_dump` and `pg_restore` (takes precedence over bundled PostgreSQL tools and `PATH`) |
 | `MUSE_DESKTOP` | Set to `1` by Muse 360 Desktop to tailor native-host diagnostics and hardlink guidance |
 | `MUSE_WORKER` | `off` serves the UI and API only: no jobs, searches, downloads or folder watching |

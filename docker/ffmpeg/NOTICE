@@ -1,0 +1,30 @@
+Muse ffmpeg build
+=================
+
+The ffmpeg, ffprobe and fpcalc programs and the libav*/libsw* libraries in /usr/local were built
+by the Muse 360 project from unmodified upstream sources. They are separate programs that Muse
+runs as child processes; they are not part of the Muse application and carry their own licences.
+
+Because the build enables x264 and x265, ffmpeg and its libraries here are licensed under the
+GNU General Public License, version 2 or (at your option) any later version. The licence texts
+are in the ffmpeg/, x264/ and x265/ directories next to this file. The other bundled libraries
+keep their own licences, each in its own directory here.
+
+This build does not use --enable-nonfree and contains no disc-decryption or DRM-removal library.
+`ffmpeg -buildconf` prints the exact configuration.
+
+Source code
+-----------
+
+- sources.txt (next to this file) lists every source with its exact version, download URL and
+  SHA-256 checksum. No patches are applied.
+- build.sh (next to this file) is the complete build script. The same files, the Dockerfile and
+  the documentation live in the Muse repository under docker/ffmpeg and docs/FFMPEG.md:
+  https://github.com/adamtaylor152/muse
+- To get the exact source tarballs that were compiled, check out the commit the image was built
+  from (the org.opencontainers.image.revision label) and run:
+    docker build --target ffmpeg-sources --output type=local,dest=./ffmpeg-sources .
+
+Libraries taken from Debian (libass, fontconfig, freetype, fribidi, harfbuzz, gnutls, zlib, libva,
+libdrm, libvpl and the Intel media drivers) are unmodified Debian packages; their licences are in
+/usr/share/doc/<package>/copyright and their sources are available from Debian.

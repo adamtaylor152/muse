@@ -287,6 +287,7 @@ pnpm dev
 - [Integrations Guide](docs/INTEGRATIONS.md)
 - [Plex Setup & SSO Guide](docs/PLEX.md)
 - [Demo Walkthrough](docs/DEMO.md)
+- [ffmpeg Build, Codec Licences & Hardware Transcoding](docs/FFMPEG.md)
 - [Engineering Conventions](docs/CONVENTIONS.md)
 
 ---

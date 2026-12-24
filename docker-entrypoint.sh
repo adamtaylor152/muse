@@ -5,7 +5,18 @@
 # - Automatically grants supplementary group access to /var/run/docker.sock when mounted
 #   for first-time 1-click Docker auto-setup (and drops it automatically once unmounted)
 # - Passes straight through if the container was already started non-root (e.g. --user)
+# - Grants access to GPU render devices under /dev/dri when they are passed in
+# - Logs which encoders the bundled ffmpeg has and whether a GPU is usable (muse-ffmpeg-check)
 set -eu
+
+# ffmpeg self-check: informational only, never blocks startup. MUSE_FFMPEG_CHECK=off skips it.
+# It runs as the user Muse will run as (pass the privilege-dropping command as arguments), so a GPU
+# it reports as working is one the app can really open.
+ffmpeg_check() {
+  if [ "${MUSE_FFMPEG_CHECK:-on}" != "off" ] && command -v muse-ffmpeg-check >/dev/null 2>&1; then
+    "$@" muse-ffmpeg-check || true
+  fi
+}
 
 # 1. Apply UMASK (supports UMASK or UMASK_SET; default 002).
 UMASK_VAL="${UMASK:-${UMASK_SET:-002}}"
@@ -21,6 +32,7 @@ esac
 
 # 2. If already running as a non-root user (e.g. docker run --user or Kubernetes runAsUser), exec directly.
 if [ "$(id -u)" != "0" ]; then
+  ffmpeg_check
   exec "$@"
 fi
 
@@ -45,6 +57,7 @@ esac
 # Explicit root override (PUID=0 — never mutate root's primary group via usermod).
 if [ "$TARGET_UID" = "0" ]; then
   mkdir -p "${MUSE_CONFIG_DIR:-/config}" "${MUSE_CACHE_DIR:-/cache}"
+  ffmpeg_check
   exec "$@"
 fi
 
@@ -71,7 +84,7 @@ else
   if grep -q "^${RUN_USER}:" /etc/passwd; then
     usermod -u "$TARGET_UID" -g "$TARGET_GID" "$RUN_USER"
   else
-    useradd -M -d "${MUSE_CONFIG_DIR:-/config}" -s /sbin/nologin -u "$TARGET_UID" -g "$TARGET_GID" "$RUN_USER"
+    useradd -K UID_MIN=1 -M -d "${MUSE_CONFIG_DIR:-/config}" -s /usr/sbin/nologin -u "$TARGET_UID" -g "$TARGET_GID" "$RUN_USER"
   fi
 fi
 
@@ -107,6 +120,23 @@ if [ -S /var/run/docker.sock ]; then
   esac
 fi
 
+# 6b. If GPU render devices are passed in (devices: /dev/dri), add the groups that own them (the host's
+#     render/video GIDs differ per distribution) so VA-API and Quick Sync work for PUID without group_add.
+for dev in /dev/dri/renderD* /dev/dri/card*; do
+  [ -e "$dev" ] || continue
+  DEV_GID="$(stat -c '%g' "$dev" 2>/dev/null || echo '')"
+  case "$DEV_GID" in
+    ''|*[!0-9]*|0) continue ;;
+  esac
+  [ "$DEV_GID" = "$TARGET_GID" ] && continue
+  DEV_GROUP="$(awk -F: -v gid="$DEV_GID" '$3 == gid { print $1; exit }' /etc/group || true)"
+  if [ -z "$DEV_GROUP" ]; then
+    DEV_GROUP="gpu$DEV_GID"
+    groupadd -g "$DEV_GID" "$DEV_GROUP" 2>/dev/null || true
+  fi
+  usermod -aG "$DEV_GROUP" "$RUN_USER" 2>/dev/null || true
+done
+
 # 7. Ensure /config and /cache exist and are owned by PUID:PGID (fast check avoids slow recursive chown on every boot).
 for dir in "${MUSE_CONFIG_DIR:-/config}" "${MUSE_CACHE_DIR:-/cache}"; do
   mkdir -p "$dir"
@@ -122,5 +152,9 @@ if [ -f "${MUSE_CONFIG_DIR:-/config}/secret.key" ]; then
   fi
 fi
 
-# 8. Drop privileges via su-exec (named user preserves supplementary groups including dockersock, keeping Node as PID 1).
-exec su-exec "$RUN_USER" "$@"
+# 8. Drop privileges via setpriv (--init-groups keeps the user's supplementary groups including dockersock; exec keeps Node as PID 1).
+# Like su-exec did, point HOME at the target user's home instead of leaving it as /root.
+HOME="$(awk -F: -v user="$RUN_USER" '$1 == user { print $6; exit }' /etc/passwd)"
+export HOME="${HOME:-/}"
+ffmpeg_check setpriv --reuid "$RUN_USER" --regid "$TARGET_GID" --init-groups
+exec setpriv --reuid "$RUN_USER" --regid "$TARGET_GID" --init-groups "$@"
