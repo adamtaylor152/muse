@@ -11,6 +11,7 @@ import { authEvents, can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
+import { libraryMismatch } from './libraries.ts';
 import { entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, removeFromLibrary, runMuseIdLinkTick, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { exportLibraryNfoSidecars, writeWorkNfoSidecars } from './nfo.ts';
@@ -90,7 +91,7 @@ export function coreRoutes(
   app.get('/api/root-folders', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view root folders' });
     const { rows } = await db.query<{ id: string; path: string; kind: 'movie' | 'series' | 'music'; works: number }>(
-      `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
+      `select r.id, r.path, r.kind, r.library_id as "libraryId", (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
     );
     const uid = typeof process.getuid === 'function' ? process.getuid() : null;
     const gid = typeof process.getgid === 'function' ? process.getgid() : null;
@@ -118,8 +119,8 @@ export function coreRoutes(
     }));
   });
 
-  app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music' } }>('/api/root-folders', {
-    schema: { body: { type: 'object', required: ['path', 'kind'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1 }, kind: { enum: ['movie', 'series', 'music'] } } } },
+  app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music'; libraryId?: string } }>('/api/root-folders', {
+    schema: { body: { type: 'object', required: ['path', 'kind'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1 }, kind: { enum: ['movie', 'series', 'music'] }, libraryId: { type: 'string', format: 'uuid' } } } },
   }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can add root folders' });
     if (!req.body.path.trim()) return reply.code(400).send({ error: process.platform === 'win32' ? 'Use a full path, like D:\\Media\\Movies' : 'Use a full path, like /media/movies' });
@@ -131,7 +132,26 @@ export function coreRoutes(
       const gid = typeof process.getgid === 'function' ? process.getgid() : null;
       return reply.code(400).send({ error: formatPathProbeError(probe, { uid, gid }), probe });
     }
-    const { rows: [row] } = await db.query(`insert into root_folder (path, kind) values ($1, $2) on conflict (path) do update set kind = excluded.kind returning id, path, kind`, [path, req.body.kind]);
+    // No libraryId: a new folder joins the default library of its kind (created on first use by the database trigger),
+    // and a folder that is already known stays in its library unless its kind changes.
+    let row: { id: string; path: string; kind: string; libraryId: string };
+    // A named library must be of this kind: checked here, because for a folder already in that library the database
+    // would read the unchanged id as "none given" and quietly pick the new kind's default.
+    if (req.body.libraryId) {
+      const { rows: [l] } = await db.query<{ kind: string }>(`select kind from library where id = $1`, [req.body.libraryId]);
+      if (l?.kind !== req.body.kind) return libraryMismatch(db, req.body.libraryId, reply);
+    }
+    try {
+      row = (await db.query<{ id: string; path: string; kind: string; libraryId: string }>(
+        `insert into root_folder (path, kind, library_id) values ($1, $2, $3)
+         on conflict (path) do update set kind = excluded.kind${req.body.libraryId ? ', library_id = excluded.library_id' : ''}
+         returning id, path, kind, library_id as "libraryId"`,
+        [path, req.body.kind, req.body.libraryId ?? null],
+      )).rows[0]!;
+    } catch (err) {
+      if ((err as { code?: string }).code === '23503' && req.body.libraryId) return libraryMismatch(db, req.body.libraryId, reply);
+      throw err;
+    }
     await enqueue(db, 'scan-root', { rootId: row.id }, { dedupeKey: `scan-root:${row.id}` });
     app.watchRoots?.();
     return reply.code(201).send(row);
@@ -173,10 +193,16 @@ export function coreRoutes(
         return { id: oldRoot.id, path: oldPath, kind: oldRoot.kind, worksUpdated: 0, filesUpdated: 0, merged: false };
       }
 
-      const { rows: [existingTarget] } = await client.query<{ id: string; path: string; kind: string }>(
-        `select id, path, kind from root_folder where path = $1 and id <> $2 for update`,
+      const { rows: [existingTarget] } = await client.query<{ id: string; path: string; kind: string; sameLibrary: boolean }>(
+        `select id, path, kind, library_id = (select library_id from root_folder where id = $2) as "sameLibrary"
+           from root_folder where path = $1 and id <> $2 for update`,
         [newPath, oldRoot.id],
       );
+      // Merging into a folder of another library would move its titles there unasked.
+      if (existingTarget && !existingTarget.sameLibrary) {
+        await client.query('rollback');
+        return reply.code(409).send({ error: 'That path is already a folder in another library. Move one of the two folders into the other’s library first, then remap.' });
+      }
       const targetRootId = existingTarget?.id ?? oldRoot.id;
       const oldPrefix = oldPath === '/' ? '/' : `${oldPath}/`;
       const newPrefix = newPath === '/' ? '/' : `${newPath}/`;
