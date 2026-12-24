@@ -118,11 +118,15 @@ export function certification(payload: Record<string, unknown>): string | undefi
 }
 
 export async function quotaLeft(db: pg.Pool, u: User, type: TmdbType): Promise<{ left: number; limit: number; days: number } | undefined> {
-  const q = u.quota?.[type];
+  // A household shares its account's quota: managed profiles count against it, so adding profiles adds no requests.
+  const account = u.parentId ?? u.id;
+  const quota = u.parentId ? (await db.query<{ quota: User['quota'] }>(`select quota from app_user where id = $1`, [account])).rows[0]?.quota : u.quota;
+  const q = quota?.[type];
   if (!q?.limit) return undefined;
   const n = (await db.query<{ n: number }>(
-    `select count(*)::int as n from request r join work w on w.id = r.work_id where r.user_id = $1 and w.kind = $2 and r.created_at > now() - make_interval(days => $3)`,
-    [u.id, type === 'movie' ? 'movie' : 'series', q.days || 7],
+    `select count(*)::int as n from request r join work w on w.id = r.work_id
+      where r.user_id in (select id from app_user where id = $1 or parent_id = $1) and w.kind = $2 and r.created_at > now() - make_interval(days => $3)`,
+    [account, type === 'movie' ? 'movie' : 'series', q.days || 7],
   )).rows[0]!.n;
   return { left: Math.max(q.limit - n, 0), limit: q.limit, days: q.days || 7 };
 }

@@ -1,17 +1,21 @@
 // Household profiles. An account can have managed profiles under it (kids, a guest): people with no email or
 // password who are reached by switching to them from the account's session. Each profile is an app_user row, so it
 // has its own watch state, ratings and limits, and every access check applies to it like to anyone else.
-// A profile can have a PIN. The PIN guards switching *to* that profile: set one on the adult profiles so a child
-// cannot switch to them. PINs are stored hashed, attempts are rate-limited, and they are never logged.
+// A profile can have a PIN. The PIN guards switching *to* that profile. Leaving a managed profile for the account's
+// own profile always needs proof: its PIN, or the account password when it has no PIN. PINs are stored hashed and
+// never logged. Wrong tries are counted on the profile: five in a row means a wait, ten lock it until it is reset
+// (signing in as that person, or the account holder setting a new PIN).
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { overCap, RATING_LIMITS } from './access.ts';
-import { authClientIp, authEvents, checkPassword, createAuthRateLimiter, hashPassword, hashToken, sessionCookie, startSession, type User } from './auth.ts';
+import { authEvents, checkPassword, hashPassword, hashToken, sessionCookie, startSession, type User } from './auth.ts';
 
 const MAX_PROFILES = 12;
+const WAIT_AFTER = 5; // wrong tries in a row before a 15 minute wait
+const LOCK_AFTER = 10; // wrong tries in a row before the profile is locked until it is reset
 const pin = { type: 'string', pattern: '^\\d{4,8}$' } as const;
 const name = { type: 'string', minLength: 1, maxLength: 40, pattern: '\\S' } as const;
-const avatar = { type: ['string', 'null'], maxLength: 200_000, pattern: '^(data:image/(png|jpeg|webp);base64,|https://)' } as const;
+const avatar = { type: ['string', 'null'], maxLength: 200_000, pattern: '^data:image/(png|jpeg|webp);base64,' } as const; // an uploaded picture, not a web address others' browsers would load
 const ratingCap = { enum: [...RATING_LIMITS, null] } as const;
 const idParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
@@ -21,7 +25,6 @@ type Profile = { id: string; name: string; avatar: string | null; hasPin: boolea
 export const accountOf = (u: Pick<User, 'id' | 'parentId'>) => u.parentId ?? u.id;
 
 export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
-  const pinLimiter = createAuthRateLimiter(10, 15 * 60_000);
   const household = async (accountId: string) => (await db.query<Profile>(
     `select id, username as name, avatar, pin_hash is not null as "hasPin", parent_id is not null as managed, rating_cap as "ratingCap"
        from app_user where id = $1 or parent_id = $1 order by parent_id is not null, created_at, username`, [accountId])).rows;
@@ -50,31 +53,66 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return (await household(accountOf(me))).map((p) => ({ ...p, current: p.id === me.id }));
   });
 
-  /** Switch this device to another profile in the household. Needs the profile's PIN when it has one. */
-  app.post<{ Params: { id: string }; Body: { pin?: string } | null }>('/api/profiles/:id/switch', {
-    schema: { params: idParam, body: { type: ['object', 'null'], additionalProperties: false, properties: { pin } } },
+  /** Checks a PIN or password for entering a profile, counting wrong tries on that profile. One try at a time per profile. */
+  const prove = async (profileId: string, hash: string, given: string): Promise<'ok' | 'wrong' | 'wait' | 'locked'> => {
+    const c = await db.connect();
+    try {
+      await c.query('begin');
+      const { rows: [r] } = await c.query<{ n: number; waiting: boolean }>(
+        `select pin_failures as n, coalesce(pin_locked_until > now(), false) as waiting from app_user where id = $1 for update`, [profileId]);
+      const verdict = !r || r.n >= LOCK_AFTER ? 'locked' : r.waiting ? 'wait' : (await checkPassword(given, hash)) ? 'ok' : 'wrong';
+      if (verdict === 'ok') await c.query(`update app_user set pin_failures = 0, pin_locked_until = null where id = $1`, [profileId]);
+      if (verdict === 'wrong') {
+        await c.query(
+          `update app_user set pin_failures = pin_failures + 1, pin_locked_until = case when pin_failures + 1 >= $2 then now() + interval '15 minutes' end where id = $1`,
+          [profileId, WAIT_AFTER]);
+      }
+      await c.query('commit');
+      return verdict;
+    } catch (e) {
+      await c.query('rollback').catch(() => undefined);
+      throw e;
+    } finally {
+      c.release();
+    }
+  };
+
+  /**
+   * Switch this device to another profile in the household. Needs the profile's PIN when it has one. Going from a
+   * managed profile to the account's own profile needs its PIN, or the account password when it has no PIN.
+   */
+  app.post<{ Params: { id: string }; Body: { pin?: string; password?: string } | null }>('/api/profiles/:id/switch', {
+    schema: { params: idParam, body: { type: ['object', 'null'], additionalProperties: false, properties: { pin, password: { type: 'string', minLength: 1, maxLength: 200 } } } },
   }, async (req, reply) => {
     const me = signedIn(req, reply);
     if (!me) return reply;
+    // Only a browser session or a signed-in app can become another profile; an API key cannot (and a stray cookie next to one does not count).
     const cookie = sessionCookie(req);
-    if (!cookie && !req.mobileDeviceId) return reply.code(400).send({ error: 'Switch profiles from a signed-in app or browser, not with an API key' });
-    const { rows: [target] } = await db.query<{ id: string; pin_hash: string | null }>(
-      `select id, pin_hash from app_user where id = $1 and (id = $2 or parent_id = $2)`, [req.params.id, accountOf(me)]);
+    const browser = !req.mobileDeviceId && !!cookie && req.sessionTokenHash === hashToken(cookie);
+    if (!browser && !req.mobileDeviceId) return reply.code(400).send({ error: 'Switch profiles from a signed-in app or browser, not with an API key' });
+    const { rows: [target] } = await db.query<{ id: string; pin_hash: string | null; password_hash: string | null; managed: boolean }>(
+      `select id, pin_hash, password_hash, parent_id is not null as managed from app_user where id = $1 and (id = $2 or parent_id = $2)`, [req.params.id, accountOf(me)]);
     if (!target) return reply.code(404).send({ error: 'That profile isn’t in your household' });
     if (target.id === me.id) return { ok: true };
-    if (target.pin_hash) {
-      if (!req.body?.pin) return reply.code(400).send({ error: 'Enter the PIN for this profile' });
-      // Counted per profile and per profile-and-address, so guessing from many devices is slowed too.
-      const a = pinLimiter.check(`pin:${target.id}:${authClientIp(req)}`);
-      const b = pinLimiter.check(`pin:${target.id}`);
-      if (!a.allowed || !b.allowed) {
-        reply.header('retry-after', String(Math.max(a.retryAfterSec, b.retryAfterSec)));
-        return reply.code(429).send({ error: 'Too many PIN attempts. Wait a few minutes and try again.' });
+    const needs = target.pin_hash ? 'pin' : me.parentId && !target.managed ? 'password' : null;
+    if (needs) {
+      const hash = needs === 'pin' ? target.pin_hash : target.password_hash;
+      if (!hash) return reply.code(403).send({ error: 'This profile has no PIN or password. Sign out and sign in again to use it.' });
+      const given = needs === 'pin' ? req.body?.pin : req.body?.password;
+      if (!given) return reply.code(400).send({ error: needs === 'pin' ? 'Enter the PIN for this profile' : 'Enter the account password to leave this profile', needs });
+      const verdict = await prove(target.id, hash, given);
+      if (verdict === 'wrong') return reply.code(403).send({ error: needs === 'pin' ? 'Wrong PIN. Try again.' : 'Wrong password. Try again.', needs }); // not 401: they are still signed in
+      if (verdict === 'wait') return reply.code(429).header('retry-after', '900').send({ error: 'Too many wrong tries. Wait 15 minutes and try again.' });
+      if (verdict === 'locked') {
+        return reply.code(429).send({ error: target.managed
+          ? 'This profile is locked after too many wrong tries. The account holder can set a new PIN.'
+          : 'This profile is locked after too many wrong tries. Sign out and sign in again to unlock it.' });
       }
-      if (!(await checkPassword(req.body.pin, target.pin_hash))) return reply.code(403).send({ error: 'Wrong PIN. Try again.' }); // not 401: they are still signed in
     }
     if (req.mobileDeviceId) {
+      // The app keeps its token, which now belongs to the profile; anything it had open as the last person ends.
       await db.query(`update mobile_device set user_id = $2 where id = $1`, [req.mobileDeviceId, target.id]);
+      if (req.sessionTokenHash) authEvents.emit('session-revoked', req.sessionTokenHash);
     } else {
       // The browser's session becomes the profile's: the old one ends.
       const old = hashToken(cookie!);
@@ -127,7 +165,8 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     try {
       const r = await db.query(
         `update app_user set username = coalesce($3, username), avatar = case when $4 then $5 else avatar end,
-           rating_cap = case when $6 then $7 else rating_cap end, pin_hash = case when $8 then $9 else pin_hash end
+           rating_cap = case when $6 then $7 else rating_cap end, pin_hash = case when $8 then $9 else pin_hash end,
+           pin_failures = case when $8 then 0 else pin_failures end, pin_locked_until = case when $8 then null else pin_locked_until end
          where id = $1 and (parent_id = $2 or id = $2)`,
         [req.params.id, me.id, b.name?.trim() ?? null, b.avatar !== undefined, b.avatar ?? null, b.ratingCap !== undefined, b.ratingCap ?? null,
           b.pin !== undefined, b.pin ? await hashPassword(b.pin) : null]);

@@ -126,6 +126,7 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     '/api/works/:id', '/api/works/:id/streams', '/api/works/:id/watch-state', '/api/works/:id/rating',
     '/api/files/:id/streams', '/api/files/:id/keyframes',
     '/api/playback/sessions', '/api/playback/sessions/:id', '/api/video/files/:id/stream',
+    '/api/video/files/:id/subtitles', '/api/video/files/:id/subtitles/:track',
   ],
   POST: [
     '/api/me/password', '/api/me/api-key', '/api/profiles', '/api/profiles/:id/switch', '/api/library/lookup', '/api/playback/decision', '/api/video/files/:id/stream-url',
