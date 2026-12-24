@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { hashPassword } from '../apps/server/src/auth.ts';
 import { resolveBin } from '../apps/server/src/bins.ts';
+import { pgsTrack } from '../scripts/preview/pgs.ts';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -28,12 +29,14 @@ test.beforeAll(async () => {
   const make = (name: string, args: string[]) => { execFileSync(ffmpeg, ['-v', 'error', '-y', ...args, join(dir, name)]); return join(dir, name); };
   const srt = (say: string) => Array.from({ length: 7 }, (_, i) => `${i + 1}\n00:00:${String(i * 4 + 1).padStart(2, '0')},000 --> 00:00:${String(i * 4 + 4).padStart(2, '0')},000\n${say} ${i + 1}\n`).join('\n');
   await writeFile(join(dir, 'in.srt'), srt('English line'));
+  await writeFile(join(dir, 'box.sup'), pgsTrack(30, 320, 180));
   const episode = (n: number) => make(`Show S01E0${n}.mkv`, [...pattern, ...tone(440), ...tone(880), '-i', join(dir, 'in.srt'), '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s',
     ...vp9, '-c:a', 'libopus', '-c:s', 'srt', '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=fra', '-metadata:s:s:0', 'language=eng']);
   const files = {
     film: make('Film.webm', [...pattern, ...tone(440), ...vp9, '-c:a', 'libopus']),
     e1: episode(1), e2: episode(2),
-    surround: make('Surround.mkv', [...pattern, ...tone(440), ...vp9, '-c:a', 'ac3']),
+    // Dolby Digital sound, and subtitles that are pictures (as on a disc).
+    surround: make('Surround.mkv', [...pattern, ...tone(440), '-i', join(dir, 'box.sup'), '-map', '0:v', '-map', '1:a', '-map', '2:s', ...vp9, '-c:a', 'ac3', '-c:s', 'copy', '-metadata:s:s:0', 'language=eng']),
   };
   await writeFile(join(dir, 'Show S01E01.es.srt'), srt('Línea en español'));
 
@@ -198,6 +201,17 @@ test('a file the browser cannot play says why instead of failing', async ({ page
     await expect(page.getByText(/converted/).first()).toBeVisible();
     const sessions = (await (await page.request.get('/api/playback/sessions')).json()) as { decision: string; decisionReasons: string[] }[];
     expect(sessions.some((s) => s.decision === 'transcode' && s.decisionReasons.includes('audio-codec'))).toBeTruthy();
+    // Its subtitles are pictures: choosing them has Muse draw them into the video, and turning them off undoes it.
+    const drawn = page.getByText('with the subtitles drawn into it');
+    await expect(drawn).toHaveCount(0);
+    await page.getByRole('radio', { name: /Picture subtitles/ }).click();
+    await expect(drawn).toBeVisible();
+    await page.keyboard.press('Escape');
+    await playing(page);
+    expect(await time(page)).toBeGreaterThan(14);
+    await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+    await page.getByRole('radiogroup', { name: 'Subtitles' }).getByRole('radio', { name: 'Off' }).click();
+    await expect(drawn).toHaveCount(0);
     return;
   }
   // No licensed codecs: it plays neither the file's sound nor the H.264 and AAC Muse converts to.

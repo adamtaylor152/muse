@@ -23,14 +23,14 @@ type AudioTrack = { index: number; codec: string | null; language: string | null
 type Preferences = { autoPlayNext: boolean; skipBackSeconds: number; skipForwardSeconds: number; subtitleSize: string; subtitleColor: string; subtitleBackground: string };
 type Decision = {
   decision: 'direct play' | 'remux' | 'transcode audio' | 'transcode'; reasons: { code: string; message: string }[]; refusal: string | null;
-  convert: object | null; mayConvert: boolean; bitrateKbps: number | null; videoHeight: number | null; audioStreamIndex: number | null; audio: AudioTrack[];
+  convert: object | null; mayConvert: boolean; canEncode: boolean; bitrateKbps: number | null; videoHeight: number | null; audioStreamIndex: number | null; audio: AudioTrack[];
   selected: { subtitleStreamIndex: number | null }; quality: { maxKbps: number | null }; preferences: Preferences;
 };
 /** A stream Muse is converting for this player. */
-type Converted = { id: string; playlist: string; decision: 'remux' | 'transcode audio' | 'transcode'; height: number | null };
+type Converted = { id: string; playlist: string; decision: 'remux' | 'transcode audio' | 'transcode'; height: number | null; burnSubtitleStreamIndex: number | null };
 /** null: the file's own quality. A number: the most the stream may use, in kbps. auto: Muse picks by the connection's measured speed. */
 type Quality = number | 'auto' | null;
-type Sub = { id: string; source: 'embedded' | 'file'; language: string | null; title: string | null; codec: string | null; isForced: boolean; isHearingImpaired: boolean; isText: boolean; url: string | null };
+type Sub = { id: string; source: 'embedded' | 'file'; language: string | null; title: string | null; codec: string | null; isForced: boolean; isHearingImpaired: boolean; isText: boolean; isImage: boolean; url: string | null };
 type PlayLink = { server: string; kind: string; url: string };
 
 // ---------- Small helpers ----------
@@ -246,8 +246,11 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const [subId, setSubId] = useState<string | null>(() => {
     const here = tabSub();
     if (here !== null) return here === 'off' ? null : textSubs.find((t) => t.language === here)?.id ?? null;
+    // (A picture track is only picked there when this person lets Muse draw subtitles into the video, and is only
+    // followed here when Muse can.)
     const want = decision.selected.subtitleStreamIndex;
-    return want === null ? null : textSubs.find((t) => t.id === `e${want}`)?.id ?? null;
+    const picked = want === null ? undefined : subs.find((t) => t.id === `e${want}`);
+    return picked && ((picked.isText && picked.url) || (picked.isImage && decision.convert && decision.mayConvert && decision.canEncode)) ? picked.id : null;
   });
 
   // ----- What plays: the file itself, or a stream Muse converts -----
@@ -263,7 +266,12 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const cap = quality === 'auto' ? autoKbps : quality;
   // An audio track the browser cannot switch to inside the file: Muse sends a stream with that track instead.
   const [audioConvert, setAudioConvert] = useState(false);
-  const direct = directOk && cap === null && !audioConvert;
+  // Subtitles that are pictures (from a disc) cannot be laid over the video by the browser: Muse draws the chosen
+  // track into the picture, which means converting it.
+  const canBurn = converts && decision.canEncode;
+  const chosenSub = subs.find((t) => t.id === subId);
+  const burn = canBurn && chosenSub?.isImage && chosenSub.source === 'embedded' ? Number(chosenSub.id.slice(1)) : null;
+  const direct = directOk && cap === null && !audioConvert && burn === null;
   const [converted, setConverted] = useState<Converted>();
   const [attempt, setAttempt] = useState(0);
   const streamId = useRef<string | undefined>(undefined);
@@ -273,7 +281,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const loads = useRef(0);
   const wasPlaying = useRef(true);
   const retries = useRef(0);
-  const good = useRef<{ quality: Quality; autoKbps: number | null; audioIdx: number | null; audioConvert: boolean } | undefined>(undefined);
+  const good = useRef<{ quality: Quality; autoKbps: number | null; audioIdx: number | null; audioConvert: boolean; burn: number | null; subId: string | null } | undefined>(undefined);
   // The last stream being let go of: the next one waits for that, so it never finds the server still at its limit.
   const dropping = useRef<Promise<unknown>>(Promise.resolve());
   const loadedFor = useRef('');
@@ -356,7 +364,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   }, [report]);
 
   // ----- The source: set here, not in the markup, so a change of quality or audio keeps the place -----
-  const source = direct ? 'direct' : `${cap ?? ''}/${audioIdx ?? ''}`;
+  const source = direct ? 'direct' : `${cap ?? ''}/${audioIdx ?? ''}/${burn ?? ''}`;
   const speed = useRef((_kbps: number) => {});
   speed.current = (kbps) => {
     // Automatic quality: step down when the stream needs most of what the connection carries. ponytail: it never steps
@@ -388,6 +396,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           const made = await api<Converted>('/video/transcodes', { json: {
             fileId: target.file.id, profile: browserProfile(), startMs: Math.round(resumeAt.current * 1000),
             ...(audioIdx !== null ? { audioStreamIndex: audioIdx } : {}), ...(cap !== null ? { maxKbps: cap } : {}),
+            ...(burn !== null ? { burnSubtitleStreamIndex: burn } : {}),
           } });
           id = made.id;
           if (!live) return drop();
@@ -422,10 +431,11 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   };
   const cannotStart = (e: Error) => {
     const was = good.current;
-    // A change the server would not make (a quality, another audio track): say why and carry on as before.
-    if (was && (was.quality !== quality || was.autoKbps !== autoKbps || was.audioIdx !== audioIdx)) {
+    // A change the server would not make (a quality, another audio track, subtitles drawn in): say why and carry on as before.
+    if (was && (was.quality !== quality || was.autoKbps !== autoKbps || was.audioIdx !== audioIdx || was.burn !== burn)) {
       setNotice(e.message);
       setQuality(was.quality); setAutoKbps(was.autoKbps); setAudioIdx(was.audioIdx); setAudioConvert(was.audioConvert);
+      if (was.burn !== burn) setSubId(was.subId);
       return;
     }
     const code = e instanceof ApiError ? (e.body as { code?: string } | undefined)?.code : undefined;
@@ -613,7 +623,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     if (loadedFor.current === `${source}#${attempt}`) return sync();
     loadedFor.current = `${source}#${attempt}`;
     const first = loads.current++ === 0;
-    good.current = { quality, autoKbps, audioIdx, audioConvert };
+    good.current = { quality, autoKbps, audioIdx, audioConvert, burn, subId };
     if (direct) {
       // A converted stream starts at the right place itself; the file is moved there, and to this person's audio track.
       if (resumeAt.current > 0) v.currentTime = resumeAt.current;
@@ -637,7 +647,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const how = !converted ? undefined
     : converted.decision === 'remux' ? 'Playing the file’s own picture and sound, repackaged for this browser.'
       : converted.decision === 'transcode audio' ? 'Playing the file’s own picture. The sound is converted for this browser.'
-        : `The picture is converted${converted.height ? ` to ${converted.height}p` : ''} as it plays.`;
+        : `The picture is converted${converted.height ? ` to ${converted.height}p` : ''} as it plays${converted.burnSubtitleStreamIndex != null ? ', with the subtitles drawn into it' : ''}.`;
   return (
     <div ref={root} className="pl" data-hidden={hidden || undefined} onPointerMove={wake} onPointerDown={wake}
       onFocus={(e) => { wake(); setFocusInside(e.target instanceof HTMLElement && e.target.matches(':focus-visible') && Boolean(e.target.closest('.pl-top, .pl-bar'))); }}
@@ -705,7 +715,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
 
       {menu && (
         <div className="pl-menu" role="dialog" aria-label="Quality, audio, subtitles and speed" ref={menuBox}>
-          {converts && <section role="radiogroup" aria-labelledby="pl-menu-quality">
+          {converts && decision.canEncode && <section role="radiogroup" aria-labelledby="pl-menu-quality">
             <h2 id="pl-menu-quality">Quality</h2>
             <button type="button" role="radio" aria-checked={quality === null} onClick={() => setQuality(null)}>
               <i>{quality === null && I.check}</i><span>{limited ? 'Best your account allows' : 'Original'}</span>
@@ -738,13 +748,13 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
             <h2 id="pl-menu-subs">Subtitles</h2>
             <button type="button" role="radio" aria-checked={subId === null} onClick={() => chooseSub(null)}><i>{subId === null && I.check}</i><span>Off</span></button>
             {subs.map((t) => (
-              <button key={t.id} type="button" role="radio" aria-checked={t.id === subId} disabled={!t.isText} onClick={() => chooseSub(t.id)}>
+              <button key={t.id} type="button" role="radio" aria-checked={t.id === subId} disabled={!t.isText && !(t.isImage && canBurn)} onClick={() => chooseSub(t.id)}>
                 <i>{t.id === subId && I.check}</i>
                 <span>{languageName(t.language)}{t.title ? ` · ${t.title}` : ''}</span>
-                <small>{[t.isForced && 'Forced', t.isHearingImpaired && 'SDH', t.isText ? (t.source === 'file' ? 'File' : 'In the video') : 'Picture subtitles'].filter(Boolean).join(' · ')}</small>
+                <small>{[t.isForced && 'Forced', t.isHearingImpaired && 'SDH', t.isText ? (t.source === 'file' ? 'File' : 'In the video') : t.isImage ? 'Picture subtitles' : 'Not supported'].filter(Boolean).join(' · ')}</small>
               </button>
             ))}
-            {subs.some((t) => !t.isText) && <p className="pl-menu-note">Picture subtitles (from discs) can’t be shown here yet.</p>}
+            {subs.some((t) => t.isImage) && <p className="pl-menu-note">{canBurn ? 'Picture subtitles (from discs) are drawn into the video, so choosing one converts it as it plays.' : 'Picture subtitles (from discs) have to be drawn into the video, which Muse cannot do for this browser or on your account.'}</p>}
           </section>
           <section>
             <h2>Speed</h2>

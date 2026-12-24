@@ -28,6 +28,7 @@ import { resolveBin } from '../../apps/server/src/bins.ts';
 import { mapFileUnits } from '../../apps/server/src/scanner.ts';
 import { probeFileStreams } from '../../apps/server/src/streams.ts';
 import { coreHandlers } from '../../apps/server/src/worker.ts';
+import { pgsTrack } from './pgs.ts';
 
 const pg = createRequire(new URL('../../apps/server/package.json', import.meta.url))('pg') as typeof import('pg').default;
 if (!process.env.DATABASE_URL) throw new Error('Run with --env-file=.env');
@@ -251,10 +252,15 @@ try {
     if (out) writeFileSync(out.replace(/\.mkv$/, '.es.srt'), srt(60, `Subtítulo en español, episodio ${n}, línea`));
   }
   rmSync(subs, { force: true });
+  // Pioneer One, fourth episode: subtitles that are pictures (PGS, as on a disc), which Muse has to draw into the video.
+  const sup = join(ROOT, 'clip.sup');
+  writeFileSync(sup, pgsTrack(60, 1280, 720));
+  await clip(33050, [1, 4], 'mkv', [...pattern(60, 280), ...tone(440, 60), '-i', sup, '-map', '0:v', '-map', '1:a', '-map', '2:s', ...h264, '-c:a', 'aac', '-c:s', 'copy', '-metadata:s:s:0', 'language=eng']);
+  rmSync(sup, { force: true });
   // Elephants Dream: 10-bit HEVC, which many browsers cannot play. Sita Sings the Blues: Dolby Digital 5.1 sound, which most cannot.
   await clip(9761, undefined, 'mkv', [...pattern(60), ...tone(440, 60), '-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params', 'log-level=error', '-pix_fmt', 'yuv420p10le', '-c:a', 'aac']);
   await clip(20529, undefined, 'mkv', [...pattern(60), ...tone(440, 60), ...h264, '-c:a', 'ac3', '-ac', '6']);
-  console.log('Made playable clips for Big Buck Bunny, Pioneer One S01E01–03, Elephants Dream and Sita Sings the Blues');
+  console.log('Made playable clips for Big Buck Bunny, Pioneer One S01E01–04, Elephants Dream and Sita Sings the Blues');
 } catch (err) {
   console.log(`No playable clips (is ffmpeg installed?): ${(err as Error).message.split('\n')[0]}`);
 }

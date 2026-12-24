@@ -3,7 +3,7 @@
 // when the picture is copied, in equal steps when it is re-encoded. A seek to a part that is not made yet restarts
 // ffmpeg there; timestamps stay the file's own, so segments from different runs fit one playlist.
 // In this process for now; everything goes through the object createTranscoder returns, so it can move to a worker.
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -18,14 +18,32 @@ import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
 import { AUDIO_KBPS, capToQuality, conversionKind, decidePlayback, type CapabilityProfile, type Conversion, type PlaybackDecision } from './playback-decision.ts';
 import { applyPolicy, fileKbps, isRemote, policyOf } from './playback-policy.ts';
+import { isImageSubtitle } from './mediainfo.ts';
 import { keyframesOf, type FileStream } from './streams.ts';
 import { playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
 
 /** Length of a segment in seconds: exact when the picture is re-encoded, the least when it is copied (cuts fall on keyframes). */
 export const SEGMENT_SEC = 6;
+/** How long before a run's start its burned-in subtitles are read from. ponytail: a subtitle on screen for longer than this is missed after a seek into it. */
+const BURN_LEAD_SEC = 30;
 
 /** What one transcode does: the decision's conversion, and the streams it applies to. */
-export type TranscodePlan = Conversion & { videoStreamIndex: number; audioStreamIndex: number | null; videoCodec: string | null; audioCodec: string | null };
+export type TranscodePlan = Conversion & {
+  videoStreamIndex: number; audioStreamIndex: number | null; videoCodec: string | null; audioCodec: string | null;
+  /** The picture's size in the file, for fitting burned-in subtitles to it. */
+  sourceWidth?: number | null; sourceHeight?: number | null;
+};
+
+/** HDR to SDR in software (zimg's zscale and tonemap): to linear light, to BT.709 primaries, tone-mapped, back to BT.709 video. */
+// HDR is BT.2020 whatever else the file says or leaves out, so that is given rather than read from each frame (a
+// file with only its transfer marked would otherwise not convert at all).
+const TONEMAP = 'zscale=pin=bt2020:min=bt2020nc:p=bt2020:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
+let zscale: Promise<boolean> | undefined;
+/** Whether this ffmpeg can tone-map. Muse's own build can; a system ffmpeg built without zimg cannot, and HDR then looks washed out. */
+export const canTonemap = () => (zscale ??= new Promise((done) => execFile(resolveBin('ffmpeg'), ['-hide_banner', '-filters'], (err, out) => {
+  if (err) zscale = undefined; // ffmpeg did not run: ask again next time
+  done(!err && /\bzscale\b/.test(out));
+})));
 
 /** Where each segment starts (seconds) and which of ffmpeg's numbered files it begins with. */
 export type Segments = { starts: number[]; first: number[]; files: number; durationSec: number };
@@ -87,16 +105,31 @@ export function playlist(s: Segments): string {
  * start would. A copied stream starts at the keyframe exactly: the seek lands on it or before it, and packets before
  * it are dropped.
  */
-export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Segments; dir: string }, from: number, run: number, hardware: HardwareId | null = null): string[] {
+export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Segments; dir: string }, from: number, run: number, hardware: HardwareId | null = null, tonemap = true): string[] {
   const { plan, segments } = t;
   const at = segments.starts[from]!;
   const copy = plan.video === 'copy';
   const drop = from > 0 ? `noise=drop='lt(pts*tb,${(at - 0.002).toFixed(3)})'` : null;
   const hw = !copy && hardware ? HARDWARE[hardware] : null;
+  // The picture's filters: made smaller first (the rest then has less to do), HDR brought to SDR, subtitles drawn on.
+  const burn = copy ? null : plan.burnSubtitleStreamIndex;
+  const height = plan.height!;
+  // Its width is worked out here when subtitles are drawn in, so they can be fitted to it. ponytail: square pixels assumed.
+  const width = burn != null ? 2 * Math.round((plan.sourceWidth && plan.sourceHeight ? plan.sourceWidth / plan.sourceHeight : 16 / 9) * height / 2) : null;
+  const mapped = Boolean(plan.tonemap && tonemap);
+  const chain = [`scale=${width ?? -2}:${height}`, ...(mapped ? [TONEMAP] : [])].join(',');
+  const last = hw ? `,${hw.filter}` : '';
+  // An image subtitle track is a picture the size of its own canvas: fitted inside the film's picture and laid over
+  // the middle, so a canvas taller than a wide film keeps every line on screen.
+  const filters = copy ? []
+    : burn != null ? ['-filter_complex', `[0:${plan.videoStreamIndex}]${chain}[v];[1:${burn}]scale=${width}:${height}:force_original_aspect_ratio=decrease[s];[v][s]overlay=(W-w)/2:(H-h)/2${last}[out]`]
+      : ['-vf', `${chain}${last}`];
   const video = copy
     ? ['-c:v', 'copy', ...(plan.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []), ...(drop ? ['-bsf:v', drop] : [])]
-    : [...(hw ? [...hw.output(plan.videoKbps!), '-vf', `scale=-2:${plan.height},${hw.filter}`]
-      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', `${plan.videoKbps}k`, '-bufsize', `${plan.videoKbps! * 2}k`, '-vf', `scale=-2:${plan.height}`, '-pix_fmt', 'yuv420p', '-sc_threshold', '0']),
+    : [...(hw ? hw.output(plan.videoKbps!) : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', `${plan.videoKbps}k`, '-bufsize', `${plan.videoKbps! * 2}k`]),
+      ...filters, ...(hw ? [] : ['-pix_fmt', 'yuv420p', '-sc_threshold', '0']),
+      // What the picture now is, said outright: not every ffmpeg passes the filters' answer on to the encoder.
+      ...(mapped ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] : []),
       '-force_key_frames', `expr:gte(t,n_forced*${SEGMENT_SEC})`]; // t counts from where this run starts
   // AAC from a transport stream carries its header on every packet; MP4 wants it once.
   const audioFilters = [...(plan.audioCodec === 'aac' ? ['aac_adtstoasc'] : []), ...(drop ? [drop] : [])];
@@ -105,7 +138,10 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
   return [
     '-nostdin', '-v', 'error', ...(hw?.input() ?? []),
     ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-i', t.path,
-    '-map', `0:${plan.videoStreamIndex}`, ...(plan.audioStreamIndex != null ? ['-map', `0:${plan.audioStreamIndex}`] : []),
+    // Subtitles drawn in are read from the file a second time, from a little earlier: one that came on screen before
+    // this run's first frame is then still there, as it would be in a run from the start.
+    ...(burn != null ? [...(at > 0 ? ['-ss', Math.max(0, at - BURN_LEAD_SEC).toFixed(3)] : []), '-copyts', '-start_at_zero', '-i', t.path] : []),
+    '-map', burn != null ? '[out]' : `0:${plan.videoStreamIndex}`, ...(plan.audioStreamIndex != null ? ['-map', `0:${plan.audioStreamIndex}`] : []),
     '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
     ...video, ...audio,
     '-avoid_negative_ts', 'disabled', '-max_muxing_queue_size', '2048',
@@ -201,6 +237,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   async function start(t: Transcode, from: number, takeover?: number): Promise<'started' | 'busy'> {
     if (t.hardware === undefined) t.hardware = t.plan.video === 'h264' ? await opts.hardware?.pick().catch(() => null) ?? null : null;
     const max = Math.max(1, await (opts.maxConcurrent?.() ?? 3));
+    const tonemap = t.plan.tonemap && t.plan.video === 'h264' && await canTonemap();
     // From here to the spawn nothing waits, so two starts cannot both take the last place.
     if (!all.has(t.id)) return 'busy'; // removed while the limit was read
     if (takeover !== undefined && (t.run !== takeover || t.proc)) return 'started';
@@ -213,7 +250,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     t.runFrom = t.next = from;
     t.error = null;
     const hardware = t.hardware;
-    const proc = spawn(resolveBin('ffmpeg'), ffmpegArgs(t, from, run, hardware), { stdio: ['ignore', 'ignore', 'pipe'] });
+    const proc = spawn(resolveBin('ffmpeg'), ffmpegArgs(t, from, run, hardware, tonemap), { stdio: ['ignore', 'ignore', 'pipe'] });
     t.proc = proc;
     let stderr = '';
     proc.stderr!.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(-2000); });
@@ -398,9 +435,10 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
    * Start converting a file for this client. The server decides how (playback-decision.ts): streams the client can
    * play are copied, the rest re-encoded. Answers with the playlist to play.
    */
-  app.post<{ Body: { fileId: string; profile: CapabilityProfile; audioStreamIndex?: number | null; maxKbps?: number | null; startMs?: number } }>('/api/video/transcodes', {
+  app.post<{ Body: { fileId: string; profile: CapabilityProfile; audioStreamIndex?: number | null; burnSubtitleStreamIndex?: number | null; maxKbps?: number | null; startMs?: number } }>('/api/video/transcodes', {
     schema: { body: { type: 'object', required: ['fileId', 'profile'], additionalProperties: false, properties: {
       fileId: uuid, profile: profileSchema, audioStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 },
+      burnSubtitleStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 },
       maxKbps: { type: ['integer', 'null'], minimum: 200, maximum: 1_000_000 }, startMs: { type: 'integer', minimum: 0 },
     } } },
   }, async (req, reply) => {
@@ -411,25 +449,27 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     if (!policy.transcode) return reply.code(403).send({ error: 'This needs converting to play on this device, and converting is turned off for your account.', code: 'playback-policy' });
     const wanted = req.body.audioStreamIndex;
     if (wanted != null && !streams.some((x) => x.kind === 'audio' && x.idx === wanted)) return reply.code(400).send({ error: 'This file has no audio track with that index' });
+    const burnSubtitleStreamIndex = req.body.burnSubtitleStreamIndex;
+    if (burnSubtitleStreamIndex != null && !streams.some((x) => x.kind === 'subtitle' && x.idx === burnSubtitleStreamIndex && isImageSubtitle(x.codec))) return reply.code(400).send({ error: 'This file has no image subtitle track with that index' });
     if (!file.durationMs) return reply.code(409).send({ error: 'Muse has not been able to read this file yet, so it cannot convert it.' });
     const kbps = fileKbps(file);
     const remote = isRemote(req);
     // The decision every client gets (playback-decision.ts), under the person's rules, held to the quality they asked
     // for when that is lower than any limit on their account.
     const decide = (canCopyVideo: boolean) => {
-      const d = applyPolicy(decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted, canCopyVideo }), policy, { remote, kbps });
+      const d = applyPolicy(decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted, canCopyVideo, burnSubtitleStreamIndex }), policy, { remote, kbps });
       const chosen = req.body.maxKbps;
       return chosen != null && !(remote && policy.maxRemoteBitrateKbps != null && policy.maxRemoteBitrateKbps <= chosen) ? capToQuality(d, chosen, kbps) : d;
     };
     let decision = decide(true);
     const video = streams.find((s) => s.idx === decision.videoStreamIndex);
-    if (!video || !decision.convert) return reply.code(409).send({ error: decision.reasons.find((r) => r.code === 'client')?.message ?? 'This file has no picture Muse can read.' });
+    if (!video || !decision.convert) return reply.code(409).send({ error: decision.reasons.find((r) => r.code === 'client' || r.code === 'dolby-vision')?.message ?? 'This file has no picture Muse can read.' });
     if (!existsSync(file.path)) return reply.code(404).send({ error: 'The file is missing on disk' });
     // The keyframe index is only read (and, for a file not indexed yet, made) when the picture would be copied.
     const keyframes = decision.convert.video === 'copy' ? await keyframesOf(db, file) : null;
     if (decision.convert.video === 'copy' && !(keyframes?.streamIdx === video.idx && keyframes.ptsMs.length)) decision = decide(false);
     const audio = streams.find((s) => s.idx === decision.audioStreamIndex);
-    const plan: TranscodePlan = { ...decision.convert!, videoStreamIndex: video.idx, audioStreamIndex: audio?.idx ?? null, videoCodec: video.codec, audioCodec: audio?.codec ?? null };
+    const plan: TranscodePlan = { ...decision.convert!, videoStreamIndex: video.idx, audioStreamIndex: audio?.idx ?? null, videoCodec: video.codec, audioCodec: audio?.codec ?? null, sourceWidth: video.width, sourceHeight: video.height };
     const durationSec = file.durationMs / 1000;
     const segments = plan.video === 'copy' ? keyframeSegments(keyframes!.ptsMs, durationSec) : evenSegments(durationSec);
     const t = await transcoder.create({
@@ -444,6 +484,7 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
       id: t.id, playlist: `/api/video/transcodes/${t.id}/index.m3u8`, fileId: file.id, durationMs: file.durationMs,
       decision: t.decision, reasons: decision.reasons,
       video: plan.video, audio: plan.audio, height: plan.height, videoKbps: plan.videoKbps, audioStreamIndex: plan.audioStreamIndex,
+      burnSubtitleStreamIndex: plan.video === 'h264' ? plan.burnSubtitleStreamIndex : null,
     });
   });
 

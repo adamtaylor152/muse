@@ -48,7 +48,7 @@ test('the decision: direct play, or what stands in the way and what would fix it
   const av1 = { ...h264, codec: 'av1', bitDepth: 10 };
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['hdr10'] }, aac]), ['direct play', null, []]);
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['dv', 'hdr10'] }, aac]), ['direct play', null, []], 'Dolby Vision over an HDR10 base layer plays as HDR10');
-  assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['dv'] }, aac]), ['transcode', 'video', ['hdr']], 'Dolby Vision alone needs a Dolby Vision client');
+  assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['dv'] }, aac]), ['transcode', 'video', ['hdr', 'dolby-vision']], 'Dolby Vision alone needs a Dolby Vision client');
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['hlg'] }, aac]), ['transcode', 'video', ['hdr']]);
   assert.deepEqual([hdrPlayable(['hdr10plus'], ['hdr10']), hdrPlayable(['dv', 'hlg'], ['hdr10']), hdrPlayable(['dv'], ['dv']), hdrPlayable([], undefined), hdrPlayable(['hdr10'], undefined)], [true, false, true, true, false]);
   assert.deepEqual(verdict('/m/Film.mkv', [h264, { ...aac, codec: 'truehd', channels: 8 }]), ['transcode audio', 'audio', ['audio-codec']]);
@@ -59,11 +59,11 @@ test('the decision: direct play, or what stands in the way and what would fix it
 
   // What converting does: streams the client can play are copied, the rest re-encoded.
   const convert = (path: string, streams: FileStream[], opts = {}) => decidePlayback({ path }, streams, chrome, opts).convert;
-  assert.deepEqual(convert('/m/Film.avi', [h264, aac]), { video: 'copy', audio: 'copy', height: null, videoKbps: null });
-  assert.deepEqual(convert('/m/Film.mkv', [h264, { ...aac, codec: 'dts' }]), { video: 'copy', audio: 'aac', height: null, videoKbps: null });
-  assert.deepEqual(convert('/m/Film.mkv', [h264, { ...aac, codec: 'opus' }]), { video: 'copy', audio: 'aac', height: null, videoKbps: null }, 'Opus plays here, but is not copied into the converted stream');
-  assert.deepEqual(convert('/m/Film.mkv', [{ ...h264, codec: 'hevc', width: 3840, height: 2160 }, aac]), { video: 'h264', audio: 'copy', height: 1080, videoKbps: 11_808 });
-  assert.deepEqual(convert('/m/Clip.avi', [{ ...h264, height: 480 }]), { video: 'copy', audio: null, height: null, videoKbps: null });
+  assert.deepEqual(convert('/m/Film.avi', [h264, aac]), { video: 'copy', audio: 'copy', height: null, videoKbps: null, tonemap: false, burnSubtitleStreamIndex: null });
+  assert.deepEqual(convert('/m/Film.mkv', [h264, { ...aac, codec: 'dts' }]), { video: 'copy', audio: 'aac', height: null, videoKbps: null, tonemap: false, burnSubtitleStreamIndex: null });
+  assert.deepEqual(convert('/m/Film.mkv', [h264, { ...aac, codec: 'opus' }]), { video: 'copy', audio: 'aac', height: null, videoKbps: null, tonemap: false, burnSubtitleStreamIndex: null }, 'Opus plays here, but is not copied into the converted stream');
+  assert.deepEqual(convert('/m/Film.mkv', [{ ...h264, codec: 'hevc', width: 3840, height: 2160 }, aac]), { video: 'h264', audio: 'copy', height: 1080, videoKbps: 11_808, tonemap: false, burnSubtitleStreamIndex: null });
+  assert.deepEqual(convert('/m/Clip.avi', [{ ...h264, height: 480 }]), { video: 'copy', audio: null, height: null, videoKbps: null, tonemap: false, burnSubtitleStreamIndex: null });
   assert.equal(convert('/m/Film.mkv', []), null);
   // No keyframe index to cut a copied picture by: the picture is re-encoded, and the decision says so.
   const unindexed = decidePlayback({ path: '/m/Film.avi' }, [h264, aac], chrome, { canCopyVideo: false });
@@ -101,7 +101,7 @@ test('the decision: direct play, or what stands in the way and what would fix it
   // A bitrate to stay under: a file above it is re-encoded to fit, for the reason given; one below it is left alone.
   const direct = decidePlayback({ path: '/m/Film.mkv' }, [h264, aac], chrome);
   const capped = capToQuality(direct, 4000, 20_000);
-  assert.deepEqual([capped.decision, capped.needs, capped.reasons.map((r) => r.code), capped.convert], ['transcode', 'video', ['quality'], { video: 'h264', audio: 'copy', height: 720, videoKbps: 3808 }]);
+  assert.deepEqual([capped.decision, capped.needs, capped.reasons.map((r) => r.code), capped.convert], ['transcode', 'video', ['quality'], { video: 'h264', audio: 'copy', height: 720, videoKbps: 3808, tonemap: false, burnSubtitleStreamIndex: null }]);
   assert.match(capped.reasons[0]!.message, /about 20 Mbps, more than the 4\.0 Mbps chosen/);
   assert.equal(capToQuality(direct, 4000, 3000), direct);
   const small = capToQuality(decidePlayback({ path: '/m/Film.mkv' }, [{ ...h264, codec: 'vc1' }, aac], chrome), 2000, 1500);
@@ -166,6 +166,46 @@ after(async () => {
 });
 
 const get = (path: string, who?: string, headers: Record<string, string> = {}) => app.inject({ url: path, headers: { ...(who ? users[who]!.headers : {}), ...headers } });
+
+test('the decision: image subtitles are drawn in, HDR is tone-mapped, and Dolby Vision alone is never re-encoded', () => {
+  const pgs = stream({ idx: 2, kind: 'subtitle', codec: 'hdmv_pgs_subtitle', language: 'eng', isText: false });
+  const srt = stream({ idx: 3, kind: 'subtitle', codec: 'subrip', language: 'eng', isText: true });
+  const decide = (streams: FileStream[], burnSubtitleStreamIndex?: number, profile = chrome) => decidePlayback({ path: '/m/Film.mkv' }, streams, profile, { burnSubtitleStreamIndex });
+  // A file that direct plays is converted for an image subtitle track, and says why.
+  const burned = decide([h264, aac, pgs, srt], 2);
+  assert.deepEqual([burned.decision, burned.needs, burned.reasons.map((r) => [r.code, r.streamIndex])], ['transcode', 'video', [['subtitle-burn', 2]]]);
+  assert.match(burned.reasons[0]!.message, /PGS/);
+  assert.deepEqual([burned.convert?.video, burned.convert?.audio, burned.convert?.burnSubtitleStreamIndex], ['h264', 'copy', 2]);
+  // A text track is shown by the client itself, and a track that is not there changes nothing.
+  for (const index of [3, 9, undefined]) assert.deepEqual([decide([h264, aac, pgs, srt], index).decision, decide([h264, aac, pgs, srt], index).convert?.burnSubtitleStreamIndex], ['direct play', null]);
+  // HDR re-encoded for a client that cannot show it is tone-mapped; a copied picture is left alone.
+  const hevc = { ...h264, codec: 'hevc', bitDepth: 10 };
+  assert.deepEqual([decide([{ ...hevc, hdr: ['hdr10'] }, aac]).convert?.tonemap, decide([{ ...hevc, hdr: ['hlg'] }, aac]).convert?.tonemap, decide([hevc, aac]).convert?.tonemap], [true, true, false]);
+  // Dolby Vision with no HDR10 layer: nothing to offer a client without Dolby Vision, and never a wrong-coloured picture.
+  for (const dv of [{ ...hevc, hdr: ['dv'] }, { ...hevc, hdr: ['dv'], dvProfile: 5 }, { ...hevc, hdr: ['dv', 'hdr10'], dvProfile: 5 }]) {
+    const d = decide([dv, aac]);
+    assert.deepEqual([d.decision, d.convert, d.canEncode, d.dolbyVisionOnly, d.reasons.map((r) => r.code)], ['transcode', null, false, true, ['video-codec', 'dolby-vision']]);
+    assert.match(d.reasons.at(-1)!.message, /profile 5/);
+  }
+  // A client that shows Dolby Vision plays it as it is. A limit it is over refuses rather than re-encoding; a chosen quality changes nothing.
+  const dvClient: CapabilityProfile = { ...chrome, video: [...chrome.video, { codec: 'hevc', maxBitDepth: 10, hdr: ['dv'] }] };
+  const plays = decide([{ ...hevc, hdr: ['dv'], dvProfile: 5 }, aac], undefined, dvClient);
+  assert.deepEqual([plays.decision, plays.canEncode, plays.dolbyVisionOnly], ['direct play', false, true]);
+  const limited = capBitrate(plays, 4000, 20_000, { code: 'bitrate-limit', message: 'Over the limit.' });
+  assert.deepEqual([limited.convert, limited.reasons.map((r) => r.code)], [null, ['bitrate-limit', 'dolby-vision']]);
+  assert.equal(capToQuality(plays, 4000, 20_000), plays);
+  // It still plays as it is where the picture could not be copied (no keyframe index): there is just nothing to convert it to.
+  const unindexed = decidePlayback({ path: '/m/Film.mkv' }, [{ ...hevc, hdr: ['dv'], dvProfile: 5 }, aac], dvClient, { canCopyVideo: false });
+  assert.deepEqual([unindexed.decision, unindexed.reasons, unindexed.convert], ['direct play', [], null]);
+  // Sound it cannot play, on a client without AAC either: both are said.
+  const noAac = decide([{ ...hevc, hdr: ['dv'], dvProfile: 5 }, { ...aac, codec: 'dts' }], undefined, { ...dvClient, audio: [{ codec: 'opus' }] });
+  assert.deepEqual([noAac.convert, noAac.reasons.map((r) => r.code)], [null, ['audio-codec', 'client']]);
+  // Dolby Vision over an SDR picture (profile 8.2) is not Dolby Vision alone, though nothing else is marked.
+  assert.equal(decide([{ ...hevc, hdr: ['dv'], dvProfile: 8 }, aac]).dolbyVisionOnly, false);
+  // Only picture subtitles can be drawn in: teletext and the like are neither text Muse can send nor pictures it can draw.
+  assert.equal(decide([h264, aac, stream({ idx: 2, kind: 'subtitle', codec: 'dvb_teletext', isText: false })], 2).decision, 'direct play');
+  assert.equal(decide([{ ...hevc, hdr: ['dv', 'hdr10'], dvProfile: 8 }, aac]).dolbyVisionOnly, false, 'profile 8 has an HDR10 layer to convert from');
+});
 
 test('the stream: whole file, ranges for seeking, the right type, only for people who may see the title', { skip }, async () => {
   const whole = await get(`/api/video/files/${film}/stream`, 'ana');

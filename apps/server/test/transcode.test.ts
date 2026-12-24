@@ -13,7 +13,8 @@ import { hashPassword } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
 import { createHardware, detectHardware, type Detected } from '../src/hwaccel.ts';
 import { heightFor, type CapabilityProfile } from '../src/playback-decision.ts';
-import { createTranscoder, evenSegments, ffmpegArgs, keyframeSegments, playlist, type TranscodePlan } from '../src/transcode.ts';
+import { canTonemap, createTranscoder, evenSegments, ffmpegArgs, keyframeSegments, playlist, type TranscodePlan } from '../src/transcode.ts';
+import { pgsTrack } from '../../../scripts/preview/pgs.ts';
 import { skip as noDb, testDb } from './db.ts';
 
 const run = promisify(execFile);
@@ -41,7 +42,7 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(text, /#EXT-X-MAP:URI="init.mp4"\n#EXTINF:7.500000,\n0.m4s\n#EXTINF:7.500000,\n1.m4s\n#EXTINF:7.000000,\n2.m4s\n#EXT-X-ENDLIST\n$/);
   assert.deepEqual([20_000, 8000, 4000, 2000, 700].map(heightFor), [1080, 1080, 720, 480, 360]);
 
-  const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 2, video: 'copy', audio: 'copy', videoCodec: 'hevc', audioCodec: 'aac', height: null, videoKbps: null };
+  const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 2, video: 'copy', audio: 'copy', videoCodec: 'hevc', audioCodec: 'aac', height: null, videoKbps: null, tonemap: false, burnSubtitleStreamIndex: null };
   const copy = ffmpegArgs({ path: '/m/film.mkv', plan, segments: s, dir: '/t' }, 1, 4).join(' ');
   assert.match(copy, /-ss 7\.502 -copyts -start_at_zero -i \/m\/film\.mkv -map 0:0 -map 0:2 /, 'the seek lands on the keyframe or before it');
   assert.match(copy, /-c:v copy -tag:v hvc1 -bsf:v noise=drop='lt\(pts\*tb,7\.498\)' -c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts\*tb,7\.498\)'/, 'and what comes before it is dropped');
@@ -58,6 +59,23 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(hard('vaapi'), /-vaapi_device \S+ .*-c:v h264_vaapi .*-vf scale=-2:720,format=nv12,hwupload /);
   for (const id of ['videotoolbox', 'nvenc', 'qsv', 'vaapi'] as const) assert.doesNotMatch(hard(id), /libx264|-crf|sc_threshold/);
   assert.doesNotMatch(hard('videotoolbox', 'copy'), /videotoolbox/);
+
+  // HDR is tone-mapped after it is made smaller, where this ffmpeg can; image subtitles are fitted to the picture and laid over it.
+  const filtered = (more: Partial<TranscodePlan>, hardware: 'vaapi' | null = null, tonemap = true) =>
+    ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808, ...more }, segments: evenSegments(60), dir: '/t' }, 0, 1, hardware, tonemap).join(' ');
+  assert.match(filtered({ tonemap: true }), / -vf scale=-2:720,zscale=pin=bt2020:min=bt2020nc:p=bt2020:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p -pix_fmt yuv420p -sc_threshold 0 -color_primaries bt709 -color_trc bt709 -colorspace bt709 /);
+  assert.match(filtered({ tonemap: true }, 'vaapi'), / -vf scale=-2:720,zscale=\S+,format=yuv420p,format=nv12,hwupload /);
+  assert.doesNotMatch(filtered({ tonemap: true }, null, false), /zscale/, 'an ffmpeg without zimg');
+  assert.doesNotMatch(filtered({ tonemap: false }), /zscale/);
+  const burned = filtered({ burnSubtitleStreamIndex: 4, sourceWidth: 1920, sourceHeight: 800 });
+  assert.match(burned, / -copyts -start_at_zero -i \/m\/film.mkv -copyts -start_at_zero -i \/m\/film.mkv -map \[out\] -map 0:2 .* -filter_complex \[0:0\]scale=1728:720\[v\];\[1:4\]scale=1728:720:force_original_aspect_ratio=decrease\[s\];\[v\]\[s\]overlay=\(W-w\)\/2:\(H-h\)\/2\[out\] -pix_fmt yuv420p /);
+  assert.doesNotMatch(burned, / -vf | -map 0:0 | -color_trc /);
+  // A run that starts later reads the subtitles from half a minute before it (or the start of the file).
+  const later = (from: number) => ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808, burnSubtitleStreamIndex: 4 }, segments: evenSegments(120), dir: '/t' }, from, 1).join(' ');
+  assert.match(later(2), / -ss 12\.000 -copyts -start_at_zero -i \/m\/film.mkv -ss 0\.000 -copyts /);
+  assert.match(later(10), / -ss 60\.000 -copyts -start_at_zero -i \/m\/film.mkv -ss 30\.000 -copyts /);
+  assert.match(filtered({ burnSubtitleStreamIndex: 4, tonemap: true }, 'vaapi'), /\[0:0\]scale=1280:720,zscale\S+format=yuv420p\[v\];.*overlay=\S+,format=nv12,hwupload\[out\]/, 'no size known: 16:9');
+  assert.doesNotMatch(ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, burnSubtitleStreamIndex: 4, tonemap: true }, segments: keyframeSegments([0, 5000], 60), dir: '/t' }, 0, 1).join(' '), /filter_complex|zscale/, 'a copied picture is left alone');
 });
 
 test('hardware: the choice picks from what was found, and an encoder that failed is left alone until detected again', async () => {
@@ -293,7 +311,7 @@ test('who may convert: the person it was started for, while their rules and acce
 
 test('a hardware encoder that fails hands the stream to software without ending it; one that works makes the same segments', { skip }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'muse-transcode-hw-'));
-  const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 1, video: 'h264', audio: 'aac', videoCodec: 'mpeg2video', audioCodec: 'ac3', height: 180, videoKbps: 500 };
+  const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 1, video: 'h264', audio: 'aac', videoCodec: 'mpeg2video', audioCodec: 'ac3', height: 180, videoKbps: 500, tonemap: false, burnSubtitleStreamIndex: null };
   const file = { id: encoded, path: join(dir, 'encoded.mkv'), workId: '', unitIds: [], durationMs: 26_000, size: 1000 };
   const probe = async (t: { dir: string; init: string | null }, n: number) => {
     const path = join(dir, `hw-${n}.mp4`);
@@ -347,6 +365,64 @@ test('a hardware encoder that fails hands the stream to software without ending 
   await rm(root, { recursive: true, force: true });
 });
 
+test('image subtitles are drawn into the picture, in time with it, wherever the stream starts', { skip }, async () => {
+  await writeFile(join(dir, 'box.sup'), pgsTrack(30, 320, 180, 1)); // shown from 1 to 3 seconds, 5 to 7, 9 to 11, …
+  await run(resolveBin('ffmpeg'), ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x204060:size=320x180:rate=24:duration=30', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=30', '-i', join(dir, 'box.sup'),
+    '-map', '0', '-map', '1', '-map', '2', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '48', '-c:a', 'aac', '-c:s', 'copy', join(dir, 'pgs.mkv')]);
+  const { rows: [f] } = await db.query<{ id: string }>(`with w as (insert into work (kind, title, added_at) values ('movie', 'Picture subtitles', now()) returning id) insert into file (work_id, path, size) select id, $1, 1000 from w returning id`, [join(dir, 'pgs.mkv')]);
+  // This browser plays the file as it is: it is converted only because the subtitles have to be drawn in.
+  const plays: CapabilityProfile = { ...chrome, containers: ['mp4', 'mkv'] };
+  const decision = (await call('POST', '/api/playback/decision', 'ana', { fileId: f!.id, profile: plays })).json() as { decision: string; subtitles: { index: number; isText: boolean }[] };
+  assert.deepEqual([decision.decision, decision.subtitles], ['direct play', [{ index: 2, codec: 'hdmv_pgs_subtitle', language: null, title: null, isDefault: false, isForced: false, isHearingImpaired: false, isText: false, isImage: true }]]);
+  const asked = (await call('POST', '/api/playback/decision', 'ana', { fileId: f!.id, profile: plays, burnSubtitleStreamIndex: 2 })).json() as { decision: string; reasons: { code: string }[]; convert: { burnSubtitleStreamIndex: number } };
+  assert.deepEqual([asked.decision, asked.reasons.map((r) => r.code), asked.convert.burnSubtitleStreamIndex], ['transcode', ['subtitle-burn'], 2]);
+  for (const bad of [1, 7]) assert.equal((await begin(f!.id, 'ana', { profile: plays, burnSubtitleStreamIndex: bad })).statusCode, 400, 'not an image subtitle track');
+  const made = await begin(f!.id, 'ana', { profile: plays, burnSubtitleStreamIndex: 2, startMs: 13_000 });
+  assert.equal(made.statusCode, 201, made.body);
+  const t = made.json() as { id: string; video: string; audio: string; burnSubtitleStreamIndex: number; reasons: { code: string }[] };
+  assert.deepEqual([t.video, t.audio, t.burnSubtitleStreamIndex, t.reasons.map((r) => r.code)], ['h264', 'copy', 2, ['subtitle-burn']]);
+  // The stream starts at its third segment, at 12 seconds. The box is shown from 13 to 15 and from 17 to 19 seconds,
+  // and not between. Read where it sits, and above it.
+  const third = await startsOf(t.id, 2);
+  near(third.video, 12, 0.05);
+  assert.equal(third.packets, 6 * 24);
+  const grey = async (at: number, y: number) => {
+    const { stdout } = await promisify(execFile)(resolveBin('ffmpeg'), ['-v', 'error', '-copyts', '-i', join(dir, `probe-${t.id}-2.mp4`), '-vf', `select='gte(t,${at})',crop=2:2:160:${y},format=gray`, '-frames:v', '1', '-f', 'rawvideo', '-'], { encoding: 'buffer' });
+    return stdout[0]!;
+  };
+  const [shown, between, again, above] = [await grey(13.5, 145), await grey(15.5, 145), await grey(17.5, 145), await grey(13.5, 60)];
+  assert.ok(shown > 200 && again > 200, `the box is white where it is shown: ${shown}, ${again}`);
+  assert.ok(between < 90 && above < 90, `and the picture is itself elsewhere: ${between}, ${above}`);
+  await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
+  // A stream that starts while the box is on screen (at 6 seconds, inside 5 to 7) has it from its first frame, as a
+  // stream from the start would: the subtitles are read from before the picture.
+  const mid = (await begin(f!.id, 'ana', { profile: plays, burnSubtitleStreamIndex: 2, startMs: 7000 })).json() as { id: string };
+  const second = await startsOf(mid.id, 1);
+  near(second.video, 6, 0.05);
+  const at = async (time: number) => (await promisify(execFile)(resolveBin('ffmpeg'), ['-v', 'error', '-copyts', '-i', join(dir, `probe-${mid.id}-1.mp4`), '-vf', `select='gte(t,${time})',crop=2:2:160:145,format=gray`, '-frames:v', '1', '-f', 'rawvideo', '-'], { encoding: 'buffer' })).stdout[0]!;
+  const [first, gone, back] = [await at(6.1), await at(8), await at(9.5)];
+  assert.ok(first > 200 && back > 200 && gone < 90, `on screen at the first frame, off at 8 seconds, on again at 9.5: ${first}, ${gone}, ${back}`);
+  await call('DELETE', `/api/video/transcodes/${mid.id}`, 'ana');
+});
+
+test('HDR is tone-mapped to SDR when the picture is re-encoded, where this ffmpeg can', { skip }, async (ctx) => {
+  // A 10-bit pattern tagged as HDR10 (BT.2020, PQ). That the colours come out right was checked by eye and by number in Muse's own ffmpeg build; here, that the chain runs and the result is SDR.
+  await run(resolveBin('ffmpeg'), ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24:duration=8', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=8',
+    // Marked on the frames: newer ffmpeg takes a file's colour marking from them, not from output options.
+    '-vf', 'setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le', '-c:a', 'aac', join(dir, 'hdr.mkv')]);
+  const { rows: [f] } = await db.query<{ id: string }>(`with w as (insert into work (kind, title, added_at) values ('movie', 'An HDR pattern', now()) returning id) insert into file (work_id, path, size) select id, $1, 1000 from w returning id`, [join(dir, 'hdr.mkv')]);
+  const made = await begin(f!.id);
+  assert.equal(made.statusCode, 201, made.body);
+  const t = made.json() as { id: string; video: string; reasons: { code: string }[] };
+  assert.equal(t.video, 'h264');
+  assert.deepEqual((await db.query(`select hdr from file_stream where file_id = $1 and kind = 'video'`, [f!.id])).rows[0]?.hdr, ['hdr10'], 'the pattern is read as HDR10');
+  await startsOf(t.id, 0);
+  if (!await canTonemap()) { await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana'); return ctx.skip('this ffmpeg was built without zimg (zscale): converted, not tone-mapped'); }
+  const { stdout } = await run(resolveBin('ffprobe'), ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=pix_fmt,color_transfer,color_primaries', '-of', 'csv=p=0', join(dir, `probe-${t.id}-0.mp4`)]);
+  assert.equal(stdout.trim(), 'yuv420p,bt709,bt709');
+  await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
+});
+
 test('transcoder settings: an admin sees what hardware there is and chooses; nobody else does', { skip }, async () => {
   await db.query(`update app_user set roles = '{admin}' where username = 'ben'`);
   try {
@@ -373,7 +449,7 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
   const transcoder = createTranscoder({ root, now: () => clock, maxConcurrent: () => 1 });
   try {
     assert.match((await readdir(root)).join(), new RegExp(`^${process.pid}\\.\\d+$`));
-    const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 1, video: 'h264', audio: 'aac', videoCodec: 'mpeg2video', audioCodec: 'ac3', height: 180, videoKbps: 500 };
+    const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 1, video: 'h264', audio: 'aac', videoCodec: 'mpeg2video', audioCodec: 'ac3', height: 180, videoKbps: 500, tonemap: false, burnSubtitleStreamIndex: null };
     const file = { id: encoded, path: join(dir, 'encoded.mkv'), workId: '', unitIds: [], durationMs: 26_000, size: 1000 };
     const t = await transcoder.create({ userId: null, file, plan, segments: evenSegments(26) });
     assert.ok(t !== 'busy' && t.proc);

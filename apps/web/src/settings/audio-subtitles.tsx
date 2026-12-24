@@ -47,6 +47,8 @@ export function AudioSubtitleSettings() {
         {pick('audioLanguage', 'Audio language', LANGUAGES, 'Used when a film or show has it. Otherwise you hear the original.', 'The original')}
         {pick('subtitleMode', 'Subtitles', [['off', 'Off'], ['forced', 'Only for parts in another language'], ['always', 'Always on']])}
         {p.subtitleMode !== 'off' && pick('subtitleLanguage', 'Subtitle language', LANGUAGES, undefined, 'Same as the audio')}
+        {p.subtitleMode !== 'off' && pick('subtitleBurnIn', 'Subtitles that are pictures', [['auto', 'Draw them into the video'], ['never', 'Leave them out']],
+          'Subtitles from discs are often pictures, not text. Showing them means converting the video as it plays, which is slower to start.')}
         {p.subtitleMode !== 'off' && pick('subtitleSize', 'Subtitle size', [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large']])}
         {p.subtitleMode !== 'off' && pick('subtitleColor', 'Subtitle colour', [['white', 'White'], ['yellow', 'Yellow']])}
         {p.subtitleMode !== 'off' && pick('subtitleBackground', 'Behind the subtitles', [['none', 'Nothing'], ['shadow', 'A soft shadow'], ['box', 'A dark box']])}
