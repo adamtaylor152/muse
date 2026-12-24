@@ -19,6 +19,7 @@ import { profileRoutes } from './profiles.ts';
 import { deviceRoutes } from './devices.ts';
 import { deviceSignInRoutes } from './device-sign-in.ts';
 import { clientApiRoutes } from './client-api.ts';
+import { serverCert, serverCertRoutes, type ServerCert } from './server-cert.ts';
 import { playbackPreferenceRoutes } from './playback-preferences.ts';
 import { localTlsRoutes, type LocalTls } from './local-tls.ts';
 import { playsRoutes } from './plays.ts';
@@ -106,13 +107,15 @@ pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v))
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
 export function buildApp({
-  db, tmdb, hasDirectTmdbKey, fetch: fetchImpl, probeFetch, dockerTransport, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers, alexaFetchCert, localTls,
+  db, tmdb, hasDirectTmdbKey, fetch: fetchImpl, probeFetch, dockerTransport, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers, alexaFetchCert, localTls, serverCert: givenCert,
 }: {
   db: pg.Pool; tmdb?: Tmdb; hasDirectTmdbKey?: boolean; fetch?: typeof fetch; probeFetch?: typeof fetch; dockerTransport?: DockerTransport; images?: string; aggregator?: string | Aggregator; aggregatorToken?: string;
   overlayRenderer?: OverlayRenderer; optimizerRunner?: OptimizerRunner; subtitleRunner?: SubtitleToolRunner; hookScriptRunner?: ScriptRunner; allowLoopbackSpeakers?: boolean;
   alexaFetchCert?: (url: string) => Promise<string>;
   /** Local HTTPS (local-tls.ts); main.ts makes it when the aggregator is on. */
   localTls?: LocalTls;
+  /** The server's own certificate (server-cert.ts); main.ts passes the one it serves. Otherwise read when first needed. */
+  serverCert?: ServerCert;
 }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
   const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
@@ -265,7 +268,11 @@ export function buildApp({
   authRoutes(app, { db, fetch: fetchImpl, aggregatorUrl: agg?.url ?? null });
   profileRoutes(app, { db });
   deviceRoutes(app, { db });
-  deviceSignInRoutes(app, { db });
+  let ownCert: Promise<ServerCert> | undefined;
+  // A failure is not kept: the next request tries again.
+  const cert = () => (ownCert ??= (givenCert ? Promise.resolve(givenCert) : serverCert(db)).catch((err) => { ownCert = undefined; throw err; }));
+  serverCertRoutes(app, { cert });
+  deviceSignInRoutes(app, { db, cert });
   clientApiRoutes(app, { db });
   playbackPreferenceRoutes(app, { db });
   localTlsRoutes(app, { db, tls: localTls });
@@ -318,7 +325,7 @@ export function buildApp({
   const radioFetch = agg ? agg.musicFetch(baseRadioFetch, { allowDirectFallback: true }) : baseRadioFetch;
   musicRadioRoutes(app, { db, fetch: radioFetch, directFetch: baseRadioFetch, agg, allowLoopbackSpeakers, images });
   musicIntelligenceRoutes(app, { db, fetch: musicFetch, agg });
-  musicMobileRoutes(app, { db, aggregatorUrl: agg?.url });
+  musicMobileRoutes(app, { db, aggregatorUrl: agg?.url, cert });
   musicRemoteRoutes(app, { db, fetch: fetchImpl });
   musicAlexaRoutes(app, { db, allowLoopbackSpeakers, fetchCert: alexaFetchCert });
   smartHomeRoutes(app, { db, players: connect.manager, ensurePlayersLoaded: connect.ensureConfigLoaded });

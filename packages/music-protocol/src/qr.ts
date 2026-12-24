@@ -12,9 +12,12 @@ function sanitizeHttpOrigin(raw: string | null | undefined): string | null {
   }
 }
 
+// A SHA-256 in base64url: 43 characters.
+const PIN = /^[A-Za-z0-9_-]{43}$/;
+
 /**
  * Builds the canonical deep-link URI encoded into Muse Web's "Pair Mobile App" QR code:
- * `musemusic://pair?code=<CODE>&lan=<LAN_URL>&public=<PUBLIC_URL>&name=<NAME>&serverId=<ID>`
+ * `musemusic://pair?code=<CODE>&lan=<LAN_URL>&public=<PUBLIC_URL>&name=<NAME>&serverId=<ID>&pin=<PIN>`
  */
 export function buildMobilePairingUri(payload: MobilePairingPayload): string {
   const code = payload.code.trim().toUpperCase();
@@ -32,6 +35,7 @@ export function buildMobilePairingUri(payload: MobilePairingPayload): string {
   if (pub && pub !== lan) qs.set('public', pub);
   if (payload.serverName?.trim()) qs.set('name', payload.serverName.trim().slice(0, 80));
   if (payload.serverId?.trim()) qs.set('serverId', payload.serverId.trim().slice(0, 80));
+  if (payload.pin && PIN.test(payload.pin)) qs.set('pin', payload.pin);
   return `${MOBILE_URL_SCHEME}://pair?${qs.toString()}`;
 }
 
@@ -49,7 +53,8 @@ export function parseMobilePairingUri(uri: string): MobilePairingPayload | null 
     const publicUrl = sanitizeHttpOrigin(u.searchParams.get('public'));
     const serverName = u.searchParams.get('name')?.trim().slice(0, 80) || null;
     const serverId = u.searchParams.get('serverId')?.trim().slice(0, 80) || null;
-    return { code, lanUrl, publicUrl, serverName, serverId };
+    const pin = u.searchParams.get('pin');
+    return { code, lanUrl, publicUrl, serverName, serverId, ...(pin && PIN.test(pin) ? { pin } : {}) };
   } catch {
     return null;
   }
