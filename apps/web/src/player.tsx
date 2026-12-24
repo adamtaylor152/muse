@@ -73,6 +73,15 @@ const pref = (key: string) => { try { return localStorage.getItem(`muse.player.$
 const setPref = (key: string, value: string) => { try { localStorage.setItem(`muse.player.${key}`, value); } catch { /* private mode: the choice lasts for this page */ } };
 /** A track's language as the server keeps a choice by it, or undefined where the track does not say. */
 const choiceCode = (l: string | null | undefined) => (l && /^[a-z]{2,3}$/.test(l) && l !== 'und' ? l : undefined);
+/** Whether two codes name one language: "en", "eng" and "en-GB" do, as the browser's own table has it. */
+// (A track that does not say its language is nobody's; Bokmål and Nynorsk both answer to "Norwegian".)
+const tongue = (l: string | null | undefined) => {
+  if (!l || l === 'und') return undefined;
+  try { const t = new Intl.Locale(l).maximize().language; return t === 'nb' || t === 'nn' ? 'no' : t; } catch { return undefined; }
+};
+const sameLanguage = (a: string | null | undefined, b: string | null | undefined) => Boolean(a && b && (a === b || (tongue(a) !== undefined && tongue(a) === tongue(b))));
+/** A file with no chapters of its own is offered in this many equal parts, when it is long enough to want them. */
+const PARTS = 8, PARTS_FROM_SEC = 20 * 60;
 const SUB_STEP = 0.25, SUB_MOST = 30;
 /** How many times a stream that broke off is started again before the player says so (about 15 seconds in all). */
 const RETRIES = 5;
@@ -218,8 +227,20 @@ function Blocked({ title, heading, lines, note, links, onClose, onAgain, at }: {
 // ---------- The seek bar ----------
 type Previews = { ready: boolean; pending?: boolean; intervalSec: number; width: number; height: number; cols: number; rows: number; sheets: number; count: number; sheetUrl: string };
 
-function Seek({ fileId, time, duration, buffered, chapters, onSeek }: { fileId: string; time: number; duration: number; buffered: number; chapters: Chapter[]; onSeek: (sec: number) => void }) {
-  const bar = useRef<HTMLDivElement>(null);
+/** The picture of the film at `sec`, as the styles that cut it out of its sheet, drawn `scale` times its size. */
+function shot(previews: Previews, sec: number, scale = 1) {
+  const per = previews.cols * previews.rows;
+  const i = Math.max(0, Math.min(previews.count - 1, Math.floor(sec / previews.intervalSec)));
+  const [col, row] = [(i % per) % previews.cols, Math.floor((i % per) / previews.cols)];
+  return {
+    width: Math.round(previews.width * scale), height: Math.floor(previews.height * scale), // Without its first slash: Muse may be served under a path (https://host/muse/), as the `api` helper allows for.
+    backgroundImage: `url(${previews.sheetUrl.slice(1).replace('{n}', String(Math.floor(i / per)))})`,
+    backgroundPosition: `-${col * previews.width * scale}px -${row * previews.height * scale}px`,
+    backgroundSize: `${previews.cols * previews.width * scale}px auto`,
+  };
+}
+
+function usePreviews(fileId: string) {
   // Small pictures of the film, shown over the bar where the pointer is. A file that has none yet gets them made by
   // asking, so ask again now and then while it plays.
   const [previews, setPreviews] = useState<Previews | null>(null);
@@ -237,17 +258,11 @@ function Seek({ fileId, time, duration, buffered, chapters, onSeek }: { fileId: 
     void ask();
     return () => { gone = true; clearTimeout(timer); };
   }, [fileId]);
-  const preview = (sec: number) => {
-    if (!previews) return null;
-    const per = previews.cols * previews.rows;
-    const i = Math.min(previews.count - 1, Math.floor(sec / previews.intervalSec));
-    const [col, row] = [(i % per) % previews.cols, Math.floor((i % per) / previews.cols)];
-    return {
-      width: previews.width, height: previews.height, // Without its first slash: Muse may be served under a path (https://host/muse/), as the `api` helper allows for.
-      backgroundImage: `url(${previews.sheetUrl.slice(1).replace('{n}', String(Math.floor(i / per)))})`,
-      backgroundPosition: `-${col * previews.width}px -${row * previews.height}px`,
-    };
-  };
+  return previews;
+}
+
+function Seek({ previews, time, duration, buffered, chapters, onSeek }: { previews: Previews | null; time: number; duration: number; buffered: number; chapters: Chapter[]; onSeek: (sec: number) => void }) {
+  const bar = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [drag, setDrag] = useState<number | null>(null);
   // A ref, not the state: a quick tap lifts before React has drawn the press, and must still seek.
@@ -276,7 +291,7 @@ function Seek({ fileId, time, duration, buffered, chapters, onSeek }: { fileId: 
         {chapters.filter((c) => c.startMs > 0 && c.startMs < duration * 1000).map((c) => <i key={c.startMs} className="pl-seek-mark" style={{ left: pct(c.startMs / 1000) }} />)}
       </div>
       <div className="pl-seek-head" style={{ left: pct(shown) }} />
-      {hover !== null && previews && <div className="pl-seek-preview" style={{ left: `clamp(${previews.width / 2}px, ${pct(hover)}, calc(100% - ${previews.width / 2}px))`, ...preview(hover) }} />}
+      {hover !== null && previews && <div className="pl-seek-preview" style={{ left: `clamp(${previews.width / 2}px, ${pct(hover)}, calc(100% - ${previews.width / 2}px))`, ...shot(previews, hover) }} />}
       {hover !== null && <output className="pl-seek-tip" style={{ left: pct(hover) }}>{chapterAt(hover) && <b>{chapterAt(hover)}</b>}{clock(hover)}</output>}
     </div>
   );
@@ -311,6 +326,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
   const [autoNext, setAutoNext] = useState(prefs.autoPlayNext);
   const admin = canDo(useMe(), 'admin');
   const [markers, setMarkers] = useState<Markers>({ chapters: [], segments: [], fixed: [] });
+  const previews = usePreviews(target.file.id);
   useEffect(() => {
     let live = true;
     api<Markers>(`/video/files/${target.file.id}/markers`).then((m) => { if (live) setMarkers(m); }, () => undefined); // none: it plays without them
@@ -324,8 +340,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
     const here = decision.remembered.subtitleLanguage;
     if (here === 'off') return null;
     // (Subtitles in a file beside the video are only known here; the server's pick below covers those inside it.)
-    // ponytail: the code as it was picked, so "en" in one episode's file does not find "eng" in the next one's.
-    const mine = here ? textSubs.filter((t) => t.language === here) : [];
+    const mine = here ? textSubs.filter((t) => sameLanguage(t.language, here)) : [];
     const beside = (mine.find((t) => !t.isForced && !t.isHearingImpaired) ?? mine[0])?.id;
     if (beside) return beside;
     // (A picture track is only picked there when this person lets Muse draw subtitles into the video, and is only
@@ -944,6 +959,10 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
     sync();
   };
 
+  // Where the menu offers to jump to: the file's chapters, or equal parts of a long file that has none.
+  const places: Chapter[] = markers.chapters.length > 1 ? markers.chapters
+    : s.duration >= PARTS_FROM_SEC ? Array.from({ length: PARTS }, (_, i) => ({ startMs: Math.round((s.duration * 1000 * i) / PARTS), endMs: Math.round((s.duration * 1000 * (i + 1)) / PARTS), title: null })) : [];
+
   if (failed) {
     return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading={failed.heading} lines={[failed.line]} note={failed.note} links={links} onClose={onClose} onAgain={failed.again ? () => onAgain(at.current.time) : undefined} />;
   }
@@ -1167,13 +1186,17 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
               {SPEEDS.map((r) => <button key={r} type="button" role="radio" aria-checked={s.rate === r} onClick={() => setRate(r)}>{r}×</button>)}
             </div>
           </section>
-          {markers.chapters.length > 1 && <section aria-labelledby="pl-menu-chapters">
-            <h2 id="pl-menu-chapters">Chapters</h2>
-            {markers.chapters.map((c, i) => {
+          {places.length > 1 && <section aria-labelledby="pl-menu-chapters">
+            <h2 id="pl-menu-chapters">{markers.chapters.length > 1 ? 'Chapters' : 'Jump to'}</h2>
+            {places.map((c, i) => {
               const here = s.time * 1000 >= c.startMs && s.time * 1000 < c.endMs;
               return (
-                <button key={c.startMs} type="button" aria-current={here || undefined} onClick={() => seekTo(c.startMs / 1000)}>
-                  <i>{here && I.check}</i><span>{c.title ?? `Chapter ${i + 1}`}</span><small>{clock(c.startMs / 1000)}</small>
+                <button key={c.startMs} type="button" className={previews ? 'pl-place' : undefined} aria-current={here || undefined} onClick={() => seekTo(c.startMs / 1000)}>
+                  <i>{here && I.check}</i>
+                  {/* A little way in: a chapter often opens on black. */}
+                  {previews && <span className="pl-place-shot" aria-hidden="true" style={shot(previews, (c.startMs + Math.min((c.endMs - c.startMs) / 10, 10_000)) / 1000, 96 / previews.width)} />}
+                  <span>{markers.chapters.length > 1 ? c.title ?? `Chapter ${i + 1}` : clock(c.startMs / 1000)}</span>
+                  {markers.chapters.length > 1 && <small>{clock(c.startMs / 1000)}</small>}
                 </button>
               );
             })}
@@ -1214,7 +1237,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
       )}
 
       <footer className="pl-bar">
-        <Seek fileId={target.file.id} time={s.time} duration={s.duration} buffered={s.buffered} chapters={markers.chapters} onSeek={seekTo} />
+        <Seek previews={previews} time={s.time} duration={s.duration} buffered={s.buffered} chapters={markers.chapters} onSeek={seekTo} />
         <div className="pl-row">
           <button type="button" className="pl-icon" onClick={toggle} aria-label={s.paused ? 'Play' : 'Pause'} title={s.paused ? 'Play (Space)' : 'Pause (Space)'}>{s.paused ? I.play : I.pause}</button>
           <button type="button" className="pl-icon" onClick={() => skip(-prefs.skipBackSeconds)} aria-label={`Back ${prefs.skipBackSeconds} seconds`} title={`Back ${prefs.skipBackSeconds} seconds (←)`}>{I.back(prefs.skipBackSeconds)}</button>
