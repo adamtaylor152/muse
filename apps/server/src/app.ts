@@ -113,6 +113,27 @@ pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v))
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
 /** Less free space than this where converted video is written and health says the disk is low (2 GiB: a few minutes of 4K). */
 const LOW_DISK_BYTES = 2 * 2 ** 30;
+type DiskState = 'ok' | 'low' | 'unknown';
+let disk: { at: number; state: DiskState } = { at: 0, state: 'unknown' };
+let readingDisk: Promise<DiskState> | undefined;
+/**
+ * Free space where converted video is written (the first place a full disk stops playback), for the public health
+ * answer: read at most twice a minute and one read at a time, and never waited on for more than two seconds, so a
+ * folder on a network share that has stopped answering cannot hold the health check or pile up waiting reads.
+ */
+function diskState(): Promise<DiskState> {
+  if (Date.now() - disk.at < 30_000) return Promise.resolve(disk.state);
+  readingDisk ??= statfs(transcodeRoot())
+    // Not made yet (nothing has been converted since the start): the disk it will be made on.
+    .catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? statfs(tmpdir()) : Promise.reject(e)))
+    .then((s): DiskState => (s.bavail * s.bsize < LOW_DISK_BYTES ? 'low' : 'ok'), (): DiskState => 'unknown')
+    .then((state) => {
+      disk = { at: Date.now(), state };
+      readingDisk = undefined;
+      return state;
+    });
+  return Promise.race([readingDisk, new Promise<DiskState>((r) => setTimeout(r, 2000, 'unknown').unref())]);
+}
 
 export function buildApp({
   db, tmdb, hasDirectTmdbKey, fetch: fetchImpl, probeFetch, dockerTransport, images = imageDir(), aggregator: aggUrl, aggregatorToken, overlayRenderer, optimizerRunner, subtitleRunner, hookScriptRunner, allowLoopbackSpeakers, alexaFetchCert, localTls, serverCert: givenCert, remoteAccess: remote,
@@ -200,8 +221,7 @@ export function buildApp({
     const [dbOk, ffmpeg, disk] = await Promise.all([
       db.query('select 1').then(() => true, () => false),
       ffmpegAvailable(),
-      // Where converted video is written: the first place a full disk stops playback.
-      statfs(transcodeRoot()).catch(() => statfs(tmpdir())).then((s) => (s.bavail * s.bsize < LOW_DISK_BYTES ? 'low' : 'ok'), () => 'unknown'),
+      diskState(),
     ]);
     if (!dbOk) return reply.code(503).send({ ok: false, db: false, ffmpeg, disk, error: 'database_unavailable' });
     return { ok: true, db: true, tmdb: Boolean(tmdb), ffmpeg, disk };

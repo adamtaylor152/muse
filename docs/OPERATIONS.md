@@ -1,7 +1,7 @@
 # Running a Muse server
 
-Health, backups, restoring and upgrading. Security is in [SECURITY.md](SECURITY.md); settings and environment
-variables are in [INTEGRATIONS.md](INTEGRATIONS.md).
+Health, backups, restoring and upgrading. Security is in [SECURITY.md](SECURITY.md); settings are in
+[INTEGRATIONS.md](INTEGRATIONS.md) and environment variables in the [README](../README.md).
 
 ## Health
 
@@ -14,8 +14,8 @@ variables are in [INTEGRATIONS.md](INTEGRATIONS.md).
 | Field | Meaning | What to do |
 | --- | --- | --- |
 | `db` | The database answered. | `false` comes with HTTP 503: check the database container and `DATABASE_URL`. |
-| `ffmpeg` | ffmpeg can be run. Checked once when first asked after a start. | `false`: nothing can be converted, so only files a device plays as they are will play. Install ffmpeg or set its path ([FFMPEG.md](FFMPEG.md)), then restart. |
-| `disk` | `ok`, `low` or `unknown`. `low` is under 2 GiB free where converted video is written. | Free space, or point `MUSE_TRANSCODE_DIR` at a larger disk. |
+| `ffmpeg` | ffmpeg can be run. A yes is kept until the next start; a no is checked again after a minute. | `false`: nothing can be converted, so only files a device plays as they are will play. Install ffmpeg or set its path ([FFMPEG.md](FFMPEG.md)), then restart. |
+| `disk` | `ok`, `low` or `unknown`. `low` is under 2 GiB free where converted video is written. Read at most twice a minute; `unknown` when the folder cannot be read or does not answer within two seconds. | Free space, or point `MUSE_TRANSCODE_DIR` at a larger disk. |
 | `tmdb` | A metadata source is configured. | |
 
 Only the database changes `ok` and the status code. The container's own health check uses this address, and a restart
@@ -51,26 +51,36 @@ it where only you can read it.
 
 ## Restoring
 
-Stop the app first, so nothing writes while the database is replaced, then start it again:
+A backup goes into an **empty** database. Stop the app first, so nothing writes while the database is replaced:
 
 ```bash
 docker compose --profile app stop app
 ```
 
+Empty the database (this removes everything in it: be sure of the backup first):
+
 ```bash
-docker compose exec -T db pg_restore -U muse --clean --if-exists --no-owner --single-transaction --dbname muse < muse-2026-12-24.dump
+docker compose exec -T db psql -U muse -d muse -c "drop schema public cascade; create schema public;"
+```
+
+```bash
+docker compose exec -T db pg_restore -U muse --no-owner --single-transaction --dbname muse < muse-2026-12-24.dump
 ```
 
 ```bash
 docker compose --profile app start app
 ```
 
-`--single-transaction` means a restore that fails leaves the database as it was. On start Muse applies any migrations
-the backup is missing, so a backup from an older version restores into a newer server. The other way round (a backup
-from a newer version into an older server) is not supported.
+`--single-transaction` means a restore that fails puts nothing in. On start Muse applies the migrations the backup is
+missing, so a backup from an older version restores into a newer server this way. Restoring over a database that is
+not empty works only when the backup and the database are at the same version: a newer database has tables the backup
+does not know, and they stop the restore. A backup from a newer version into an older server is not supported.
 
-Muse can also restore from Settings, Backup (`POST /api/backup/restore`). It first writes a safety copy of the
-current database into the backup folder, named `muse-before-restore-<time>.dump`.
+Muse can also restore from Settings, Backup (`POST /api/backup/restore`), with the same limit: the backup must be
+from the version that is running. It first writes a safety copy of the current database, named
+`muse-before-restore-<time>.dump`, into the backup folder, or into the system temporary folder when no backup folder
+is set. In a container the temporary folder is lost when the container is replaced, so set a backup folder on a
+mounted volume first.
 
 After restoring onto a new machine, put `secret.key` back in the config folder before the first start.
 
@@ -79,30 +89,34 @@ After restoring onto a new machine, put `secret.key` back in the config folder b
 1. Back up the database (above).
 2. Pull the new image and start it: `docker compose --profile app pull` then `docker compose --profile app up -d`.
 3. Migrations run by themselves at start, each in its own transaction, and only one server at a time runs them. If
-   one fails the server stops with the error and the database is as it was before that migration.
+   one fails the server exits with the error and the database is as it was before that migration. Under Compose the
+   container is started again and tries the same migration again, so look at `docker compose logs app` rather than
+   waiting.
 
 There is no downgrade: a database that a newer version has migrated should not be opened with an older version.
-To go back, restore the backup from step 1 into the old version.
+To go back, stop the app, start the old version's image and restore the backup from step 1 into an empty database
+(Restoring, above).
 
 ### From 0.10 to 1.0
 
-Migrations 0056 to 0071 are added. None removes anything you had. They take seconds on a library of tens of thousands
-of titles; nothing rewrites the big tables.
+Migrations 0056 to 0071 are added. None removes anything you had. The migrations themselves take seconds on a library of tens
+of thousands of titles and rewrite none of the big tables (0057 and 0064 each build an index, over files and over
+play history). The work that follows them in the background is what you will notice: see the table.
 
 | Migration | What changes | What you will notice |
 | --- | --- | --- |
 | 0056 | Libraries become a thing of their own. | Each kind of folder you had (films, series, music) is put in a default library of that kind. Rename or split them under Settings. |
-| 0057 | Tables for each file's video, audio and subtitle streams, and keyframes. | Empty at first. Files are read in the background after the upgrade (ffprobe on every file, once), so the server is busier for a while and the first plays of a file may take longer to start. |
-| 0058, 0059 | Playback sessions and Muse's own watch state. | Watch state kept in Plex or Jellyfin is folded in as before. |
+| 0057 | Tables for each file's video, audio and subtitle streams, and keyframes. | Empty at first. Files are read in the background after the upgrade, every file once for its streams (ffprobe) and every video once more for its keyframes (`MUSE_KEYFRAME_INDEX=off` skips that), so the disks and the server are busier for a while and the first plays of a file may take longer to start. |
+| 0058, 0059 | Playback sessions and Muse's own watch state. | Muse keeps its own watch state from now on. The first run after the upgrade builds it from the whole play history, which takes a while on a long one. |
 | 0060 | Per-person library access. | Everyone starts with every library, as before. |
 | 0061 | Managed profiles. | None exist until you add one. |
 | 0062, 0065, 0066 | Playback rules, parental limits and playback preferences. | Nobody is limited until you set a limit. |
-| 0063, 0068 | Signed-in browsers and apps listed as devices, and signing a TV in by code. | Existing sessions keep working and show on the Devices page from now on. |
+| 0063, 0068 | Signed-in browsers and apps listed as devices, and signing a TV in by code. | Existing sessions keep working and show on the Devices page from now on. Sign-ins are also recorded, with the address they came from, and kept 90 days. |
 | 0064 | Playback sessions under the playback rules; watch state that keeps up with plays that arrive late. | |
 | 0067 | Muse's own collections and playlists. | Collections kept in Plex or Jellyfin are untouched. |
 | 0069 | Where a collection or playlist was brought in from. | Moving in from Plex or Jellyfin a second time finds what it brought before. |
 | 0070 | Why a file was converted, kept with the play. | |
-| 0071 | Intro and credits markers. | Found in the background, a season at a time. |
+| 0071 | Intro and credits markers. | Found in the background, a season at a time, by listening to the first ten and last seven minutes of each episode: steady processor and disk work until the library is done (`MUSE_MARKERS=off` turns it off). |
 
 Other things that change with 1.0:
 
@@ -110,13 +124,15 @@ Other things that change with 1.0:
   `/api/health` after the upgrade.
 - **Converted video needs disk space** while it plays, in the system temporary folder unless `MUSE_TRANSCODE_DIR`
   says otherwise. Allow a few GiB.
-- **Behind a reverse proxy,** set `MUSE_TRUSTED_PROXIES` to its address. Without it everyone appears to come from the
-  proxy: "at home only" rules treat everyone as at home, and everyone shares one sign-in limit.
+- **Behind a reverse proxy,** set `MUSE_TRUSTED_PROXIES` to its address. Without it Muse cannot tell who is
+  at home: a request that a proxy passed on is treated as coming from away, so "at home only" rules refuse people at
+  home too, and everyone shares one sign-in limit.
 
 ## Logs
 
-The server writes to standard output (`docker compose logs app`). Requests are not logged. An admin can read recent
-log lines in the app (`GET /api/system/logs`); tokens, API keys, passwords, signed stream addresses and the sign-in values in
-OpenSubsonic addresses are replaced with `[REDACTED]` before a line is kept. A reverse proxy in front of Muse keeps
+Requests are not logged. An admin can read recent log lines in the app (`GET /api/system/logs`); tokens, API keys, passwords, signed stream addresses and the sign-in values in
+OpenSubsonic addresses are replaced with `[REDACTED]` before a line is kept. Standard output (`docker compose logs app`) carries a few start-up and failure lines that do
+not go through that step: none prints a request's address, token or cookie, but an error message from another service
+is printed as it arrived. A reverse proxy in front of Muse keeps
 its own logs, and those do hold whatever was in the address: see "Knowingly left open" in
 [SECURITY.md](SECURITY.md).

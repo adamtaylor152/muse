@@ -33,12 +33,17 @@ const SECRET_TEXT_PATTERNS: [RegExp, string][] = [
   [/(\/rest\/[\w.]+\?)[^\s"']+/gi, '$1[REDACTED]'],
   [/([?&](?:apikey|api_key|key|token|access_token|refresh_token|x-plex-token|password|pass|secret|sig|signature|code)=)[^&\s]+/gi, '$1[REDACTED]'],
   // Tokens as they appear in a JSON body or an object printed into a message.
-  [/(["']?(?:accessToken|refreshToken|access_token|refresh_token|apiKey|deviceCode|userCode|password|token)["']?\s*:\s*["'])[^"']+/gi, '$1[REDACTED]'],
-  [/(https?:\/\/)[^:@\s/]+:[^@\s/]+@/gi, '$1[REDACTED]@'],
+  // The value runs to the quote it opened with, so an apostrophe inside a password does not end it early.
+  [/(["']?(?:accessToken|refreshToken|access_token|refresh_token|apiKey|api_key|clientSecret|client_secret|secret|deviceCode|userCode|password|token)["']?\s*:\s*)(["'])(?:(?!\2).)+/gi, '$1$2[REDACTED]'],
+  [/((?:https?|postgres(?:ql)?):\/\/)[^:@\s/]+:[^@\s/]+@/gi, '$1[REDACTED]@'],
+  [/\b((?:set-)?cookie)\s*[:=]\s*[^\r\n]+/gi, '$1=[REDACTED]'],
   [/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]'],
-  [/(authorization|x-api-key|x-plex-token)\s*[:=]\s*(?:Bearer\s+|Basic\s+)?\S+/gi, '$1=[REDACTED]'],
+  // Whatever scheme follows `Authorization:` (Bearer, Basic, a media server's own with `Token="..."`), to the end of the line.
+  [/(authorization)\s*[:=]\s*[^\r\n]+/gi, '$1=[REDACTED]'],
+  [/(x-api-key|x-plex-token|x-emby-token)\s*[:=]\s*\S+/gi, '$1=[REDACTED]'],
 ];
 
+const MAX_REDACT_INPUT = 8000;
 const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
 /** Anonymizes email addresses before sharing support diagnostic bundles. */
@@ -48,7 +53,8 @@ export function redactEmails(input: string): string {
 
 /** Scrubs tokens, API keys, passwords, and basic-auth URLs from arbitrary log or error strings. */
 export function redactText(input: string): string {
-  let out = input;
+  // Cut first: nothing past the cut is kept anyway, and the patterns then run over a bounded length whatever was sent.
+  let out = input.length > MAX_REDACT_INPUT ? input.slice(0, MAX_REDACT_INPUT) : input;
   for (const [pattern, replacement] of SECRET_TEXT_PATTERNS) {
     out = out.replace(pattern, replacement);
   }
@@ -127,17 +133,14 @@ export function museVersion(): string {
   return cachedVersion;
 }
 
-let cachedFfmpeg: boolean | undefined;
+let ffmpegCheck: Promise<boolean> | undefined;
 
-export async function ffmpegAvailable(): Promise<boolean> {
-  if (cachedFfmpeg !== undefined) return cachedFfmpeg;
-  try {
-    await execFileAsync(resolveBin('ffmpeg'), ['-version'], { timeout: 3000 });
-    cachedFfmpeg = true;
-  } catch {
-    cachedFfmpeg = false;
-  }
-  return cachedFfmpeg;
+/** Can ffmpeg be run? One check however many ask at once; a yes is kept, a no is asked again after a minute (a slow start is not a missing ffmpeg). */
+export function ffmpegAvailable(): Promise<boolean> {
+  return (ffmpegCheck ??= execFileAsync(resolveBin('ffmpeg'), ['-version'], { timeout: 3000 }).then(() => true, () => {
+    setTimeout(() => { ffmpegCheck = undefined; }, 60_000).unref();
+    return false;
+  }));
 }
 
 /** Builds a strictly secret-free support diagnostics bundle for bug reports. */
