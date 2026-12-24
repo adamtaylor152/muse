@@ -647,13 +647,16 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const settingsDeepLinks: PaletteEntry[] = admin ? [
     { kind: 'page', id: 's-setup', label: 'First-time setup wizard', sub: 'Guided onboarding', path: '/setup' },
     { kind: 'page', id: 's-health', label: 'Health, disk space & tasks', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=health' },
-    { kind: 'page', id: 's-quality', label: 'Quality targets', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=quality' },
-    { kind: 'page', id: 's-files', label: 'Naming studio & subtitles', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=files' },
-    { kind: 'page', id: 's-indexers', label: 'Indexers (Prowlarr & Jackett)', sub: 'Settings → Downloads', path: '/settings', hash: '#/settings?s=indexers' },
-    { kind: 'page', id: 's-clients', label: 'Download clients & throttling', sub: 'Settings → Downloads', path: '/settings', hash: '#/settings?s=clients' },
-    { kind: 'page', id: 's-integrations', label: 'External apps, Smart Home & Alexa', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=integrations' },
-    { kind: 'page', id: 's-cleanup', label: 'Backup, retention & recycle bin', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=cleanup' },
-    { kind: 'page', id: 's-import', label: 'Move from Sonarr / Radarr / Lidarr / Seerr', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=import' },
+    { kind: 'page', id: 's-quality', label: 'Quality targets', sub: 'Settings → Quality and downloads', path: '/settings', hash: '#/settings?s=quality' },
+    { kind: 'page', id: 's-files', label: 'Naming and importing files', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=files' },
+    { kind: 'page', id: 's-subtitles', label: 'Subtitles', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=subtitles' },
+    { kind: 'page', id: 's-indexers', label: 'Indexers (Prowlarr & Jackett)', sub: 'Settings → Quality and downloads', path: '/settings', hash: '#/settings?s=indexers' },
+    { kind: 'page', id: 's-clients', label: 'Download clients & throttling', sub: 'Settings → Quality and downloads', path: '/settings', hash: '#/settings?s=clients' },
+    { kind: 'page', id: 's-integrations', label: 'Apps and automation', sub: 'Settings → Integrations', path: '/settings', hash: '#/settings?s=integrations' },
+    { kind: 'page', id: 's-smarthome', label: 'Smart home & Alexa', sub: 'Settings → Integrations', path: '/settings', hash: '#/settings?s=smarthome' },
+    { kind: 'page', id: 's-cleanup', label: 'Storage and clean-up', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=cleanup' },
+    { kind: 'page', id: 's-backup', label: 'Backup and restore', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=backup' },
+    { kind: 'page', id: 's-import', label: 'Move from Sonarr / Radarr / Lidarr / Seerr', sub: 'Settings → Integrations', path: '/settings', hash: '#/settings?s=import' },
   ] : [];
 
   const runTask = (kind: string, label: string) => async () => {

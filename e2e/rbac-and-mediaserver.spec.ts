@@ -360,7 +360,7 @@ test('Media Server Phases 1–4: Jellyfin Quick Connect, Favorites sync UI, Plex
   const usersDone = page.waitForResponse((r) => r.url().endsWith('/api/users'));
   await freshGotoAndDismissOnboarding(page, '/#/settings?s=people');
   await usersDone;
-  await expect(page.locator('#people').getByRole('heading', { name: 'People', exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole('heading', { name: 'People', exact: true, level: 2 })).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('#people').getByText(memberUser)).toBeVisible({ timeout: 15_000 });
 
   // Verify mock Plex & plex.tv received all Phase 1–4 outbound calls faithfully
