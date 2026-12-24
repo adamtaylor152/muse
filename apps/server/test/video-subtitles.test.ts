@@ -89,7 +89,8 @@ test('a file’s subtitle tracks: the files next to it, the text tracks inside i
   const vtt = async (t: Track) => { const r = await get(t.url!); return [r.statusCode, r.headers['content-type'], r.body] as const; };
   const inside = await vtt(inFile);
   assert.deepEqual(inside.slice(0, 2), [200, 'text/vtt; charset=utf-8']);
-  assert.match(inside[2], /^WEBVTT[\s\S]*00:00\.200 --> 00:00\.900\nHello from inside the file/);
+  // Timings of a track inside a file follow the file's own start, which differs by a few milliseconds between ffmpeg builds.
+  assert.match(inside[2], /^WEBVTT[\s\S]*00:00\.2\d\d --> 00:00\.9\d\d\nHello from inside the file/);
   assert.match((await vtt(tracks[1]!))[2], /^WEBVTT[\s\S]*Hello from the file next door/);
   const french = (await vtt(tracks[2]!))[2];
   assert.match(french, /^WEBVTT[\s\S]*00:00\.100 --> 00:00\.800\n.*Bonjour.* le lapin/, 'ASS becomes plain cues');
