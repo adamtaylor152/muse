@@ -190,6 +190,8 @@ async function shutdown(signal: string) {
   const hardExit = setTimeout(() => process.exit(1), 8000);
   hardExit.unref();
   try {
+    // The router's port goes back while the database is still there to note it. Not worth holding up a stop for long.
+    await Promise.race([reach.stop(), new Promise((r) => setTimeout(r, 4000).unref())]).catch(() => undefined);
     await stopImportQueue();
     await stopWorker();
     stopActivity();

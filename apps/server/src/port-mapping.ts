@@ -13,6 +13,8 @@ import os from 'node:os';
 import { promisify } from 'node:util';
 
 export type Mapping = { protocol: 'pcp' | 'nat-pmp' | 'upnp'; externalPort: number; externalAddress: string | null; lifetimeSec: number };
+/** What asking the router gave: the mapping, whether its IPv6 firewall let the port in, and that opening's id there. */
+export type Opened = { mapping: Mapping | null; ipv6Opened: boolean; pinhole: number | null };
 export type AddressKind = 'public' | 'private' | 'carrier' | 'none';
 
 const quad = (s: string) => {
@@ -35,10 +37,23 @@ export function addressKind(ip: string | null | undefined): AddressKind {
   return 'public';
 }
 
-/** This machine's address on the home network, and any IPv6 addresses the internet can route to (2000::/3). */
-export function localAddresses(nets: ReturnType<typeof os.networkInterfaces> = os.networkInterfaces()) {
+/** The address this machine sends from to reach the internet. Nothing is sent: a UDP socket is only pointed outward and asked where it stands. */
+export const routedAddress = () => new Promise<string | null>((resolve) => {
+  const sock = dgram.createSocket('udp4');
+  const done = (a: string | null) => { try { sock.close(); } catch { /* already closed */ } resolve(a); };
+  sock.on('error', () => done(null));
+  sock.connect(9, '192.0.2.1', () => done(sock.address().address));
+});
+
+/**
+ * This machine's address on the home network, and any IPv6 addresses the internet can route to (2000::/3). With
+ * several networks (Docker's, a VPN's), the home network is the one the default route leaves by.
+ */
+export async function localAddresses(nets: ReturnType<typeof os.networkInterfaces> = os.networkInterfaces(), routed: () => Promise<string | null> = routedAddress) {
   const all = Object.values(nets).flatMap((n) => n ?? []).filter((a) => !a.internal);
-  const lan = all.find((a) => a.family === 'IPv4' && addressKind(a.address) === 'private')?.address ?? null;
+  const home = all.filter((a) => a.family === 'IPv4' && addressKind(a.address) === 'private');
+  const via = home.length > 1 ? await routed() : null;
+  const lan = (home.find((a) => a.address === via) ?? home[0])?.address ?? null;
   const ipv6 = [...new Set(all.filter((a) => a.family === 'IPv6' && /^[23][0-9a-f]{3}:/i.test(a.address) && !/^2001:0?db8:/i.test(a.address)).map((a) => a.address))];
   return { lan, ipv6 };
 }
@@ -49,14 +64,20 @@ export async function defaultGateway(lan: string): Promise<string> {
   if (set && quad(set)) return set;
   let found: string | undefined;
   if (process.platform === 'linux') {
-    // Iface Destination Gateway ...: the default route has destination 00000000; the gateway is hex, lowest byte first.
-    const row = (await readFile('/proc/net/route', 'utf8').catch(() => '')).split('\n').map((l) => l.split('\t')).find((c) => c[1] === '00000000' && /^[0-9A-Fa-f]{8}$/.test(c[2] ?? ''));
+    // Iface Destination Gateway Flags RefCnt Use Metric Mask ...: the default route has destination and mask 00000000;
+    // the gateway is hex, lowest byte first.
+    const row = (await readFile('/proc/net/route', 'utf8').catch(() => '')).split('\n').map((l) => l.split('\t')).find((c) => c[1] === '00000000' && c[7] === '00000000' && /^[0-9A-Fa-f]{8}$/.test(c[2] ?? ''));
     if (row) found = row[2]!.match(/../g)!.reverse().map((h) => parseInt(h, 16)).join('.');
   } else if (process.platform === 'darwin') {
     const out = await promisify(execFile)('/sbin/route', ['-n', 'get', 'default'], { timeout: 2000 }).then((r) => r.stdout, () => '');
     found = /gateway:\s*(\d+\.\d+\.\d+\.\d+)/.exec(out)?.[1];
+  } else if (process.platform === 'win32') {
+    // Network Destination  Netmask  Gateway  Interface  Metric. Not run on Windows by the tests.
+    const out = await promisify(execFile)('route', ['print', '-4', '0.0.0.0'], { timeout: 2000, windowsHide: true }).then((r) => r.stdout, () => '');
+    found = /^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)/m.exec(out)?.[1];
   }
-  // ponytail: no route table to read (Windows, a locked-down container): home routers nearly always sit at .1.
+  // ponytail: no route table to read (a locked-down container): home routers nearly always sit at .1, and
+  // MUSE_GATEWAY says otherwise.
   return found && addressKind(found) === 'private' ? found : lan.replace(/\d+$/, '1');
 }
 
@@ -92,7 +113,7 @@ export async function natPmp(gateway: string, internalPort: number, externalPort
   req.writeUInt16BE(lifetimeSec ? externalPort : 0, 6);
   req.writeUInt32BE(lifetimeSec, 8);
   const res = await ask(gateway, port, req, (b) => b.length >= 16 && b[0] === 0 && b[1] === 130);
-  if (!res || res.readUInt16BE(2) !== 0 || res.readUInt16BE(8) !== internalPort) return null;
+  if (!res || res.readUInt16BE(2) !== 0 || res.readUInt16BE(8) !== internalPort || (lifetimeSec && !res.readUInt16BE(10))) return null;
   const addr = lifetimeSec ? await ask(gateway, port, Buffer.from([0, 0]), (b) => b.length >= 12 && b[0] === 0 && b[1] === 128) : null;
   return {
     protocol: 'nat-pmp', externalPort: res.readUInt16BE(10), lifetimeSec: res.readUInt32BE(12),
@@ -100,10 +121,13 @@ export async function natPmp(gateway: string, internalPort: number, externalPort
   };
 }
 
-/** PCP: the same request in NAT-PMP's successor. The answer carries the outside address as well as the port. */
-export async function pcp(gateway: string, lan: string, internalPort: number, externalPort: number, lifetimeSec: number, port = 5351): Promise<Mapping | null> {
+/**
+ * PCP: the same request in NAT-PMP's successor. The answer carries the outside address as well as the port. `nonce`
+ * is the mapping's 12 bytes: a router only renews or removes a mapping for the nonce that made it (RFC 6887 11.3).
+ */
+export async function pcp(gateway: string, lan: string, internalPort: number, externalPort: number, lifetimeSec: number, port = 5351, nonce: Buffer = randomBytes(12)): Promise<Mapping | null> {
+  if (nonce.length !== 12) return null;
   const mapped = (ip: string) => Buffer.concat([Buffer.alloc(10), Buffer.from([0xff, 0xff]), Buffer.from(quad(ip)!)]); // an IPv4 address in PCP's 16 bytes
-  const nonce = randomBytes(12);
   const req = Buffer.alloc(60);
   req[0] = 2; // version
   req[1] = 1; // opcode MAP
@@ -116,15 +140,30 @@ export async function pcp(gateway: string, lan: string, internalPort: number, ex
   mapped('0.0.0.0').copy(req, 44);
   // A router that only speaks NAT-PMP answers at once with version 0: that ends the wait.
   const res = await ask(gateway, port, req, (b) => (b.length >= 4 && b[0] === 0) || (b.length >= 60 && b[0] === 2 && b[1] === 0x81 && b.subarray(24, 36).equals(nonce)));
-  if (!res || res[0] !== 2 || res[3] !== 0 || res.readUInt16BE(40) !== internalPort) return null;
+  if (!res || res[0] !== 2 || res[3] !== 0 || res.readUInt16BE(40) !== internalPort || (lifetimeSec && !res.readUInt16BE(42))) return null;
   const v4 = res.subarray(44, 56).equals(mapped('0.0.0.0').subarray(0, 12)) ? [...res.subarray(56, 60)].join('.') : null;
   return { protocol: 'pcp', externalPort: res.readUInt16BE(42), lifetimeSec: res.readUInt32BE(4), externalAddress: v4 };
 }
 
 // ---------- UPnP ----------
 
-/** Find the router's UPnP description on the home network. Only an address on a private network is believed. */
-export function findUpnpRouter(lan: string, timeoutMs = 2500): Promise<string | null> {
+/**
+ * The description address in an SSDP answer, if the answer is the router's own: it came from the router's address
+ * and points back at that same address. Any device on the network can answer a search, and what it names is then
+ * fetched and sent requests, so an answer from anywhere else, or one naming another machine, is not believed.
+ */
+export function upnpLocation(answer: Buffer, from: string, gateway: string): string | null {
+  const text = answer.subarray(0, 2048).toString('latin1');
+  const location = /^location:\s*(\S+)\s*$/im.exec(text)?.[1];
+  if (from !== gateway || !/InternetGatewayDevice/i.test(text) || !location) return null;
+  try {
+    const u = new URL(location);
+    return u.protocol === 'http:' && u.hostname === gateway && addressKind(u.hostname) === 'private' ? u.href : null;
+  } catch { return null; }
+}
+
+/** Find the router's UPnP description on the home network. */
+export function findUpnpRouter(lan: string, gateway: string, timeoutMs = 2500): Promise<string | null> {
   return new Promise((resolve) => {
     const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
     let open = true;
@@ -137,15 +176,7 @@ export function findUpnpRouter(lan: string, timeoutMs = 2500): Promise<string | 
     };
     const timer = setTimeout(() => done(null), timeoutMs);
     sock.on('error', () => done(null));
-    sock.on('message', (b) => {
-      const text = b.subarray(0, 2048).toString('latin1');
-      const location = /^location:\s*(\S+)\s*$/im.exec(text)?.[1];
-      if (!/InternetGatewayDevice/i.test(text) || !location) return;
-      try {
-        const u = new URL(location);
-        if (u.protocol === 'http:' && addressKind(u.hostname) === 'private') done(u.href);
-      } catch { /* not an address: ignore the answer */ }
-    });
+    sock.on('message', (b, from) => { const found = upnpLocation(b, from.address, gateway); if (found) done(found); });
     sock.bind(0, lan, () => {
       const search = Buffer.from(['M-SEARCH * HTTP/1.1', 'HOST: 239.255.255.250:1900', 'MAN: "ssdp:discover"', 'MX: 2', 'ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1', '', ''].join('\r\n'));
       for (const wait of [0, 400]) setTimeout(() => { if (open) sock.send(search, 1900, '239.255.255.250', () => undefined); }, wait);
@@ -153,7 +184,7 @@ export function findUpnpRouter(lan: string, timeoutMs = 2500): Promise<string | 
   });
 }
 
-const CAP = 512 * 1024;
+const CAP = 256 * 1024;
 /** An answer's text, refusing one larger than a router's description could be. */
 async function text(res: Response): Promise<string | null> {
   const chunks: Uint8Array[] = [];
@@ -169,11 +200,15 @@ async function text(res: Response): Promise<string | null> {
 type Service = { type: string; control: string };
 async function upnpServices(location: string, fetchImpl: typeof fetch): Promise<Service[]> {
   const res = await fetchImpl(location, { signal: AbortSignal.timeout(4000), redirect: 'error' }).catch(() => null);
-  const xml = res?.ok ? await text(res) : null;
+  const xml = res?.ok ? await text(res).catch(() => null) : null;
   if (!xml) return [];
-  return [...xml.matchAll(/<service>([\s\S]*?)<\/service>/g)].flatMap((m) => {
-    const type = /<serviceType>\s*([^<\s]+)\s*<\/serviceType>/.exec(m[1]!)?.[1];
-    const control = /<controlURL>\s*([^<\s]+)\s*<\/controlURL>/.exec(m[1]!)?.[1];
+  // Cut by hand: a pattern that looks ahead for the closing tag takes seconds on a description made to stall it.
+  return xml.split('<service>').slice(1).flatMap((part) => {
+    const end = part.indexOf('</service>');
+    if (end < 0) return [];
+    const service = part.slice(0, end);
+    const type = /<serviceType>\s*([^<\s]+)\s*<\/serviceType>/.exec(service)?.[1];
+    const control = /<controlURL>\s*([^<\s]+)\s*<\/controlURL>/.exec(service)?.[1];
     if (!type || !control) return [];
     try {
       const u = new URL(control, location);
@@ -195,10 +230,11 @@ const FIREWALL6 = /^urn:schemas-upnp-org:service:WANIPv6FirewallControl:1$/;
 
 /**
  * UPnP at a router whose description is at `location`: map TCP `internalPort` to `lan` (lifetime 0 removes it), and
- * where the router has an IPv6 firewall it lets devices open, let `ipv6` in on the same port.
+ * where the router has an IPv6 firewall it lets devices open, let `ipv6` in on the same port. `pinhole` is the
+ * opening made last time: it is renewed rather than made again, and removed with the mapping.
  */
-export async function upnp(location: string, lan: string, internalPort: number, externalPort: number, lifetimeSec: number, { ipv6, ipv6Only = false, fetch: fetchImpl = fetch }: { ipv6?: string; ipv6Only?: boolean; fetch?: typeof fetch } = {}): Promise<{ mapping: Mapping | null; ipv6Opened: boolean }> {
-  if (!quad(lan)) return { mapping: null, ipv6Opened: false };
+export async function upnp(location: string, lan: string, internalPort: number, externalPort: number, lifetimeSec: number, { ipv6, ipv6Only = false, pinhole: had = null, fetch: fetchImpl = fetch }: { ipv6?: string; ipv6Only?: boolean; pinhole?: number | null; fetch?: typeof fetch } = {}): Promise<Opened> {
+  if (!quad(lan)) return { mapping: null, ipv6Opened: false, pinhole: null };
   const services = await upnpServices(location, fetchImpl);
   const wan = ipv6Only ? undefined : services.find((s) => WAN.test(s.type));
   let mapping: Mapping | null = null;
@@ -225,26 +261,38 @@ export async function upnp(location: string, lan: string, internalPort: number, 
     }
   }
   let ipv6Opened = false;
+  let pinhole: number | null = null;
   const firewall = services.find((s) => FIREWALL6.test(s.type));
-  if (firewall && lifetimeSec && ipv6 && /^[0-9a-f:]+$/i.test(ipv6)) {
-    ipv6Opened = (await soap(firewall, 'AddPinhole', { RemoteHost: '', RemotePort: 0, InternalClient: ipv6, InternalPort: internalPort, Protocol: 6, LeaseTime: Math.max(3600, Math.min(lifetimeSec, 86400)) }, fetchImpl)).ok;
+  if (firewall && !lifetimeSec) {
+    if (had !== null) await soap(firewall, 'DeletePinhole', { UniqueID: had }, fetchImpl);
+  } else if (firewall && (mapping || ipv6Only) && ipv6 && /^[0-9a-f:]+$/i.test(ipv6)) {
+    const lease = Math.max(3600, Math.min(lifetimeSec, 86400));
+    if (had !== null && (await soap(firewall, 'UpdatePinhole', { UniqueID: had, NewLeaseTime: lease }, fetchImpl)).ok) {
+      [ipv6Opened, pinhole] = [true, had];
+    } else {
+      const res = await soap(firewall, 'AddPinhole', { RemoteHost: '', RemotePort: 0, InternalClient: ipv6, InternalPort: internalPort, Protocol: 6, LeaseTime: lease }, fetchImpl);
+      const id = /<UniqueID>\s*(\d{1,5})\s*</.exec(res.body)?.[1];
+      [ipv6Opened, pinhole] = [res.ok, res.ok && id ? Number(id) : null];
+    }
   }
-  return { mapping, ipv6Opened };
+  return { mapping, ipv6Opened, pinhole };
 }
 
 /**
  * Ask the router for the port, by whichever protocol it answers. `lifetimeSec` 0 gives the port back. The result says
  * which protocol worked, the port the router chose (it may differ from the one asked for) and its outside address.
  */
-export async function openPort({ lan, internalPort, externalPort, lifetimeSec, ipv6 }: { lan: string; internalPort: number; externalPort: number; lifetimeSec: number; ipv6?: string }): Promise<{ mapping: Mapping | null; ipv6Opened: boolean }> {
+export async function openPort({ lan, internalPort, externalPort, lifetimeSec, ipv6, nonce, pinhole = null }: { lan: string; internalPort: number; externalPort: number; lifetimeSec: number; ipv6?: string; nonce?: Buffer; pinhole?: number | null }): Promise<Opened> {
   const gateway = await defaultGateway(lan);
-  const direct = (await pcp(gateway, lan, internalPort, externalPort, lifetimeSec)) ?? (await natPmp(gateway, internalPort, externalPort, lifetimeSec));
-  // UPnP is also asked when PCP or NAT-PMP worked and there is an IPv6 address: only it can open a router's IPv6 firewall.
+  const direct = (await pcp(gateway, lan, internalPort, externalPort, lifetimeSec, undefined, nonce)) ?? (await natPmp(gateway, internalPort, externalPort, lifetimeSec));
+  const alone: Opened = { mapping: direct, ipv6Opened: false, pinhole: null };
+  // UPnP is also asked when PCP or NAT-PMP worked and there is an IPv6 opening to make or remove: only it can open a
+  // router's IPv6 firewall.
   // ponytail: PCP can open one too, but needs the router's IPv6 address, which Node cannot look up. Add it if routers
   // without UPnP turn out to block IPv6.
-  if (direct && (!ipv6 || !lifetimeSec)) return { mapping: direct, ipv6Opened: false };
-  const location = await findUpnpRouter(lan);
-  if (!location) return { mapping: direct, ipv6Opened: false };
-  if (direct) return { mapping: direct, ipv6Opened: (await upnp(location, lan, internalPort, externalPort, lifetimeSec, { ipv6, ipv6Only: true })).ipv6Opened };
-  return upnp(location, lan, internalPort, externalPort, lifetimeSec, { ipv6 });
+  if (direct && (lifetimeSec ? !ipv6 : pinhole === null)) return alone;
+  const location = await findUpnpRouter(lan, gateway);
+  if (!location) return alone;
+  if (direct) return { ...(await upnp(location, lan, internalPort, externalPort, lifetimeSec, { ipv6, ipv6Only: true, pinhole })), mapping: direct };
+  return upnp(location, lan, internalPort, externalPort, lifetimeSec, { ipv6, pinhole });
 }

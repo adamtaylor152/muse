@@ -7,7 +7,7 @@ import { LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from '../sett
 type State = 'off' | 'reachable' | 'open' | 'no-public-address' | 'no-router' | 'local-only';
 type Status = {
   settings: { portMapping: boolean; externalPort: number | null; register: boolean };
-  cloud: boolean; state: State; message: string; help: string | null; port: number;
+  cloud: boolean; state: State; message: string; help: string | null; port: number; localOnly: boolean;
   mapping: { protocol: string; externalPort: number; externalAddress: string | null } | null;
   ipv6: { addresses: string[]; firewallOpened: boolean };
   test: { at: string; reachable: boolean | null; reason: string | null } | null;
@@ -65,14 +65,14 @@ export function Network() {
         <SettingSwitch
           name="port-mapping" label="Open a port on the router automatically"
           hint="Muse asks your router to pass a port to it and keeps it open, so you do not have to set up port forwarding. People outside your home can then reach the Muse sign-in page, so every account needs a strong password."
-          checked={data.settings.portMapping} disabled={busy !== null || data.state === 'local-only'}
+          checked={data.settings.portMapping} disabled={busy !== null || data.localOnly}
           onChange={(on) => void save({ portMapping: on })}
         />
         <SettingRow
           name="external-port" label="Port you forwarded by hand"
           hint="Only if you set up port forwarding on the router yourself: the outside port that leads to Muse. Leave empty otherwise."
           control={(ids) => (
-            <input {...ids} type="number" inputMode="numeric" min={1} max={65535} placeholder={String(data.port)} disabled={busy !== null}
+            <input {...ids} type="text" inputMode="numeric" maxLength={5} placeholder={String(data.port)} disabled={busy !== null}
               value={port ?? (data.settings.externalPort ?? '')} onChange={(e) => setPort(e.target.value)} onBlur={savePort}
               onKeyDown={(e) => { if (e.key === 'Enter') savePort(); }} />
           )}
@@ -89,9 +89,9 @@ export function Network() {
         <SettingSwitch
           name="register" label="Let Muse apps look up this server’s address"
           hint={<>
-            Muse’s cloud keeps this server’s current address and port, so an app you paired at home can connect when you are away. Only the address is kept. Nothing you watch passes through it.
+            Muse’s cloud keeps this server’s current address and port, so an app you paired at home can connect when you are away. Only the address, the port and this server’s id are kept. Nothing you watch passes through it.
             {!data.cloud && <><br />Muse’s cloud is turned off on this server.</>}
-            {registered && <><br />{registered.ok ? `Address sent ${when(registered.at)}.` : `Not sent: ${registered.error}`}</>}
+            {registered && <><br />{registered.ok ? `Address sent ${when(registered.at)}.` : registered.error}</>}
           </>}
           checked={data.settings.register} disabled={busy !== null || !data.cloud}
           onChange={(on) => void save({ register: on })}
