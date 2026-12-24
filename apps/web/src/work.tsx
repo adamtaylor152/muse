@@ -14,6 +14,7 @@ import type { QueueRow } from './activity.tsx';
 import { Face, markWatched, useWorkPlays, Watchers, WatchHistory } from './history.tsx';
 import { PlexWorkTab } from './plex-panel.tsx';
 import { SubtitlesTab } from './subtitles-panel.tsx';
+import { EditDetails, MoveFile } from './manage-title.tsx';
 import { SceneMappingsTab } from './power-intelligence-panels.tsx';
 
 type Unit = { id: string; museId?: string | null; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } }; poster?: string | null; still?: string | null; overview?: string | null; runtime?: number | null };
@@ -289,6 +290,8 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   const [search, setSearch] = useState<{ season?: number; episode?: number; label: string }>();
   const [rename, setRename] = useState(false);
   const [edition, setEdition] = useState(false);
+  const [details, setDetails] = useState(false);
+  const [moving, setMoving] = useState<{ id: string; name: string }>();
   const [showHistory, setShowHistory] = useState(false);
   const [hubTab, setHubTab] = useState<'file' | 'subtitles' | 'scene' | 'watch' | 'log' | 'plex'>();
   const [tagDraft, setTagDraft] = useState('');
@@ -572,6 +575,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                 {probing ? 'Inspecting…' : 'Inspect files'}
               </button>
             )}
+            {admin && (e.kind === 'movie' || e.kind === 'series') && <button className="pill pill-glass hub-btn" onClick={() => setDetails(true)}>Edit details</button>}
             {admin && e.kind === 'album' && <button className="pill pill-glass hub-btn" onClick={() => setEdition(true)}>Choose an edition</button>}
             <ReportProblem workId={workId} title={e.title} defaultKind={e.type === 'music' ? 'audio' : 'video'} />
           </div>
@@ -639,6 +643,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                         </dl>
                         <div className="hub-file-foot">
                           <span className="file-name">{f.path?.split('/').pop()}</span>
+                          {admin && (e.kind === 'movie' || e.kind === 'series') && f.path && <button type="button" className="link-btn" onClick={() => setMoving({ id: f.id, name: f.path!.split('/').pop()! })}>Move to another title</button>}
                           <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, f.importedAt && `Added ${ago(f.importedAt)}`, f.facts.releaseGroup && `Released by ${f.facts.releaseGroup}`].filter(Boolean).join(' · ')}</small>
                         </div>
                       </li>
@@ -754,6 +759,8 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
       {search && <ReleaseSearch workId={workId} seasons={series ? data.seasons : undefined} {...search} onClose={() => setSearch(undefined)} />}
       {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}
       {rename && <RenamePreview workId={workId} onClose={() => { setRename(false); reload(); }} />}
+      {details && <Modal title={`Details of ${e.title}`} onClose={() => { setDetails(false); reload(); }}><EditDetails key={JSON.stringify([e.title, e.year, e.overview, e.custom])} entry={e} onChanged={reload} /></Modal>}
+      {moving && <Modal title="Move a file to another title" onClose={() => setMoving(undefined)}><MoveFile fileId={moving.id} name={moving.name} from={workId} onMoved={() => { setMoving(undefined); reload(); }} /></Modal>}
     </>
   );
 }
