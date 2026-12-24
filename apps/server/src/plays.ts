@@ -99,7 +99,8 @@ export const refreshPlaysSoon = (db: pg.Pool) => enqueue(db, 'refresh-plays', {}
 export async function refreshPlays(db: pg.Pool) {
   const upTo = await latestPlayEventId(db);
   await db.query(`refresh materialized view concurrently play_history`);
-  await foldPeerPlays(db, upTo);
+  // History is fresh either way: a fold that fails is retried on the next refresh, and must not fail the caller.
+  await foldPeerPlays(db, upTo).catch((err) => console.error('Folding Plex/Jellyfin plays into watch state failed', err));
 }
 
 /** Removes media_item (and child/external_id) rows atomically when Plex WebSocket reports timeline state 9 (deleted) or after a merge. */

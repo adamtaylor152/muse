@@ -7,6 +7,8 @@ import { HttpError, plexResources, type Fetch, type JellyfinServer, type PlexRes
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
+import { withinAllowed } from './library.ts';
+import { allowedRatings } from './routes-people.ts';
 import { raise, resolve } from './jobs.ts';
 import { refreshPlays } from './plays.ts';
 import { applyPlexRatings } from './ratings.ts';
@@ -188,7 +190,9 @@ export async function pushWatchedJob(db: pg.Pool, f: Fetch | undefined, payload:
   const { u, kinds } = await linkedAccounts(db, userId);
   const sel = unitId ? { unitId } : {};
   const items = await serverItems(db, workId, { ...sel, kinds });
-  if (items.length) await pushToPeers(db, f, userId, u, workId, sel, true, items);
+  if (!items.length) return;
+  const { notes } = await pushToPeers(db, f, userId, u, workId, sel, true, items);
+  if (notes.length) console.warn(`push-watched for ${userId}: ${notes.join(' ')}`);
 }
 
 /**
@@ -231,6 +235,9 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const { watched } = req.body;
     const sel: Selection = { season: req.body.season, unitId: req.body.unitId };
     const { u, kinds } = await linkedAccounts(db, me.id);
+    // Only titles this person may see (their rating cap), as everywhere else.
+    const { rowCount: visible } = await db.query(`select 1 from work w where w.id = $1 and ${withinAllowed('$2')}`, [req.params.id, allowedRatings(me.ratingCap)]);
+    if (!visible) return reply.code(404).send({ error: 'There’s nothing here to mark yet.' });
     const targets = await setWatched(db, me.id, req.params.id, sel, watched);
     const items = await serverItems(db, req.params.id, { ...sel, kinds });
     if (!targets.length && !items.length) return reply.code(404).send({ error: 'There’s nothing here to mark yet.' });
@@ -280,7 +287,7 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
  */
 export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: string, opts: { jellyfinOnly?: boolean } = {}) {
   let changed = false;
-  const takenBack: (WatchTarget & { userId: string })[] = []; // marks Plex or Jellyfin no longer has
+  const takenBack: (WatchTarget & { userId: string; readAt: Date })[] = []; // marks Plex or Jellyfin no longer has
   const plexUnratedByUser = new Map<string, { serverId: string; key: string }[]>();
   if (!opts.jellyfinOnly) {
     const { rows: people } = await db.query<{ id: string; username: string; plexId: string; ratingsIn: boolean }>(
@@ -323,6 +330,8 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
              from unnest($5::text[], $6::float8[]) as x(key, at) join media_item mi on mi.server_id = $1 and mi.key = x.key and mi.type in ('movie', 'episode')
                left join media_item sh on sh.server_id = mi.server_id and sh.key = mi.parent_key
              where not exists (select 1 from play p where p.server_id = $1 and p.item_key = mi.key and p.account = $3 and p.complete)
+               -- Already watched in MUSE (played here and told to the server): no second finished play.
+               and not exists (select 1 from watch_state ws where ws.user_id = ($2::text)::uuid and ws.item_id = coalesce(mi.unit_id, mi.work_id) and ws.watched)
              on conflict do nothing`,
             [row.id, u.id, u.plexId, u.username, keys, keys.map((k) => seen.get(k) ?? null)]);
           const gone = await db.query(
@@ -331,7 +340,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
              returning mi.work_id as "workId", mi.unit_id as "unitId"`,
             [row.id, u.id, read, keys]);
           await markPeerSeen(db, u.id, row.id, keys, keys.map((k) => seen.get(k) ?? null));
-          for (const g of gone.rows) if (g.workId) takenBack.push({ userId: u.id, ...g });
+          for (const g of gone.rows) if (g.workId) takenBack.push({ userId: u.id, readAt: since, ...g });
           changed ||= Boolean(added.rowCount || gone.rowCount);
         } catch (err) {
           if (err instanceof HttpError && err.status === 401) invalidateServerToken(token, f);
@@ -364,6 +373,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
       for (const row of jfServers) {
         try {
           const jf = connect(row, f) as JellyfinServer;
+          const since = new Date();
           const seen = new Map<string, number | null>();
           for (let start = 0; ; ) {
             const page = await jf.items({ userId: u.jellyfinId, includeItemTypes: ['Movie', 'Episode'], isPlayed: true, startIndex: start, limit: 500 });
@@ -383,6 +393,8 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
              from unnest($5::text[], $6::float8[]) as x(key, at) join media_item mi on mi.server_id = $1 and mi.key = x.key and mi.type in ('movie', 'episode')
                left join media_item sh on sh.server_id = mi.server_id and sh.key = mi.parent_key
              where not exists (select 1 from play p where p.server_id = $1 and p.item_key = mi.key and p.account = $3 and p.complete)
+               -- Already watched in MUSE (played here and told to the server): no second finished play.
+               and not exists (select 1 from watch_state ws where ws.user_id = ($2::text)::uuid and ws.item_id = coalesce(mi.unit_id, mi.work_id) and ws.watched)
              on conflict do nothing`,
             [row.id, u.id, u.jellyfinId, u.username, keys, keys.map((k) => seen.get(k) ?? null)],
           );
@@ -393,7 +405,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
             [row.id, u.id, keys],
           );
           await markPeerSeen(db, u.id, row.id, keys, keys.map((k) => seen.get(k) ?? null));
-          for (const g of gone.rows) if (g.workId) takenBack.push({ userId: u.id, ...g });
+          for (const g of gone.rows) if (g.workId) takenBack.push({ userId: u.id, readAt: since, ...g });
           changed ||= Boolean(added.rowCount || gone.rowCount);
 
           // Inbound Jellyfin/Emby Favorites sync when the user opted into bringing server ratings into MUSE:

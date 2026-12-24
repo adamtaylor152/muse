@@ -26,6 +26,11 @@ export async function mergeWorks(db: pg.Pool, fromId: string, intoId: string, re
       const { rows } = await client.query<{ id: string }>(`update ${table} set work_id = $2 where work_id = $1 returning ${key} as id`, [fromId, intoId]);
       moved[table] = rows.map((r) => r.id);
     }
+    // People's watched state follows the title: episodes with their units, a film unless they already have one for the survivor.
+    await client.query(
+      `update watch_state ws set work_id = $2 where ws.work_id = $1
+         and (ws.unit_id is not null or not exists (select 1 from watch_state o where o.user_id = ws.user_id and o.item_id = $2))`, [fromId, intoId]);
+    await client.query(`delete from watch_state where work_id = $1`, [fromId]);
     const { rows: aliases } = await client.query<{ provider: string; namespace: string; value: string }>(
       `update external_id set work_id = $2 where work_id = $1 returning provider, namespace, value`, [fromId, intoId],
     );
@@ -56,6 +61,8 @@ undoActions.unmerge = async (db, u) => {
     if (!ids.length) continue;
     await db.query(`update ${table} set work_id = $1 where id::text = any ($2::text[])`, [from, ids]);
   }
+  // ponytail: episodes' watched state goes back with their units; a film's stays with the survivor.
+  await db.query(`update watch_state set work_id = $1 where unit_id::text = any ($2::text[])`, [from, moved.unit ?? []]);
   for (const a of aliases) await db.query(`update external_id set work_id = $1 where provider = $2 and namespace = $3 and value = $4`, [from, a.provider, a.namespace, a.value]);
   await db.query(`update work set status = 'active', merged_into = null, added_at = now() where id = $1`, [from]);
   return `Split the titles apart again (was merged into ${into})`;

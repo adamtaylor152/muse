@@ -30,7 +30,7 @@ export async function setWatched(db: Db, userId: string, workId: string, sel: { 
      insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, updated_at)
      select $1, work_id, unit_id, $5, case when $5 then now() end, 0, now() from targets
      on conflict (user_id, item_id) do update set
-       watched = excluded.watched, watched_at = case when excluded.watched then coalesce(ws.watched_at, now()) end,
+       work_id = excluded.work_id, watched = excluded.watched, watched_at = case when excluded.watched then coalesce(ws.watched_at, now()) end,
        position_ms = 0, updated_at = now()
      returning work_id as "workId", unit_id as "unitId"`,
     [userId, workId, sel.season ?? null, sel.unitId ?? null, watched],
@@ -50,7 +50,7 @@ export async function recordProgress(db: Db, p: { userId: string; workId: string
        from work w left join unit u on u.id = $3 and u.work_id = w.id and w.kind = 'series'
       where w.id = $2 and (w.kind = 'movie' or (w.kind = 'series' and u.id is not null))
      on conflict (user_id, item_id) do update set
-       watched = ws.watched or excluded.watched,
+       work_id = excluded.work_id, watched = ws.watched or excluded.watched,
        watched_at = case when excluded.watched then now() else ws.watched_at end,
        position_ms = excluded.position_ms, duration_ms = coalesce(excluded.duration_ms, ws.duration_ms), updated_at = now()
      -- The subquery reads the row as it was before this statement.
@@ -69,6 +69,7 @@ export const latestPlayEventId = async (db: Db) => (await db.query<{ id: string 
  * read (up to `upTo`, which play_history must already include), and only plays newer than the state they would change,
  * so marking something unwatched in Muse is not undone by older history.
  */
+const OVERLAP = 10_000;
 export async function foldPeerPlays(db: pg.Pool, upTo: string): Promise<number> {
   const c = await db.connect();
   try {
@@ -80,16 +81,20 @@ export async function foldPeerPlays(db: pg.Pool, upTo: string): Promise<number> 
     }
     const { rowCount } = await c.query(
       `with touched as (
-         select distinct server_id, account, item_key from play_event where id > $1 and id <= $2 and server_id is not null
+         -- ponytail: ids are handed out before commit, so a slow insert can land below the cursor; re-reading the last
+         -- ${OVERLAP} ids each time covers that (folding twice changes nothing). A real queue if that ever falls short.
+         select distinct server_id, account, item_key from play_event where id > $1::bigint - ${OVERLAP} and id <= $2 and server_id is not null
        ), plays as (
-         select u.id as user_id, h.work_id, un.id as unit_id, h.complete, h.stopped_at, h.position_ms, h.duration_ms
+         -- The title as it is now: an episode's show is its unit's (units move when duplicates merge), a merged film's is the survivor.
+         select u.id as user_id, w.id as work_id, un.id as unit_id, h.complete, h.stopped_at, h.position_ms, h.duration_ms
            from touched t
              join play_history h on h.server_id = t.server_id and h.account = t.account and h.item_key = t.item_key
              join app_user u on h.account in (u.plex_id, u.jellyfin_id)
-             join work w on w.id = h.work_id and w.kind in ('movie', 'series')
-             left join unit un on un.id = h.unit_id and w.kind = 'series'
-             left join watch_state ws on ws.user_id = u.id and ws.item_id = coalesce(un.id, h.work_id)
-          where (w.kind = 'movie' or un.id is not null) and (ws.user_id is null or h.stopped_at > ws.updated_at)
+             join work hw on hw.id = h.work_id
+             left join unit un on un.id = h.unit_id
+             join work w on w.id = coalesce(un.work_id, hw.merged_into, hw.id) and w.kind in ('movie', 'series')
+             left join watch_state ws on ws.user_id = u.id and ws.item_id = coalesce(un.id, w.id)
+          where (w.kind = 'movie') = (un.id is null) and (ws.user_id is null or h.stopped_at > ws.updated_at)
        ), agg as (
          select user_id, work_id, unit_id, bool_or(complete) as watched, max(stopped_at) filter (where complete) as watched_at, max(stopped_at) as at,
                 (array_agg(case when complete then 0 else greatest(position_ms, 0) end order by stopped_at desc))[1] as position_ms,
@@ -137,18 +142,19 @@ export async function markPeerSeen(db: Db, userId: string, serverId: string, key
 
 /**
  * Marks that Plex or Jellyfin took back: the item goes unwatched here too, unless a finished play of theirs is left on
- * any of their accounts, MUSE's own included (play_history must be fresh).
+ * any of their accounts, MUSE's own included (play_history must be fresh), or the state here changed after the server
+ * was read (`readAt`): the newest change wins.
  */
-export async function unmarkPeerGone(db: Db, items: (WatchTarget & { userId: string })[]): Promise<number> {
+export async function unmarkPeerGone(db: Db, items: (WatchTarget & { userId: string; readAt: Date })[]): Promise<number> {
   if (!items.length) return 0;
   return (await db.query(
-    `update watch_state ws set watched = false, watched_at = null, updated_at = now()
-       from unnest($1::uuid[], $2::uuid[], $3::uuid[]) as g(user_id, work_id, unit_id)
-      where ws.user_id = g.user_id and ws.item_id = coalesce(g.unit_id, g.work_id) and ws.watched
+    `update watch_state ws set watched = false, watched_at = null, updated_at = g.read_at
+       from unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::timestamptz[]) as g(user_id, work_id, unit_id, read_at)
+      where ws.user_id = g.user_id and ws.item_id = coalesce(g.unit_id, g.work_id) and ws.watched and ws.updated_at < g.read_at
         and not exists (
           select 1 from play_history h join app_user u on u.id = ws.user_id and h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
            where h.work_id = ws.work_id and (ws.unit_id is null or h.unit_id = ws.unit_id) and h.complete)`,
-    [items.map((i) => i.userId), items.map((i) => i.workId), items.map((i) => i.unitId)],
+    [items.map((i) => i.userId), items.map((i) => i.workId), items.map((i) => i.unitId), items.map((i) => i.readAt)],
   )).rowCount ?? 0;
 }
 

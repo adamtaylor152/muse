@@ -82,6 +82,10 @@ test('with no Plex or Jellyfin anywhere, a person marks watched and unwatched, a
   assert.deepEqual(await resume('ana'), []);
 
   assert.equal((await mark('ana', crypto.randomUUID(), { watched: true })).statusCode, 404);
+  const { rows: [adult] } = await db.query(`insert into work (kind, title, metadata) values ('movie', 'Sintel', '{"certification":"R"}') returning id`);
+  await db.query(`update app_user set rating_cap = 'PG' where id = $1`, [users.ben!.id]);
+  assert.equal((await mark('ben', adult.id, { watched: true })).statusCode, 404, 'above their rating cap');
+  await db.query(`update app_user set rating_cap = null where id = $1`, [users.ben!.id]);
   assert.equal((await app.inject({ url: `/api/works/${film}/watch-state` })).statusCode, 401);
 });
 
@@ -149,7 +153,18 @@ test('Plex is a sync peer: plays there come into the native state, newer state h
   assert.equal((await state('pat', film)).watched, true);
   await db.query(`delete from play_event where server_id = $1 and item_key = '10'`, [srv.id]);
   await refreshPlays(db);
-  assert.equal(await unmarkPeerGone(db, [{ userId: users.pat!.id, workId: film, unitId: null }, { userId: users.pat!.id, workId: show, unitId: eps[0]! }]), 1);
+  const gone = (readAt: Date) => unmarkPeerGone(db, [{ userId: users.pat!.id, workId: film, unitId: null, readAt }, { userId: users.pat!.id, workId: show, unitId: eps[0]!, readAt }]);
+  assert.equal(await gone(new Date(Date.now() - 60_000)), 0, 'Plex was read before the mark here: the mark here is newer and stays');
+  assert.equal(await gone(new Date(Date.now() + 1000)), 1);
   assert.equal((await state('pat', film)).watched, false);
   assert.equal((await state('pat', show)).units[0].watched, true, 'really watched: stays');
+
+  // Plays recorded against a duplicate that was since merged count for the title as it is now, once.
+  const { rows: [dup] } = await db.query(`insert into work (kind, title, status, merged_into) values ('series', 'Pioneer One (duplicate)', 'merged', $1) returning id`, [show]);
+  await play('22', dup.id, eps[2]!, '5 hours', 1_800_000, 1_800_000);
+  await play('22', show, eps[2]!, '4 hours', 1_800_000, 1_800_000);
+  await refreshPlays(db);
+  const third = (await state('pat', show)).units.find((u: { unitId: string }) => u.unitId === eps[2]);
+  assert.equal(third.watched, true);
+  assert.equal((await db.query(`select count(*)::int as n from watch_state where work_id = $1`, [dup.id])).rows[0].n, 0);
 });
