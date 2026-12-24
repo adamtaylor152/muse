@@ -28,6 +28,7 @@ export function searchIndex(): Found[] {
     ...extra('requests', 'Season-pack upgrades', 'Auto-approve requests'),
     ...extra('signin', 'Single sign-on (OpenID Connect)', 'Muse 360’s address'),
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
+    ...extra('network', 'Open a port on the router automatically', 'Port you forwarded by hand', 'Test from outside', 'IPv6', 'Let Muse apps look up this server’s address', 'Port forwarding', 'UPnP'),
     ...extra('backup', 'Restore from a backup', 'Daily backups', 'Download backup'),
     ...extra('cleanup', 'Leaving soon', 'Replace 4K with 1080p'),
     ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr', 'Tautulli'),

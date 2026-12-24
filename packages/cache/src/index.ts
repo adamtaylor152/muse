@@ -689,11 +689,13 @@ export function aggregator(base: string, opts: { token?: string; store?: TokenSt
     /** Base URL of the aggregator (no trailing slash). */
     url: root,
     /** A GET, or with `body` a POST of it as JSON. Throws (with a statusCode) when the aggregator is away or answers an error. */
-    async json<T>(path: string, body?: object, jsonOpts?: { headers?: Record<string, string>; timeoutMs?: number }): Promise<T> {
+    async json<T>(path: string, body?: object, jsonOpts?: { headers?: Record<string, string>; timeoutMs?: number; tripBreaker?: boolean }): Promise<T> {
       const res = await ask(`${root}${path}`, body, {
         headers: jsonOpts?.headers,
         // A long call (a certificate order) mustn't knock the aggregator out for everything else if it runs over.
         ...(jsonOpts?.timeoutMs ? { timeoutMs: jsonOpts.timeoutMs, tripOnTimeout: false } : {}),
+        // A side feature's call (a reachability test) can opt out: its failure says nothing about metadata.
+        ...(jsonOpts?.tripBreaker === false ? { tripBreaker: false } : {}),
         tripOn429: false,
         tripOn403: false,
         return429: true,
