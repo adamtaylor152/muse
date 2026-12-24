@@ -247,6 +247,7 @@ export const SYSTEM_TASKS = [
   { kind: 'check-integrations', label: 'Integration & path health check', description: 'Audit download client settings, download folder visibility, and indexer health', interval: 'Every 30 min' },
   { kind: 'media-digest', label: 'Household newsletter digest', description: 'Send rich HTML & chat weekly summaries of new arrivals and Leaving Soon titles', interval: 'Weekly' },
   { kind: 'scan-all', label: 'Library folder scan', description: 'Scan all root folders for new, changed, or removed files', interval: 'Every 12 hours' },
+  { kind: 'reap-playback', label: 'Playback session clean-up', description: 'End playback sessions whose player stopped reporting', interval: 'Every 1 min' },
   { kind: 'index-streams', label: 'Media track index', description: 'Read video, audio, and subtitle tracks and keyframes from files that do not have them yet', interval: 'Every 30 min' },
   { kind: 'backfill-metadata', label: 'Cover art & ratings backfill', description: 'Batch-fetch missing cover art, TMDB/IMDb/RT ratings, age ratings, and genres for movies and TV shows', interval: 'Every 30 min' },
   { kind: 'media-sync', label: 'Media server sync', description: 'Sync library state and availability with Plex, Jellyfin, and Emby', interval: 'Every 6 hours' },

@@ -873,17 +873,17 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
 
   /** Streams playing now (seen in the last two minutes and not stopped), with full stream diagnostics and terminate info. */
   app.get('/api/now-playing', async (req) => (await db.query(
-    `select h.session as id, h.server_id as "serverId", ms.name as "serverName", ms.kind as "serverKind",
+    `select h.session as id, h.server_id as "serverId", coalesce(ms.name, 'Muse') as "serverName", coalesce(ms.kind, 'muse') as "serverKind",
        h.stream->>'sessionId' as "sessionId", h.account, coalesce(u.username, h.account_name) as name, coalesce(u.avatar, h.account_thumb) as avatar,
        h.media_type as "mediaType", h.title, h.show_title as "showTitle", h.album_title as "albumTitle", h.season, h.episode,
        h.work_id as "workId", w.kind as "workKind", coalesce(w.metadata->'versions', '[]') as versions,
        h.state, h.position_ms as "positionMs", h.duration_ms as "durationMs",
        h.decision, h.player, h.stream, h.at
      from (select distinct on (server_id, session) * from play_event where source = 'live' and at > now() - interval '2 minutes' order by server_id, session, at desc, id desc) h
-     join media_server ms on ms.id = h.server_id
-     left join app_user u on h.account in (u.plex_id, u.jellyfin_id)
+     left join media_server ms on ms.id = h.server_id
+     left join app_user u on h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
      left join work w on w.id = h.work_id
-     where h.state <> 'stopped' and ${visibleTo(1)} order by h.at desc`,
+     where h.state <> 'stopped' and (ms.id is not null or h.server_id is null) and ${visibleTo(1)} order by h.at desc`,
     [viewer(req)],
   )).rows);
 

@@ -7,6 +7,7 @@ import { addToLibrary, hydratePageArtwork, libraryIndex, libraryLookup, libraryM
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { libraryRoutes } from './libraries.ts';
 import { streamRoutes } from './streams.ts';
+import { playbackRoutes } from './playback.ts';
 import { importRoutes } from './routes-import.ts';
 import { libraryImportRoutes } from './routes-library-import.ts';
 import { wantedRoutes } from './routes-wanted.ts';
@@ -252,6 +253,7 @@ export function buildApp({
   localTlsRoutes(app, { db, tls: localTls });
   libraryRoutes(app, { db });
   streamRoutes(app, { db });
+  playbackRoutes(app, { db });
   coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });
