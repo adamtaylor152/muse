@@ -46,7 +46,7 @@ import { pruneLibraryImportSessions } from './library-import.ts';
 import { pruneOrphanStagedImports } from './import-queue.ts';
 import { ffprobeAvailable, mediaInfoPatch } from './mediainfo.ts';
 import { indexStreamsJob, probeFileStreams } from './streams.ts';
-import { reapStalePlayback } from './playback.ts';
+import { enforcePlaybackPolicy, reapStalePlayback } from './playback.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
 const root = async (db: pg.Pool, id: unknown) =>
@@ -495,8 +495,8 @@ export function coreHandlers(
       if (searchAfter) await enqueue(db, 'search-work', { workId: String(workId) }, { dedupeKey: `search-work:${workId}`, priority: 10 });
     },
     'index-streams': async () => indexStreamsJob(db),
-    'reap-playback': async () => { await reapStalePlayback(db); },
-    'push-watched': async (payload) => pushWatchedJob(db, f, payload),
+    'reap-playback': async () => { await reapStalePlayback(db); await enforcePlaybackPolicy(db); },
+    'push-watched': async (payload, meta) => pushWatchedJob(db, f, payload, meta),
     'probe-work': async ({ workId }) => {
       if (!(await ffprobeAvailable())) return;
       const { rows } = await db.query<{ id: string; path: string }>(

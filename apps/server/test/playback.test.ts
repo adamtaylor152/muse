@@ -5,7 +5,8 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
-import { MAX_OPEN_SESSIONS, reapStalePlayback, STALE_AFTER_SEC } from '../src/playback.ts';
+import { setSetting } from '../src/jobs.ts';
+import { enforcePlaybackPolicy, MAX_OPEN_SESSIONS, reapStalePlayback, STALE_AFTER_SEC } from '../src/playback.ts';
 import { refreshPlays } from '../src/plays.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -173,4 +174,48 @@ test('a session whose player goes quiet is ended as of its last report', { skip 
   assert.deepEqual([got.state, got.stoppedAt, got.positionMs], ['stopped', got.updatedAt, 60000]);
   assert.deepEqual((await events(s.id)).map((e) => e.state), ['playing', 'stopped']);
   assert.equal((await post(`/${s.id}/progress`, 'ana', { positionMs: 61000 })).statusCode, 409);
+});
+
+test('playback rules cover Muse’s own streams: paused too long, dry run, exemptions, and the reason the player is given', { skip }, async () => {
+  await db.query(`update playback_session set state = 'stopped', stopped_at = now() where stopped_at is null`);
+  const policyLog = async () => (await db.query(`select message from activity where kind = 'playback-policy' order by at, id`)).rows.map((r) => r.message as string);
+  const longPause = (id: string) => db.query(`update playback_session set paused_at = now() - interval '20 minutes' where id = $1`, [id]);
+  const get = async (id: string, who: string) => (await app.inject({ url: `/api/playback/sessions/${id}`, headers: users[who]!.headers })).json();
+
+  // Paused too long, in dry run (the default): nothing ends, and it is written down once per pause.
+  await setSetting(db, 'playback.policy', { autoStopPausedMinutes: 10, pausedMessage: 'Paused for a while, so the stream was closed.' });
+  const s = (await post('', 'ana', { fileId: movieFile, device: { id: 'tv' } })).json();
+  assert.equal(s.endMessage, null);
+  await post(`/${s.id}/pause`, 'ana', { positionMs: 60_000 });
+  assert.equal(await enforcePlaybackPolicy(db), 0, 'only just paused');
+  await longPause(s.id);
+  assert.equal(await enforcePlaybackPolicy(db), 0);
+  await enforcePlaybackPolicy(db);
+  assert.deepEqual(await policyLog(), ['[Dry run] Would stop ana’s stream of Sintel (paused > 10 min)']);
+  assert.equal((await get(s.id, 'ana')).state, 'paused');
+  // Playing again starts the count over; a heartbeat while paused does not.
+  await post(`/${s.id}/progress`, 'ana', { positionMs: 61_000, state: 'playing' });
+  await post(`/${s.id}/pause`, 'ana');
+  await post(`/${s.id}/heartbeat`, 'ana');
+  assert.equal((await db.query(`select paused_at > now() - interval '1 minute' as fresh, policy_previewed_at from playback_session where id = $1`, [s.id])).rows[0].fresh, true);
+
+  // For real: the session ends with the rule's message, and the player's next report is told why.
+  await setSetting(db, 'playback.policy', { autoStopPausedMinutes: 10, pausedMessage: 'Paused for a while, so the stream was closed.', dryRun: false, exemptUserIds: [users.ben!.id] });
+  const exempt = (await post('', 'ben', { fileId: movieFile, state: 'paused' })).json();
+  await post(`/${exempt.id}/heartbeat`, 'ben');
+  await longPause(s.id);
+  await longPause(exempt.id);
+  await post(`/${s.id}/heartbeat`, 'ana');
+  assert.equal(await enforcePlaybackPolicy(db), 1);
+  assert.equal((await get(exempt.id, 'ben')).state, 'paused', 'exempt from the rules');
+  const ended = await get(s.id, 'ana');
+  assert.deepEqual([ended.state, ended.endMessage], ['stopped', 'Paused for a while, so the stream was closed.']);
+  const told = await post(`/${s.id}/progress`, 'ana', { positionMs: 62_000 });
+  assert.equal(told.statusCode, 409);
+  assert.deepEqual([told.json().error, told.json().session.endMessage], ['Paused for a while, so the stream was closed.', 'Paused for a while, so the stream was closed.']);
+  assert.equal((await policyLog()).at(-1), 'Auto-stopped ana’s stream of Sintel (paused > 10 min)');
+  assert.deepEqual((await events(s.id)).at(-1)!.state, 'stopped', 'and it leaves Now Playing');
+  await post(`/${exempt.id}/stop`, 'ben');
+
+  await setSetting(db, 'playback.policy', {});
 });

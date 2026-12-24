@@ -4,7 +4,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { savePlexToken } from '../src/identity.ts';
-import { syncPlexWatched } from '../src/watched.ts';
+import { PUSH_GIVE_UP_MS, pushWatchedJob, syncPlexWatched } from '../src/watched.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -15,6 +15,7 @@ after(async () => { if (url) await drop(); });
 // plex.tv gives each account its own token for the server M1; the server records who marked what.
 const marks: string[] = [];
 let pmsDown = false;
+let pmsSlow = false;
 // What the kid's own Plex account says they've watched: rating key → lastViewedAt (seconds).
 const onPlex = new Map<string, number>();
 const reads: string[] = [];
@@ -26,6 +27,7 @@ const fake = (async (input: string | URL, init?: RequestInit) => {
     return Response.json([{ name: 'Home', provides: 'server', clientIdentifier: 'M1', owned: false, ...(access ? { accessToken: access } : {}), connections: [{ uri: 'http://pms:32400', protocol: 'http', local: true, relay: false }] }]);
   }
   if (u.host === 'pms:32400' && (u.pathname === '/:/scrobble' || u.pathname === '/:/unscrobble')) {
+    if (pmsSlow) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
     if (pmsDown) return new Response('no', { status: 503 });
     assert.equal(u.searchParams.get('identifier'), 'com.plexapp.plugins.library');
     marks.push(`${token} ${u.pathname.slice(3)} ${u.searchParams.get('key')}`);
@@ -93,9 +95,41 @@ test('marking watched: MUSE shows it, Plex gets it with the person’s own token
   pmsDown = true;
   const down = (await mark(show.id, { watched: true, unitId: eps[2] })).json();
   assert.equal(down.onPlex, false);
-  assert.match(down.note, /Plex didn’t take it/);
+  assert.match(down.note, /Plex didn’t take it.*try again/);
   assert.deepEqual(await ringsFor(show.id), [[0, true], [2, true]]);
+  // It is queued, and the job fails (so the queue tries again) for as long as Plex is away.
+  const queued = async () => (await db.query(`select payload from job where kind = 'push-watched' and status = 'queued'`)).rows.map((r) => r.payload as Record<string, unknown>);
+  const bare = ({ since: _since, ...p }: Record<string, unknown>) => p;
+  assert.deepEqual((await queued()).map(bare), [{ userId: kid.id, workId: show.id, unitId: eps[2] }]);
+  await assert.rejects(pushWatchedJob(db, fake, (await queued())[0]), /tried again/);
+  // A server that does not answer in time is away too, not an error of MUSE's.
+  pmsSlow = true;
+  await assert.rejects(pushWatchedJob(db, fake, (await queued())[0]), /tried again/);
+  pmsSlow = false;
+  // Out of quick tries: hourly from then on, until a day has passed since the mark.
+  const last = { attempts: 5, maxAttempts: 5 };
+  assert.deepEqual(await pushWatchedJob(db, fake, (await queued())[0], last), { rescheduleAfterMs: 3_600_000 });
+  await assert.rejects(pushWatchedJob(db, fake, { ...(await queued())[0], since: Date.now() - PUSH_GIVE_UP_MS - 1 }, last), /tried again/);
+  // Meanwhile Plex can be read, and does not list episode 3 as watched: the sync does not take that as "unmarked on Plex".
+  onPlex.set('211', Math.floor(Date.now() / 1000));
+  await syncPlexWatched(db, fake);
+  assert.deepEqual(await ringsFor(show.id), [[0, true], [2, true]], 'a mark still on its way is not taken back');
+  onPlex.clear();
+  reads.length = 0;
+  // An unwatch that did not get through is queued the same way; by the time Plex is back the person has changed
+  // their mind about one of the two, and Plex is told what holds now, not what was asked then.
+  marks.length = 0;
+  assert.match((await mark(show.id, { watched: false, season: 1 })).json().note, /try again/);
+  const unwatch = (await queued()).find((p) => p.season === 1)!;
+  assert.deepEqual(bare(unwatch), { userId: kid.id, workId: show.id, season: 1 });
+  await mark(show.id, { watched: true, unitId: eps[0] });
   pmsDown = false;
+  assert.deepEqual(marks, []);
+  await pushWatchedJob(db, fake, unwatch);
+  assert.deepEqual(marks.sort(), ['kid-on-m1 scrobble 211', 'kid-on-m1 unscrobble 212']);
+  await pushWatchedJob(db, fake, (await queued())[0]);
+  assert.equal(marks.at(-1), 'kid-on-m1 scrobble 221');
+  await db.query(`delete from job where kind = 'push-watched'`);
 
   // Linked to Plex but never signed in with it, not linked at all, or not on Plex: MUSE keeps it itself.
   const n = await login('nosign');

@@ -235,17 +235,34 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
 
   // ----- Progress: one playback session per play, reported while it plays and closed when it stops -----
   const session = useRef<Promise<string | undefined> | undefined>(undefined);
+  // Muse ended or refused the stream (a playback rule, an admin): playback pauses and says why. Playing again asks anew.
+  const [halted, setHalted] = useState<string>();
+  const halt = useCallback((why: string) => {
+    session.current = undefined;
+    setHalted(why);
+    video.current?.pause();
+    // The reason is drawn on the page: come out of picture-in-picture and full screen, where it would not be seen.
+    if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => {});
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+  }, []);
   const begin = useCallback(() => {
     const v = video.current;
     if (!v || session.current) return;
+    setHalted(undefined);
     const durationMs = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration * 1000) : undefined;
     const sub = subId?.startsWith('e') ? Number(subId.slice(1)) : undefined;
-    session.current = api<{ id: string }>('/playback/sessions', { json: {
+    const mine: Promise<string | undefined> = api<{ id: string }>('/playback/sessions', { json: {
       fileId: target.file.id, ...(target.unit ? { unitId: target.unit.id } : {}), positionMs: Math.round(v.currentTime * 1000), ...(durationMs ? { durationMs } : {}),
       state: 'playing', decision: 'direct play', ...(audioIdx !== null ? { audioStreamIndex: audioIdx } : {}), ...(sub !== undefined ? { subtitleStreamIndex: sub } : {}),
       device: { id: deviceId(), name: 'Web browser', app: 'Muse Web', platform: (navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform },
-    } }).then((r) => r.id, () => undefined);
-  }, [target, audioIdx, subId]);
+    } }).then((r) => r.id, (e: unknown) => {
+      if (session.current !== mine) return undefined; // an earlier play's start: a newer one is under way
+      if (e instanceof ApiError && e.status === 429 && (e.body as { code?: string } | undefined)?.code === 'stream-limit') halt(e.message);
+      session.current = undefined; // a start that failed is tried again by the next report
+      return undefined;
+    });
+    session.current = mine;
+  }, [target, audioIdx, subId, halt]);
   const report = useCallback((kind: 'progress' | 'pause' | 'stop' | 'heartbeat') => {
     const open = session.current;
     if (!open) return;
@@ -257,9 +274,12 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     void open.then((id) => id && api(`/playback/sessions/${id}/${kind}`, { json: body, keepalive: true })).catch((e: unknown) => {
       // The server let the session go (a long pause, a restart): the next report starts a new one. A passing network
       // error keeps it.
-      if (session.current === open && e instanceof ApiError && [404, 409, 410].includes(e.status)) session.current = undefined;
+      if (session.current !== open || !(e instanceof ApiError) || ![404, 409, 410].includes(e.status)) return;
+      const why = (e.body as { session?: { endMessage?: string | null } } | undefined)?.session?.endMessage;
+      if (why) halt(why);
+      else session.current = undefined;
     });
-  }, []);
+  }, [halt]);
   const tick = useRef(() => {});
   tick.current = () => {
     const v = video.current;
@@ -448,7 +468,12 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
         onClick={toggle} onDoubleClick={fullscreen}
         onLoadedMetadata={onLoaded} onTimeUpdate={sync} onDurationChange={sync} onProgress={sync} onVolumeChange={sync} onRateChange={sync}
         onWaiting={sync} onCanPlay={sync} onSeeking={sync}
-        onPlaying={() => { sync(); begin(); setCountdown(null); }}
+        onPlaying={() => {
+          sync();
+          // Playing again after a pause says so at once, so a session Muse ended meanwhile is heard of now, not mid-scene.
+          if (session.current) report('progress'); else begin();
+          setCountdown(null);
+        }}
         onPause={() => { sync(); if (!video.current?.ended) report('pause'); }}
         onSeeked={() => { sync(); report('progress'); }}
         onEnded={() => { sync(); report('stop'); if (next && autoNext) setCountdown(UP_NEXT_SEC); }}
@@ -474,6 +499,17 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           {notice}
           {notice.startsWith('Resumed') && <button type="button" onClick={() => { seekTo(0); setNotice(undefined); }}>Start from the beginning</button>}
         </p>
+      )}
+
+      {halted && (
+        <div className="pl-halted" role="alertdialog" aria-label="Playback stopped" aria-describedby="pl-halted-why">
+          <p id="pl-halted-why">{halted}</p>
+          <div className="pl-actions">
+            <button type="button" className="pl-btn pl-btn-primary" autoFocus
+              onClick={() => { void video.current?.play(); document.querySelector<HTMLElement>('.pl-bar button')?.focus(); }}>Keep watching</button>
+            <button type="button" className="pl-btn" onClick={onClose}>Go back</button>
+          </div>
+        </div>
       )}
 
       {countdown !== null && next && (

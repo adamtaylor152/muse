@@ -858,23 +858,32 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     )).rows;
   });
 
-  /** Everyone who watched a title: plays, time and when last, for the avatar row on the title page. */
+  /**
+   * Everyone who watched a title: plays, time and when last, for the avatar row on the title page. One row per person,
+   * whichever of Muse, Plex and Jellyfin they played it on (`account` is one of theirs); someone without a Muse account
+   * stays a row per media server account.
+   */
   app.get<{ Params: { id: string } }>('/api/works/:id/watchers', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => (await db.query(
-    `select h.account, coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar, u.id as "userId",
+    `select min(h.account) as account, coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar, u.id as "userId",
        count(*)::int as plays, count(*) filter (where h.complete)::int as finished, sum(h.watched_ms)::float8 as "watchedMs", max(h.stopped_at) as "lastAt"
      from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
      where h.work_id = $2 and ${visibleTo(1)}
-     group by h.account, u.id, u.username, u.avatar order by max(h.stopped_at) desc`,
+     group by coalesce(u.id::text, h.account), u.id, u.username, u.avatar order by max(h.stopped_at) desc`,
     [viewer(req), req.params.id],
   )).rows);
 
-  /** Who watched which episodes of a show: one row per person and episode (season cards draw progress rings from these). */
+  /**
+   * Who watched which episodes of a show: one row per person and episode (season cards draw progress rings from these).
+   * For someone with a Muse account `finished` is their watch state, so marking an episode unwatched empties the ring
+   * though the play stays in history; for a media server account with no Muse account it is whether a play finished.
+   */
   app.get<{ Params: { id: string } }>('/api/works/:id/episode-watchers', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => (await db.query(
-    `select h.unit_id as "unitId", h.account, u.id as "userId", coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar,
-       bool_or(h.complete) as finished, max(h.stopped_at) as "lastAt"
+    `select h.unit_id as "unitId", min(h.account) as account, u.id as "userId", coalesce(u.username, max(h.account_name)) as name, coalesce(u.avatar, max(h.account_thumb)) as avatar,
+       coalesce(bool_or(ws.watched), bool_or(h.complete)) as finished, max(h.stopped_at) as "lastAt"
      from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
+       left join watch_state ws on ws.user_id = u.id and ws.item_id = h.unit_id
      where h.work_id = $2 and h.unit_id is not null and ${visibleTo(1)}
-     group by h.unit_id, h.account, u.id, u.username, u.avatar order by max(h.stopped_at) desc`,
+     group by h.unit_id, coalesce(u.id::text, h.account), u.id, u.username, u.avatar order by max(h.stopped_at) desc`,
     [viewer(req), req.params.id],
   )).rows);
 

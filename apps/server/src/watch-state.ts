@@ -27,11 +27,11 @@ export async function setWatched(db: Db, userId: string, workId: string, sel: { 
           and ($4::uuid is not null or u.air_date <= current_date
                or exists (select 1 from file f where u.id = any (f.unit_ids)) or exists (select 1 from media_item mi where mi.unit_id = u.id))
      )
-     insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, updated_at)
-     select $1, work_id, unit_id, $5, case when $5 then now() end, 0, now() from targets
+     insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, updated_at, cleared_at)
+     select $1, work_id, unit_id, $5, case when $5 then now() end, 0, now(), case when not $5 then now() end from targets
      on conflict (user_id, item_id) do update set
        work_id = excluded.work_id, watched = excluded.watched, watched_at = case when excluded.watched then coalesce(ws.watched_at, now()) end,
-       position_ms = 0, updated_at = now()
+       position_ms = 0, updated_at = now(), cleared_at = excluded.cleared_at
      returning work_id as "workId", unit_id as "unitId"`,
     [userId, workId, sel.season ?? null, sel.unitId ?? null, watched],
   )).rows;
@@ -68,19 +68,28 @@ export const latestPlayEventId = async (db: Db) => (await db.query<{ id: string 
  * make an item watched, the latest unfinished one sets the resume point. Only items with events since the last fold are
  * read (up to `upTo`, which play_history must already include), and only plays newer than the state they would change,
  * so marking something unwatched in Muse is not undone by older history.
+ *
+ * Two kinds of play arrive out of order and still count. A finished play that is reported late, after the resume point
+ * has moved on, makes the item watched (unless the person cleared it since) without touching the newer resume point.
+ * And a play of an item whose title was only matched later is read again once it is (watch_state_refold, filled by a
+ * trigger on media_item).
  */
 const OVERLAP = 10_000;
 export async function foldPeerPlays(db: pg.Pool, upTo: string): Promise<number> {
   const c = await db.connect();
   try {
     await c.query('begin');
-    const { rows: [cur] } = await c.query<{ last: string }>(`select last_event_id as last from watch_state_cursor for update`);
-    if (!cur || BigInt(upTo) <= BigInt(cur.last)) {
+    const { rows: [cur] } = await c.query<{ last: string; refold: boolean }>(`select last_event_id as last, exists (select 1 from watch_state_refold) as refold from watch_state_cursor for update`);
+    if (!cur || (BigInt(upTo) <= BigInt(cur.last) && !cur.refold)) {
       await c.query('rollback');
       return 0;
     }
     const { rowCount } = await c.query(
-      `with touched as (
+      `with rematched as (
+         update watch_state_refold set folds = folds + 1 returning server_id, item_key
+       ), touched as (
+         select e.server_id, e.account, e.item_key from rematched r join play_event e on e.server_id = r.server_id and e.item_key = r.item_key
+         union
          -- ponytail: ids are handed out before commit, so a slow insert can land below the cursor; re-reading the last
          -- ${OVERLAP} ids each time covers that (folding twice changes nothing). A real queue if that ever falls short.
          select distinct server_id, account, item_key from play_event where id > $1::bigint - ${OVERLAP} and id <= $2 and server_id is not null
@@ -94,7 +103,9 @@ export async function foldPeerPlays(db: pg.Pool, upTo: string): Promise<number> 
              left join unit un on un.id = h.unit_id
              join work w on w.id = coalesce(un.work_id, hw.merged_into, hw.id) and w.kind in ('movie', 'series')
              left join watch_state ws on ws.user_id = u.id and ws.item_id = coalesce(un.id, w.id)
-          where (w.kind = 'movie') = (un.id is null) and (ws.user_id is null or h.stopped_at > ws.updated_at)
+          where (w.kind = 'movie') = (un.id is null)
+            and (ws.user_id is null or h.stopped_at > ws.updated_at
+                 or (h.complete and not ws.watched and h.stopped_at > coalesce(ws.cleared_at, '-infinity')))
        ), agg as (
          select user_id, work_id, unit_id, bool_or(complete) as watched, max(stopped_at) filter (where complete) as watched_at, max(stopped_at) as at,
                 (array_agg(case when complete then 0 else greatest(position_ms, 0) end order by stopped_at desc))[1] as position_ms,
@@ -105,10 +116,13 @@ export async function foldPeerPlays(db: pg.Pool, upTo: string): Promise<number> 
        select user_id, work_id, unit_id, watched, watched_at, position_ms, duration_ms, at from agg
        on conflict (user_id, item_id) do update set
          watched = ws.watched or excluded.watched, watched_at = coalesce(excluded.watched_at, ws.watched_at),
-         position_ms = excluded.position_ms, duration_ms = coalesce(excluded.duration_ms, ws.duration_ms), updated_at = excluded.updated_at`,
+         -- A late play never moves the resume point or the clock back.
+         position_ms = case when excluded.updated_at >= ws.updated_at then excluded.position_ms else ws.position_ms end,
+         duration_ms = case when excluded.updated_at >= ws.updated_at then coalesce(excluded.duration_ms, ws.duration_ms) else ws.duration_ms end, updated_at = greatest(ws.updated_at, excluded.updated_at)`,
       [cur.last, upTo],
     );
-    await c.query(`update watch_state_cursor set last_event_id = $1`, [upTo]);
+    await c.query(`update watch_state_cursor set last_event_id = greatest(last_event_id, $1)`, [upTo]);
+    await c.query(`delete from watch_state_refold where folds >= 2`);
     await c.query('commit');
     return rowCount ?? 0;
   } catch (err) {
@@ -148,7 +162,7 @@ export async function markPeerSeen(db: Db, userId: string, serverId: string, key
 export async function unmarkPeerGone(db: Db, items: (WatchTarget & { userId: string; readAt: Date })[]): Promise<number> {
   if (!items.length) return 0;
   return (await db.query(
-    `update watch_state ws set watched = false, watched_at = null, updated_at = g.read_at
+    `update watch_state ws set watched = false, watched_at = null, updated_at = g.read_at, cleared_at = g.read_at
        from unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::timestamptz[]) as g(user_id, work_id, unit_id, read_at)
       where ws.user_id = g.user_id and ws.item_id = coalesce(g.unit_id, g.work_id) and ws.watched and ws.updated_at < g.read_at
         and not exists (
