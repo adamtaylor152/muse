@@ -1095,7 +1095,7 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
               {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
             </select>
           )}
-          {admin && filterRoots.length > 1 && (
+          {admin && filterRoots.length > 0 && (
             <select aria-label="Root folder" value={f.rootFolderId ?? ''} onChange={(e) => setF({ ...f, rootFolderId: e.target.value || undefined })}>
               <option value="">Any folder</option>
               <option value="none">No root folder</option>

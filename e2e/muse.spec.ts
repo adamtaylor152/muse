@@ -42,6 +42,31 @@ test('adding a folder scans it, and an unknown title shows in library health', a
   await expect(health.getByRole('link', { name: 'Paper Lanterns (2001)' })).toBeVisible();
 });
 
+test('libraries can be added, renamed and removed, and a folder moves between them', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/settings?s=libraries');
+  await page.getByRole('button', { name: 'Add a library' }).click();
+  await page.getByLabel('Name').fill('Family films');
+  await page.getByRole('button', { name: 'Add library' }).click();
+  const family = page.locator('.library-row', { has: page.locator('.row-title', { hasText: 'Family films' }) });
+  await expect(family).toContainText('0 titles in 0 folders');
+  // The folder added earlier sits in the default Movies library; move it over and back.
+  await page.getByLabel(/from Movies to another library/).selectOption({ label: 'Family films' });
+  await page.getByRole('button', { name: 'Move', exact: true }).click();
+  await expect(family).toContainText('in 1 folder');
+  await expect(family.getByRole('button', { name: 'Remove' })).toHaveCount(0); // not while it holds a folder
+  await family.getByRole('button', { name: 'Rename' }).click();
+  await page.getByLabel('Name').fill('Kids films');
+  await family.locator('form').getByRole('button', { name: 'Rename', exact: true }).click();
+  const kids = page.locator('.library-row', { has: page.locator('.row-title', { hasText: 'Kids films' }) });
+  await page.getByLabel(/from Kids films to another library/).selectOption({ label: 'Movies' });
+  await kids.getByRole('button', { name: 'Move', exact: true }).click();
+  await expect(kids).toContainText('in 0 folders');
+  page.once('dialog', (d) => void d.accept());
+  await kids.getByRole('button', { name: 'Remove' }).click();
+  await expect(kids).toHaveCount(0);
+});
+
 test('big libraries load a page at a time and filter on the server', async ({ page }) => {
   const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
   const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
