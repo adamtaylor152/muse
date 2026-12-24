@@ -538,11 +538,13 @@ export class NewznabIndexer {
     const params = this.buildSearchParams(query, caps);
     const usedId = Boolean(params.tvdbid || params.tmdbid || params.imdbid);
     let primary: IndexerRelease[];
+    let primaryErr: unknown;
     try {
       primary = parseReleases(await this.get(params), this.protocol, this.name);
     } catch (err) {
       if (err instanceof IndexerError && err.kind === 'param' && usedId && query.q?.trim()) {
         primary = [];
+        primaryErr = err;
       } else {
         throw err;
       }
@@ -554,6 +556,7 @@ export class NewznabIndexer {
         try {
           return parseReleases(await this.get(textParams), this.protocol, this.name);
         } catch (err) {
+          if (primaryErr !== undefined) throw err;
           if (err instanceof IndexerError && (err.kind === 'rate-limit' || err.kind === 'grab-limit' || err.kind === 'auth' || err.kind === 'disabled')) {
             throw err;
           }
@@ -561,6 +564,7 @@ export class NewznabIndexer {
         }
       }
     }
+    if (primaryErr !== undefined) throw primaryErr;
     return primary;
   }
 

@@ -405,8 +405,10 @@ export async function checkClientDirectories(
         hardlinkStatus = 'same-filesystem';
       } else {
         hardlinkStatus = 'different-filesystem';
-        // Usenet imports move files (and delete the source) rather than seeding/hardlinking.
-        if (!isUsenetClient) {
+        // Usenet imports move files (and delete the source) rather than seeding/hardlinking,
+        // so cross-filesystem warnings only apply to torrents — unless Hardlink-only mode is enabled,
+        // which can still fail on Keep/non-move Usenet imports.
+        if (!isUsenetClient || hardlinkOnly) {
           diagnostics.push({
             code: 'download-dir-cross-fs',
             severity: hardlinkOnly ? 'error' : 'warning',
@@ -415,7 +417,9 @@ export async function checkClientDirectories(
               : `${clientRow.name} downloads are on a different filesystem from your library`,
             detail: `${localPath} is on a different drive/mount than ${diffRoots.map((r) => r.path).join(', ')}. `
               + (hardlinkOnly
-                ? 'Imports will fail while Hardlink-only mode is enabled.'
+                ? (isUsenetClient
+                  ? 'Keep/non-move imports will fail while Hardlink-only mode is enabled.'
+                  : 'Imports will fail while Hardlink-only mode is enabled.')
                 : 'Imports will copy files instead of hardlinking, doubling disk usage while seeding.'),
             suggestion: inContainer
               ? 'Mount one shared parent volume (e.g. /data) into both Muse and the download client containers.'

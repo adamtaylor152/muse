@@ -639,11 +639,12 @@ export async function buildStorageAudit(
   const unmappedOverlapDirs: { client: ClientStorageAudit; dir: DirectoryCheck }[] = [];
   for (const c of clients) {
     if (!c.enabled || !c.reachable) continue;
+    const isUsenet = c.protocol === 'usenet' || ['sabnzbd', 'nzbget'].includes(c.implementation.toLowerCase());
     for (const d of c.directories) {
       if (d.status !== 'readable') unreadableClientDirs.push({ client: c, dir: d });
       else {
         if (d.insideLibraryRoot && !d.overlappingMapping) unmappedOverlapDirs.push({ client: c, dir: d });
-        if (d.hardlinkStatus === 'different-filesystem') crossFsClientDirs.push({ client: c, dir: d });
+        if (d.hardlinkStatus === 'different-filesystem' && !isUsenet) crossFsClientDirs.push({ client: c, dir: d });
       }
     }
   }
@@ -800,7 +801,14 @@ export async function buildStorageAudit(
   }
 
   // (c) Cross-filesystem hardlink note (non-blocking optimization unless hardlinkOnly is enabled!)
-  const crossFsMappings = mappingAudits.filter((m) => m.hardlinkStatus === 'copy-warning');
+  const usenetClientIds = new Set(
+    clientsRes.rows
+      .filter((c) => ['sabnzbd', 'nzbget'].includes(c.implementation.toLowerCase()))
+      .map((c) => c.id),
+  );
+  const crossFsMappings = mappingAudits.filter(
+    (m) => m.hardlinkStatus === 'copy-warning' && !(m.clientId && usenetClientIds.has(m.clientId)),
+  );
   const crossFsPairs = crossFsClientDirs.length + crossFsMappings.length;
   if (crossFsPairs > 0 && !hardlinkOnly) {
     const dlPath = crossFsClientDirs[0]?.dir.localPath ?? crossFsMappings[0]?.local ?? '/downloads';

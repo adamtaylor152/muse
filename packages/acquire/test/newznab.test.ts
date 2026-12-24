@@ -189,4 +189,19 @@ test('NewznabIndexer falls back to text query when ID search returns a param err
   assert.equal(fallback.searchParams.get('q'), 'Severance');
   assert.equal(fallback.searchParams.get('tvdbid'), null);
   assert.equal(fallback.searchParams.get('cat'), '5000');
+
+  // If both the ID search (param error) and the text fallback fail (e.g. HTTP 503), surface the failure instead of returning [].
+  const bothFail = stubFetch((req) => {
+    const u = new URL(req.url);
+    if (u.searchParams.get('t') === 'caps') return new Response(CAPS, { headers: { 'content-type': 'application/xml' } });
+    if (u.searchParams.get('tvdbid')) {
+      return new Response('<error code="201" description="Incorrect parameter"/>', { headers: { 'content-type': 'application/xml' } });
+    }
+    return new Response('Service Unavailable', { status: 503 });
+  });
+  const failingIdx = new NewznabIndexer({ url: 'https://api.nzbgeek.info', apiKey: 'k', kind: 'newznab', fetch: bothFail.fetch });
+  await assert.rejects(
+    () => failingIdx.search({ type: 'tvsearch', q: 'Severance', tvdbId: 371980, season: 2, categories: [5000] }),
+    /HTTP 503/,
+  );
 });

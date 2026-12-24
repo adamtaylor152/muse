@@ -86,6 +86,14 @@ const MB = 1024 * 1024;
 const GB = 1024 * 1024 * 1024;
 const LOW_SPACE_BYTES = GB;
 
+/** Internal marker for SABnzbd JSON application-level rejections (distinct from HTTP, transport, parse, or auth failures). */
+class SabApiRejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SabApiRejectedError';
+  }
+}
+
 function parseTimeLeft(s?: string): number | undefined {
   if (!s) return undefined;
   // "1:02:03:04" (d:h:m:s) or "02:03:04"
@@ -169,7 +177,7 @@ export class SabnzbdClient implements DownloadClient {
     if (json.status === false || json.error) {
       const msg = json.error ?? 'SABnzbd rejected the request';
       if (/api key/i.test(msg)) throw new Error(await this.diagnoseAuthError());
-      throw new Error(msg);
+      throw new SabApiRejectedError(msg);
     }
     return json;
   }
@@ -445,9 +453,9 @@ export class SabnzbdClient implements DownloadClient {
       const out = await this.api<{ nzo_ids?: string[] }>({ mode: 'queue', ...params });
       if (out.nzo_ids?.includes(id)) return;
     } catch (err) {
-      // Auth/transport errors should fail immediately; queue-delete returning status:false for a history ID falls through to history delete.
-      const msg = err instanceof Error ? err.message : '';
-      if (/api key|nzb key|can't reach|timed out/i.test(msg)) throw err;
+      // Only fall through to history delete on SABnzbd application-level rejections (e.g. status:false when the job is already in history).
+      // HTTP, transport, parse, and auth errors must propagate immediately.
+      if (!(err instanceof SabApiRejectedError)) throw err;
     }
     // archive=0 deletes for good; otherwise SABnzbd 4.3+ moves the job to its Archive.
     await this.api({ mode: 'history', ...params, ...(deleteData ? { archive: '0' } : {}) });

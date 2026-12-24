@@ -160,7 +160,7 @@ test('SABnzbd: paused jobs with a bad-release label fail with the label; deletin
   assert.deepEqual(calls.filter((c) => c.name === 'speedlimit').map((c) => c.value), ['300K', '5000K']);
 });
 
-test('SABnzbd: remove() falls through to history delete when queue delete returns status:false, but surfaces auth errors', async () => {
+test('SABnzbd: remove() falls through to history delete when queue delete returns status:false, but surfaces auth and HTTP errors', async () => {
   const calls: Record<string, string>[] = [];
   const stub = stubFetch((req) => {
     const p = Object.fromEntries(new URL(req.url).searchParams);
@@ -179,6 +179,19 @@ test('SABnzbd: remove() falls through to history delete when queue delete return
     () => new SabnzbdClient({ url: 'http://sab:8080', apiKey: 'bad', fetch: badAuth.fetch }).remove('h1', false),
     /API key rejected/,
   );
+
+  const httpFailCalls: Record<string, string>[] = [];
+  const httpFail = stubFetch((req) => {
+    const p = Object.fromEntries(new URL(req.url).searchParams);
+    httpFailCalls.push(p);
+    if (p.mode === 'queue' && p.name === 'delete') return new Response('Service Unavailable', { status: 503 });
+    return json({ status: true });
+  });
+  await assert.rejects(
+    () => new SabnzbdClient({ url: 'http://sab:8080', apiKey: 'k', fetch: httpFail.fetch }).remove('q1', false),
+    /HTTP 503/,
+  );
+  assert.deepEqual(httpFailCalls.map((c) => c.mode), ['queue'], 'HTTP error on queue delete must not fall through to history delete');
 });
 
 test('NZBGet: good duplicates are not failures, skipped URL fetches fail, progress ignores paused pars, throttle restores', async () => {
