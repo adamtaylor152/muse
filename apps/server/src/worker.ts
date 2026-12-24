@@ -44,7 +44,8 @@ import { refreshPlexTokens } from './identity.ts';
 import { mapMusicFiles, musicBrainz, syncAlbums, syncAlbumTracks } from './music.ts';
 import { pruneLibraryImportSessions } from './library-import.ts';
 import { pruneOrphanStagedImports } from './import-queue.ts';
-import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
+import { ffprobeAvailable, mediaInfoPatch } from './mediainfo.ts';
+import { indexStreamsJob, probeFileStreams } from './streams.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
 const root = async (db: pg.Pool, id: unknown) =>
@@ -492,6 +493,7 @@ export function coreHandlers(
       await mapFileUnits(db, String(workId));
       if (searchAfter) await enqueue(db, 'search-work', { workId: String(workId) }, { dedupeKey: `search-work:${workId}`, priority: 10 });
     },
+    'index-streams': async () => indexStreamsJob(db),
     'probe-work': async ({ workId }) => {
       if (!(await ffprobeAvailable())) return;
       const { rows } = await db.query<{ id: string; path: string }>(
@@ -499,7 +501,7 @@ export function coreHandlers(
         [String(workId)],
       );
       for (const file of rows) {
-        const info = await probeFile(file.path);
+        const info = await probeFileStreams(db, file);
         if (!info) continue;
         await db.query(
           `update file set facts = coalesce(facts, '{}'::jsonb) || $2::jsonb where id = $1`,

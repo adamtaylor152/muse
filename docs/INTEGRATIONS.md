@@ -186,7 +186,8 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | `MUSE_UNPACK_DIR` | Optional writable staging directory for extracting `.zip`/`.rar`/`.7z` download archives outside read-only download mounts (defaults to `MUSE_CACHE_DIR/unpack`, `/cache/unpack`, or OS temp dir; extracted files are set to `0644` and encrypted/corrupt archives auto-blocklist and trigger a replacement search) |
 | `MUSE_DATA_DIR`, `MUSE_LOG_DIR` | Persistent desktop data/embedded Postgres directory and log directory (OS-standard defaults) |
 | `MUSE_APP_DIR`, `MUSE_BIN_DIR` | Packaged server asset root (`migrations/`, `packs/`, `web/`) and bundled sidecar CLI tools directory |
-| `MUSE_FFMPEG`, `MUSE_FFPROBE`, `MUSE_FFPLAY`, `MUSE_7Z`, `MUSE_UNRAR` | Explicit single-executable path overrides (take precedence over `MUSE_BIN_DIR` and `PATH`; `MUSE_FFPROBE=off` disables probing) |
+| `MUSE_FFMPEG`, `MUSE_FFPROBE`, `MUSE_FFPLAY`, `MUSE_7Z`, `MUSE_UNRAR` | Explicit single-executable path overrides (take precedence over `MUSE_BIN_DIR` and `PATH`; `MUSE_FFPROBE=off` disables probing, including the per-stream track rows and keyframe index that `ffprobe` fills at scan time and in the background `index-streams` job) |
+| `MUSE_KEYFRAME_INDEX` | `off` skips the background keyframe index (it reads every video file once, newest first, one file at a time); track rows are still filled |
 | `PG_BIN`, `MUSE_PG_BIN` | Directory containing the PostgreSQL client tools `pg_dump` and `pg_restore` (takes precedence over bundled PostgreSQL tools and `PATH`) |
 | `MUSE_DESKTOP` | Set to `1` by Muse 360 Desktop to tailor native-host diagnostics and hardlink guidance |
 | `MUSE_WORKER` | `off` serves the UI and API only: no jobs, searches, downloads or folder watching |

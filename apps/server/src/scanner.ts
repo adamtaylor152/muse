@@ -24,7 +24,8 @@ import {
   summarizeSeriesFiles,
   type MediaServerIndex,
 } from './library-import.ts';
-import { mediaInfoPatch, mergeMediaInfo, probeFile, type ProbeRunner } from './mediainfo.ts';
+import { mediaInfoPatch, mergeMediaInfo, parseFfprobeOutput, probeRaw, type FfprobeOutput, type ProbeRunner } from './mediainfo.ts';
+import { saveFileStreams } from './streams.ts';
 import { mapMusicFiles } from './music.ts';
 import { getSceneMappings, sceneToCanonical } from './xem.ts';
 
@@ -362,7 +363,7 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
     )
     : await db.query<{ path: string; size: string; mtime: Date | null }>(`select path, size, mtime from file where work_id = $1`, [workId]);
   const byPath = new Map(known.map((k) => [k.path, k]));
-  const changed: { path: string; size: number; mtime: Date; facts: object; probePatch: object | null }[] = [];
+  const changed: { path: string; size: number; mtime: Date; facts: object; probePatch: object | null; raw: FfprobeOutput | null }[] = [];
   for (const f of files) {
     const k = byPath.get(f.path);
     byPath.delete(f.path);
@@ -371,8 +372,9 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
       continue;
     }
     const baseFacts = fileFacts(f.path);
-    const probed = await probeFile(f.path, probeRunner).catch(() => null);
-    changed.push({ ...f, facts: mergeMediaInfo(baseFacts, probed), probePatch: probed ? mediaInfoPatch(probed) : null });
+    const raw = await probeRaw(f.path, probeRunner).catch(() => null);
+    const probed = raw && parseFfprobeOutput(raw);
+    changed.push({ ...f, facts: mergeMediaInfo(baseFacts, probed), probePatch: probed ? mediaInfoPatch(probed) : null, raw });
   }
   if (changed.length) {
     // One statement per title folder, however many episodes it holds.
@@ -401,6 +403,13 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
          where f.path = t.p`,
         [probedChanged.map((f) => f.path), probedChanged.map((f) => JSON.stringify(f.probePatch))],
       );
+      // Per-stream rows from the same probe. Files ffprobe could not read now are picked up by the index-streams sweep.
+      const { rows: ids } = await db.query<{ id: string; path: string }>(`select id, path from file where path = any ($1::text[])`, [probedChanged.map((f) => f.path)]);
+      const idByPath = new Map(ids.map((r) => [r.path, r.id]));
+      for (const f of probedChanged) {
+        const id = idByPath.get(f.path);
+        if (id && f.raw) await saveFileStreams(db, id, f.raw).catch(() => undefined);
+      }
     }
     result.added = changed.length;
   }
