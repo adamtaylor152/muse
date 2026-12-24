@@ -224,7 +224,8 @@ test('reaching the credits counts as watched, where Muse knows where they start'
   const watched = async () => (await db.query<{ watched: boolean }>(`select watched from watch_state where user_id = $1 and work_id = $2`, [users.ana!.id, movieId])).rows[0]?.watched ?? false;
   const play = async (positionMs: number) => {
     const s = (await post('', 'ana', { fileId: movieFile })).json();
-    await post(`/${s.id}/stop`, 'ana', { positionMs, durationMs: 888_000 });
+    // (An odd length: half of it is not a whole number of milliseconds, which the marker's column would refuse.)
+    assert.equal((await post(`/${s.id}/stop`, 'ana', { positionMs, durationMs: 888_001 })).statusCode, 200);
   };
   await db.query(`delete from watch_state where user_id = $1 and work_id = $2`, [users.ana!.id, movieId]); // the tests above finished it
   // Credits marked in the first half are not where the story ends.

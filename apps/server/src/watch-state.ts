@@ -63,7 +63,7 @@ export async function recordProgress(db: Db, p: { userId: string; workId: string
   const length = p.durationMs !== null && p.durationMs > 0 ? p.durationMs : null;
   const done = length !== null && (p.positionMs >= ((await getWatchingConfig(db)).watchedPercent / 100) * length
     // Credits that start in the second half: a marker anywhere else is not where the story ends.
-    || (p.fileId != null && Boolean((await db.query(`select 1 from file_marker where file_id = $1 and kind = 'credits' and start_ms <= $2 and start_ms >= $3`, [p.fileId, p.positionMs, length / 2])).rowCount)));
+    || (p.fileId != null && Boolean((await db.query(`select 1 from file_marker where file_id = $1 and kind = 'credits' and start_ms <= $2 and start_ms >= $3`, [p.fileId, Math.floor(p.positionMs), Math.ceil(length / 2)])).rowCount)));
   const { rows: [row] } = await db.query<{ was: boolean | null }>(
     `insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, duration_ms, updated_at)
      select $1, w.id, u.id, $6, case when $6 then now() end, case when $6 then 0 else $4::int end, $5::int, now()
