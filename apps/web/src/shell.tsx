@@ -660,16 +660,16 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     { kind: 'page', id: 's-import', label: 'Move from Sonarr / Radarr / Lidarr / Seerr', sub: 'Settings → Integrations', path: '/settings', hash: '#/settings?s=import' },
   ] : [];
 
-  const runTask = (kind: string, label: string) => async () => {
+  const runTask = (kind: string) => async () => {
     await api(`/system/tasks/${encodeURIComponent(kind)}/run`, { method: 'POST' });
-    toast(`Queued “${label}”.`);
+    toast('Started. It runs in the background.');
   };
   const adminActions: PaletteEntry[] = admin ? [
-    { kind: 'action', id: 'act-rss', label: 'Sync RSS feeds now', sub: 'Run background task', run: runTask('rss-sync', 'RSS feed sync') },
-    { kind: 'action', id: 'act-scan', label: 'Scan all library folders', sub: 'Run background task', run: runTask('scan-all', 'Library folder scan') },
-    { kind: 'action', id: 'act-media', label: 'Sync Plex / Jellyfin / Emby', sub: 'Run background task', run: runTask('media-sync', 'Media server sync') },
-    { kind: 'action', id: 'act-subs', label: 'Fetch missing subtitles', sub: 'Run background task', run: runTask('fetch-subtitles', 'Automatic subtitles') },
-    { kind: 'action', id: 'act-franchises', label: 'Sync monitored movie franchises', sub: 'Run background task', run: runTask('sync-franchises', 'Movie franchises sync') },
+    { kind: 'action', id: 'act-rss', label: 'Check for new releases now', sub: 'Run background task', run: runTask('rss-sync') },
+    { kind: 'action', id: 'act-scan', label: 'Scan all library folders', sub: 'Run background task', run: runTask('scan-all') },
+    { kind: 'action', id: 'act-media', label: 'Sync with Plex, Jellyfin and Emby', sub: 'Run background task', run: runTask('media-sync') },
+    { kind: 'action', id: 'act-subs', label: 'Download missing subtitles', sub: 'Run background task', run: runTask('fetch-subtitles') },
+    { kind: 'action', id: 'act-franchises', label: 'Check franchises for new films', sub: 'Run background task', run: runTask('sync-franchises') },
   ] : [];
 
   const playerActions: PaletteEntry[] = playingTrack ? [

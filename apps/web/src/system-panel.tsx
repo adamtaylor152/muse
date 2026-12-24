@@ -179,7 +179,7 @@ export function SystemHealthPanel() {
     setRunningTask(t.kind);
     try {
       await api(`/system/tasks/${encodeURIComponent(t.kind)}/run`, { method: 'POST' });
-      toast(`Queued “${t.label}”.`);
+      toast(`Started “${t.label}”. It runs in the background.`);
       reloadStatus();
     } catch (e) {
       toast((e as Error).message);
@@ -1415,7 +1415,7 @@ function AggregatorOpsPanel() {
           <div className="settings-actions">
             <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('music')}>{busy === 'music' ? 'Refreshing…' : 'Refresh music'}</button>
             <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('lists')}>{busy === 'lists' ? 'Refreshing…' : 'Refresh lists'}</button>
-            <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('packs')}>{busy === 'packs' ? 'Syncing…' : 'Sync TRaSH packs'}</button>
+            <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('packs')}>{busy === 'packs' ? 'Syncing…' : 'Update quality rule sets'}</button>
           </div>
           <Advanced label="Maintenance">
             <div className="toolbar">
