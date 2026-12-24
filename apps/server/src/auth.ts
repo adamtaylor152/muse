@@ -577,11 +577,11 @@ const jellyfinServerOf = async (db: pg.Pool, f: Fetch, serverId?: string) => {
  * Adds everyone with an account on the Jellyfin or Emby server. A MUSE account with the same username and no link gets
  * linked instead. With `dryRun` nothing is written. Undefined when there is no such server.
  */
-export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: boolean; serverId?: string } = {}): Promise<{ added: number; linked: number; kind: 'jellyfin' | 'emby'; people: PersonImport[] } | undefined> {
+export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: boolean; serverId?: string; /** A client for that server that is already signed in, to save signing in again. */ client?: JellyfinServer } = {}): Promise<{ added: number; linked: number; kind: 'jellyfin' | 'emby'; people: PersonImport[] } | undefined> {
   const srv = await jellyfinServerOf(db, f, o.serverId);
   if (!srv) return undefined;
   const people: PersonImport[] = [];
-  for (const ju of await srv.client.users()) {
+  for (const ju of await (o.client ?? srv.client).users()) {
     const act = (action: PersonImport['action']) => people.push({ name: ju.name, action });
     if ((await db.query(`select 1 from app_user where jellyfin_id = $1`, [ju.id])).rowCount) { act('keep'); continue; }
     if (o.dryRun) {

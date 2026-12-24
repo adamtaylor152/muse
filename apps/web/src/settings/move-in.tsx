@@ -34,9 +34,14 @@ export function MoveFromServer() {
     setFailed(undefined);
     try {
       const parts = report?.parts.filter((p) => !off.has(p.key)).map((p) => p.key);
-      setReport(what === 'check' ? await api<Report>(`/migration/${source.id}/plan`) : await api<Report>(`/migration/${source.id}/run`, { json: { parts } }));
+      const next = what === 'check' ? await api<Report>(`/migration/${source.id}/plan`) : await api<Report>(`/migration/${source.id}/run`, { json: { parts } });
+      setReport(next);
       if (what === 'check') setOff(new Set());
-      else { toast(`Brought in from ${source.name}.`); reload(); }
+      else {
+        const failed = next.parts.filter((p) => p.error).length;
+        toast(failed === next.parts.length ? `Nothing was brought in from ${source.name}. The report says why.` : failed ? `Brought in from ${source.name}, apart from ${failed === 1 ? 'one part' : `${failed} parts`} that could not be read.` : `Brought in from ${source.name}.`);
+        reload();
+      }
     } catch (e) {
       setFailed((e as Error).message);
     } finally {
@@ -67,19 +72,25 @@ export function MoveFromServer() {
             {source.lastRun ? `Last brought in on ${new Date(source.lastRun).toLocaleDateString(undefined, { dateStyle: 'long' })}. Bringing it in again only adds what is new since.` : 'Checking changes nothing. You see everything that would be brought in, and choose, before anything is.'}
           </p>
           {failed && <p className="settings-error" role="alert"><strong>That did not work.</strong> {failed}</p>}
+          {/* Always here, so a screen reader hears each step as it finishes without the whole report being read out. */}
+          <p className="sr-only" role="status">
+            {busy === 'check' ? 'Checking.' : busy === 'run' ? 'Bringing it in.' : !report ? '' : report.ran ? 'Done. The report of what was brought in follows.' : 'Checked. What would change follows.'}
+          </p>
 
           {report && (
-            <div className="move-in-report" aria-live="polite" aria-busy={Boolean(busy)}>
+            <div className="move-in-report" aria-busy={Boolean(busy)}>
               <h4>{report.ran ? `What was brought in from ${report.server.name}` : `What bringing in ${report.server.name} will do`}</h4>
               {report.parts.map((p) => (
                 <section key={p.key} className={off.has(p.key) ? 'move-in-part is-off' : 'move-in-part'} aria-label={p.title}>
                   <div className="move-in-part-head">
                     {report.ran ? <h5>{p.title}</h5> : (
-                      <label className="check">
-                        <input type="checkbox" checked={!off.has(p.key)} disabled={Boolean(busy)}
-                          onChange={(e) => { const next = new Set(off); if (e.target.checked) next.delete(p.key); else next.add(p.key); setOff(next); }} />
-                        <span>{p.title}</span>
-                      </label>
+                      <h5>
+                        <label className="check">
+                          <input type="checkbox" checked={!off.has(p.key)} disabled={Boolean(busy)}
+                            onChange={(e) => { const next = new Set(off); if (e.target.checked) next.delete(p.key); else next.add(p.key); setOff(next); }} />
+                          {p.title}
+                        </label>
+                      </h5>
                     )}
                     <span className="muted">{p.error ? 'Could not be read' : count(p.changes, report.ran)}</span>
                   </div>

@@ -145,14 +145,14 @@ The API hides indexer and client secrets; reading the database or a backup fills
 
 ### From a connected Plex, Jellyfin or Emby server (`apps/server/src/migration.ts`)
 
-Settings → Move from another app checks a connected server first and shows what would change, then brings in the parts the admin ticks. It uses only the reads the media server clients already had and sends nothing but GET requests to the other server.
+Settings → Move from another app checks a connected server first and shows what would change, then brings in the parts the admin ticks. It uses only the reads the media server clients already had: nothing is added, changed or removed on the other server. (A Jellyfin or Emby server connected with a username and password is signed in to once per pass, as for every sync; with an API key every request is a GET.)
 
 | Part | Reads | Becomes in MUSE |
 |---|---|---|
 | Libraries and folders | Plex library sections and their locations; Jellyfin and Emby virtual folders | A library of the same name and kind with the folders MUSE can read. A folder the server sees under another path needs a folder mapping first. |
-| People | Plex: the people the owner's account shares with and Home users. Jellyfin and Emby: the server's users | A MUSE person linked to that account, or a link on the person of the same name |
+| People | Plex: the people the owner's account shares with and Home users. Jellyfin and Emby: the server's users | A MUSE person linked to that account, or a link on the person who is already there (same email for Plex, same username for Jellyfin and Emby) |
 | Watched and resume points | Play history; Jellyfin and Emby played and resume state | Plays in MUSE's history, watched marks and resume points for linked people |
-| Collections | Plex collections per section; Jellyfin and Emby box sets | A MUSE collection holding the titles MUSE has matched |
+| Collections | Plex collections per section; Jellyfin and Emby box sets | A MUSE collection holding the titles MUSE has matched. Once brought in it is left as it is. |
 | Playlists | Jellyfin and Emby playlists per person | That person's own MUSE playlist. Plex playlists are not read. |
 
 Not brought in: which libraries each person may see on the other server, ratings and favourites, and Plex playlists.

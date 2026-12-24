@@ -7080,7 +7080,7 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 .move-in-part { padding: 14px 0; border-top: 1px solid var(--hairline); }
 .move-in-part:first-of-type { border-top: 0; }
 .move-in-part-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-.move-in-part-head h5, .move-in-part-head .check span { margin: 0; font-size: 14px; font-weight: 600; }
+.move-in-part-head h5 { margin: 0; font-size: 14px; font-weight: 600; }
 .move-in-part-head .check { display: flex; align-items: center; gap: 10px; cursor: pointer; }
 .move-in-part-head .muted { font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .move-in-part ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; font-size: 13.5px; line-height: 1.5; }
