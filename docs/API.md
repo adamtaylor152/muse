@@ -613,7 +613,7 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 ### TRaSH Guides quality packs & release debugger (`quality-packs.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/quality-packs` | List versioned TRaSH-aligned community quality packs (synced from the MUSE Aggregator with built-in fallback; packs carry no release groups, and any sent by the Aggregator are dropped) and any linked local Quality Targets. |
+| GET | `/api/quality-packs` | List versioned TRaSH-aligned community quality packs (synced from the MUSE Aggregator with built-in fallback; packs carry no release groups, and any sent by the Aggregator are dropped; for a pack id Muse ships, `name`, `tagline`, `description`, `highlights`, `target.name` and the labels of rules Muse also ships are always Muse's own plain wording, and only rules and version come from the Aggregator) and any linked local Quality Targets. |
 | POST | `/api/quality-packs/:id/preview` | Admin. Preview field-level diff and `configHash` before creating or updating a Quality Target from a pack. |
 | POST | `/api/quality-packs/:id/apply` | Admin. Create or sync a Quality Target from a TRaSH pack (verifying optional `expectedHash`, returning `409` on drift or duplicate name) and record its synced version. |
 | POST | `/api/quality-targets/:id/test-release` | Interactive release debugger: parse and score any release title against a Quality Target (with optional upgrade comparison and indexer seeders). |
