@@ -11,6 +11,7 @@ import {
 } from './mediainfo.ts';
 import { withinAllowed, type Allowed } from './library.ts';
 import { scopeFor } from './access.ts';
+import { saveChapters } from './markers.ts';
 
 export type FileStream = {
   /** The stream's index in the container, as ffmpeg addresses it. */
@@ -137,6 +138,7 @@ export async function saveFileStreams(db: pg.Pool, fileId: string, raw: FfprobeO
        on conflict (file_id, idx) do nothing`,
       [fileId, JSON.stringify(streams)],
     );
+    await saveChapters(c, fileId, raw);
     // No video stream (music, audio-only): there are no keyframes to index, so the file is complete now.
     if (!hasVideo) await c.query(`delete from file_keyframes where file_id = $1`, [fileId]);
     await c.query(

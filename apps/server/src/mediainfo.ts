@@ -56,6 +56,7 @@ export type FfprobeStream = {
 export type FfprobeOutput = {
   streams?: FfprobeStream[];
   format?: { duration?: string; bit_rate?: string; size?: string; format_name?: string };
+  chapters?: { start_time?: string; end_time?: string; tags?: { title?: string } }[];
 };
 
 export type ProbeRunner = (filePath: string) => Promise<FfprobeOutput | null>;
@@ -84,7 +85,7 @@ const defaultRunner: ProbeRunner = async (filePath) => {
   try {
     const { stdout } = await execFileAsync(
       resolveBin('ffprobe'),
-      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', '-show_chapters', filePath],
       { timeout: 8000, maxBuffer: 2 * 1024 * 1024 },
     );
     return JSON.parse(stdout) as FfprobeOutput;

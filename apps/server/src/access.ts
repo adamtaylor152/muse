@@ -259,6 +259,8 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     // Muse's own player: what to play and its subtitles apply the scope themselves (playTarget, playableFile); the play
     // links are checked by work id in the guard; the play target is the caller's own setting.
     '/api/video/play/:id', '/api/video/files/:id/subtitles', '/api/video/files/:id/subtitles/:track', '/api/works/:id/play', '/api/me/play-target', '/api/me/playback-preferences',
+    // Scrub previews and markers of a file: both go through playableFile (trickplay.ts, markers.ts).
+    '/api/video/files/:id/trickplay', '/api/video/files/:id/trickplay/:n.jpg', '/api/video/files/:id/markers',
     '/api/video/transcodes/:id/:name', // a converted stream: the caller's own, and its file is checked on every request (transcode.ts)
     // The Playback API for TV and mobile apps (client-api.ts): every title in every answer goes through withinScope.
     '/api/playback/home', '/api/playback/continue', '/api/playback/next-up', '/api/playback/libraries', '/api/playback/libraries/:id/titles', '/api/playback/search',
