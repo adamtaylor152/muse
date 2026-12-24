@@ -221,6 +221,11 @@ test('what to play: the film, or the episode this person is on, with where they 
   assert.deepEqual(await at(), ['S1E2', 0, false, 2, 1, true], 'the first one not seen yet; the episode without a file is skipped for what comes next');
   await seen(ep['1x2']!, false, 30_000);
   assert.deepEqual(await at(), ['S1E2', 30_000, false, 2, 1, true], 'the one they are partway through');
+  await seen(ep['2x1']!, false, 10_000, 2);
+  assert.deepEqual(await at(), ['S1E2', 30_000, false, 2, 1, true], 'of two left part way, the one touched last');
+  await seen(ep['1x1']!, true, 0); // watched again since: the half-watched ones no longer hold the show back
+  assert.deepEqual((await at()).slice(0, 2), ['S1E2', 30_000], 'still the first one not finished, from where it was left');
+  await seen(ep['2x1']!, false, 0, 2);
   await seen(ep['1x2']!, true, 0);
   assert.deepEqual(await at(), ['S2E1', 0, false, null, null, true], 'the last episode has nothing after it');
   assert.deepEqual(await at(ep['1x1']), ['S1E1', 0, true, 1, 2, true], 'an episode asked for by name, even if seen');

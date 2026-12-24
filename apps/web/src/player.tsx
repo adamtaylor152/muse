@@ -5,7 +5,7 @@ import './player.css';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { api } from './api.ts';
+import { api, ApiError } from './api.ts';
 import { browserProfile } from './player-profile.ts';
 
 type Target = {
@@ -83,6 +83,12 @@ type Loaded = { target?: Target; decision?: Decision; subs: Sub[]; links: PlayLi
 
 function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   const [load, setLoad] = useState<Loaded>({ subs: [], links: [] });
+  // The app underneath is out of reach of Tab and screen readers while the player covers it.
+  useEffect(() => {
+    const app = document.getElementById('root');
+    app?.setAttribute('inert', '');
+    return () => app?.removeAttribute('inert');
+  }, []);
   const navigate = useNavigate();
   const close = useCallback(() => {
     if (window.history.length > 1) window.history.back();
@@ -211,9 +217,12 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     return want && want !== 'off' ? textSubs.find((t) => t.language === want)?.id ?? null : null;
   });
 
+  // Where playback stands, kept apart from the element: React has let go of the <video> by the time the player closes.
+  const at = useRef({ time: target.positionMs / 1000, paused: true });
   const sync = useCallback(() => {
     const v = video.current;
     if (!v) return;
+    at.current = { time: v.currentTime, paused: v.paused };
     let buffered = 0;
     for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= v.currentTime + 0.5 && v.buffered.end(i) > buffered) buffered = v.buffered.end(i);
     setS((p) => ({
@@ -235,23 +244,27 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
       device: { id: deviceId(), name: 'Web browser', app: 'Muse Web', platform: (navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform },
     } }).then((r) => r.id, () => undefined);
   }, [target, audioIdx, subId]);
-  const report = useCallback((kind: 'progress' | 'pause' | 'stop') => {
-    const v = video.current;
+  const report = useCallback((kind: 'progress' | 'pause' | 'stop' | 'heartbeat') => {
     const open = session.current;
-    if (!v || !open) return;
+    if (!open) return;
     if (kind === 'stop') session.current = undefined;
-    const body = { positionMs: Math.round(v.currentTime * 1000), ...(kind === 'progress' ? { state: v.paused ? 'paused' : 'playing' } : {}) };
+    const v = video.current;
+    const now = v ? { time: v.currentTime, paused: v.paused } : at.current;
+    const body = kind === 'heartbeat' ? {} : { positionMs: Math.round(now.time * 1000), ...(kind === 'progress' ? { state: now.paused ? 'paused' : 'playing' } : {}) };
     // keepalive: the last report still goes out when the page is closing.
-    void open.then((id) => id && api(`/playback/sessions/${id}/${kind}`, { json: body, keepalive: true })).catch(() => {
-      // The server let the session go (a long pause, a restart): the next report starts a new one.
-      if (session.current === open) session.current = undefined;
+    void open.then((id) => id && api(`/playback/sessions/${id}/${kind}`, { json: body, keepalive: true })).catch((e: unknown) => {
+      // The server let the session go (a long pause, a restart): the next report starts a new one. A passing network
+      // error keeps it.
+      if (session.current === open && e instanceof ApiError && [404, 409, 410].includes(e.status)) session.current = undefined;
     });
   }, []);
   const tick = useRef(() => {});
   tick.current = () => {
     const v = video.current;
-    if (!v || v.paused) return;
-    if (session.current) report('progress'); else begin();
+    if (!v) return;
+    if (v.paused) report('heartbeat'); // a paused session stays alive on the server
+    else if (session.current) report('progress');
+    else begin();
   };
   useEffect(() => {
     const every = setInterval(() => tick.current(), 10_000);
@@ -268,7 +281,8 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     idleTimer.current = setTimeout(() => setIdle(true), 3000);
   }, []);
   useEffect(() => { wake(); return () => clearTimeout(idleTimer.current); }, [wake, s.paused, menu]);
-  const hidden = idle && !s.paused && !menu && countdown === null;
+  const [focusInside, setFocusInside] = useState(false);
+  const hidden = idle && !s.paused && !menu && countdown === null && !focusInside;
 
   useEffect(() => {
     const v = video.current;
@@ -355,12 +369,27 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     return () => clearTimeout(t);
   }, [notice]);
 
+  // The menu takes focus when it opens and hands it back to its button when it closes.
+  const menuBox = useRef<HTMLDivElement>(null);
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (menu) menuBox.current?.querySelector<HTMLElement>('[aria-checked="true"], button:not(:disabled)')?.focus();
+    else if (wasOpen.current) root.current?.querySelector<HTMLElement>('[aria-haspopup="dialog"]')?.focus();
+    wasOpen.current = menu;
+  }, [menu]);
+
   // ----- Keyboard -----
   const keys = useRef((_e: KeyboardEvent) => {});
   keys.current = (e) => {
+    wake(); // any key brings the controls back, Tab included
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const el = e.target as HTMLElement | null;
-    if (el?.tagName === 'INPUT' || el?.tagName === 'SELECT' || el?.tagName === 'TEXTAREA') return;
+    const input = el?.tagName === 'INPUT' ? (el as HTMLInputElement).type : el?.tagName === 'SELECT' || el?.tagName === 'TEXTAREA' ? 'text' : null;
+    // Typing belongs to a text field; a slider keeps its arrows and a checkbox its space, and the rest still work.
+    if (input && !['range', 'checkbox'].includes(input)) return;
+    if (input === 'range' && e.key.startsWith('Arrow')) return;
+    if (input === 'checkbox' && e.key === ' ') return;
+    if (el?.closest('[role="slider"]') && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
     if ((e.key === ' ' || e.key === 'Enter') && (el?.tagName === 'BUTTON' || el?.tagName === 'A')) return;
     const v = video.current;
     if (!v) return;
@@ -375,7 +404,6 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     if (!fn) return;
     e.preventDefault();
     fn();
-    wake();
   };
   useEffect(() => {
     const on = (e: KeyboardEvent) => keys.current(e);
@@ -410,7 +438,9 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
 
   const audioLocked = decision.audio.some((t) => t.playable && !t.selectable);
   return (
-    <div ref={root} className="pl" data-hidden={hidden || undefined} onPointerMove={wake} onPointerDown={wake}>
+    <div ref={root} className="pl" data-hidden={hidden || undefined} onPointerMove={wake} onPointerDown={wake}
+      onFocus={(e) => { wake(); setFocusInside(e.target instanceof HTMLElement && e.target.matches(':focus-visible') && Boolean(e.target.closest('.pl-top, .pl-bar'))); }}
+      onBlur={() => setFocusInside(false)}>
       <video
         ref={video} className="pl-video" src={`api/video/files/${target.file.id}/stream`} playsInline preload="auto"
         onClick={toggle} onDoubleClick={fullscreen}
@@ -456,12 +486,12 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
       )}
 
       {menu && (
-        <div className="pl-menu" role="dialog" aria-label="Audio, subtitles and speed">
-          <section>
-            <h2>Audio</h2>
+        <div className="pl-menu" role="dialog" aria-label="Audio, subtitles and speed" ref={menuBox}>
+          <section role="radiogroup" aria-labelledby="pl-menu-audio">
+            <h2 id="pl-menu-audio">Audio</h2>
             {decision.audio.length === 0 && <p className="pl-menu-note">This file has no sound.</p>}
             {decision.audio.map((t) => (
-              <button key={t.index} type="button" role="menuitemradio" aria-checked={t.index === audioIdx} disabled={!t.selectable && t.index !== audioIdx} onClick={() => chooseAudio(t)}>
+              <button key={t.index} type="button" role="radio" aria-checked={t.index === audioIdx} disabled={!t.selectable && t.index !== audioIdx} onClick={() => chooseAudio(t)}>
                 <i>{t.index === audioIdx && I.check}</i>
                 <span>{languageName(t.language)}{t.title ? ` · ${t.title}` : ''}</span>
                 <small>{[CODEC[t.codec ?? ''] ?? t.codec?.toUpperCase(), channelName(t.channels)].filter(Boolean).join(' ')}{t.playable ? '' : ' · not playable here'}</small>
@@ -469,11 +499,11 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
             ))}
             {audioLocked && <p className="pl-menu-note">This browser plays only a file’s first audio track. The others need transcoding, which Muse cannot do yet.</p>}
           </section>
-          <section>
-            <h2>Subtitles</h2>
-            <button type="button" role="menuitemradio" aria-checked={subId === null} onClick={() => chooseSub(null)}><i>{subId === null && I.check}</i><span>Off</span></button>
+          <section role="radiogroup" aria-labelledby="pl-menu-subs">
+            <h2 id="pl-menu-subs">Subtitles</h2>
+            <button type="button" role="radio" aria-checked={subId === null} onClick={() => chooseSub(null)}><i>{subId === null && I.check}</i><span>Off</span></button>
             {subs.map((t) => (
-              <button key={t.id} type="button" role="menuitemradio" aria-checked={t.id === subId} disabled={!t.isText} onClick={() => chooseSub(t.id)}>
+              <button key={t.id} type="button" role="radio" aria-checked={t.id === subId} disabled={!t.isText} onClick={() => chooseSub(t.id)}>
                 <i>{t.id === subId && I.check}</i>
                 <span>{languageName(t.language)}{t.title ? ` · ${t.title}` : ''}</span>
                 <small>{[t.isForced && 'Forced', t.isHearingImpaired && 'SDH', t.isText ? (t.source === 'file' ? 'File' : 'In the video') : 'Picture subtitles'].filter(Boolean).join(' · ')}</small>
@@ -512,7 +542,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           <p className="pl-time"><span>{clock(s.time)}</span> / {clock(s.duration)}</p>
           <span className="pl-gap" />
           {s.rate !== 1 && <span className="pl-rate">{s.rate}×</span>}
-          <button type="button" className="pl-icon" onClick={() => setMenu((m) => !m)} aria-label="Audio, subtitles and speed" aria-expanded={menu} title="Audio, subtitles and speed">{I.tracks}</button>
+          <button type="button" className="pl-icon" onClick={() => setMenu((m) => !m)} aria-label="Audio, subtitles and speed" aria-haspopup="dialog" aria-expanded={menu} title="Audio, subtitles and speed">{I.tracks}</button>
           {canPip && <button type="button" className="pl-icon" onClick={pip} aria-label="Picture-in-picture" title="Picture-in-picture (P)">{I.pip}</button>}
           <button type="button" className="pl-icon" onClick={fullscreen} aria-label={full ? 'Leave full screen' : 'Full screen'} title="Full screen (F)">{full ? I.window : I.full}</button>
         </div>

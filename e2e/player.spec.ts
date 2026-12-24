@@ -97,6 +97,25 @@ test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ p
   await expect(page.getByRole('button', { name: 'Play' })).toBeVisible();
 });
 
+test('Back while it plays stops the session and keeps the place', async ({ page }) => {
+  await open(page, film);
+  await playing(page);
+  await page.keyboard.press('7');
+  await expect.poll(() => time(page)).toBeGreaterThan(20.5);
+  await playing(page); // a session is open once it plays
+  await expect.poll(async () => (await (await page.request.get(`/api/works/${film}/watch-state`)).json()).positionMs).toBeGreaterThan(0);
+  await page.getByRole('button', { name: 'Back', exact: true }).click(); // without pausing first
+  await expect(video(page)).toHaveCount(0);
+  await expect.poll(async () => (await (await page.request.get(`/api/works/${film}/watch-state`)).json()).positionMs).toBeGreaterThan(20_500);
+  // Tab reaches the controls, and they show themselves for it.
+  await open(page, film);
+  await playing(page);
+  await page.waitForTimeout(3500); // the controls have slid away
+  await expect(page.locator('.pl')).toHaveAttribute('data-hidden', 'true');
+  await page.keyboard.press('Tab');
+  await expect(page.locator('.pl')).not.toHaveAttribute('data-hidden', 'true');
+});
+
 test('leaving part way and coming back resumes there, natively', async ({ page }) => {
   await open(page, film);
   await playing(page);
@@ -119,22 +138,22 @@ test('subtitle tracks switch, and the choice carries to the next episode', async
   await page.getByRole('button', { name: 'Audio, subtitles and speed' }).click();
   const menu = page.getByRole('dialog', { name: 'Audio, subtitles and speed' });
   // Two audio tracks. A browser that cannot switch between them says so instead of offering a dead button.
-  await expect(menu.getByRole('menuitemradio', { name: /English.*Opus/ })).toHaveAttribute('aria-checked', 'true');
+  await expect(menu.getByRole('radio', { name: /English.*Opus/ })).toHaveAttribute('aria-checked', 'true');
   if (!(await video(page).evaluate((v) => 'audioTracks' in v))) {
-    await expect(menu.getByRole('menuitemradio', { name: /French/ })).toBeDisabled();
+    await expect(menu.getByRole('radio', { name: /French/ })).toBeDisabled();
     await expect(menu.getByText('plays only a file’s first audio track')).toBeVisible();
   }
-  await expect(menu.getByRole('menuitemradio', { name: 'Off' })).toHaveAttribute('aria-checked', 'true');
+  await expect(menu.getByRole('radio', { name: 'Off' })).toHaveAttribute('aria-checked', 'true');
 
-  await menu.getByRole('menuitemradio', { name: /Spanish/ }).click();
+  await menu.getByRole('radio', { name: /Spanish/ }).click();
   await page.keyboard.press('1'); // 3 seconds in: the first line is on screen
   await expect(page.locator('.pl-cues')).toContainText('Línea en español 1');
-  await menu.getByRole('menuitemradio', { name: /English.*In the video/ }).click();
+  await menu.getByRole('radio', { name: /English.*In the video/ }).click();
   await expect(page.locator('.pl-cues')).toContainText('English line');
   await expect(page.locator('.pl-cues')).not.toContainText('español');
-  await menu.getByRole('menuitemradio', { name: 'Off' }).click();
+  await menu.getByRole('radio', { name: 'Off' }).click();
   await expect(page.locator('.pl-cues')).toBeEmpty();
-  await menu.getByRole('menuitemradio', { name: /English.*In the video/ }).click();
+  await menu.getByRole('radio', { name: /English.*In the video/ }).click();
   await page.keyboard.press('Escape');
   await expect(menu).toBeHidden();
 

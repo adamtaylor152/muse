@@ -81,7 +81,10 @@ export async function playTarget(db: pg.Pool, user: { id?: string; ratingCap: st
        left join watch_state ws on ws.user_id = $2 and ws.work_id = u.work_id and ws.unit_id = u.id
       where u.work_id = $1 and u.kind = 'episode' and u.numbering->'aired'->>'season' is not null
       order by (u.numbering->'aired'->>'season')::int = 0, 3, 4`, [work.id, me]);
-  const inProgress = eps.filter((e) => e.positionMs > 0).sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0];
+  // The episode touched last, if it was left part way: an older half-watched one does not hold the show back.
+  const when = (e: Episode) => (e.updatedAt ? new Date(e.updatedAt).getTime() : 0);
+  const latest = eps.filter((e) => e.updatedAt).sort((a, b) => when(b) - when(a))[0];
+  const inProgress = latest && latest.positionMs > 0 && !latest.watched ? latest : undefined;
   const lastSeen = eps.findLastIndex((e) => e.watched && e.season > 0);
   const ep = unitId ? eps.find((e) => e.id === unitId)
     : inProgress ?? eps.slice(lastSeen + 1).find((e) => !e.watched && e.season > 0) ?? eps.find((e) => !e.watched) ?? eps[0];
