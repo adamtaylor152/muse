@@ -9,6 +9,7 @@ import { getSetting } from './jobs.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
 import { decidePlayback, type CapabilityProfile } from './playback-decision.ts';
 import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
+import { DEVICE, pickTracks, preferencesFor } from './playback-preferences.ts';
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { isSealed, seal, unseal } from './secrets.ts';
@@ -218,9 +219,9 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
    * Can this client play this file as it is? The client sends what it can play; the answer is direct play, or what
    * stands in the way, in words a viewer can read. A file not read yet is read now.
    */
-  app.post<{ Body: { fileId: string; profile: CapabilityProfile; audioStreamIndex?: number | null } }>('/api/playback/decision', {
+  app.post<{ Body: { fileId: string; profile: CapabilityProfile; audioStreamIndex?: number | null; deviceId?: string } }>('/api/playback/decision', {
     schema: { body: { type: 'object', required: ['fileId', 'profile'], additionalProperties: false, properties: {
-      fileId: uuid, profile: profileSchema, audioStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 },
+      fileId: uuid, profile: profileSchema, audioStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 }, deviceId: DEVICE,
     } } },
   }, async (req, reply) => {
     const found = await playableFile(db, req.user, req.body.fileId);
@@ -235,7 +236,18 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     }
     const wanted = req.body.audioStreamIndex;
     if (wanted != null && !streams.some((x) => x.kind === 'audio' && x.idx === wanted)) return reply.code(400).send({ error: 'This file has no audio track with that index' });
-    const decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: req.body.audioStreamIndex });
-    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...applyPolicy(decision, policyOf(req.user), { remote: isRemote(req), kbps: fileKbps(file) }) };
+    // The person's own choices (playback-preferences.ts): the tracks they prefer, and the quality they asked for.
+    const preferences = await preferencesFor(db, req.user?.id, req.body.deviceId);
+    const picked = pickTracks(streams, preferences);
+    // A track asked for outright wins. A preferred language is used only where the client can switch to it without converting.
+    const audioStreamIndex = wanted ?? (req.body.profile.audioTrackSwitching ? picked.audioStreamIndex : null);
+    const decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex });
+    const [remote, kbps] = [isRemote(req), fileKbps(file)];
+    const policed = applyPolicy(decision, policyOf(req.user), { remote, kbps });
+    // The quality they chose for where they are. It never turns a file that plays into one that does not: a client
+    // that can get a converted stream asks for one at or below `maxKbps` when `over` is true.
+    const maxKbps = remote ? preferences.remoteQualityKbps : preferences.homeQualityKbps;
+    const quality = { maxKbps, over: maxKbps != null && kbps != null && kbps > maxKbps };
+    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...policed, selected: { audioStreamIndex, subtitleStreamIndex: picked.subtitleStreamIndex }, quality, preferences };
   });
 }
