@@ -6,7 +6,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { hashPassword } from '../apps/server/src/auth.ts';
 import { resolveBin } from '../apps/server/src/bins.ts';
 
@@ -40,7 +40,8 @@ test.beforeAll(async () => {
   const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
   const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
   await db.connect();
-  await db.query(`insert into app_user (username, password_hash, roles) values ($1, $2, '{request}')`, [username, await hashPassword(password)]);
+  // Already onboarded: the other specs leave a Plex server behind, and the welcome dialog for it would sit over the player.
+  await db.query(`insert into app_user (username, password_hash, roles, onboarded_at) values ($1, $2, '{request}', now())`, [username, await hashPassword(password)]);
   const work = async (kind: string, title: string) => (await db.query(`insert into work (kind, title, year, added_at) values ($1, $2, 2024, now()) returning id`, [kind, title])).rows[0].id as string;
   const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
   film = await work('movie', 'Test Pattern');
@@ -57,9 +58,16 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => rm(dir, { recursive: true, force: true }));
 
-async function open(page: Page, path: string) {
+// One sign-in for the whole file: sign-ins are limited per address, and the other specs need theirs.
+let session: Awaited<ReturnType<BrowserContext['cookies']>> | undefined;
+async function signIn(page: Page) {
+  if (session) return page.context().addCookies(session);
   const res = await page.request.post('/api/auth/login', { data: { username, password } });
   expect(res.ok(), `login failed with ${res.status()}`).toBeTruthy();
+  session = await page.context().cookies();
+}
+async function open(page: Page, path: string) {
+  await signIn(page);
   await page.goto(`/#/play/${path}`);
 }
 const video = (page: Page) => page.locator('video.pl-video');
@@ -181,8 +189,7 @@ test('a file the browser cannot play says why instead of failing', async ({ page
 });
 
 test('Play buttons: an episode from its season page, for someone who is not an admin', async ({ page }) => {
-  const res = await page.request.post('/api/auth/login', { data: { username, password } });
-  expect(res.ok()).toBeTruthy();
+  await signIn(page);
   await page.goto(`/#/work/${show}/season/1`);
   await page.getByRole('link', { name: 'Play episode 2: Part 2' }).click();
   await expect(page.locator('.pl-title')).toContainText('S1 · E2 — Part 2');
