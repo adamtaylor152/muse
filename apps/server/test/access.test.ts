@@ -180,6 +180,8 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await app.inject({ method: 'PUT', url: '/api/settings/home', headers: guest, payload: { libraryOnly: true } })).statusCode, 403);
   assert.deepEqual((await app.inject({ method: 'PUT', url: '/api/settings/home', headers: admin, payload: { libraryOnly: true } })).json(), { libraryOnly: true });
   assert.deepEqual((await get('/api/settings/home', guest)).json(), { libraryOnly: true });
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/settings/home', headers: admin, payload: { libraryOnly: 'yes' } })).statusCode, 400);
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/settings/home', headers: admin, payload: { libraryOnly: false } })).statusCode, 200);
   assert.equal((await app.inject({ method: 'POST', url: `/api/users/${guestId}/sign-out`, headers: guest })).statusCode, 403);
   assert.equal(restrictedMayCall('GET', '/api/some/new/route'), 'deny', 'a new route is closed until it is listed');
   assert.equal(restrictedMayCall('HEAD', '/api/library'), 'allow');

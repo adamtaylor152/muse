@@ -60,18 +60,24 @@ export function Home() {
   const { data: cont } = useApi<Continue[]>(me ? '/me/continue' : null, ['activity']);
   const { data: calendar } = useApi<CalRow[]>(`/calendar?from=${today}`, ['activity']);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
-  const { data: recent } = useApi<Entry[]>('/library/search?limit=20', ['activity']);
-  // Home from the library (Settings → Libraries): the featured titles and the rows come from titles here, and nothing
-  // is asked of the catalogue of what is trending elsewhere.
+  const { data: recent, error: recentError } = useApi<Entry[]>('/library/search?limit=20', ['activity']);
+  // Home from the library (Settings → Libraries): the featured titles and every row come from titles in the library,
+  // and Home asks nothing of the catalogue of what is trending elsewhere.
   const { data: home, error: homeError } = useApi<{ libraryOnly: boolean }>('/settings/home');
+  const known = Boolean(home || homeError); // if the setting cannot be read, Home is the usual one
   const own = home?.libraryOnly === true;
-  const { data: movieGenres } = useApi<LibPage>(`/library/page?type=movie&limit=${own ? 20 : 1}`);
-  const { data: tvGenres } = useApi<LibPage>(`/library/page?type=tv&limit=${own ? 20 : 1}`);
+  // Asked for once the setting is known, so the Films and Shows rows never draw from the one-title page the genre links need.
+  const { data: movieGenres } = useApi<LibPage>(known ? `/library/page?type=movie&limit=${own ? 20 : 1}` : null);
+  const { data: tvGenres } = useApi<LibPage>(known ? `/library/page?type=tv&limit=${own ? 20 : 1}` : null);
   const { data: musicGenres } = useApi<LibPage>('/library/page?type=music&limit=1');
   useEffect(() => { if (recent) remember(recent); }, [recent]);
-  if ((!home && !homeError) || (own && !recent)) return <div className="hero hero-loading" aria-busy="true" />;
+  if (!known || (own && !recent && !recentError)) return <div className="hero hero-loading" aria-busy="true" />;
 
   const library = (recent ?? []).map(entryToItem);
+  // Featured from the library: films and shows there is a file for and a backdrop to show, newest first.
+  const featured = [...new Map([...(recent ?? []), ...(movieGenres?.items ?? []), ...(tvGenres?.items ?? [])].map((e) => [e.id, e])).values()]
+    .filter((e) => e.type !== 'music' && e.status === 'available' && e.backdropPath).slice(0, 5).map(entryToItem);
+  const nothingYet = own && !admin && recent?.length === 0;
   // One card per show: its next episode, and how many more are coming after it.
   const upNext = [...Map.groupBy((calendar ?? []).filter((r) => !r.hasFile), (r) => r.workId).values()].slice(0, 10);
   const downloading = (queue ?? []).filter((q) => ['grabbed', 'downloading', 'importing'].includes(q.status));
@@ -79,9 +85,10 @@ export function Home() {
 
   return (
     <>
-      {own ? <Hero items={library.filter((i) => i.backdrop && i.type !== 'music').slice(0, 5)} /> : <CatalogHero />}
-      <div className="shelves">
+      {own ? <Hero items={featured} /> : <CatalogHero />}
+      <div className={own && !featured.length ? 'shelves shelves-plain' : 'shelves'}>
         <SetupChecklist />
+        {nothingYet && <p className="muted home-empty">Nothing is in the library yet. Films and shows appear here as they are added.</p>}
         {cont?.some((x) => entryOf(x.workId, lib)) && (
           <Shelf title="Continue watching">
             {cont.map((x) => {
@@ -99,7 +106,7 @@ export function Home() {
             })}
           </Shelf>
         )}
-        <ForYouShelf />
+        <ForYouShelf libraryOnly={own} />
         {downloading.length > 0 && (
           <Shelf title="Downloading" more={{ to: '/downloads', label: 'All downloads' }}>
             {downloading.map((q) => {
@@ -109,7 +116,7 @@ export function Home() {
           </Shelf>
         )}
         {admin && <AttentionBanner />}
-        <WatchlistShelf />
+        <WatchlistShelf libraryOnly={own} />
         {me && <RecommendedShelf />}
         {own ? (
           <>
@@ -216,7 +223,7 @@ function Hero({ items }: { items: Item[] }) {
     return () => clearTimeout(t);
   }, [index, paused, items.length]);
 
-  const item = items[index];
+  const item = items[Math.min(index, items.length - 1)]; // the list can shrink under a high index
   if (!item) return null;
   return (
     <section className="hero" aria-roledescription="carousel" aria-label="Featured" onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)} onFocus={() => setPaused(true)} onBlur={() => setPaused(false)}>
@@ -232,7 +239,7 @@ function Hero({ items }: { items: Item[] }) {
         <p className="hero-overview">{item.overview}</p>
         <div className="hero-actions">
           <PrimaryAction item={item} large />
-          <Link to="/title/$id" params={{ id: item.id }} className="round-btn" aria-label={`More about ${item.title}`}><Icon.info /></Link>
+          <Link {...detailLink(item)} className="round-btn" aria-label={`More about ${item.title}`}><Icon.info /></Link>
           <Badge status={statusOf(item, lib)} resolution={resolutionOf(item, lib)} />
         </div>
       </div>

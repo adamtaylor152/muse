@@ -174,12 +174,16 @@ export function Libraries() {
 /** Whether Home is built from the household's own titles or from what is trending elsewhere. */
 export function HomeScreen() {
   const { data, error, reload, setData } = useApi<{ libraryOnly: boolean }>('/settings/home');
+  const [saving, setSaving] = useState(false);
   const set = async (libraryOnly: boolean) => {
+    setSaving(true);
     try {
       setData(await api<{ libraryOnly: boolean }>('/settings/home', { method: 'PUT', json: { libraryOnly } }));
       toast(libraryOnly ? 'Home now shows titles from your libraries.' : 'Home now shows what is trending too.');
     } catch (e) {
       toast((e as Error).message);
+    } finally {
+      setSaving(false);
     }
   };
   return (
@@ -188,7 +192,7 @@ export function HomeScreen() {
         <SettingSwitch
           name="homeLibraryOnly" label="Build Home from your libraries"
           hint="The featured titles and the rows on Home come from films and shows you have. When off, Home also shows what is trending, popular and coming soon elsewhere."
-          checked={data.libraryOnly} onChange={(on) => void set(on)}
+          checked={data.libraryOnly} disabled={saving} onChange={(on) => void set(on)}
         />
       )}
     </Panel>

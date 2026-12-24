@@ -115,12 +115,18 @@ test('Home is built from library titles once an admin turns that on', async ({ p
   await toggle.click();
   await expect(toggle).toBeChecked();
 
-  await page.goto('/#/');
-  await expect(page.getByRole('heading', { name: 'Films', exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Recently added' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Trending this week' })).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: 'Coming soon' })).toHaveCount(0);
-
-  // Off again, for the specs that follow.
-  expect((await page.request.put('/api/settings/home', { data: { libraryOnly: false } })).ok()).toBeTruthy();
+  try {
+    // Nothing is asked of the trending catalogue while Home loads.
+    const outside: string[] = [];
+    page.on('request', (r) => { if (/\/api\/(tmdb|popular)\b/.test(r.url())) outside.push(r.url()); });
+    await page.goto('/#/');
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Films', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Recently added' })).toBeVisible();
+    for (const row of ['Trending this week', 'Coming soon', /^Popular on Muse 360/, /^Because you watched/]) await expect(page.getByRole('heading', { name: row })).toHaveCount(0);
+    expect(outside).toEqual([]);
+  } finally {
+    // Off again, for the specs that follow and for a second run of this one.
+    expect((await page.request.put('/api/settings/home', { data: { libraryOnly: false } })).ok()).toBeTruthy();
+  }
 });

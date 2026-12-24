@@ -624,8 +624,10 @@ type ForYouRes = {
   becauseYouWatched: { tmdbId: number; type: 'movie' | 'tv'; title: string; year: number | null; posterPath: string | null; rating: number | null; inLibrary: boolean; workId?: string }[];
 };
 
-export function ForYouShelf() {
-  const { data } = useApi<ForYouRes>('/discover/for-you', ['watched', 'activity']);
+/** `libraryOnly` (Home from the library) leaves out the suggestions that are not in the library. */
+export function ForYouShelf({ libraryOnly = false }: { libraryOnly?: boolean }) {
+  const { data: all } = useApi<ForYouRes>('/discover/for-you', ['watched', 'activity']);
+  const data = all && libraryOnly ? { ...all, becauseYouWatched: all.becauseYouWatched.filter((b) => b.inLibrary) } : all;
   if (!data || (!data.unwatchedForYou.length && !data.becauseYouWatched.length)) return null;
 
   return (

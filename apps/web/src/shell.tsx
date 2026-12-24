@@ -428,7 +428,7 @@ type PaletteEntry =
 /** Command Palette (⌘K): jump to any screen or settings panel, filter by #tag, run admin tasks, or search library + TMDB. */
 function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const catalog = useCatalog();
+  const catalog = useCatalog(open); // asked for when the palette is first opened, not on every page load
   const lib = useLibrary();
   const admin = canDo(useMe(), 'admin');
   const playingTrack = useMusicPreview();
