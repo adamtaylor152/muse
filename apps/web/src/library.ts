@@ -27,6 +27,7 @@ export type IndexEntry = {
 /** Full entry, from /library/page and /works/:id. */
 export type Entry = IndexEntry & {
   path: string | null;
+  rootFolderId?: string | null;
   targetId: string | null;
   ordering?: 'aired' | 'dvd' | 'absolute';
   versions?: string[];

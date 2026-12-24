@@ -3793,19 +3793,25 @@ export async function renamePlan(db: pg.Pool, workId: string) {
   return out;
 }
 
-export async function applyRename(db: pg.Pool, workId: string) {
+export async function applyRename(db: pg.Pool, workId: string, opts: { notifyMediaServers?: boolean; touchedDirs?: Set<string> } = {}) {
   const plan = await renamePlan(db, workId);
   const { deleteEmptyFolders } = await getConfig(db, 'media');
   const { rows: [root] } = await db.query<{ path: string | null }>(`select r.path from work w left join root_folder r on r.id = w.root_folder_id where w.id = $1`, [workId]);
+  const dirs = opts.touchedDirs ?? new Set<string>();
   for (const p of plan) {
     await mkdir(dirname(p.to), { recursive: true });
     await rename(p.from, p.to);
     await db.query(`update file set path = $2 where id = $1`, [p.fileId, p.to]);
+    dirs.add(dirname(p.from));
+    dirs.add(dirname(p.to));
     if (deleteEmptyFolders && root?.path) await removeEmptyFolders(dirname(p.from), root.path);
   }
   if (plan.length) {
     await logActivity(db, { kind: 'renamed', workId, message: `Renamed ${plan.length} file${plan.length === 1 ? '' : 's'}`, undo: { action: 'rename-back', moves: plan.map((p) => ({ from: p.to, to: p.from })) } });
     void dispatchAutomationHooks(db, { event: 'rename', workId, path: plan[0]!.to, message: `Renamed ${plan.length} file${plan.length === 1 ? '' : 's'}` }).catch(() => undefined);
+    if (opts.notifyMediaServers !== false && dirs.size) {
+      await refreshHook.refresh?.(db, [...dirs]).catch(() => undefined);
+    }
   }
   return plan.length;
 }
@@ -3831,19 +3837,23 @@ export async function libraryRenamePlan(db: pg.Pool, limit = 200) {
 }
 
 /** Applies naming format renames across specified works (or all library works with pending renames). */
-export async function applyLibraryRename(db: pg.Pool, workIds?: string[]) {
+export async function applyLibraryRename(db: pg.Pool, workIds?: string[], opts: { notifyMediaServers?: boolean } = {}) {
   const ids = workIds?.length
     ? [...new Set(workIds)]
     : [...new Set((await libraryRenamePlan(db, 500)).items.map((i) => i.workId))];
   let renamed = 0, works = 0;
+  const touchedDirs = new Set<string>();
   for (const id of ids) {
-    const n = await applyRename(db, id);
+    const n = await applyRename(db, id, { notifyMediaServers: false, touchedDirs });
     if (n > 0) {
       renamed += n;
       works++;
     }
   }
-  return { works, renamed };
+  if (opts.notifyMediaServers !== false && touchedDirs.size) {
+    await refreshHook.refresh?.(db, [...touchedDirs]).catch(() => undefined);
+  }
+  return { works, renamed, touchedDirs: [...touchedDirs] };
 }
 
 export type PushReleaseInput = {

@@ -48,6 +48,7 @@ export type LibraryEntry = {
   contentRating?: string | null;
   scores?: LibraryScores | null;
   path: string | null;
+  rootFolderId: string | null;
   targetId: string | null;
   ordering: 'aired' | 'dvd' | 'absolute';
   /** Extra quality targets this title also keeps a copy at. */
@@ -143,7 +144,7 @@ const ARTIST_ALL_FILES = `
     group by 1`;
 
 const SELECT = `
-  select w.id, w.muse_id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, coalesce(w.tags, '{}') as tags,
+  select w.id, w.muse_id, w.kind, w.title, w.year, w.monitored, w.added_at, w.path, w.root_folder_id, w.target_id, coalesce(w.metadata->>'ordering', 'aired') as ordering, coalesce(w.metadata->'versions', '[]') as versions, coalesce(w.tags, '{}') as tags,
          e.value as tmdb_id,
          mb.value as mbid,
          w.metadata->>'artistName' as artist_name,
@@ -181,7 +182,7 @@ const SELECT = `
   where w.added_at is not null and w.status = 'active'`;
 
 type Row = {
-  id: string; muse_id: string | null; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; target_id: string | null; ordering: string; versions: string[]; tags: string[]; tmdb_id: string | null; mbid: string | null;
+  id: string; muse_id: string | null; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; root_folder_id: string | null; target_id: string | null; ordering: string; versions: string[]; tags: string[]; tmdb_id: string | null; mbid: string | null;
   artist_name: string | null; album_title: string | null; album_mbid: string | null; length_ms: number | null; parent_work_id: string | null;
   overview: string | null; poster_path: string | null; backdrop_path: string | null; rating: number | null; content_rating: string | null; scores: LibraryScores | null; size: number; files: number; total: number | null; have: number | null;
   track_total: number | null; track_have: number | null; album_total: number | null; album_have: number | null;
@@ -221,6 +222,7 @@ const toEntry = (r: Row): LibraryEntry => {
     ...(contentRating ? { contentRating } : {}),
     ...(scores ? { scores } : {}),
     path: r.path,
+    rootFolderId: r.root_folder_id,
     targetId: r.target_id,
     ordering: r.ordering as LibraryEntry['ordering'],
     versions: r.versions,
@@ -267,6 +269,7 @@ export async function listLibrary(db: Db, allowed: Allowed = null): Promise<Libr
 
 export type LibraryQuery = {
   type: 'movie' | 'tv' | 'music'; kind?: 'artist' | 'album' | 'track'; q?: string; status?: 'available' | 'wanted' | 'skipped'; decade?: number; genre?: string; tag?: string; monitored?: boolean;
+  targetId?: string; rootFolderId?: string;
   sort?: 'added' | 'title' | 'year' | 'size'; dir?: 'asc' | 'desc'; offset?: number; limit?: number;
 };
 
@@ -274,8 +277,7 @@ const SORTS = { added: 'added_at', title: 'lower(title)', year: 'year', size: 's
 const AVAILABLE = `(files > 0 and coalesce(total, 0) = coalesce(have, 0))`;
 const likePattern = (s: string) => `%${s.replace(/[\\%_]/g, '\\$&')}%`;
 
-/** One page of a library tab, filtered and sorted in Postgres, with the total and the decades and genres present. */
-export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = null) {
+function buildLibraryFilter(q: LibraryQuery, allowed: Allowed) {
   const kinds = q.type === 'music' ? [q.kind === 'album' ? 'album' : q.kind === 'track' ? 'track' : 'artist'] : [q.type === 'movie' ? 'movie' : 'series'];
   const args: unknown[] = [kinds];
   const arg = (v: unknown) => `$${args.push(v)}`;
@@ -291,12 +293,29 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   if (q.genre) where.push(`w.genres @> array[${arg(q.genre)}::text]`); // @>, not = any: only @> uses the GIN index
   if (q.tag) where.push(`w.tags @> array[${arg(q.tag.trim().toLowerCase())}::text]`);
   if (q.monitored !== undefined) where.push(`w.monitored = ${arg(q.monitored)}`);
+  if (q.targetId) {
+    if (q.targetId === 'default') where.push(`w.target_id is null`);
+    else if (UUID.test(q.targetId)) where.push(`w.target_id = ${arg(q.targetId)}::uuid`);
+    else where.push('false');
+  }
+  if (q.rootFolderId) {
+    if (q.rootFolderId === 'none') where.push(`w.root_folder_id is null`);
+    else if (UUID.test(q.rootFolderId)) where.push(`w.root_folder_id = ${arg(q.rootFolderId)}::uuid`);
+    else where.push('false');
+  }
   if (allowed) where.push(withinAllowed(arg(allowed)));
+  const isArtist = q.type === 'music' && q.kind !== 'album' && q.kind !== 'track';
+  const statusClause = q.status ? `where ${q.status === 'available' ? AVAILABLE : `not ${AVAILABLE} and ${q.status === 'wanted' ? '' : 'not '}monitored`}` : '';
+  return { kinds, args, where, isArtist, statusClause };
+}
+
+/** One page of a library tab, filtered and sorted in Postgres, with the total and the decades and genres present. */
+export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = null) {
+  const { kinds, args, where, isArtist, statusClause } = buildLibraryFilter(q, allowed);
   const sort = q.sort ?? 'added';
   const dir = (q.dir ?? (sort === 'title' ? 'asc' : 'desc')) === 'asc' ? 'asc' : 'desc';
   const limit = Math.min(q.limit ?? 60, 200);
   const offset = Math.max(0, q.offset ?? 0);
-  const isArtist = q.type === 'music' && q.kind !== 'album' && q.kind !== 'track';
   // First rank the matching works on cheap columns only (the window count gives the total without a second scan),
   // then load artwork and overviews for just the page.
   const { rows: ids } = await db.query<{ id: string; n: number }>(
@@ -310,7 +329,7 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
        ${isArtist ? `left join (${ARTIST_ALL_FILES}) af on af.artist_id = w.id::text` : ''}
        left join (${ALL_EPISODES}) ep on ep.work_id = w.id
        where ${where.join(' and ')}
-     ) x ${q.status ? `where ${q.status === 'available' ? AVAILABLE : `not ${AVAILABLE} and ${q.status === 'wanted' ? '' : 'not '}monitored`}` : ''}
+     ) x ${statusClause}
      order by ${SORTS[sort]} ${dir} nulls last, id limit ${limit} offset ${offset}`,
     args,
   );
@@ -327,6 +346,31 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   );
   // ponytail: an offset past the end reports total 0; clients only page forward from 0.
   return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade), genres: g.map((r) => r.genre), tags: tg.map((r) => r.tag) };
+}
+
+/** Returns all matching work IDs for the active library filter (for Mass Editor "Select all matching"). */
+export async function libraryMatchingIds(db: Db, q: LibraryQuery, allowed: Allowed = null, maxLimit = 5000) {
+  const { args, where, isArtist, statusClause } = buildLibraryFilter(q, allowed);
+  const sort = q.sort ?? 'added';
+  const dir = (q.dir ?? (sort === 'title' ? 'asc' : 'desc')) === 'asc' ? 'asc' : 'desc';
+  const limit = Math.min(Math.max(1, q.limit ?? maxLimit), 5000);
+  const { rows } = await db.query<{ id: string; n: number }>(
+    `select id, count(*) over ()::int as n from (
+       select w.id, w.title, w.year, w.added_at, w.monitored,
+              (coalesce(fs.size, 0) ${isArtist ? '+ coalesce(af.size, 0)' : ''}) as size,
+              (coalesce(fs.files, 0) ${isArtist ? '+ coalesce(af.files, 0)' : ''}) as files,
+              ep.total, ep.have
+       from work w
+       left join (${ALL_FILES}) fs on fs.work_id = w.id
+       ${isArtist ? `left join (${ARTIST_ALL_FILES}) af on af.artist_id = w.id::text` : ''}
+       left join (${ALL_EPISODES}) ep on ep.work_id = w.id
+       where ${where.join(' and ')}
+     ) x ${statusClause}
+     order by ${SORTS[sort]} ${dir} nulls last, id limit ${limit}`,
+    args,
+  );
+  const total = rows[0]?.n ?? 0;
+  return { total, ids: rows.map((r) => r.id), truncated: total > rows.length };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
