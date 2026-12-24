@@ -1,5 +1,6 @@
 // Shared settings UI primitives (extracted from settings.tsx to eliminate circular imports).
 import { createContext, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { api, useApi } from './api.ts';
 import { toast } from './library.ts';
 
@@ -7,6 +8,9 @@ export const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
 export type Saver = { save: () => Promise<string | undefined>; reset: () => void };
 export const SaveContext = createContext<((id: string, s?: Saver) => void) | null>(null);
+
+/** Where a page's own actions go: beside its title. Set by the Settings shell; absent anywhere else a Panel is used. */
+export const PageActionsContext = createContext<HTMLElement | null>(null);
 
 export function useRegisterSave(dirty: boolean, save: () => Promise<string | undefined>, reset: () => void) {
   const register = useContext(SaveContext);
@@ -22,22 +26,28 @@ export function useRegisterSave(dirty: boolean, save: () => Promise<string | und
 }
 
 /**
- * A titled group of settings on a page. `bare` is for a page's only panel: the page header already says what it is,
- * so the title only names the panel for search and links, and the status and actions stay.
+ * A titled group of settings. In Settings its title sits one level under the page title.
+ * `bare` is for the panel a page is about: the page header already names and describes it,
+ * so only its status and actions are kept, and they move up beside the page title.
  */
 export function Panel({ title, lede, actions, badge, id, bare, children }: { title: string; lede?: string; actions?: ReactNode; badge?: ReactNode; id?: string; bare?: boolean; children: ReactNode }) {
+  const inSettings = useContext(SaveContext) !== null;
+  const pageActions = useContext(PageActionsContext);
+  const Title = inSettings ? 'h3' : 'h2';
   return (
     <section className="panel" id={id ?? slug(title)}>
-      <div className={bare ? 'panel-head is-bare' : 'panel-head'}>
-        <div className="panel-head-main">
-          <div className="panel-head-title">
-            {!bare && <h3>{title}</h3>}
-            {badge}
+      {bare && pageActions ? createPortal(<>{badge}{actions}</>, pageActions) : (
+        <div className="panel-head">
+          <div className="panel-head-main">
+            <div className="panel-head-title">
+              <Title>{title}</Title>
+              {badge}
+            </div>
+            {lede && <p className="muted">{lede}</p>}
           </div>
-          {lede && !bare && <p className="muted">{lede}</p>}
+          {actions && <div className="panel-head-actions">{actions}</div>}
         </div>
-        {actions && <div className="panel-head-actions">{actions}</div>}
-      </div>
+      )}
       {children}
     </section>
   );
@@ -248,10 +258,18 @@ export function Form({
         );
       };
   const tucked = fields.filter((f) => f.advanced);
+  // A required box inside a closed "Advanced" can't take focus, so the browser would refuse to save and show nothing: open it.
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    const form = formRef.current;
+    const open = (e: Event) => { (e.target as Element).closest('details')?.setAttribute('open', ''); };
+    form?.addEventListener('invalid', open, true);
+    return () => form?.removeEventListener('invalid', open, true);
+  }, []);
   return (
-    <form className="form settings-form" onSubmit={send}>
+    <form ref={formRef} className="form settings-form" onSubmit={send}>
       {fields.filter((f) => !f.advanced).map(row)}
-      {tucked.length > 0 && <Advanced>{tucked.map(row)}</Advanced>}
+      {tucked.length > 0 && <Advanced>{(lastGroup = undefined, tucked.map(row))}</Advanced>}
       {error && <p className="form-error" role="alert">{error}</p>}
       {(submit || onCancel || extraAction) && (
         <div className="form-actions">

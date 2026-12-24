@@ -1067,7 +1067,9 @@ a.row-title:hover { text-decoration: underline; }
 .settings-nav {
   grid-column: 1; grid-row: 2; position: sticky; top: calc(var(--nav-h) + 20px); display: grid; gap: 22px;
   max-height: calc(100dvh - var(--nav-h) - 36px); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--hairline-strong) transparent;
-  padding: 2px 6px 24px 2px; margin-left: -2px;
+  padding: 4px 8px 32px 4px; margin: -4px 0 0 -4px;
+  /* The list is longer than most windows: it fades out at the bottom edge to show there is more. */
+  mask-image: linear-gradient(#000 calc(100% - 32px), transparent); -webkit-mask-image: linear-gradient(#000 calc(100% - 32px), transparent);
 }
 .settings-nav > div { display: grid; gap: 1px; }
 .settings-nav h2 { margin: 0 0 5px 10px; font-family: var(--font); font-size: 12px; font-weight: 600; letter-spacing: 0; color: var(--muted); }
@@ -1081,7 +1083,9 @@ a.row-title:hover { text-decoration: underline; }
 .settings-nav button small.s-problem { color: #ff8a80; font-weight: 600; }
 .settings-nav button:hover { color: var(--text); background: rgb(255 255 255 / 0.05); }
 .settings-nav button[aria-current='page'] { color: var(--text); font-weight: 600; background: rgb(255 255 255 / 0.09); }
-.settings-nav p { padding: 8px 10px; font-size: 13px; }
+.settings-search-count { font-size: 13px; color: var(--muted); padding: 0 10px; margin: -14px 0; }
+.settings-search-count:empty { display: none; }
+.settings-nav [tabindex='-1']:focus, .settings-body .panel:focus { outline: none; }
 .settings-search {
   width: 100%; height: 34px; padding: 0 10px; border-radius: 6px;
   border: 1px solid var(--hairline-strong); background: transparent; color: var(--text);
@@ -1096,6 +1100,9 @@ a.row-title:hover { text-decoration: underline; }
 .settings-back { display: none; }
 
 .settings-head { display: grid; gap: 8px; margin-bottom: -8px; }
+.settings-head-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; }
+.settings-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.settings-head-actions:empty { display: none; }
 .settings-head h2 { font-size: 28px; font-weight: 680; letter-spacing: -0.028em; line-height: 1.15; }
 .settings-head h2:focus { outline: none; }
 .settings-head > p { max-width: 62ch; font-size: 15px; line-height: 1.5; color: var(--muted); text-wrap: pretty; }
@@ -1199,6 +1206,7 @@ a.row-title:hover { text-decoration: underline; }
 }
 .settings .row-actions { gap: 2px; }
 .settings .row-actions .pill-glass { background: transparent; border-color: transparent; box-shadow: none; color: #c9c9d2; }
+.settings .row-actions .pill-danger { color: #ff8a80; }
 .settings .row-actions .pill-glass:hover:not(:disabled) { background: rgb(255 255 255 / 0.08); border-color: var(--hairline-strong); color: var(--text); }
 .settings .row-actions .pill-glass[aria-expanded='true'] {
   background: rgb(255 255 255 / 0.09); border-color: var(--hairline-strong); color: var(--text);
@@ -1326,7 +1334,7 @@ a.row-title:hover { text-decoration: underline; }
 .stacked-field > input, .stacked-field > select, .stacked-field > textarea { width: 100%; min-width: 0; }
 
 /* Settings forms: label and hint on the left, control on the right, hairline between rows.
-   STRICTLY scoped to .settings-form direct children so .inline-form / .field-grid never collide! */
+   Scoped to forms the Form component makes (.settings-form), including its fields under "Advanced"; .inline-form and .field-grid are untouched. */
 .settings .form:not(.settings-form) { max-width: none; gap: 14px; justify-items: stretch; }
 .settings .settings-form { max-width: none; gap: 0; justify-items: stretch; }
 .settings .settings-form .field {
@@ -1362,12 +1370,9 @@ a.row-title:hover { text-decoration: underline; }
 .setting-row-control { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; }
 .setting-row-control > input:not([type='checkbox']), .setting-row-control > select, .setting-row-control > .with-unit { width: min(320px, 100%); }
 .setting-row-state { font-size: 13px; color: var(--muted); white-space: nowrap; }
-.setting-row-title { cursor: pointer; }
+label.setting-row-title { cursor: pointer; }
 .settings .switch input { flex: none; min-height: 0; height: 26px; align-self: center; }
 .settings .switch input:checked { box-shadow: none; }
-.panel-head.is-bare { padding-bottom: 0; border-bottom: 0; justify-content: flex-end; }
-.panel-head.is-bare .panel-head-main { flex: 1 1 auto; }
-.panel-head.is-bare:not(:has(.panel-head-actions, .status-pill)) { display: none; }
 /* Advanced: closed by default, a plain disclosure rather than a card. */
 .settings-advanced { border-top: 1px solid var(--hairline); }
 .settings-advanced > summary {
@@ -1506,10 +1511,11 @@ a.row-title:hover { text-decoration: underline; }
   .settings-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; gap: 16px; }
   .settings-title, .settings-nav, .settings-body { grid-column: 1; grid-row: auto; }
   .settings-title { padding: 0; }
-  .settings-nav { position: static; max-height: none; overflow: visible; padding: 0; margin: 0; }
+  .settings-nav { position: static; max-height: none; overflow: visible; padding: 0; margin: 0; mask-image: none; -webkit-mask-image: none; }
   .settings-nav button { min-height: 44px; padding: 10px; font-size: 16px; color: var(--text); }
   .settings-nav button[aria-current='page'] { background: none; font-weight: 400; }
-  .settings[data-open] .settings-nav, .settings[data-open] .settings-title, .settings:not([data-open]) .settings-body { display: none; }
+  .settings[data-open] .settings-nav, .settings:not([data-open]) .settings-body { display: none; }
+  .settings[data-open] .settings-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .settings-back { display: inline-flex; align-items: center; gap: 8px; justify-self: start; min-height: 44px; margin-bottom: -28px; font-size: 15px; color: #c9c9d2; }
   .settings-back::before { content: ''; width: 7px; height: 7px; border-left: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); }
   .settings-head h2 { font-size: 24px; }

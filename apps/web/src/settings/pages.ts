@@ -11,6 +11,8 @@ export type SettingsPage = {
   panels?: readonly string[];
   /** Shown to people who are not admins. */
   member?: true;
+  /** What the page is to someone who is not an admin, when that differs. */
+  memberDescription?: string;
 };
 
 export const GROUPS = [
@@ -18,7 +20,7 @@ export const GROUPS = [
     { id: 'folders', label: 'Folders', description: 'Where your movies, shows and music are stored. Muse 360 reads these folders and never deletes your files.' },
     { id: 'servers', label: 'Plex and Jellyfin', description: 'The media servers Muse 360 reads watch history from and keeps up to date.', panels: ['Plex, Jellyfin & Navidrome', 'Poster overlays'] },
     { id: 'files', label: 'Naming and files', description: 'How files and folders are named, and what happens to a file when it is imported.', panels: ['Naming', 'Importing files', 'Music import post-processing'] },
-    { id: 'subtitles', label: 'Subtitles', description: 'Which subtitles are fetched for new files, and in which languages.' },
+    { id: 'subtitles', label: 'Subtitles', description: 'Which subtitles are fetched, and in which languages. Muse 360 looks after each import and every 6 hours.' },
     { id: 'cleanup', label: 'Storage and clean-up', description: 'See what uses the most space and remove titles everyone has finished watching.', panels: ['Clean-up & Leaving Soon', 'Storage intelligence & disk runway', 'Storage reclaim autopilot & 4K→1080p downgrade'] },
   ]],
   ['Playback', [
@@ -29,16 +31,16 @@ export const GROUPS = [
     { id: 'quality', label: 'Quality', description: 'Which releases are good enough to download, and which are worth upgrading to.', panels: ['Quality targets', 'TRaSH Guides quality packs', 'Release decision debugger', 'Dual-version 4K + 1080p companion manager'] },
     { id: 'indexers', label: 'Indexers', description: 'The places Muse 360 searches for releases.', panels: ['Indexer managers', 'Synced indexers', 'Multi-indexer diagnostic search'] },
     { id: 'searching', label: 'Searching', description: 'How often Muse 360 searches, and how it works through titles that are still missing.', panels: ['Smart Backlog Hunter', 'Release searching'] },
-    { id: 'clients', label: 'Download clients', description: 'Where downloads run, and what happens when one finishes, fails or stalls.', panels: ['Download clients', 'Folder names', 'Download handling'] },
+    { id: 'clients', label: 'Download clients', description: 'Where downloads run, and what happens when one finishes, fails or stalls.', panels: ['Folder names', 'Download handling'] },
     { id: 'lists', label: 'Lists', description: 'Lists you follow, and titles a list must not add again.', panels: ['Your subscriptions', 'Excluded titles'], member: true },
   ]],
   ['People and access', [
-    { id: 'people', label: 'People', description: 'Who can use Muse 360 and what each person may do.', panels: ['People', 'Invites'] },
+    { id: 'people', label: 'People', description: 'Who can use Muse 360 and what each person may do.', panels: ['Invites'] },
     { id: 'requests', label: 'Requests', description: 'How requests are approved and where approved requests are sent.', panels: ['Request routing rules', 'Automated request rules & season-pack upgrades', 'Household request voting'] },
     { id: 'signin', label: 'Sign-in', description: 'How people sign in to Muse 360.' },
   ]],
   ['Notifications', [
-    { id: 'notifications', label: 'Notifications', description: 'Where Muse 360 sends a message when something is ready, fails or needs a decision.', member: true },
+    { id: 'notifications', label: 'Notifications', description: 'Where Muse 360 sends a message when something is ready, fails or needs a decision. A test message is sent before a channel is saved.', memberDescription: 'Get a browser notification when something you asked for is ready.', member: true },
     { id: 'newsletter', label: 'Newsletter', description: 'A regular email of what was added, sent to the people you choose.' },
   ]],
   ['Integrations', [
@@ -52,7 +54,7 @@ export const GROUPS = [
     { id: 'backup', label: 'Backup', description: 'Everything Muse 360 knows (library, history, settings and people) in one file. Your media files are not included.' },
   ]],
   ['You', [
-    { id: 'account', label: 'Your account', description: 'Your own preferences, connected services and how you sign in.', panels: ['Connected services', 'Sign-in & security'], member: true },
+    { id: 'account', label: 'Your account', description: 'Your own preferences, connected services and how you sign in.', memberDescription: 'Your own preferences, connected services and how you sign in.', panels: ['Connected services', 'Sign-in & security'], member: true },
   ]],
 ] as const satisfies readonly (readonly [string, readonly SettingsPage[]])[];
 
