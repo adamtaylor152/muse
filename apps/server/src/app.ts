@@ -17,6 +17,7 @@ import { authRoutes, can } from './auth.ts';
 import { profileRoutes } from './profiles.ts';
 import { deviceRoutes } from './devices.ts';
 import { deviceSignInRoutes } from './device-sign-in.ts';
+import { clientApiRoutes } from './client-api.ts';
 import { playbackPreferenceRoutes } from './playback-preferences.ts';
 import { localTlsRoutes, type LocalTls } from './local-tls.ts';
 import { playsRoutes } from './plays.ts';
@@ -263,6 +264,7 @@ export function buildApp({
   profileRoutes(app, { db });
   deviceRoutes(app, { db });
   deviceSignInRoutes(app, { db });
+  clientApiRoutes(app, { db });
   playbackPreferenceRoutes(app, { db });
   localTlsRoutes(app, { db, tls: localTls });
   libraryRoutes(app, { db });

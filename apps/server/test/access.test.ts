@@ -244,3 +244,114 @@ test('upgrading leaves every existing account with access to all libraries', { s
     await old.drop();
   }
 });
+
+test('a TV signed in by someone with limits reaches nothing outside them through the Playback API', { skip }, async () => {
+  const app = buildApp({ db });
+  const pw = await hashPassword('a password');
+  const HIDDEN = 'Quillfeather Hidden Reel';
+  const one = async (sql: string, args: unknown[]) => (await db.query(sql, args)).rows[0].id as string;
+  const user = (name: string, extra = '') => one(`insert into app_user (username, password_hash, roles${extra ? ', rating_cap' : ''}) values ($1, $2, '{request}'${extra ? `, '${extra}'` : ''}) returning id`, [name, pw]);
+  const lounge = await one(`insert into library (name, kind) values ('Lounge', 'movie') returning id`, []);
+  const attic = await one(`insert into library (name, kind) values ('Attic', 'series') returning id`, []);
+  const loungeFolder = await one(`insert into root_folder (path, kind, library_id) values ('/lounge', 'movie', $1) returning id`, [lounge]);
+  const atticFolder = await one(`insert into root_folder (path, kind, library_id) values ('/attic', 'series', $1) returning id`, [attic]);
+  const film = async (name: string, folder: string, cert: string) => {
+    const id = await one(`insert into work (kind, title, root_folder_id, added_at, metadata) values ('movie', $1, $2, now(), $3) returning id`, [name, folder, JSON.stringify({ certification: cert })]);
+    return { id, fileId: await one(`insert into file (work_id, path, size) values ($1, $2, 1) returning id`, [id, `/lounge/${name}.mkv`]) };
+  };
+  const gentle = await film('Lounge Gentle Film', loungeFolder, 'G');
+  const harsh = await film(`${HIDDEN} Harsh`, loungeFolder, 'R');
+  // A show in the other library, with an episode and its file.
+  const show = await one(`insert into work (kind, title, root_folder_id, added_at) values ('series', $1, $2, now()) returning id`, [`${HIDDEN} Show`, atticFolder]);
+  const ep = await one(`insert into unit (work_id, kind, title, numbering) values ($1, 'episode', $2, '{"aired": {"season": 1, "episode": 1}}') returning id`, [show, `${HIDDEN} Episode`]);
+  const epFile = await one(`insert into file (work_id, unit_ids, path, size) values ($1, array[$2::uuid], '/attic/hidden-s01e01.mkv', 1) returning id`, [show, ep]);
+
+  const kid = await user('tv-kid');          // limited to the Lounge library
+  const teen = await user('tv-teen', 'PG');  // every library, nothing rated above PG
+  await user('tv-parent');
+  await db.query(`update app_user set library_access = 'selected' where id = $1`, [kid]);
+  await db.query(`insert into user_library (user_id, library_id) values ($1, $2)`, [kid, lounge]);
+  // Both have history with titles they may no longer see: it must not come back through a shelf.
+  for (const id of [kid, teen]) {
+    await db.query(`insert into watch_state (user_id, work_id, position_ms, duration_ms) values ($1, $2, 120000, 6000000)`, [id, harsh.id]);
+    await db.query(`insert into watch_state (user_id, work_id, unit_id, position_ms, duration_ms) values ($1, $2, $3, 120000, 6000000)`, [id, show, ep]);
+  }
+
+  // Each signs a TV in by code, as a client would.
+  const tvFor = async (who: string) => {
+    const cookie = String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: who, password: 'a password' } })).headers['set-cookie']).split(';')[0]!;
+    const started = (await app.inject({ method: 'POST', url: '/api/v1/auth/device/start', payload: { clientDeviceId: `tv-${who}`, deviceName: `${who} TV`, platform: 'androidtv' } })).json();
+    assert.equal((await app.inject({ method: 'POST', url: '/api/v1/devices/sign-in/approve', headers: { cookie }, payload: { userCode: started.userCode } })).statusCode, 200, `${who} may sign a TV in`);
+    const got = (await app.inject({ method: 'POST', url: '/api/v1/auth/device/poll', payload: { deviceCode: started.deviceCode } })).json();
+    return { authorization: `Bearer ${got.accessToken}` };
+  };
+  const [kidTv, teenTv, parentTv] = [await tvFor('tv-kid'), await tvFor('tv-teen'), await tvFor('tv-parent')];
+  type Tv = { authorization: string };
+  const get = (u: string, headers: Tv) => app.inject({ url: u, headers });
+  const post = (u: string, headers: Tv, payload: object) => app.inject({ method: 'POST', url: u, headers, payload });
+  const profile = { containers: ['mkv'], video: [{ codec: 'h264' }], audio: [{ codec: 'aac' }] };
+
+  // The parent's TV sees all of it, so the checks below are not passing on an empty server.
+  const all = JSON.stringify([(await get('/api/v1/playback/home', parentTv)).json(), (await get('/api/v1/playback/libraries', parentTv)).json(), (await get(`/api/v1/playback/search?q=${encodeURIComponent(HIDDEN)}`, parentTv)).json()]);
+  assert.ok(all.includes(`${HIDDEN} Harsh`) && all.includes(`${HIDDEN} Show`) && all.includes('Attic'));
+  assert.equal((await get(`/api/v1/playback/episodes/${ep}`, parentTv)).statusCode, 200);
+
+  for (const [name, tv, hidden] of [['kid', kidTv, [show]], ['teen', teenTv, [harsh.id]]] as const) {
+    // Everything the device can list, in one string: no hidden title, episode or library name appears anywhere in it.
+    const lists = [
+      '/api/v1/playback/home', '/api/v1/playback/continue', '/api/v1/playback/next-up', '/api/v1/playback/libraries',
+      `/api/v1/playback/libraries/${lounge}/titles`, `/api/v1/playback/search?q=${encodeURIComponent(HIDDEN)}`, '/api/v1/playback/search?q=e',
+      '/api/v1/library', '/api/v1/library/index', '/api/v1/library/page?type=movie', '/api/v1/library/page?type=tv', `/api/v1/library/search?q=${encodeURIComponent(HIDDEN)}`,
+    ];
+    let seen = '';
+    for (const u of lists) {
+      const r = await get(u, tv);
+      assert.equal(r.statusCode, 200, `${name} ${u}`);
+      seen += r.body;
+    }
+    assert.ok(seen.includes('Lounge Gentle Film'), `${name} still sees what they may`);
+    const leaked = name === 'kid' ? [`${HIDDEN} Show`, `${HIDDEN} Episode`, 'Attic'] : [`${HIDDEN} Harsh`];
+    for (const word of leaked) assert.ok(!seen.includes(word), `${name} must not see "${word}"`);
+    // By id, guessed or remembered: the same answer as an id that does not exist.
+    for (const id of hidden) {
+      assert.equal((await get(`/api/v1/playback/titles/${id}`, tv)).statusCode, 404, `${name} title`);
+      assert.equal((await get(`/api/v1/playback/titles/${id}/seasons/1`, tv)).statusCode, 404, `${name} season`);
+      assert.equal((await post('/api/v1/playback/plan', tv, { titleId: id, profile })).statusCode, 404, `${name} plan`);
+      assert.equal((await get(`/api/v1/works/${id}`, tv)).statusCode, 404, `${name} work`);
+      assert.equal((await get(`/api/v1/video/play/${id}`, tv)).statusCode, 404, `${name} play target`);
+    }
+    const file = name === 'kid' ? epFile : harsh.fileId;
+    assert.equal((await get(`/api/v1/video/files/${file}/stream`, tv)).statusCode, 404, `${name} stream`);
+    assert.equal((await post(`/api/v1/video/files/${file}/stream-url`, tv, {})).statusCode, 404, `${name} signed link`);
+    assert.equal((await get(`/api/v1/video/files/${file}/subtitles`, tv)).statusCode, 404, `${name} subtitles`);
+    assert.equal((await post('/api/v1/playback/decision', tv, { fileId: file, profile })).statusCode, 404, `${name} decision`);
+    assert.equal((await post('/api/v1/playback/sessions', tv, { fileId: file })).statusCode, 404, `${name} session`);
+  }
+  // The kid is limited by library: the other library's page and its episode are not there for them.
+  assert.equal((await get(`/api/v1/playback/libraries/${attic}/titles`, kidTv)).statusCode, 404);
+  assert.equal((await get(`/api/v1/playback/episodes/${ep}`, kidTv)).statusCode, 404);
+  assert.equal((await post('/api/v1/playback/plan', kidTv, { titleId: gentle.id, episodeId: ep, profile })).statusCode, 404, 'an episode of another show is not reached through a title they may see');
+  // And a device token is no way round the routes a limited person may not call at all.
+  assert.equal((await get('/api/v1/users', kidTv)).statusCode, 403);
+  assert.equal((await get('/api/v1/me/continue', kidTv)).statusCode, 403, 'the unscoped shelf stays closed to them');
+  // Someone given no libraries at all sees none, not all of them.
+  await user('tv-nobody');
+  await db.query(`update app_user set library_access = 'selected' where username = 'tv-nobody'`);
+  const nobodyTv = await tvFor('tv-nobody');
+  assert.deepEqual((await get('/api/v1/playback/libraries', nobodyTv)).json(), { libraries: [] });
+  assert.deepEqual((await get('/api/v1/playback/home', nobodyTv)).json(), { rows: [] });
+  assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, nobodyTv)).statusCode, 404);
+  // A tag the person may not watch hides the title here as everywhere else.
+  await user('tv-tagged');
+  await db.query(`update app_user set parental = '{"blockedTags": ["spooky"]}' where username = 'tv-tagged'`);
+  await db.query(`update work set tags = '{spooky}' where id = $1`, [gentle.id]);
+  const taggedTv = await tvFor('tv-tagged');
+  assert.ok(!(await get('/api/v1/playback/search?q=Lounge', taggedTv)).body.includes('Lounge Gentle Film'));
+  assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, taggedTv)).statusCode, 404);
+  assert.equal((await post('/api/v1/playback/plan', taggedTv, { titleId: gentle.id, profile })).statusCode, 404);
+  await db.query(`update work set tags = '{}' where id = $1`, [gentle.id]);
+  // What they may see still works end to end.
+  assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, kidTv)).json().title, 'Lounge Gentle Film');
+  assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, teenTv)).json().title, 'Lounge Gentle Film');
+  await app.close();
+});
