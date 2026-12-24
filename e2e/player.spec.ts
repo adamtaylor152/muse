@@ -747,3 +747,25 @@ test.describe('when the stream breaks off', () => {
     await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
   });
 });
+
+test('an admin changes a film’s title and overview on its page, and they stay through a refresh', async ({ page }) => {
+  const entry = async () => (await (await page.request.get(`/api/works/${film}`)).json()).entry as { title: string; custom?: { title?: string; overview?: string } };
+  const was = (await entry()).title;
+  try {
+    await page.goto(`/#/work/${film}`);
+    await page.getByRole('button', { name: 'Edit details' }).click();
+    const sheet = page.getByRole('dialog', { name: `Details of ${was}` });
+    await sheet.getByLabel('Title').fill('The long way home');
+    await sheet.getByLabel('Overview').fill('Two friends walk back from the coast.');
+    await sheet.getByRole('button', { name: 'Save details' }).click();
+    await expect(page.getByText('Saved. Your details are kept when the title is refreshed.')).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Details of The long way home' })).toContainText('Yours, kept when the title is refreshed.');
+    expect((await page.request.post(`/api/works/${film}/refresh`)).ok()).toBe(true);
+    expect((await entry()).custom).toEqual({ title: 'The long way home', overview: 'Two friends walk back from the coast.' });
+    expect((await entry()).title).toBe('The long way home');
+  } finally {
+    // Back as it was for anything that runs after this.
+    await page.request.patch(`/api/works/${film}`, { data: { custom: { title: was } } });
+    await page.request.patch(`/api/works/${film}`, { data: { custom: { title: null, overview: null } } });
+  }
+});
