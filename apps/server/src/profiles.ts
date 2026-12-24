@@ -47,7 +47,7 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const TAKEN = { error: 'That name is taken. Choose another.' };
   /** A managed profile's limit may not be looser than the account holder's own. */
   const capProblem = (me: User, cap: string | null | undefined) =>
-    cap && !isRatingLimit(cap) ? 'That is not a rating Muse 360 knows'
+    cap != null && !isRatingLimit(cap) ? 'That is not a rating Muse 360 knows'
       : me.ratingCap && (!cap || overCap(cap, me.ratingCap)) ? `Choose a rating limit of ${capLabel(me.ratingCap)} or lower` : null;
   /** The parental settings and hours sent for a profile, checked: what to store (null = leave as it is), or the reason they were refused. */
   const limitsOf = (b: { parental?: object; schedule?: Window[] | null }) => {
@@ -66,7 +66,8 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   app.get('/api/profiles', async (req, reply) => {
     const me = signedIn(req, reply);
     if (!me) return reply;
-    return (await household(accountOf(me))).map((p) => ({ ...p, current: p.id === me.id }));
+    // The limits on each profile are the account holder's to see, not the profile's own.
+    return (await household(accountOf(me))).map((p) => ({ ...p, ...(me.parentId ? { parental: undefined, schedule: undefined } : {}), current: p.id === me.id }));
   });
 
   /** Checks a PIN or password for entering a profile, counting wrong tries on that profile. One try at a time per profile. */

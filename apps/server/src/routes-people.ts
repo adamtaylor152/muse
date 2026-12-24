@@ -15,7 +15,7 @@ import type pg from 'pg';
 import { addToBlocklist, notifyHook, qualityLabel, recycle, type NotifyPayload } from './acquire.ts';
 import { parse } from '@muse/parser';
 import { can, USER_COLS, type User } from './auth.ts';
-import { allowedRatings, capTop, overCap, scopeFor, withinCap } from './access.ts';
+import { allowedRatings, capLabel, capTop, overCap, scopeFor, withinCap } from './access.ts';
 export { allowedRatings, capTop, overCap, withinCap };
 import { resolveBin } from './bins.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
@@ -298,7 +298,7 @@ export async function createRequest(
       return out(503, { error: 'TMDB key not configured: set TMDB_API_KEY in .env' });
     }
   }
-  if (u && overCap(certification(details), u.ratingCap)) return out(403, { error: `This is rated ${certification(details)}, above your limit of ${u.ratingCap}` });
+  if (u && overCap(certification(details), u.ratingCap)) return out(403, { error: `This is rated ${certification(details)}, above your limit of ${capLabel(u.ratingCap!)}` });
   const d = details as { id: number; title?: string; name?: string; release_date?: string; first_air_date?: string; original_language?: string; genres?: { name: string }[]; external_ids?: { imdb_id?: string; tvdb_id?: number } };
   const rule = await matchRequestRule(db, {
     mediaType: type,
@@ -814,7 +814,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, agg, fetch: f, mu
         }
         if (user.ratingCap && !isMusicKind(r.kind) && !withinCap(r.cert ?? undefined, user.ratingCap)) {
           await client.query('rollback');
-          return { code: 403, body: { error: `This title is outside your age rating limit (${user.ratingCap})` } };
+          return { code: 403, body: { error: `This title is outside your age rating limit (${capLabel(user.ratingCap)})` } };
         }
         requestTitle = r.title;
 

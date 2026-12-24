@@ -3,9 +3,10 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
-import { cleanParental, isRatingLimit, overCap, scopeFor } from '../src/access.ts';
+import { cleanParental, isLibraryRestricted, isRatingLimit, overCap, scopeFor } from '../src/access.ts';
+import { ratingCapToJellyfinMax } from '../src/plex-sharing.ts';
 import { buildApp } from '../src/app.ts';
-import { hashPassword } from '../src/auth.ts';
+import { hashPassword, USER_COLS, type User } from '../src/auth.ts';
 import { cleanPolicy, inSchedule } from '../src/playback-policy.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -44,11 +45,17 @@ test('limits and settings are checked before they are stored', () => {
 
   // A profile under an account: blocked tags add up, unrated titles need the account's say when it has a limit.
   const kid = { roles: [], ratingCap: 'PG', libraryIds: null, parental: { allowUnrated: true, blockedTags: ['scary'] } };
-  assert.equal(scopeFor({ ...kid, accountParental: { capped: true, blockedTags: ['gore'] } })!.unrated, undefined);
-  assert.deepEqual(scopeFor({ ...kid, accountParental: { capped: true, blockedTags: ['gore'] } })!.blockedTags, ['scary', 'gore']);
-  assert.equal(scopeFor({ ...kid, accountParental: { capped: false } })!.unrated, true);
+  assert.equal(scopeFor({ ...kid, accountParental: { cap: 'PG-13', blockedTags: ['gore'] } })!.unrated, undefined);
+  assert.deepEqual(scopeFor({ ...kid, accountParental: { cap: 'PG-13', blockedTags: ['gore'] } })!.blockedTags, ['scary', 'gore']);
+  assert.equal(scopeFor({ ...kid, accountParental: { cap: null } })!.unrated, true);
   assert.equal(scopeFor({ ...kid, accountParental: null })!.unrated, true);
   assert.equal(scopeFor({ roles: ['admin'], ratingCap: 'PG', libraryIds: null, parental: { blockedTags: ['scary'] } }), null, 'admins see everything');
+  assert.equal(overCap('R', 'SE:BTL'), true, 'a limit compares the same whatever its case');
+  assert.equal(overCap('AU:MA 15+', 'AU:M'), true, 'a restricted rating ranks above the advisory one for the same age');
+  assert.equal(isLibraryRestricted({ roles: [], ratingCap: null, libraryIds: null, parental: { blockedTags: ['scary'] } }), true, 'tags hold a person to the routes known to apply them');
+  assert.equal(isLibraryRestricted({ roles: [], ratingCap: 'GB:12', libraryIds: null, parental: {} }), false);
+  assert.equal(ratingCapToJellyfinMax('GB:12'), ratingCapToJellyfinMax('PG'), 'a country limit reaches Jellyfin as the US rating for that age');
+  assert.equal(ratingCapToJellyfinMax('GB:18'), ratingCapToJellyfinMax('NC-17'));
 });
 
 test('a child profile is held to another country’s ratings, to tags and to set hours, on every route', { skip }, async () => {
@@ -151,6 +158,49 @@ test('a child profile is held to another country’s ratings, to tags and to set
   assert.equal((await seen(mum)).includes('Scary But Mild'), false);
   await hidden(mum, scary, 'blocked on the account');
   assert.equal((await call('PATCH', `/api/users/${mumId}`, admin, { parental: { blockedTags: null } })).statusCode, 200);
+
+  // ----- with tags set, only routes known to apply them answer; "only titles tagged" closes music -----
+  assert.equal((await call('GET', '/api/discover/for-you', kid)).statusCode, 200, 'no tags: the wider routes answer, by rating');
+  assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { parental: { blockedTags: ['scary'] } })).statusCode, 200);
+  assert.equal((await call('GET', '/api/discover/for-you', kid)).statusCode, 403);
+  assert.equal((await call('GET', '/api/requests', kid)).statusCode, 403);
+  assert.notEqual((await call('GET', '/api/music/albums', kid)).statusCode, 403, 'a blocked tag does not close music');
+  assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { parental: { blockedTags: null, allowedTags: ['kids'] } })).statusCode, 200);
+  assert.equal((await call('GET', '/api/music/albums', kid)).statusCode, 403);
+  // Allowed tags on the account and on the profile with nothing in common: an empty library, not an error.
+  assert.equal((await call('PATCH', `/api/users/${mumId}`, admin, { parental: { allowedTags: ['grown-ups'] } })).statusCode, 200);
+  assert.deepEqual(await seen(kid), []);
+  await hidden(kid, family, 'nothing is allowed');
+  assert.equal((await call('PATCH', `/api/users/${mumId}`, admin, { parental: { allowedTags: null } })).statusCode, 200);
+  assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { parental: { allowedTags: null } })).statusCode, 200);
+
+  // ----- the newsletter goes by the same check -----
+  const { buildNewsletterPayload, getNewsletterConfig } = await import('../src/newsletter.ts');
+  await db.query(`update file set imported_at = now()`);
+  const kidUser = (await db.query(`select ${USER_COLS} from app_user where id = $1`, [kidId])).rows[0] as User;
+  const news = JSON.stringify(await buildNewsletterPayload(db, { ...(await getNewsletterConfig(db)), respectRatingCaps: true }, { scope: scopeFor(kidUser) }));
+  assert.ok(news.includes('Family Film') && !news.includes('Stricter At Home') && !news.includes('Teen Film') && !news.includes('No Rating'), 'judged by the UK rating');
+  await call('PATCH', `/api/profiles/${kidId}`, mum, { parental: { blockedTags: ['kids'] } });
+  const tagged = (await db.query(`select ${USER_COLS} from app_user where id = $1`, [kidId])).rows[0] as User;
+  assert.ok(!JSON.stringify(await buildNewsletterPayload(db, { ...(await getNewsletterConfig(db)), respectRatingCaps: false }, { scope: scopeFor(tagged) })).includes('Family Film'), 'tags apply even when rating limits are switched off for the newsletter');
+  await call('PATCH', `/api/profiles/${kidId}`, mum, { parental: { blockedTags: null } });
+
+  // ----- a profile never sees more than its account, even when their limits are in different systems -----
+  assert.equal((await call('PATCH', `/api/users/${mumId}`, admin, { ratingCap: 'PG-13' })).statusCode, 200);
+  assert.equal((await db.query(`select rating_cap from app_user where id = $1`, [kidId])).rows[0].rating_cap, 'GB:12', 'UK 12 is not looser than PG-13 by age, so it stays');
+  assert.equal((await seen(kid)).includes('Stricter At Home'), false);
+  await db.query(`update source_record set payload = $1 where value = (select value from external_id where work_id = $2)`,
+    [JSON.stringify({ release_dates: { results: [{ iso_3166_1: 'GB', release_dates: [{ certification: '12A' }] }, { iso_3166_1: 'US', release_dates: [{ certification: 'R' }] }] } }), teen.id]);
+  await hidden(kid, teen, 'UK 12A is within the profile’s limit, but US R is over the account’s');
+  assert.equal((await call('PATCH', `/api/users/${kidId}`, admin, { ratingCap: null })).statusCode, 400, 'nor may an admin leave a profile looser than its account');
+  assert.equal((await call('PATCH', `/api/users/${kidId}`, admin, { ratingCap: 'GB:15' })).statusCode, 400);
+  assert.equal((await call('PATCH', `/api/users/${kidId}`, admin, { ratingCap: '' })).statusCode, 400);
+  assert.equal((await call('PATCH', `/api/users/${mumId}`, admin, { ratingCap: null })).statusCode, 200);
+
+  // ----- a profile is not shown the limits set on it -----
+  assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { parental: { blockedTags: ['scary'] } })).statusCode, 200);
+  assert.equal(JSON.stringify((await call('GET', '/api/profiles', kid)).json()).includes('scary'), false);
+  assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { parental: { blockedTags: null } })).statusCode, 200);
 
   // ----- set hours: outside them nothing starts, by any play route -----
   const now = new Date();

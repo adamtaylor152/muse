@@ -22,28 +22,31 @@ export const RATING_LIMITS = [...RATINGS, ...TV_RATINGS] as const;
 const US_AGE: Record<string, number> = { G: 0, PG: 8, 'PG-13': 13, R: 17, 'NC-17': 18, 'TV-Y': 0, 'TV-Y7': 7, 'TV-G': 0, 'TV-PG': 8, 'TV-14': 14, 'TV-MA': 17 };
 /**
  * Other countries' systems, as TMDB writes their ratings, film and TV together, youngest first. Ages follow each
- * board's own guidance; advisory ratings (PG, M) take the age the board suggests.
+ * board's own guidance. Where a board has an advisory rating and a restricted one for the same age (Australia's M
+ * and MA 15+), the advisory one is ranked just below, so a limit of M does not let MA 15+ through.
  */
 export const RATING_SYSTEMS: Record<string, { name: string; ratings: [string, number][] }> = {
-  AU: { name: 'Australia', ratings: [['G', 0], ['PG', 8], ['M', 15], ['MA 15+', 15], ['MA15+', 15], ['R 18+', 18], ['R18+', 18]] },
+  AU: { name: 'Australia', ratings: [['G', 0], ['PG', 8], ['M', 14.5], ['MA 15+', 15], ['MA15+', 15], ['R 18+', 18], ['R18+', 18], ['X 18+', 19], ['X18+', 19]] },
   BR: { name: 'Brazil', ratings: [['L', 0], ['10', 10], ['12', 12], ['14', 14], ['16', 16], ['18', 18]] },
-  CA: { name: 'Canada', ratings: [['G', 0], ['C', 0], ['C8', 8], ['PG', 8], ['14A', 14], ['14+', 14], ['18A', 18], ['18+', 18], ['R', 18], ['A', 18]] },
+  CA: { name: 'Canada', ratings: [['G', 0], ['C', 0], ['C8', 8], ['PG', 8], ['14A', 14], ['14+', 14], ['18A', 17.5], ['18+', 18], ['R', 18], ['A', 19]] },
   DE: { name: 'Germany', ratings: [['0', 0], ['6', 6], ['12', 12], ['16', 16], ['18', 18]] },
-  ES: { name: 'Spain', ratings: [['A', 0], ['APTA', 0], ['TP', 0], ['7', 7], ['12', 12], ['16', 16], ['18', 18]] },
+  ES: { name: 'Spain', ratings: [['A', 0], ['APTA', 0], ['TP', 0], ['7', 7], ['12', 12], ['16', 16], ['18', 18], ['X', 19]] },
   FR: { name: 'France', ratings: [['U', 0], ['TP', 0], ['10', 10], ['12', 12], ['16', 16], ['18', 18]] },
-  GB: { name: 'United Kingdom', ratings: [['U', 0], ['PG', 8], ['12A', 12], ['12', 12], ['15', 15], ['18', 18], ['R18', 18]] },
+  GB: { name: 'United Kingdom', ratings: [['U', 0], ['PG', 8], ['12A', 12], ['12', 12], ['15', 15], ['18', 18], ['R18', 19]] },
   IE: { name: 'Ireland', ratings: [['G', 0], ['PG', 8], ['12A', 12], ['12', 12], ['15A', 15], ['15', 15], ['16', 16], ['18', 18]] },
   IT: { name: 'Italy', ratings: [['T', 0], ['6+', 6], ['VM14', 14], ['14+', 14], ['VM18', 18], ['18+', 18]] },
   NL: { name: 'Netherlands', ratings: [['AL', 0], ['6', 6], ['9', 9], ['12', 12], ['14', 14], ['16', 16], ['18', 18]] },
-  NZ: { name: 'New Zealand', ratings: [['G', 0], ['PG', 8], ['M', 16], ['13', 13], ['R13', 13], ['15', 15], ['R15', 15], ['16', 16], ['R16', 16], ['18', 18], ['R18', 18]] },
+  NZ: { name: 'New Zealand', ratings: [['G', 0], ['PG', 8], ['13', 13], ['R13', 13], ['15', 15], ['R15', 15], ['M', 15.5], ['16', 16], ['R16', 16], ['18', 18], ['R18', 18]] },
   SE: { name: 'Sweden', ratings: [['Btl', 0], ['7', 7], ['11', 11], ['15', 15]] },
 };
 
 /** A limit in another country's system: its country and the age it stands for. Undefined for a US limit or one that is not known. */
 function foreign(cap: string | null | undefined): { country: string; age: number } | undefined {
-  const m = /^([A-Z]{2}):(.+)$/.exec(cap ?? '');
-  const age = m && RATING_SYSTEMS[m[1]!]?.ratings.find(([r]) => r === m[2])?.[1];
-  return m && age !== undefined && age !== null ? { country: m[1]!, age } : undefined;
+  // Without regard to case: some callers upper-case a limit before comparing ("SE:BTL").
+  const m = /^([A-Za-z]{2}):(.+)$/.exec(cap ?? '');
+  const country = m?.[1]!.toUpperCase();
+  const age = m && RATING_SYSTEMS[country!]?.ratings.find(([r]) => r.toLowerCase() === m[2]!.toLowerCase())?.[1];
+  return m && age !== undefined && age !== null ? { country: country!, age } : undefined;
 }
 /** The age a rating or limit stands for, in either form. */
 const ageOf = (rating: string | undefined) => (rating === undefined ? undefined : foreign(rating)?.age ?? US_AGE[rating]);
@@ -102,34 +105,46 @@ export function cleanParental(input: unknown): Record<string, boolean | string[]
 }
 
 // ---------- Scope ----------
+/** The rating part of a scope. For a limit in another country's system `ratings` are that country's, `country` names it, `known` is every rating that country has, and `fallback` holds the US ratings of the same ages, used for a title that country has not rated. With `unrated`, films and shows with no rating show (otherwise they are hidden). */
+type RatingScope = { ratings: string[]; country?: string; known?: string[]; fallback?: string[]; unrated?: boolean };
 /**
  * What a person may see, or null for everything.
- * `ratings`: the ratings they may see (music has no ratings), or null for any. For a limit in another country's
- *   system these are that country's ratings, `country` names it, and `fallback` holds the US ratings of the same
- *   ages, used for a title that country has not rated.
- * `unrated`: with a rating limit, whether films and shows with no rating show (they are hidden unless this is true).
+ * `ratings` and the fields beside it: their rating limit (music has no ratings), or `ratings: null` for none.
+ * `account`: for a managed profile, its account's rating limit; a title must pass both.
  * `libraries`: the ids of the libraries they may see (a title in no library is hidden), or null for all.
  * `blockedTags` / `allowedTags`: a title with a blocked tag is hidden; with allowed tags, only titles carrying one show.
  */
-export type Scope = {
+export type Scope = (Omit<RatingScope, 'ratings'> & {
   ratings: string[] | null; libraries: string[] | null;
-  country?: string; fallback?: string[]; unrated?: boolean; blockedTags?: string[]; allowedTags?: string[];
-} | null;
+  account?: RatingScope; blockedTags?: string[]; allowedTags?: string[];
+}) | null;
 
 export type Viewer = Pick<User, 'roles' | 'ratingCap' | 'libraryIds' | 'parental' | 'accountParental'>;
+
+/** Matches no title: tags are stored and compared in lower case, so no title carries it. */
+const NO_TAG = 'NOTHING-IS-ALLOWED';
 
 /** A managed profile carries its account's settings too: blocked tags add up, allowed tags and unrated titles need both. */
 function parentalOf(user: Viewer): Parental {
   const [own, acct] = [user.parental ?? {}, user.accountParental];
   if (!acct) return own;
-  const allowed = own.allowedTags?.length && acct.allowedTags?.length ? own.allowedTags.filter((t) => acct.allowedTags!.includes(t)) : own.allowedTags?.length ? own.allowedTags : acct.allowedTags;
+  const both = !!own.allowedTags?.length && !!acct.allowedTags?.length;
+  const allowed = both ? own.allowedTags!.filter((t) => acct.allowedTags!.includes(t)) : own.allowedTags?.length ? own.allowedTags : acct.allowedTags;
   return {
     // Unrated titles show only if the account lets them through too, when the account has a rating limit of its own.
-    allowUnrated: !!own.allowUnrated && (!acct.capped || !!acct.allowUnrated),
+    allowUnrated: !!own.allowUnrated && (!acct.cap || !!acct.allowUnrated),
     blockedTags: [...new Set([...(own.blockedTags ?? []), ...(acct.blockedTags ?? [])])],
     // Both lists set and nothing in common: nothing is allowed, which an empty list would not say.
-    allowedTags: own.allowedTags?.length && acct.allowedTags?.length && !allowed!.length ? ['\u0000nothing'] : allowed,
+    allowedTags: both && !allowed!.length ? [NO_TAG] : allowed,
   };
+}
+
+function ratingScopeOf(cap: string | null | undefined, unrated: boolean): RatingScope | null {
+  const f = foreign(cap);
+  const system = f && RATING_SYSTEMS[f.country]!.ratings;
+  const ratings = system ? system.filter(([, age]) => age <= f.age).map(([r]) => r) : allowedRatings(cap);
+  if (!ratings) return null;
+  return { ratings, ...(system ? { country: f.country, known: system.map(([r]) => r), fallback: allowedRatings(cap)! } : {}), ...(unrated ? { unrated: true } : {}) };
 }
 
 /** No user means setup mode (no accounts yet) or an internal caller: everything. Admins always see everything. */
@@ -137,16 +152,15 @@ export function scopeFor(user: Viewer | undefined | null): Scope {
   if (!user || user.roles.includes('admin')) return null;
   const libraries = user.libraryIds ?? null;
   const p = parentalOf(user);
-  const f = foreign(user.ratingCap);
-  const ratings = f ? RATING_SYSTEMS[f.country]!.ratings.filter(([, age]) => age <= f.age).map(([r]) => r) : allowedRatings(user.ratingCap);
+  const own = ratingScopeOf(user.ratingCap, !!p.allowUnrated);
+  // A profile's limit may be in another system than its account's ("GB:12" under "PG-13"): the title must pass both.
+  const account = ratingScopeOf(user.accountParental?.cap, !!p.allowUnrated);
   const blockedTags = p.blockedTags?.length ? p.blockedTags : undefined;
   const allowedTags = p.allowedTags?.length ? p.allowedTags : undefined;
-  if (!ratings && !libraries && !blockedTags && !allowedTags) return null;
+  if (!own && !account && !libraries && !blockedTags && !allowedTags) return null;
   return {
-    ratings, libraries,
-    ...(f ? { country: f.country, fallback: allowedRatings(user.ratingCap)! } : {}),
-    ...(ratings && p.allowUnrated ? { unrated: true } : {}),
-    ...(blockedTags ? { blockedTags } : {}), ...(allowedTags ? { allowedTags } : {}),
+    ...(own ?? { ratings: null }), libraries,
+    ...(account ? { account } : {}), ...(blockedTags ? { blockedTags } : {}), ...(allowedTags ? { allowedTags } : {}),
   };
 }
 
@@ -156,8 +170,9 @@ export const ratingScope = (cap: string | null | undefined): Scope => {
   return ratings ? { ratings, libraries: null } : null;
 };
 
-/** True when the person is limited to chosen libraries: the guard then refuses every route not listed in RESTRICTED_ROUTES. */
-export const isLibraryRestricted = (user: Viewer | undefined | null) => !!scopeFor(user)?.libraries;
+/** True when the person is limited to chosen libraries or by tags: the guard then refuses every route not listed in RESTRICTED_ROUTES. */
+// Tags count too: only the listed routes are known to apply them (the rest filter by rating limit alone, or not at all).
+export const isLibraryRestricted = (user: Viewer | undefined | null) => { const s = scopeFor(user); return !!(s?.libraries || s?.blockedTags || s?.allowedTags); };
 
 /**
  * SQL predicate over `work w`: true when the scope in parameter `p` (a Scope, sent as JSON; null = everything) lets
@@ -165,19 +180,24 @@ export const isLibraryRestricted = (user: Viewer | undefined | null) => !!scopeF
  * a scope object always applies both of its parts. Music is all or nothing (see canUseMusic): an artist's totals span
  * its albums wherever they are stored, so music shows only to someone who may see every music library.
  */
-export const withinScope = (p: string) => `(${p}::jsonb is null or (
-  (coalesce(jsonb_typeof(${p}::jsonb->'ratings'), 'null') = 'null' or w.kind not in ('movie', 'series') or (
+/** The rating part of the predicate, over the rating scope in the jsonb expression `q` (SQL null or no `ratings` = no limit). */
+const ratedWithin = (q: string) => `(coalesce(jsonb_typeof(${q}->'ratings'), 'null') = 'null' or w.kind not in ('movie', 'series') or (
     select case
-        -- Rated in the person's own country: that rating decides.
-        when c.own is not null then c.own in (select jsonb_array_elements_text(${p}::jsonb->'ratings'))
+        -- Rated in the person's own country, with a rating that country's system has: that rating decides.
+        when c.own is not null then c.own in (select jsonb_array_elements_text(${q}->'ratings'))
         -- Otherwise its US rating, against the US ratings of the same ages (the limit itself when it is a US one).
-        when c.us is not null and c.us <> 'NR' then c.us in (select jsonb_array_elements_text(coalesce(${p}::jsonb->'fallback', ${p}::jsonb->'ratings')))
+        when c.us is not null and c.us <> 'NR' then c.us in (select jsonb_array_elements_text(coalesce(${q}->'fallback', ${q}->'ratings')))
         -- No rating at all: hidden, unless the person's settings let unrated titles through.
-        else coalesce((${p}::jsonb->>'unrated')::boolean, false) end
-      from (select case when ${p}::jsonb->>'country' is not null then tmdb_certification(t.payload, ${p}::jsonb->>'country') end as own,
+        else coalesce((${q}->>'unrated')::boolean, false) end
+      from (select (select o.cert from (select tmdb_certification(t.payload, ${q}->>'country') as cert) o
+                     where ${q}->>'country' is not null and o.cert in (select jsonb_array_elements_text(${q}->'known'))) as own,
                    coalesce(tmdb_certification(t.payload), nullif(w.metadata->>'certification', '')) as us
               from (select (select s.payload from external_id e join source_record s on s.provider = 'tmdb' and s.namespace = (case when e.namespace = 'series' then 'tv' else e.namespace end) and s.value = e.value
-                             where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1) as payload) t) c))
+                             where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1) as payload) t) c))`;
+
+export const withinScope = (p: string) => `(${p}::jsonb is null or (
+  ${ratedWithin(`${p}::jsonb`)}
+  and ${ratedWithin(`(${p}::jsonb->'account')`)}
   and (coalesce(jsonb_typeof(${p}::jsonb->'libraries'), 'null') = 'null' or (exists (
     select 1 from root_folder rf where rf.id = w.root_folder_id and rf.library_id::text in (select jsonb_array_elements_text(${p}::jsonb->'libraries')))
     and (w.kind in ('movie', 'series') or not exists (
@@ -214,7 +234,10 @@ export async function canAccessFile(db: Db, user: Viewer | undefined | null, fil
 
 /** Music has no per-title filter yet: a restricted person reaches the music routes only if there is a music library and they may see every one. */
 export async function canUseMusic(db: Db, user: Viewer | undefined | null): Promise<boolean> {
-  const libraries = scopeFor(user)?.libraries;
+  const scope = scopeFor(user);
+  // "Only titles tagged…" cannot be checked on the music routes, so it closes them. A blocked tag does not reach music.
+  if (scope?.allowedTags) return false;
+  const libraries = scope?.libraries;
   if (!libraries) return true;
   // At least one music library, and every one of them granted.
   const { rows: [r] } = await db.query<{ ok: boolean }>(`select coalesce(bool_and(id::text = any ($1::text[])), false) as ok from library where kind = 'music'`, [libraries]);

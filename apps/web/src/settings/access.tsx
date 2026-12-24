@@ -67,8 +67,8 @@ function SeeRows({ cap, parental, save }: { cap: string | null; parental: Parent
           </select>
         )} />
       {cap && <SettingSwitch label="Show titles with no rating" hint="When off, a film or show that has no rating is hidden." checked={!!parental?.allowUnrated} onChange={(on) => save({ parental: { allowUnrated: on || null } })} />}
-      {tags('blockedTags', 'Hide titles tagged', 'Tags you put on titles in your library, separated by commas.')}
-      {tags('allowedTags', 'Only show titles tagged', 'Leave empty to show everything the rules above allow.')}
+      {tags('blockedTags', 'Hide titles tagged', 'Tags you put on films and shows in your library, separated by commas. While a tag is set here or below, requests, suggestions and movie night are turned off for them, because those pages can’t check tags.')}
+      {tags('allowedTags', 'Only show titles tagged', 'Leave empty to show everything the rules above allow. With a tag here, music is turned off too.')}
     </>
   );
 }
@@ -86,10 +86,13 @@ function HoursEditor({ who, value, save }: { who: string; value: Hours[] | null 
     setRows(kept);
     if (!kept || kept.every(hoursOk)) save(kept);
   };
-  const edit = (i: number, part: Partial<Hours>) => change(rows!.map((w, n) => (n === i ? { ...w, ...part } : w)));
+  const withPart = (i: number, part: Partial<Hours>) => rows!.map((w, n) => (n === i ? { ...w, ...part } : w));
+  const edit = (i: number, part: Partial<Hours>) => change(withPart(i, part));
+  // A time is typed a part at a time: keep it here, and save when the box is left.
+  const typing = (i: number, part: Partial<Hours>) => setRows(withPart(i, part));
   return (
     <>
-      <SettingRow label="Hours" hint={rows ? 'Nothing plays outside these hours, by this server’s clock. An end of 00:00 means midnight.' : undefined}
+      <SettingRow label="Hours" hint={rows ? 'Nothing plays outside these hours, by this server’s clock. An end of 00:00 means midnight; for hours that run past midnight, add a second row.' : undefined}
         control={(ids) => (
           <select {...ids} value={rows ? 'set' : 'any'} onChange={(e) => change(e.target.value === 'any' ? null : [{ days: [0, 1, 2, 3, 4, 5, 6], from: '07:00', to: '20:00' }])}>
             <option value="any">Any time</option>
@@ -106,9 +109,9 @@ function HoursEditor({ who, value, save }: { who: string; value: Hours[] | null 
                     onClick={() => edit(i, { days: w.days.includes(d) ? w.days.filter((x) => x !== d) : [...w.days, d] })}>{short}</button>
                 ))}
               </div>
-              <input type="time" aria-label="From" value={w.from} onChange={(e) => edit(i, { from: e.target.value })} />
+              <input type="time" aria-label="From" value={w.from} onChange={(e) => typing(i, { from: e.target.value })} onBlur={() => change(rows)} />
               <span className="muted">to</span>
-              <input type="time" aria-label="Until" value={w.to === '24:00' ? '00:00' : w.to} onChange={(e) => edit(i, { to: e.target.value === '00:00' ? '24:00' : e.target.value })} />
+              <input type="time" aria-label="Until" value={w.to === '24:00' ? '00:00' : w.to} onChange={(e) => typing(i, { to: e.target.value === '00:00' ? '24:00' : e.target.value })} onBlur={() => change(rows)} />
               <button type="button" className="pill pill-glass pill-sm" aria-label="Remove these hours" onClick={() => change(rows.filter((_, n) => n !== i))}>Remove</button>
             </div>
           ))}

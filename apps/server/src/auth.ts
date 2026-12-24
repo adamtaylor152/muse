@@ -12,7 +12,7 @@ import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
 import { cleanPolicy, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
-import { canAccessFile, canAccessWork, canUseMusic, cleanParental, idCheckFor, isLibraryRestricted, isRatingLimit, overCap, restrictedMayCall, scopeFor, type Parental } from './access.ts';
+import { canAccessFile, canAccessWork, canUseMusic, capLabel, cleanParental, idCheckFor, isLibraryRestricted, isRatingLimit, overCap, restrictedMayCall, scopeFor, type Parental } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** How invites are emailed (tests swap it). */
@@ -29,7 +29,7 @@ export type User = { id: string; username: string; email: string | null; roles: 
   /** Playback rules as stored for this person, and for a managed profile its account's. Read them through policyOf (playback-policy.ts). */
   playback?: StoredPolicy; accountPlayback?: StoredPolicy | null;
   /** Parental settings as stored (unrated titles, tags), and for a managed profile its account's. Read them through scopeFor (access.ts). */
-  parental?: Parental; accountParental?: (Parental & { capped?: boolean }) | null };
+  parental?: Parental; accountParental?: (Parental & { cap?: string | null }) | null };
 
 /** Emits session/user authorization invalidations so long-lived SSE streams terminate immediately on logout or role changes. */
 export const authEvents = new EventEmitter();
@@ -291,6 +291,8 @@ export function jellyfinRatingCap(maxRating?: number): string | undefined {
 function stricterCap(existing: string | null | undefined, incoming: string | undefined): string | null {
   if (!existing) return incoming ?? null;
   if (!incoming) return existing;
+  if (!isRatingLimit(existing)) return incoming; // a stored value nobody recognises limits nothing
+  if (existing.includes(':')) return existing; // a limit an admin set in another country's system is not swapped for a US one
   return overCap(existing, incoming) ? incoming : existing;
 }
 
@@ -319,7 +321,7 @@ const limitsSql = (u = 'app_user.') => `(case when ${u}library_access = 'selecte
     select 1 from app_user lim where lim.id in (${u}id, ${u}parent_id) and lim.library_access = 'selected'
       and not exists (select 1 from user_library ul where ul.user_id = lim.id and ul.library_id = l.id))), '{}') end) as "libraryIds", ${u}parent_id as "parentId",
   ${u}playback, (select pa.playback from app_user pa where pa.id = ${u}parent_id and not ('admin' = any (pa.roles))) as "accountPlayback",
-  ${u}parental, (select pa.parental || jsonb_build_object('capped', pa.rating_cap is not null) from app_user pa where pa.id = ${u}parent_id and not ('admin' = any (pa.roles))) as "accountParental"`;
+  ${u}parental, (select pa.parental || jsonb_build_object('cap', pa.rating_cap) from app_user pa where pa.id = ${u}parent_id and not ('admin' = any (pa.roles))) as "accountParental"`;
 export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota, ${limitsSql()}`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
@@ -1321,7 +1323,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     if (typeof rules === 'string') return reply.code(400).send({ error: rules });
     const parental = cleanParental(b.parental ?? {});
     if (typeof parental === 'string') return reply.code(400).send({ error: parental });
-    if (b.ratingCap && !isRatingLimit(b.ratingCap)) return reply.code(400).send({ error: UNKNOWN_CAP });
+    if (b.ratingCap != null && !isRatingLimit(b.ratingCap)) return reply.code(400).send({ error: UNKNOWN_CAP });
     try {
       const { rows: [u] } = await db.query(`insert into app_user (username, email, password_hash, roles, rating_cap, quota, playback, parental) values ($1, $2, $3, $4, $5, $6, jsonb_strip_nulls($7::jsonb), jsonb_strip_nulls($8::jsonb)) returning id`,
         [b.username, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? ['request', 'create_issues'], b.ratingCap ?? null, b.quota ?? {}, JSON.stringify(rules), JSON.stringify(parental)]);
@@ -1339,7 +1341,12 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const parental = b.parental === undefined ? null : cleanParental(b.parental);
     if (typeof parental === 'string') return reply.code(400).send({ error: parental });
     // A limit nobody recognises would limit nothing: refuse it rather than store it.
-    if (b.ratingCap && !isRatingLimit(b.ratingCap)) return reply.code(400).send({ error: UNKNOWN_CAP });
+    if (b.ratingCap != null && !isRatingLimit(b.ratingCap)) return reply.code(400).send({ error: UNKNOWN_CAP });
+    if (b.ratingCap !== undefined) {
+      // A managed profile's limit is never looser than its account's, whoever sets it.
+      const { rows: [acct] } = await db.query<{ cap: string | null }>(`select pa.rating_cap as cap from app_user u join app_user pa on pa.id = u.parent_id where u.id = $1 and not ('admin' = any (pa.roles))`, [req.params.id]);
+      if (acct?.cap && (!b.ratingCap || overCap(b.ratingCap, acct.cap))) return reply.code(400).send({ error: `This profile’s account is limited to ${capLabel(acct.cap)}. Choose that or lower.` });
+    }
     if (b.roles && !b.roles.includes('admin') && req.user?.id === req.params.id) return reply.code(400).send({ error: 'You can’t remove your own admin role' });
     if (b.plexId === null || b.jellyfinId === null) {
       const { rows: [u] } = await db.query<{ n: number }>(
