@@ -62,18 +62,28 @@ export function cleanPolicy(input: unknown): Record<string, boolean | number | W
   return out;
 }
 
-const SCHEDULE_SHAPE = 'playback.schedule must be up to 14 entries like { "days": [1, 2, 3, 4, 5], "from": "07:00", "to": "20:00" } (days 0 to 6, 0 = Sunday; "to" after "from", at most "24:00"), or null for any time';
+const SCHEDULE_SHAPE = 'playback.schedule must be up to 14 entries like { "days": [1, 2, 3, 4, 5], "from": "07:00", "to": "20:00" } (days 0 to 6, 0 = Sunday; "to" at most "24:00" and not the same as "from"; a "to" before "from" runs past midnight into the next day), or null for any time';
 const minutes = (t: unknown) => (typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$|^24:00$/.test(t) ? Number(t.slice(0, 2)) * 60 + Number(t.slice(3)) : NaN);
 function isWindow(w: unknown): w is Window {
   if (!w || typeof w !== 'object' || Object.keys(w).some((k) => !['days', 'from', 'to'].includes(k))) return false;
   const { days, from, to } = w as Window;
-  return Array.isArray(days) && days.length > 0 && days.length <= 7 && days.every((d) => Number.isInteger(d) && d >= 0 && d <= 6) && minutes(from) < minutes(to);
+  return Array.isArray(days) && days.length > 0 && days.length <= 7 && days.every((d) => Number.isInteger(d) && d >= 0 && d <= 6) && minutes(from) < 1440 && Number.isFinite(minutes(to)) && minutes(from) !== minutes(to);
 }
 /** Is this moment inside one of the windows? Uses the server's time zone (set TZ where Muse runs). */
 export const inSchedule = (schedule: Window[], now: Date) => {
   const m = now.getHours() * 60 + now.getMinutes();
-  return schedule.some((w) => w.days.includes(now.getDay()) && m >= minutes(w.from) && m < minutes(w.to));
+  const day = now.getDay();
+  return schedule.some((w) => {
+    const [from, to] = [minutes(w.from), minutes(w.to)];
+    if (from < to) return w.days.includes(day) && m >= from && m < to;
+    // Past midnight ("21:00" to "07:00"): the hours belong to the day they start on, and run into the next morning.
+    return (w.days.includes(day) && m >= from) || (w.days.includes((day + 6) % 7) && m < to);
+  });
 };
+
+export const HOURS_OVER = 'You can’t play anything at this time of day. Your account has set hours for watching and listening.';
+/** Is this person inside the hours set for them (their own and their account's)? No hours set is any time. */
+export const withinHours = (user: Holder | undefined | null, now = new Date()) => policyOf(user).schedules.every((s) => inSchedule(s, now));
 
 const OPEN: PlaybackPolicy = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null, schedules: [] };
 const least = (a: number | null | undefined, b: number | null | undefined) => (a == null ? b ?? null : b == null ? a : Math.min(a, b));
@@ -213,7 +223,7 @@ export function playbackRefusal(req: FastifyRequest, user: Holder | undefined | 
   const p = policyOf(user);
   if (p === OPEN) return undefined;
   if (!p.play) return 'Playback is turned off for your account. Ask whoever runs this server.';
-  if (!p.schedules.every((s) => inSchedule(s, opts.now ?? new Date()))) return 'You can’t play anything at this time of day. Your account has set hours for watching and listening.';
+  if (!withinHours(user, opts.now)) return HOURS_OVER;
   if (opts.kind === 'download' && !p.download) return 'Downloads are turned off for your account.';
   if (!p.remote || p.maxRemoteBitrateKbps != null) {
     const away = isRemote(req);
