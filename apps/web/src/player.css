@@ -121,6 +121,11 @@
 .pl-skip { position: absolute; right: 1rem; bottom: 104px; margin: 0; }
 .pl-skip .pl-btn { background: var(--pl-band); }
 
+/* Playing on a Chromecast: said over the empty picture, with the way back */
+.pl-elsewhere { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1rem; }
+.pl-elsewhere p { margin: 0; font-size: 1.1rem; }
+.pl-icon[aria-pressed='true'] { color: var(--accent); }
+
 /* Audio, subtitles and speed */
 .pl-menu {
   position: absolute; right: 0.6rem; bottom: 96px; width: min(360px, calc(100% - 1.2rem)); max-height: calc(100% - 170px); overflow-y: auto;

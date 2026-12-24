@@ -71,6 +71,9 @@ test('large JSON responses are gzipped for clients that accept it', { skip }, as
   assert.deepEqual(JSON.parse(gunzipSync(zipped.rawPayload).toString()), plain.json());
   const small = await app.inject({ url: '/api/health', headers: { 'accept-encoding': 'gzip' } });
   assert.equal(small.headers['content-encoding'], undefined, 'tiny bodies are left alone');
+  // Health says whether each thing a server needs is there, and no more than that (it is public).
+  const health = small.json() as { ok: boolean; db: boolean; ffmpeg: unknown; disk: string };
+  assert.deepEqual([health.ok, health.db, typeof health.ffmpeg, ['ok', 'low', 'unknown'].includes(health.disk), Object.keys(health).sort()], [true, true, 'boolean', true, ['db', 'disk', 'ffmpeg', 'ok', 'tmdb']]);
   await app.close();
 });
 

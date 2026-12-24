@@ -164,6 +164,13 @@ Not brought in: which libraries each person may see on the other server, ratings
 - **Plex** and **Jellyfin/Emby** accounts (above).
 - **OpenID Connect**: authorization code with PKCE. Set `publicUrl` and the provider's issuer, client ID and secret at `PUT /api/settings/auth`.
 
+## Casting from the web player
+
+- **AirPlay** is Safari's own: the player asks Safari for its list of Apple TVs and speakers. Nothing is loaded from anywhere.
+- **Chromecast** needs Google's Cast sender, a script Google hosts at `https://www.gstatic.com/cv/js/sender/v1/cast_sender.js` and does not offer for bundling. Muse loads it only when someone opens the player's "Play on another screen" list in Chrome or a browser built on it, on a page opened over HTTPS or on localhost (Chrome casts from nowhere else). Until then no request goes to Google, and the list says so. Muse uses Google's default media receiver, so nothing is registered with Google; a receiver of Muse's own (subtitles, a queue on the device) would need an app registered there.
+- **What the device fetches**: the video comes from Muse itself, never through Google or Apple. The device is given a link with a ticket for the one playback session being watched (`POST /api/video/cast`, [API.md](API.md)); the link ends with that session, and every request made with it asks again whether that person may play the file. The device must be able to reach Muse at the address in the link: the one the browser used, or Muse's home-network address (the one Settings → Network shows) when the browser used localhost.
+- **Not yet**: text subtitles on the other screen, the next episode starting by itself on a Chromecast, and casting from Firefox (it has neither).
+
 ## Things MUSE serves to other apps
 
 - **Muse's own TV and mobile apps** use the Muse Playback API, version 1 (`/api/v1`): sign-in by a code shown on the device, browsing, a play plan and playback reports. Its contract, with a compatibility promise, is in [API.md](API.md#muse-playback-api-version-1-client-apits-device-sign-ints). It is Muse's own design, not another media server's API; apps written for other servers do not work with it.

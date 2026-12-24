@@ -9,6 +9,8 @@ import { after, before, test } from 'node:test';
 import { promisify } from 'node:util';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
+import type { FastifyRequest } from 'fastify';
+import { castTicket, reachableBase, type PlayableFile } from '../src/video.ts';
 import { hashPassword } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
 import { createHardware, detectHardware, testEncode, type Detected } from '../src/hwaccel.ts';
@@ -274,6 +276,90 @@ test('a playback session records how and why its stream is converted, and the st
   await call('DELETE', `/api/video/transcodes/${free.id}`, 'ana');
 });
 
+test('casting: a ticket link plays the file or its converted stream with no sign-in, for one file in one session, while the person may play it', { skip }, async () => {
+  // The address a cast device is given: the one the browser used, or the home-network one when that was localhost.
+  const asked = (headers: Record<string, string>, protocol = 'http') => ({ headers, protocol }) as unknown as FastifyRequest;
+  const lan = async () => ({ lan: '192.168.1.5', ipv6: [] });
+  assert.equal(await reachableBase(asked({ host: 'muse.example.com' }, 'https')), 'https://muse.example.com');
+  assert.equal(await reachableBase(asked({ host: '127.0.0.1:4000', 'x-forwarded-host': '192.168.1.5:5173' })), 'http://192.168.1.5:5173', 'as the browser reached it, through a proxy');
+  assert.equal(await reachableBase(asked({ host: 'muse.example.com', 'x-forwarded-proto': 'https' })), 'https://muse.example.com', 'behind a proxy that ends HTTPS');
+  assert.equal(await reachableBase(asked({ host: 'localhost.example.com' })), 'http://localhost.example.com', 'a name that only starts like localhost');
+  assert.equal(await reachableBase(asked({ host: 'evil.example/x?' }), { host: '127.0.0.1', port: 4000, addresses: lan }), null, 'not a host name');
+  assert.equal(await reachableBase(asked({ host: 'localhost:4000' }), { host: '0.0.0.0', port: 4000, addresses: lan }), 'http://192.168.1.5:4000');
+  assert.equal(await reachableBase(asked({ host: 'localhost:4000' }), { host: '10.0.0.7', port: 4000, addresses: lan }), 'http://10.0.0.7:4000', 'the one address Muse listens on');
+  assert.equal(await reachableBase(asked({ host: 'localhost:4000' }), { host: '127.0.0.1', port: 4000, addresses: lan }), null, 'listening on this computer only');
+  assert.equal(await reachableBase(asked({ host: 'localhost:4000' }), { host: '0.0.0.0', port: 4000, addresses: async () => ({ lan: null, ipv6: [] }) }), null, 'no network');
+
+  const session = (await call('POST', '/api/playback/sessions', 'ana', { fileId: copied })).json() as { id: string };
+  const cast = (who: string, body: object, host = '192.168.1.20:4000') => app.inject({ method: 'POST', url: '/api/video/cast', headers: { ...users[who]!.headers, host }, payload: body });
+  if (/^(localhost|127\.0\.0\.1)$/.test(process.env.HOST ?? '127.0.0.1')) {
+    const nowhere = await cast('ana', { sessionId: session.id }, 'localhost:4000');
+    assert.deepEqual([nowhere.statusCode, nowhere.json().code], [409, 'not-reachable'], 'a device could not reach a server that listens on this computer only');
+  }
+  assert.equal((await cast('ben', { sessionId: session.id })).statusCode, 404, 'someone else’s session');
+  assert.equal((await app.inject({ method: 'POST', url: '/api/video/cast', payload: { sessionId: session.id } })).statusCode, 401);
+
+  const made = (await cast('ana', { sessionId: session.id })).json() as { url: string; contentType: string; expiresAt: string };
+  assert.match(made.url, /^http:\/\/192\.168\.1\.20:4000\/api\/video\/cast\/[\w.-]+\/file$/);
+  assert.equal(made.contentType, 'video/x-matroska');
+  assert.ok(Date.parse(made.expiresAt) < Date.now() + 12 * 3600_000 + 5000);
+  const file = new URL(made.url).pathname;
+  const get = (url: string, headers: Record<string, string> = {}) => app.inject({ url, headers }); // no cookie: a cast device is not signed in
+  const played = await get(file, { range: 'bytes=0-9' });
+  assert.deepEqual([played.statusCode, played.rawPayload.length, played.headers['access-control-allow-origin']], [206, 10, '*']);
+  assert.equal((await app.inject({ method: 'OPTIONS', url: file })).statusCode, 204);
+
+  // The converted stream of the same file, by the same ticket.
+  const t = (await begin(copied)).json() as { id: string };
+  const hls = (await cast('ana', { sessionId: session.id, transcodeId: t.id })).json() as { url: string; contentType: string };
+  assert.equal(hls.contentType, 'application/vnd.apple.mpegurl');
+  const list = new URL(hls.url).pathname;
+  const playlist = await get(list);
+  assert.deepEqual([playlist.statusCode, playlist.body.startsWith('#EXTM3U'), playlist.headers['access-control-allow-origin']], [200, true, '*']);
+  assert.equal((await get(list.replace('index.m3u8', 'init.mp4'))).statusCode, 200);
+  assert.equal((await get(list.replace('index.m3u8', '0.m4s'))).statusCode, 200, 'segment names in the playlist are relative, so they carry the ticket');
+
+  // One file in one session: nothing else opens with it.
+  const other = (await begin(encoded)).json() as { id: string };
+  assert.equal((await get(list.replace(t.id, other.id))).statusCode, 404, 'a stream of another file');
+  await call('DELETE', `/api/video/transcodes/${other.id}`, 'ana');
+  const second = (await call('POST', '/api/playback/sessions', 'ben', { fileId: copied })).json() as { id: string };
+  assert.equal((await get(file.replace(session.id, second.id))).statusCode, 403, 'another session');
+  assert.equal((await get(file.replace(/\.[\w-]{43}\/file$/, `.${'A'.repeat(43)}/file`))).statusCode, 403, 'a made-up signature');
+  assert.equal((await get(file.replace(/\.(\d+)\.([\w-]{43})\/file$/, (_m, e: string, sig: string) => `.${Number(e) + 999}.${sig}/file`))).statusCode, 403, 'a longer life than was signed');
+  const old = await castTicket(db, { id: copied, durationMs: null } as PlayableFile, users.ana!.id, session.id, Math.floor(Date.now() / 1000) - 3700);
+  assert.equal((await get(`/api/video/cast/${old!.ticket}/file`)).statusCode, 403, 'expired');
+  assert.equal((await get(`/api/video/cast/${'-'.repeat(36)}.9999999999.${'A'.repeat(43)}/file`)).statusCode, 403, 'not a ticket at all');
+
+  // Playback rules hold for the device as for the person: turned off, neither the file nor the stream is given.
+  await db.query(`update app_user set playback = '{"play":false}' where id = $1`, [users.ana!.id]);
+  assert.deepEqual([(await get(file)).json().code, (await get(list)).json().code, (await get(list.replace('index.m3u8', '0.m4s'))).json().code], ['playback-policy', 'playback-policy', 'playback-policy']);
+  await db.query(`update app_user set playback = '{}' where id = $1`, [users.ana!.id]);
+  assert.equal((await get(list)).statusCode, 200);
+  // A new password ends every link made before it.
+  const { rows: [had] } = await db.query<{ password_hash: string }>(`select password_hash from app_user where id = $1`, [users.ana!.id]);
+  await db.query(`update app_user set password_hash = 'another' where id = $1`, [users.ana!.id]);
+  assert.deepEqual([(await get(file)).statusCode, (await get(list)).statusCode], [403, 403]);
+  await db.query(`update app_user set password_hash = $2 where id = $1`, [users.ana!.id, had!.password_hash]);
+  assert.equal((await get(list)).statusCode, 200);
+
+  // The person's access is asked on every request: a title they may no longer play stops, and cannot be cast.
+  await db.query(`update app_user set rating_cap = 'PG' where id = $1`, [users.ana!.id]);
+  await db.query(`update work set metadata = '{"certification":"R"}' where id = (select work_id from file where id = $1)`, [copied]);
+  assert.deepEqual([(await get(file)).statusCode, (await get(list)).statusCode], [403, 403]);
+  assert.equal((await cast('ana', { sessionId: session.id })).statusCode, 404);
+  await db.query(`update app_user set rating_cap = null where id = $1`, [users.ana!.id]);
+  await db.query(`update work set metadata = '{}' where id = (select work_id from file where id = $1)`, [copied]);
+  assert.equal((await get(file, { range: 'bytes=0-9' })).statusCode, 206);
+
+  // The link ends with the session it was made for.
+  await call('POST', `/api/playback/sessions/${second.id}/stop`, 'ben');
+  await call('POST', `/api/playback/sessions/${session.id}/stop`, 'ana');
+  assert.deepEqual([(await get(file)).statusCode, (await get(list)).statusCode], [403, 403]);
+  assert.equal((await cast('ana', { sessionId: session.id })).statusCode, 404);
+  await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
+});
+
 test('who may convert: the person it was started for, while their rules and access allow it, up to the server’s limit', { skip }, async () => {
   assert.equal((await call('POST', '/api/video/transcodes', undefined, { fileId: copied, profile: chrome })).statusCode, 401);
   assert.equal((await begin(crypto.randomUUID())).statusCode, 404);
@@ -282,6 +368,13 @@ test('who may convert: the person it was started for, while their rules and acce
   assert.equal((await call('GET', t.playlist, 'ben')).statusCode, 404, 'someone else’s stream');
   assert.equal((await call('DELETE', `/api/video/transcodes/${t.id}`, 'ben')).statusCode, 404);
   assert.equal((await call('GET', t.playlist)).statusCode, 401);
+  // What is converting now is the admin's to see: whose it is, what it is, and how it is made.
+  assert.equal((await call('GET', '/api/video/transcodes', 'ben')).statusCode, 403);
+  await db.query(`update app_user set roles = '{admin}' where username = 'ben'`);
+  const listed = (await call('GET', '/api/video/transcodes', 'ben')).json() as { id: string; username: string; title: string; video: string; audio: string; state: string; durationSec: number }[];
+  assert.deepEqual(listed.map((c) => [c.id, c.username, c.title, c.video, c.audio]), [[t.id, 'ana', 'Test pattern', 'copy', 'aac']]);
+  assert.ok(['converting', 'ahead', 'idle'].includes(listed[0]!.state) && listed[0]!.durationSec > 19);
+  await db.query(`update app_user set roles = '{request}' where username = 'ben'`);
   // A title above the person's rating limit is not there for them, as everywhere else.
   await db.query(`update app_user set rating_cap = 'PG' where id = $1`, [users.ben!.id]);
   await db.query(`update work set metadata = '{"certification":"R"}' where id = (select work_id from file where id = $1)`, [encoded]);

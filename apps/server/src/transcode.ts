@@ -10,7 +10,7 @@ import { readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
 import { recordLog } from './diagnostics.ts';
@@ -18,10 +18,11 @@ import { createHardware, HARDWARE, testEncode, type HardwareChoice, type Hardwar
 import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
 import { AUDIO_KBPS, capToQuality, conversionKind, decidePlayback, type CapabilityProfile, type Conversion, type PlaybackDecision } from './playback-decision.ts';
-import { applyPolicy, fileKbps, isRemote, policyOf } from './playback-policy.ts';
+import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
 import { isImageSubtitle } from './mediainfo.ts';
 import { keyframesOf, type FileStream } from './streams.ts';
-import { playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
+import { castHeaders, castViewer, playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
+import type { User } from './auth.ts';
 
 /** Length of a segment in seconds: exact when the picture is re-encoded, the least when it is copied (cuts fall on keyframes). */
 export const SEGMENT_SEC = 6;
@@ -186,6 +187,18 @@ type Transcode = {
   want: number; usedAt: number;
   error: string | null;
 };
+
+/**
+ * Percent of one processor core each process is using, as `ps` reports it (100 is one whole core).
+ * ponytail: `ps` only, so nothing on Windows or in an image without it; the dashboard then shows no figure. Linux's
+ * `ps` averages over the process's life, not the last moment; sample /proc twice if a live figure is needed.
+ */
+export const cpuOf = (pids: number[]) => new Promise<Map<number, number>>((done) => {
+  if (!pids.length || process.platform === 'win32') return done(new Map());
+  execFile('ps', ['-o', 'pid=,%cpu=', '-p', pids.join(',')], { timeout: 2000 }, (_err, out) => done(new Map(
+    String(out ?? '').split('\n').map((l) => l.trim().split(/\s+/).map(Number)).filter((p) => p.length === 2 && p.every(Number.isFinite)) as [number, number][],
+  )));
+});
 
 export type TranscoderOptions = {
   /** Folder for segments. Each server process keeps its own subfolder; those of processes that are gone are removed. */
@@ -366,6 +379,15 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     },
     count: () => all.size,
     running: () => [...all.values()].filter((t) => t.proc).length,
+    /** What is being converted now, for the admin's dashboard. `pid` is for reading how much processor it uses. */
+    list: () => [...all.values()].map((t) => (advance(t), {
+      id: t.id, userId: t.userId, fileId: t.file.id, workId: t.file.workId, sessionId: t.sessionId, decision: t.decision, reasons: t.reasons,
+      video: t.plan.video, audio: t.plan.audio, height: t.plan.height, kbps: t.kbps, tonemap: t.plan.video !== 'copy' && t.plan.tonemap,
+      hardware: t.hardware ?? null,
+      // 'ahead' is ffmpeg paused because it is far enough in front of the viewer; 'idle' has no ffmpeg (it finished, or nobody is watching).
+      state: t.error ? 'failed' as const : !t.proc ? 'idle' as const : t.stopped ? 'ahead' as const : 'converting' as const,
+      madeSec: t.segments.starts[t.next] ?? t.segments.durationSec, durationSec: t.segments.durationSec, pid: t.proc?.pid ?? null,
+    })),
 
     /** Makes a transcode and starts ffmpeg at the segment that holds `startSec`. 'busy' when as many are running as allowed. */
     async create(input: { userId: string | null; file: PlayableFile; plan: TranscodePlan; segments: Segments; startSec?: number; kbps?: number | null; decision?: PlaybackDecision['decision']; reasons?: string[] }): Promise<Transcode | 'busy'> {
@@ -571,18 +593,18 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     });
   });
 
-  /** A transcode of the caller's, while they may still play its file. */
-  const own = async (req: FastifyRequest, id: string) => {
+  /** A transcode of the caller's (or of the person a cast ticket stands for), while they may still play its file. */
+  const own = async (req: FastifyRequest, id: string, user: User | undefined = req.user) => {
     const t = transcoder.get(id);
-    if (!t || t.userId !== (req.user?.id ?? null)) return undefined;
-    const policy = policyOf(req.user);
+    if (!t || t.userId !== (user?.id ?? null)) return undefined;
+    const policy = policyOf(user);
     // A stream made at home at the file's own bitrate does not follow the person out past their limit away from home.
     const over = isRemote(req) && policy.maxRemoteBitrateKbps != null && (t.kbps == null || t.kbps > policy.maxRemoteBitrateKbps);
     // Tied to a playback session, it ends with it: stopped by the viewer, by an admin, by a rule, or gone quiet.
     const session = t.sessionId;
     // (Read again after the query: a new session may have taken the stream over while it ran.)
     const ended = session != null && !(await db.query(`select 1 from playback_session where id = $1 and stopped_at is null`, [session])).rowCount && t.sessionId === session;
-    if (policy.transcode && !over && !ended && await playableFile(db, req.user, t.file.id)) return t;
+    if (policy.transcode && !over && !ended && await playableFile(db, user, t.file.id)) return t;
     await transcoder.remove(id); // their access or rules changed while it played
     return undefined;
   };
@@ -590,16 +612,30 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
   /** The playlist (index.m3u8), the init segment (init.mp4) and the segments (0.m4s, 1.m4s, …) of a transcode. */
   app.get<{ Params: { id: string; name: string } }>('/api/video/transcodes/:id/:name', {
     schema: { params: { type: 'object', properties: { id: uuid, name: { type: 'string', pattern: '^(index\\.m3u8|init\\.mp4|\\d{1,7}\\.m4s)$' } } } },
+  }, async (req, reply) => serve(req, reply, await own(req, req.params.id), req.params.name, Boolean(req.user)));
+
+  /** The same, for a cast device: by the ticket in its link, and only the stream of the file the ticket is for. */
+  app.get<{ Params: { ticket: string; id: string; name: string } }>('/api/video/cast/:ticket/:id/:name', {
+    schema: { params: { type: 'object', properties: { id: uuid, name: { type: 'string', pattern: '^(index\\.m3u8|init\\.mp4|\\d{1,7}\\.m4s)$' } } } },
   }, async (req, reply) => {
-    const t = await own(req, req.params.id);
+    castHeaders(reply);
+    const cast = await castViewer(db, req.params.ticket);
+    if (!cast) return reply.code(403).send({ error: 'This link is not valid or has ended' });
+    // The rules every play route is held to by the sign-in guard, which this route (no sign-in) goes round.
+    const why = playbackRefusal(req, cast.viewer, { kind: 'play' });
+    if (why) return reply.code(403).send({ error: why, code: 'playback-policy' });
+    const t = await own(req, req.params.id, cast.viewer);
+    return serve(req, reply, t?.file.id === cast.file.id ? t : undefined, req.params.name, true);
+  });
+
+  const serve = async (req: FastifyRequest, reply: FastifyReply, t: Awaited<ReturnType<typeof own>>, name: string, signedIn: boolean) => {
     if (!t) return reply.code(404).send({ error: 'This stream has ended. Start it again.', code: 'transcode-gone' });
-    const { name } = req.params;
     reply.header('x-content-type-options', 'nosniff');
     if (name === 'index.m3u8') return reply.header('cache-control', 'private, no-store').type('application/vnd.apple.mpegurl').send(playlist(t.segments));
     const i = name === 'init.mp4' ? null : Number.parseInt(name, 10);
     if (i != null && i >= t.segments.starts.length) return reply.code(404).send({ error: 'No such segment' });
     // The limit on streams at once is counted in playback sessions, so a stream cannot go far without one.
-    if (i != null && req.user && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS) {
+    if (i != null && signedIn && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS) {
       return reply.code(409).send({ error: 'Start a playback session for this stream to keep playing it.', code: 'no-session' });
     }
     let open = true;
@@ -617,9 +653,25 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     try { for (const f of files) length += statSync(f).size; } catch { return reply.code(404).send({ error: 'This part is no longer kept. Ask for it again.' }); }
     const body = Readable.from((async function* () { for (const f of files) yield* createReadStream(f); })());
     return reply.header('cache-control', 'private, max-age=3600').header('content-length', length).type('video/mp4').send(body);
-  });
+  };
 
   /** Stop converting and delete what was made. */
+  /** Admin: every stream being converted now, with who and what, how, and how much processor its ffmpeg is using. */
+  app.get('/api/video/transcodes', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can see what is being converted' });
+    const list = transcoder.list();
+    if (!list.length) return [];
+    const [{ rows: titles }, { rows: people }, cpu] = await Promise.all([
+      db.query<{ id: string; title: string }>(`select id, title from work where id = any($1::uuid[])`, [list.map((t) => t.workId)]),
+      db.query<{ id: string; username: string }>(`select id, username from app_user where id = any($1::uuid[])`, [list.map((t) => t.userId).filter(Boolean)]),
+      cpuOf(list.flatMap((t) => (t.pid ? [t.pid] : []))),
+    ]);
+    return list.map(({ pid, ...t }) => ({
+      ...t, title: titles.find((w) => w.id === t.workId)?.title ?? null, username: people.find((u) => u.id === t.userId)?.username ?? null,
+      hardwareName: t.hardware ? HARDWARE[t.hardware]?.name ?? t.hardware : null, cpuPercent: pid && t.state === 'converting' ? cpu.get(pid) ?? null : null,
+    }));
+  });
+
   app.delete<{ Params: { id: string } }>('/api/video/transcodes/:id', { schema: { params: { type: 'object', properties: { id: uuid } } } }, async (req, reply) => {
     const t = transcoder.get(req.params.id);
     if (!t || t.userId !== (req.user?.id ?? null)) return reply.code(404).send({ error: 'Stream not found' });

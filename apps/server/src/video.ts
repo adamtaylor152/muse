@@ -13,6 +13,7 @@ import { DEVICE, pickAudio, pickSubtitle, preferencesFor } from './playback-pref
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { isSealed, seal, unseal } from './secrets.ts';
+import { addressKind, localAddresses } from './port-mapping.ts';
 import { isImageSubtitle } from './mediainfo.ts';
 import { keyframeIndexEnabled, probeFileStreams, STREAM_COLS, type FileStream } from './streams.ts';
 
@@ -143,6 +144,68 @@ export async function signedStreamUrl(db: pg.Pool, fileId: string, userId: strin
   return { url: `/api/video/signed/${fileId}?${q}`, expiresAt: new Date(exp * 1000).toISOString() };
 }
 
+// ---------- Casting: a link a device on the network (an Apple TV, a Chromecast) fetches the stream with ----------
+// The device is not signed in, so the link carries its own proof: a ticket for one file, one person and one playback
+// session. It works while that session is open, and no longer than the file could take to watch; every request made
+// with it asks again whether the person may play the file.
+
+/** How long a cast link can live at most: twice the file's length and an hour, up to twelve hours. */
+const castTtlSec = (durationMs: number | null) => Math.min(12 * 3600, Math.round((durationMs ?? 0) / 500) + 3600);
+const castSign = (key: string, fileId: string, userId: string, stamp: string, sessionId: string, exp: number) =>
+  createHmac('sha256', key).update(`cast:${fileId}:${userId}:${stamp}:${sessionId}:${exp}`).digest('base64url');
+// The ticket names the session; the session says whose it is and which file, and the signature covers both.
+const TICKET = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(\d{1,12})\.([\w-]{43})$/;
+
+/** The ticket for a file played in a session of this person's. Undefined when the person is gone. */
+export async function castTicket(db: pg.Pool, file: PlayableFile, userId: string, sessionId: string, nowSec = Math.floor(Date.now() / 1000)) {
+  const user = await userStamp(db, userId);
+  if (!user) return undefined;
+  const exp = nowSec + castTtlSec(file.durationMs);
+  return { ticket: `${sessionId}.${exp}.${castSign(await signingSecret(db), file.id, userId, user.stamp, sessionId, exp)}`, expiresAt: new Date(exp * 1000).toISOString() };
+}
+
+/**
+ * Who a ticket stands for and what it plays, or undefined: forged, expired, its session over, or the person no longer
+ * allowed the file (their access as it is now, through playableFile).
+ */
+export async function castViewer(db: pg.Pool, ticket: string): Promise<{ viewer: User; file: PlayableFile; sessionId: string } | undefined> {
+  const m = TICKET.exec(ticket);
+  if (!m) return undefined;
+  const [, sessionId, e, s] = m as unknown as [string, string, string, string];
+  const exp = Number(e);
+  const { rows: [session] } = await db.query<{ userId: string; fileId: string | null }>(`select user_id as "userId", file_id as "fileId" from playback_session where id = $1 and stopped_at is null`, [sessionId]);
+  const user = session?.fileId ? await userStamp(db, session.userId) : undefined;
+  if (!session?.fileId || !user) return undefined;
+  const { userId, fileId } = session;
+  const given = Buffer.from(s), expected = Buffer.from(castSign(await signingSecret(db), fileId, userId, user.stamp, sessionId, exp));
+  if (given.length !== expected.length || !timingSafeEqual(given, expected) || exp < Date.now() / 1000) return undefined;
+  const file = await playableFile(db, user.viewer, fileId);
+  return file && { viewer: user.viewer, file, sessionId };
+}
+
+/** A cast device is another origin (a Chromecast reads HLS with script), and the ticket is all the proof there is. */
+export const castHeaders = (reply: FastifyReply) => reply.header('access-control-allow-origin', '*').header('access-control-allow-headers', 'range').header('access-control-expose-headers', 'content-range, content-length');
+
+/**
+ * The address a device on the same network can reach Muse at: the one this browser used, unless that is this computer
+ * alone (localhost), in which case the home-network address the Network page shows. Null when Muse listens only on
+ * this computer.
+ */
+export async function reachableBase(req: FastifyRequest, { host = process.env.HOST ?? '127.0.0.1', port = Number(process.env.PORT ?? 4000), addresses = localAddresses } = {}): Promise<string | null> {
+  const local = (h: string) => /^(localhost|[\w-]+\.localhost|127(\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)(:\d+)?$/i.test(h);
+  // What a reverse proxy says the browser asked for. Believed from anyone: the answer goes only to whoever sent the
+  // header, about their own session, so a made-up one spoils nobody's link but their own.
+  const first = (name: string) => { const h = req.headers[name]; return typeof h === 'string' ? h.split(',')[0]!.trim() : ''; };
+  const used = first('x-forwarded-host') || req.headers.host || '';
+  const scheme = /^https?$/.test(first('x-forwarded-proto')) ? first('x-forwarded-proto') : req.protocol;
+  if (/^([\w.-]+|\[[0-9a-f:]+\])(:\d+)?$/i.test(used) && !local(used)) return `${scheme}://${used}`;
+  if (/^(localhost|127(\.\d{1,3}){3}|::1)$/i.test(host)) return null; // listening on this computer only
+  // One address Muse was told to listen on, or (listening on all of them) the home-network one the Network page shows.
+  // ponytail: in a container that address and port are the container's own; open Muse by its network address there.
+  const lan = /^(0\.0\.0\.0|::)$/.test(host) ? (await addresses()).lan : host;
+  return lan && addressKind(lan) === 'private' ? `http://${lan}:${port}` : null;
+}
+
 const uuid = { type: 'string', format: 'uuid' } as const;
 const idParam = { type: 'object', properties: { id: uuid } } as const;
 const short = { type: 'string', minLength: 1, maxLength: 24 } as const;
@@ -229,6 +292,37 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (!file) return refused();
     return policyRefused(req, reply, user.viewer, file) ?? send(req, reply, file); // and their playback rules as they are now
   });
+
+  /**
+   * A link for a cast device: the file itself, or a converted stream of it (`transcodeId`), for the playback session
+   * the person is watching in. 409 when no device could reach this server.
+   */
+  app.post<{ Body: { sessionId: string; transcodeId?: string } }>('/api/video/cast', {
+    schema: { body: { type: 'object', required: ['sessionId'], additionalProperties: false, properties: { sessionId: uuid, transcodeId: uuid } } },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    const { rows: [session] } = await db.query<{ fileId: string | null }>(`select file_id as "fileId" from playback_session where id = $1 and user_id = $2 and stopped_at is null`, [req.body.sessionId, req.user.id]);
+    const file = session?.fileId ? await playableFile(db, req.user, session.fileId) : undefined;
+    if (!file) return reply.code(404).send({ error: 'Start playing it first' });
+    if (policyRefused(req, reply, req.user, file)) return reply;
+    const base = await reachableBase(req);
+    if (!base) return reply.code(409).send({ error: 'Muse is only listening on this computer, so another device cannot fetch the video from it. Open Muse by its address on your network, or let it listen there.', code: 'not-reachable' });
+    const made = await castTicket(db, file, req.user.id, req.body.sessionId);
+    if (!made) return reply.code(404).send({ error: 'Start playing it first' });
+    const at = `${base}/api/video/cast/${made.ticket}`;
+    return req.body.transcodeId
+      ? { url: `${at}/${req.body.transcodeId}/index.m3u8`, contentType: 'application/vnd.apple.mpegurl', expiresAt: made.expiresAt }
+      : { url: `${at}/file`, contentType: VIDEO_MIME[extname(file.path).toLowerCase()] ?? 'application/octet-stream', expiresAt: made.expiresAt };
+  });
+
+  /** The file by cast ticket, with Range: no sign-in, while the ticket holds and the person's playback rules allow. */
+  app.get<{ Params: { ticket: string } }>('/api/video/cast/:ticket/file', async (req, reply) => {
+    castHeaders(reply);
+    const cast = await castViewer(db, req.params.ticket);
+    if (!cast) return reply.code(403).send({ error: 'This link is not valid or has ended' });
+    return policyRefused(req, reply, cast.viewer, cast.file) ?? send(req, reply, cast.file);
+  });
+  app.options('/api/video/cast/*', async (_req, reply) => castHeaders(reply).code(204).send());
 
   /**
    * Can this client play this file as it is? The client sends what it can play; the answer is direct play, or what
