@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://muse360.tv">
-  <img src="https://muse360.tv/assets/og-card.jpg?v=2" alt="Muse 360 — Movies, TV, and Music. One living-room home." width="100%" />
+  <img src="https://muse360.tv/assets/og-card.jpg?v=2" alt="Muse 360: a media server and library manager for films, shows and music." width="100%" />
 </a>
 
 <br />
@@ -45,7 +45,7 @@ Point Muse 360 at the folders that hold your films, shows and music. It reads th
 **It plays your files.**
 
 - A player in the browser, on a phone as an installable web app, and through a documented [client API](docs/API.md) for other apps.
-- Files a device can play are sent as they are. Anything else is converted while it plays, with hardware acceleration where the machine has it (Intel, AMD, NVIDIA, Apple) and software where it does not. See [docs/FFMPEG.md](docs/FFMPEG.md).
+- Files a device can play are sent as they are. Anything else is converted while it plays, in software, or with hardware acceleration where the machine has it. Apple VideoToolbox is tested on a Mac running Muse 360 outside Docker; the Intel, AMD and NVIDIA encoders are built in but not yet proven on real hardware, and AMD needs a driver added to the image. See [docs/FFMPEG.md](docs/FFMPEG.md).
 - Audio and subtitle tracks to choose from, subtitles drawn into the picture when a device cannot show them, HDR converted for ordinary screens, previews over the seek bar, and resume where you left off.
 - Each title page says which file will play and whether it has to be converted before you press Play.
 
@@ -54,11 +54,11 @@ Point Muse 360 at the folders that hold your films, shows and music. It reads th
 - Accounts for each person, and profiles under an account with an optional PIN.
 - Per person: which libraries they see, an age-rating limit, how many streams at once, whether they may play away from home and at what bitrate.
 - Watched state, Continue watching and a watchlist for each profile.
-- Collections and playlists, made by hand or by rules.
+- Collections, made by hand or by rules, and playlists.
 
 **It can be reached from outside your home.**
 
-- Muse 360 can ask the router to open a port, tests from outside that it can be reached, and tells you plainly when it cannot.
+- Muse 360 can ask the router to open a port, can test from outside whether it is reachable, and tells you plainly when it is not.
 - Works behind a reverse proxy, under a subpath if you want one.
 - No relay: your streams go from your server to your device and nowhere else.
 
@@ -178,13 +178,13 @@ Every title has one internal identity linked to these catalogues, so a merged or
 
 ---
 
-## Quick Start (Docker Compose)
+## Quick start (Docker Compose)
 
 1. **Clone and configure environment variables:**
    ```bash
    cp .env.example .env
    ```
-   Edit `.env` to set your timezone (`TZ`), file ownership (`PUID`, `PGID`, `UMASK` — defaults `1000:1000` / `002`; Unraid typically uses `PUID=99`, `PGID=100`, `UMASK=002`), database password (`POSTGRES_PASSWORD`, before the first start), and optional metadata API keys (`TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `ACOUSTID_KEY`, `OPENSUBTITLES_API_KEY`).
+   Edit `.env` to set the folder on this machine that holds your films, shows and music (`MEDIA_DIR`; it appears inside the container as `/media`, and defaults to `./media`), your timezone (`TZ`), file ownership (`PUID`, `PGID`, `UMASK` — defaults `1000:1000` / `002`; Unraid typically uses `PUID=99`, `PGID=100`, `UMASK=002`), database password (`POSTGRES_PASSWORD`, before the first start), and optional metadata API keys (`TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `ACOUSTID_KEY`, `OPENSUBTITLES_API_KEY`).
 
 2. **Start PostgreSQL 17 and Muse 360 (prebuilt multi-arch `amd64`/`arm64` image from GHCR):**
    ```bash
@@ -195,7 +195,7 @@ Every title has one internal identity linked to these catalogues, so a merged or
 3. **Open Muse 360:**
    Visit **`http://localhost:4000`** (migrations run automatically). Setup asks for an owner account and your media folders, scans them while you watch, and you can press Play as soon as the first titles appear. Connecting Plex, Jellyfin or anything else is optional. Next: [Getting started](docs/GETTING_STARTED.md).
 
-> **Finding your other apps during setup:** `compose.yaml` mounts `/var/run/docker.sock:/var/run/docker.sock:ro` by default so the first-time setup wizard can find other media apps running beside it (Plex, Jellyfin, Emby, and library managers or download clients you already use), read their connection details on the server, and work out the path mappings for you. Once setup completes, Muse 360 prompts you to remove that single volume line and run `docker compose --profile app up -d` to harden your container (or point `MUSE_DOCKER_HOST` at a read-only `docker-socket-proxy`).
+> **Finding your other apps during setup (optional):** start once with `docker compose -f compose.yaml -f compose.autodiscover.yaml --profile app up -d` and the setup wizard can find other media apps running beside it (Plex, Jellyfin, Emby, and library managers or download clients you already use), read their connection details on the server, and work out the path mappings for you. This gives the container the Docker socket, which is full control of Docker on that machine, so when setup is done go back to `docker compose --profile app up -d`, or point `MUSE_DOCKER_HOST` at a read-only `docker-socket-proxy` instead. The plain `compose.yaml` does not mount it.
 >
 > **One mount for everything:** mount your media under one container path (for example `/media`). Files that are moved or imported within it are linked rather than copied, so they take no extra space.
 >
@@ -209,7 +209,7 @@ Install **Muse360** from the official Unraid Community Applications template rep
 
 ---
 
-## Local Development
+## Local development
 
 **Requirements:** Node.js `>= 22.18`, `pnpm` (`11.x`), and Docker (for local PostgreSQL 17).
 
@@ -225,7 +225,7 @@ pnpm db:migrate
 pnpm dev
 ```
 
-### Useful Scripts
+### Useful scripts
 
 | Command | Description |
 | :--- | :--- |
@@ -270,7 +270,7 @@ pnpm dev
 
 ---
 
-## Responsible Use & Attributions
+## Responsible use and attributions
 
 Muse 360 is strictly self-hosted library organization, metadata, request, and analytics software for media you legally own, record, archive from the public domain, or manage on your personal server. Muse 360 is not intended to infringe upon any copyright holders’ rights. Please use it responsibly.
 

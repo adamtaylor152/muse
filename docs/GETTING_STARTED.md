@@ -7,7 +7,7 @@ Install first with the [Quick start](../README.md#quick-start-docker-compose), t
 ## 1. First run
 
 1. **Create the owner account.** The first person to open a new server makes the account that owns it. Use a strong password: it protects everything else.
-2. **Add your folders.** Setup asks where your films, shows and music are. Add one folder for each kind, as the server sees them (in Docker, the path inside the container, for example `/media/Movies`).
+2. **Add your folders.** Setup asks where your films, shows and music are. Add one folder for each kind, as the server sees them. In Docker that is the path inside the container: the folder you set as `MEDIA_DIR` appears as `/media`, so films in its `Movies` folder are at `/media/Movies`.
    - Films: one folder per film, named `Title (Year)`.
    - Shows: one folder per show, with season folders or files named with their season and episode (`S01E02`).
    - Music: one folder per artist, with a folder per album.
@@ -18,7 +18,7 @@ You can change any of this later under **Settings → Folders** and **Settings �
 
 ### When a title is not recognised
 
-A film that no catalogue matches is still added under its folder name, and it plays. Open it and pick the right match, or rename its folder to `Title (Year)` and it is matched on the next scan. Shows and artists that are not recognised are listed under **Activity → Needs attention** with what to do about each.
+A film that no catalogue matches is still added under its folder name, and it plays. Open it and pick the right match, or rename its folder to `Title (Year)` and it is matched on the next scan. Shows that are not recognised are listed under **Activity → Needs attention** with what to do about each; a show plays once it is matched. An artist is added under its folder name, and gets albums and artwork when that name matches MusicBrainz exactly, so name artist folders as MusicBrainz does.
 
 ## 2. Playing something
 
@@ -35,26 +35,26 @@ Settings that affect playback:
 | :--- | :--- |
 | **Settings → Player** | Where the Play button takes you first, when a title can be played in more than one place. |
 | **Settings → Audio and subtitles** | Your own languages, and whether the next episode plays by itself. |
-| **Settings → Watched and resume** | When a title counts as watched, and what Continue watching shows. |
+| **Settings → Watched and resume** | When a title counts as watched, and what Continue watching shows. Admins only. |
 | **Settings → Transcoder** | Hardware acceleration, how many streams may be converted at once, and a self-test that shows it working. Admins only. |
-| **Settings → Direct play** | Finds the files that most often have to be converted, so you can see why. Admins only. |
+| **Settings → Direct play** | Lists files whose container, sound or subtitles make devices convert them, and can fix them without re-encoding the picture. Admins only. |
 | **Settings → Dashboard** | What the server is doing now: who is watching what, what is being converted and how hard that is working the machine, scans, disk space and recent sign-ins. Admins only. |
 
 ### Hardware acceleration
 
-Converting video on a graphics chip is far lighter on the processor. Muse 360 looks for what the machine has when it starts and uses it; if it fails on a stream, that stream carries on in software. In Docker the container has to be given the device first: see [Hardware transcoding in Docker](FFMPEG.md#hardware-transcoding-in-docker). Then run the self-test under **Settings → Transcoder**.
+Converting video on a graphics chip is far lighter on the processor. Muse 360 looks for what the machine has when it starts and uses it; if it fails as a stream starts, that stream is converted in software instead. In Docker the container has to be given the device first: see [Hardware transcoding in Docker](FFMPEG.md#hardware-transcoding-in-docker). Then run the self-test under **Settings → Transcoder**.
 
 ## 3. Reaching Muse 360 from outside your home
 
 At home, any device on your network opens Muse 360 at the server's address. To use it elsewhere, the server has to be reachable from the internet. There are three ways; pick one. In every case streams go straight from your server to your device: Muse 360 has no relay in between.
 
-**Let Muse 360 open a port (simplest).** Under **Settings → Network → Remote access**, turn on **Open a port on the router automatically**. Muse 360 asks the router to pass a port to it and keeps it open. The page then tests from outside whether the server can be reached, and says so plainly if it cannot (most often because the router has this feature turned off, or because your internet provider puts several customers behind one address).
+**Let Muse 360 open a port.** Under **Settings → Network → Remote access**, turn on **Open a port on the router automatically**. Muse 360 asks the router to pass a port to it and keeps it open. In Docker this needs host networking; with the published port from the Quick start, forward a port on the router yourself instead. Then press **Test from outside**: the page says whether the server can be reached, and plainly why if it cannot (most often because the router has this feature turned off, or because your internet provider puts several customers behind one address). The test is run by Muse 360's cloud service, so it is not available when `MUSE_AGGREGATOR_URL` is turned off.
 
 **Forward a port yourself.** Set up port forwarding on the router to the server's port, then enter the outside port under **Port you forwarded by hand** so Muse 360 can test it and tell its apps.
 
 **Use a reverse proxy.** If you already run Caddy, Nginx, Traefik or similar with a domain name and HTTPS, point it at Muse 360. Two settings matter:
 
-- Set `MUSE_TRUSTED_PROXIES` to the proxy's address (or a range, comma-separated), and have the proxy send `X-Forwarded-For`. Muse 360 uses this to tell who is at home and who is away, and to count failed sign-ins per person rather than per proxy. Without it, the limits below cannot work properly.
+- Set `MUSE_TRUSTED_PROXIES` to the proxy's address (or a range, comma-separated), and have the proxy send `X-Forwarded-For`. Muse 360 uses this to tell who is at home and who is away, and to count failed sign-ins per address rather than counting everyone as the proxy. Without it, the limits below cannot work properly.
 - Hosting under a subpath such as `/muse` works without extra configuration.
 
 Whichever you choose:
@@ -73,7 +73,7 @@ Whichever you choose:
 - whether they may **Play away from home**, and at what quality;
 - whether the server may **Convert files their device can't play**.
 
-**Profiles** are for the people who share one account, such as children on a parent's sign-in. Under **Settings → Profiles**, add a profile with a name, a picture, and if you want a PIN and a rating limit. Each profile has its own watched state, Continue watching and watchlist. Signing in shows **Who's watching?**, and you can switch from the account menu at any time; a profile with a PIN asks for it.
+**Profiles** are for the people who share one account, such as children on a parent's sign-in. Under **Settings → Profiles**, add a profile with a name and, if you want, a PIN and a rating limit; give it a picture afterwards by editing it. Each profile has its own watched state, Continue watching and watchlist. To use a device as someone else, choose them under **Who's watching?** on the same page; a profile with a PIN asks for it.
 
 To sign in a TV or an app that is awkward to type on, open **Settings → Devices → Sign in a TV or app** on your phone or computer and enter the code the device shows.
 
@@ -81,7 +81,7 @@ To sign in a TV or an app that is awkward to type on, open **Settings → Device
 
 Muse 360 does not need another media server. If you already have one, connect it under **Settings → Plex and Jellyfin** and the two work side by side:
 
-- people can sign in with the account they already have;
+- people can sign in with the Plex or Jellyfin account they already have;
 - what is watched there counts in Muse 360's history and statistics;
 - **Settings → Move from another app** brings people, watch history, collections and playlists across. It shows what would change first, and you choose the parts.
 
