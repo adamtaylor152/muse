@@ -135,6 +135,12 @@ export function coreRoutes(
     // No libraryId: a new folder joins the default library of its kind (created on first use by the database trigger),
     // and a folder that is already known stays in its library unless its kind changes.
     let row: { id: string; path: string; kind: string; libraryId: string };
+    // A named library must be of this kind: checked here, because for a folder already in that library the database
+    // would read the unchanged id as "none given" and quietly pick the new kind's default.
+    if (req.body.libraryId) {
+      const { rows: [l] } = await db.query<{ kind: string }>(`select kind from library where id = $1`, [req.body.libraryId]);
+      if (l?.kind !== req.body.kind) return libraryMismatch(db, req.body.libraryId, reply);
+    }
     try {
       row = (await db.query<{ id: string; path: string; kind: string; libraryId: string }>(
         `insert into root_folder (path, kind, library_id) values ($1, $2, $3)
@@ -187,10 +193,16 @@ export function coreRoutes(
         return { id: oldRoot.id, path: oldPath, kind: oldRoot.kind, worksUpdated: 0, filesUpdated: 0, merged: false };
       }
 
-      const { rows: [existingTarget] } = await client.query<{ id: string; path: string; kind: string }>(
-        `select id, path, kind from root_folder where path = $1 and id <> $2 for update`,
+      const { rows: [existingTarget] } = await client.query<{ id: string; path: string; kind: string; sameLibrary: boolean }>(
+        `select id, path, kind, library_id = (select library_id from root_folder where id = $2) as "sameLibrary"
+           from root_folder where path = $1 and id <> $2 for update`,
         [newPath, oldRoot.id],
       );
+      // Merging into a folder of another library would move its titles there unasked.
+      if (existingTarget && !existingTarget.sameLibrary) {
+        await client.query('rollback');
+        return reply.code(409).send({ error: 'That path is already a folder in another library. Move one of the two folders into the other’s library first, then remap.' });
+      }
       const targetRootId = existingTarget?.id ?? oldRoot.id;
       const oldPrefix = oldPath === '/' ? '/' : `${oldPath}/`;
       const newPrefix = newPath === '/' ? '/' : `${newPath}/`;

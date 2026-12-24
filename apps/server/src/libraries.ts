@@ -22,7 +22,7 @@ const optionsTooBig = (o?: Record<string, unknown>) => o !== undefined && Buffer
 
 const SELECT = `
   select l.id, l.name, l.kind, l.is_default as "isDefault", l.options, l.created_at as "createdAt", l.updated_at as "updatedAt",
-         (select count(*) from work w join root_folder r on r.id = w.root_folder_id where r.library_id = l.id)::int as works,
+         (select count(*) from work w join root_folder r on r.id = w.root_folder_id where r.library_id = l.id and w.added_at is not null and w.status = 'active')::int as works,
          coalesce((select json_agg(json_build_object('id', r.id, 'path', r.path) order by r.path) from root_folder r where r.library_id = l.id), '[]') as folders
     from library l`;
 
@@ -54,7 +54,8 @@ export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
         `insert into library (name, kind, options) values ($1, $2, $3) returning id`,
         [req.body.name.trim(), req.body.kind, JSON.stringify(req.body.options ?? {})],
       );
-      return reply.code(201).send((await listLibraries(db, { id: row!.id, admin: true }))[0]);
+      const [library] = await listLibraries(db, { id: row!.id, admin: true });
+      return library ? reply.code(201).send(library) : reply.code(404).send({ error: 'Library not found' }); // deleted in between
     } catch (err) {
       if (pgCode(err) === '23505') return reply.code(409).send({ error: 'A library with that name already exists' });
       throw err;
@@ -74,7 +75,8 @@ export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
         [req.params.id, req.body.name?.trim() ?? null, req.body.options ? JSON.stringify(req.body.options) : null],
       );
       if (!r.rowCount) return reply.code(404).send({ error: 'Library not found' });
-      return (await listLibraries(db, { id: req.params.id, admin: true }))[0];
+      const [library] = await listLibraries(db, { id: req.params.id, admin: true });
+      return library ?? reply.code(404).send({ error: 'Library not found' }); // deleted in between
     } catch (err) {
       if (pgCode(err) === '23505') return reply.code(409).send({ error: 'A library with that name already exists' });
       throw err;

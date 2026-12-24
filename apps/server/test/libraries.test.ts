@@ -1,6 +1,6 @@
 // Libraries group root folders of one kind; existing installs get one per kind without user action.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -104,16 +104,27 @@ test('create, rename, set options, move folders between libraries, delete', { sk
   assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', payload: { path: dir, kind: 'series' } })).json().libraryId, tv.id);
   assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', payload: { path: dir, kind: 'movie', libraryId: lib.id } })).json().libraryId, lib.id);
   assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', payload: { path: dir, kind: 'movie', libraryId: crypto.randomUUID() } })).statusCode, 404);
+  // Naming the library it is already in, with another kind, is still a mismatch: nothing changes.
+  assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', payload: { path: dir, kind: 'series', libraryId: lib.id } })).statusCode, 400);
+  assert.deepEqual((await db.query(`select kind, library_id from root_folder where id = $1`, [folderId])).rows[0], { kind: 'movie', library_id: lib.id });
   assert.equal((await app.inject({ method: 'POST', url: '/api/libraries', payload: { name: 'Big', kind: 'movie', options: { blob: 'x'.repeat(20_000) } } })).statusCode, 400);
   const roots = (await app.inject({ url: '/api/root-folders' })).json() as { id: string; libraryId: string }[];
   assert.equal(roots.find((r) => r.id === folderId)!.libraryId, lib.id);
 
   // Works are counted through the library's folders.
-  await db.query(`insert into work (kind, title, root_folder_id) values ('movie', 'Big Buck Bunny', $1)`, [folderId]);
+  // Works in the library are counted through its folders; one no longer in the library is not.
+  await db.query(`insert into work (kind, title, root_folder_id, added_at) values ('movie', 'Big Buck Bunny', $1, now()), ('movie', 'Sintel', $1, null)`, [folderId]);
   const got = (await app.inject({ url: `/api/libraries/${lib.id}` })).json() as Lib;
   assert.deepEqual([got.works, got.folders], [1, [{ id: folderId, path: got.folders![0]!.path }]]);
 
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/libraries/${lib.id}` })).statusCode, 409, 'a library with folders stays');
+  // Remapping a folder onto one in another library would move its titles there unasked: refused.
+  const sub = join(dir, 'more');
+  await mkdir(sub);
+  const other = (await app.inject({ method: 'POST', url: '/api/root-folders', payload: { path: sub, kind: 'movie' } })).json();
+  assert.notEqual(other.libraryId, lib.id);
+  assert.equal((await app.inject({ method: 'POST', url: `/api/root-folders/${other.id}/remap`, payload: { path: dir } })).statusCode, 409);
+  assert.equal((await db.query(`select count(*)::int as n from root_folder where id = $1`, [other.id])).rows[0].n, 1);
   const movies = (await list()).find((l) => l.name === 'Movies')!;
   assert.equal((await app.inject({ method: 'PATCH', url: `/api/root-folders/${folderId}`, payload: { libraryId: tv.id } })).statusCode, 400);
   const moved = await app.inject({ method: 'PATCH', url: `/api/root-folders/${folderId}`, payload: { libraryId: movies.id } });
