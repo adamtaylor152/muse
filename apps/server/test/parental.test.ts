@@ -103,6 +103,12 @@ test('a child profile is held to another country’s ratings, to tags and to set
   mum = await as('mum'); // switching moved that session to the profile
   const systems = (await call('GET', '/api/ratings', kid)).json() as { us: string[]; systems: { country: string; ratings: string[] }[] };
   assert.ok(systems.us.includes('PG-13') && systems.systems.find((s) => s.country === 'GB')!.ratings.includes('12'));
+  // What a holder limited to PG-13 may give a profile: nothing looser, in any country's system; a limit Muse does not know filters nothing.
+  const within = (await call('GET', '/api/ratings?within=PG-13', kid)).json() as typeof systems;
+  assert.deepEqual([within.us.includes('PG-13'), within.us.includes('R'), within.us.includes('TV-MA')], [true, false, false]);
+  const gb = within.systems.find((s) => s.country === 'GB')!.ratings;
+  assert.deepEqual([gb.includes('12'), gb.includes('15'), gb.includes('18')], [true, false, false]);
+  assert.deepEqual((await call('GET', '/api/ratings?within=nonsense', kid)).json(), systems);
 
   const seen = async (who: { cookie: string }) => {
     const r = await call('GET', '/api/library', who);

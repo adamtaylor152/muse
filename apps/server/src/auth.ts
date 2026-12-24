@@ -289,6 +289,23 @@ export function jellyfinRatingCap(maxRating?: number): string | undefined {
   return undefined;
 }
 
+/**
+ * A managed profile's limit is never looser than its account's: after the account's limit is set to `cap`, by an admin
+ * or by a limit brought over from Plex or Jellyfin, its profiles are brought down to it, and their open pages are told.
+ * The central check already holds a profile to its account's limit; this keeps what is stored, and shown, in step.
+ */
+async function clampProfiles(q: Q, accountId: string, cap: string | null | undefined, emit = true): Promise<string[]> {
+  if (!cap) return [];
+  const clamped: string[] = [];
+  for (const p of (await q.query<{ id: string; cap: string | null }>(`select id, rating_cap as cap from app_user where parent_id = $1`, [accountId])).rows) {
+    if (p.cap && !overCap(p.cap, cap)) continue;
+    await q.query(`update app_user set rating_cap = $2 where id = $1`, [p.id, cap]);
+    clamped.push(p.id);
+  }
+  if (emit) for (const id of clamped) authEvents.emit('user-revoked', id);
+  return clamped;
+}
+
 /** Returns the stricter of an existing cap and a newly observed server cap (never silently loosens an admin cap). */
 function stricterCap(existing: string | null | undefined, incoming: string | undefined): string | null {
   if (!existing) return incoming ?? null;
@@ -592,10 +609,11 @@ export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: 
     const avatarData = ju.hasAvatar ? await fetchJellyfinAvatarDataUrl(srv.client, ju.id) : null;
     const r = await db.query(
       `update app_user set jellyfin_id = $2, rating_cap = coalesce(rating_cap, $3), avatar = coalesce(avatar, $4)
-       where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null and parent_id is null limit 1)`,
+       where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null and parent_id is null limit 1)
+       returning id, rating_cap as cap`,
       [ju.name, ju.id, cap ?? null, avatarData],
     );
-    if (r.rowCount) { act('link'); continue; }
+    if (r.rowCount) { await clampProfiles(db, r.rows[0].id, r.rows[0].cap); act('link'); continue; }
     await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap });
     act('add');
   }
@@ -964,6 +982,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         `update app_user set jellyfin_id = $2, avatar = coalesce(avatar, $3), rating_cap = $4 where id = $1`,
         [req.user.id, auth.user.id, avatarData, nextCap],
       );
+      await clampProfiles(db, req.user.id, nextCap);
     } catch (e) {
       if ((e as { code?: string }).code === '23505') {
         return reply.code(409).send({ error: 'That Jellyfin/Emby account is already linked to someone else’s MUSE account.' });
@@ -1020,6 +1039,16 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     }
     const profile = (await homeOf(req.user.id)).find((h) => String(h.id) === req.params.id);
     if (!profile) return reply.code(404).send({ error: 'That profile isn’t in your Plex Home.' });
+    // Someone with limits here gets out of them only past a PIN: a profile without one would be an open door to
+    // whatever that profile may see. Moving to a profile Plex limits at least as tightly opens nothing, so that is
+    // allowed (one child to another). A limit in another country's system has no exact equal in Plex's, so it needs
+    // the PIN. Someone limited by tags or chosen libraries never gets here (the guard refuses them this route); they
+    // are named below so that stays true if the guard changes.
+    const scope = scopeFor(req.user);
+    const theirs = plexRatingCap(profile);
+    const mine = req.user.ratingCap;
+    const opensMore = !!scope && (!theirs || !mine || mine.includes(':') || overCap(theirs, mine) || !!(scope.libraries || scope.blockedTags || scope.allowedTags || scope.account));
+    if (!profile.pin && opensMore) return reply.code(403).send({ error: `Your account has limits, so it can only switch to a profile that has a PIN. ${profile.username} has none.` });
     if (profile.pin && !req.body?.pin) return reply.code(400).send({ error: `Enter ${profile.username}’s PIN.` });
     let token: string;
     try {
@@ -1032,7 +1061,17 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const cap = plexRatingCap(profile);
     let id = (await db.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)])).rows[0]?.id;
     id ??= (await linkByEmail(db, pu)) ?? (await addUser(db, { username: pu.username || profile.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? profile.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: cap }));
-    if (cap) await db.query(`update app_user set rating_cap = $2 where id = $1`, [id, cap]); // Plex's restriction is the one that counts
+    // Plex's restriction tightens the limit here and never loosens it: a limit an admin set in Muse stays, or a
+    // child could raise their own by switching to themselves with their own PIN.
+    const { rows: [target] } = await db.query<{ roles: string[]; cap: string | null; parental: Parental | null }>(`select roles, rating_cap as cap, parental from app_user where id = $1`, [id]);
+    const nextCap = target!.roles.includes('admin') ? target!.cap : stricterCap(target!.cap, cap);
+    // Without a PIN, the account behind the profile must not allow more than the caller has either: Plex's limit says
+    // nothing about what Muse lets that account see (an admin, unrated titles, a looser limit kept from before).
+    if (!profile.pin && scope && (target!.roles.includes('admin') || !nextCap || overCap(nextCap, mine!) || (!!target!.parental?.allowUnrated && !req.user.parental?.allowUnrated))) {
+      return reply.code(403).send({ error: `Your account has limits, so it can only switch to a profile that has a PIN. ${profile.username} has none.` });
+    }
+    if (nextCap !== target!.cap) await db.query(`update app_user set rating_cap = $2 where id = $1`, [id, nextCap]);
+    await clampProfiles(db, id, nextCap);
     await savePlexToken(db, id, token, pu);
     // The browser's session becomes the profile's: the old one ends.
     const cookie = sessionCookie(req);
@@ -1175,6 +1214,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         const nextCap = stricterCap(existing.rating_cap, cap);
         if (nextCap !== existing.rating_cap) {
           await db.query(`update app_user set rating_cap = $2 where id = $1`, [id, nextCap]);
+          await clampProfiles(db, id, nextCap);
         }
       }
       if (avatarData) {
@@ -1418,14 +1458,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
           b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null, rules ? JSON.stringify(rules) : null, parental ? JSON.stringify(parental) : null],
       );
       // A managed profile's limit is never looser than its account's: tightening the account tightens them too.
-      const clamped: string[] = [];
-      if (b.ratingCap) {
-        for (const p of (await c.query<{ id: string; cap: string | null }>(`select id, rating_cap as cap from app_user where parent_id = $1`, [req.params.id])).rows) {
-          if (p.cap && !overCap(p.cap, b.ratingCap)) continue;
-          await c.query(`update app_user set rating_cap = $2 where id = $1`, [p.id, b.ratingCap]);
-          clamped.push(p.id);
-        }
-      }
+      const clamped = await clampProfiles(c, req.params.id, b.ratingCap, false); // told once the change is committed
       await c.query('commit');
       for (const id of clamped) authEvents.emit('user-revoked', id);
       if (r.rowCount && b.password) {

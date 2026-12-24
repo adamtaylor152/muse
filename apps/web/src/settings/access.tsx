@@ -1,6 +1,6 @@
 // What Muse 360 itself enforces about people: which libraries each person sees, what they may play, the devices
 // they are signed in on, and the profiles in a household.
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent, type SelectHTMLAttributes } from 'react';
 import { ago, api, useApi } from '../api.ts';
 import { canDo, signOut as signOutHere, useMe } from '../auth.tsx';
 import { clearSessionOfflineCaches } from '../music-offline.ts';
@@ -26,28 +26,42 @@ type RatingSystems = { us: string[]; systems: { country: string; name: string; r
 /** How a limit reads: "PG-13", or "12 (GB)" for one in another country's system (stored as "GB:12"). */
 const capText = (cap: string) => (cap[2] === ':' ? `${cap.slice(3)} (${cap.slice(0, 2)})` : cap);
 
-/** Every rating a limit can be set to: US ones, then each other country's. A stored one this list lacks is still shown. */
-function RatingOptions({ value }: { value: string | null }) {
-  const { data } = useApi<RatingSystems>('/ratings');
-  const known = value && (RATINGS.includes(value) || data?.systems.some((s) => s.ratings.some((r) => `${s.country}:${r}` === value)));
+/**
+ * Every rating a limit can be set to: US ones, then each other country's. A stored one this list lacks is still shown.
+ * `within` is the limit of the person setting it: nothing looser is offered, since the server would refuse it.
+ */
+function RatingSelect({ within, ...select }: { within?: string | null } & SelectHTMLAttributes<HTMLSelectElement>) {
+  const { data } = useApi<RatingSystems>(within ? `/ratings?within=${encodeURIComponent(within)}` : '/ratings');
+  const value = typeof select.value === 'string' && select.value ? select.value : null;
+  const us = within ? RATINGS.filter((r) => data?.us.includes(r)) : RATINGS;
+  const known = value && (us.includes(value) || data?.systems.some((s) => s.ratings.some((r) => `${s.country}:${r}` === value)));
   return (
-    <>
-      <option value="">No limit</option>
+    // Keyed on the list arriving: the choices change then, and a select keeps showing the right one only if it starts again.
+    <select key={data ? 'ready' : 'loading'} {...select}>
+      {/* Under a limited holder a profile with nothing stored is held to the holder's limit; say so, not the first rating in the list. */}
+      {(!within || select.value === '') && <option value="">{within ? `Same as your account (${capText(within)})` : 'No limit'}</option>}
       {value && !known && <option value={value}>{capText(value)}</option>}
-      <optgroup label="United States">{RATINGS.map((r) => <option key={r}>{r}</option>)}</optgroup>
+      {us.length > 0 && <optgroup label="United States">{us.map((r) => <option key={r}>{r}</option>)}</optgroup>}
       {data?.systems.map((s) => (
         <optgroup key={s.country} label={s.name}>
           {[...new Set(s.ratings)].map((r) => <option key={r} value={`${s.country}:${r}`}>{capText(`${s.country}:${r}`)}</option>)}
         </optgroup>
       ))}
-    </>
+    </select>
   );
 }
 
 const tagList = (text: string) => [...new Set(text.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean))];
 
 /** The rows that decide which titles someone sees: a rating limit, unrated titles, and tags. */
-function SeeRows({ cap, parental, save }: { cap: string | null; parental: Parental | undefined; save: (change: { ratingCap?: string | null; parental?: object }) => void }) {
+function SeeRows({ cap, parental, account, save }: {
+  cap: string | null; parental: Parental | undefined;
+  /** For a managed profile: its account holder's own limit and whether the holder sees unrated titles. Both bind the profile. */
+  account?: { cap: string | null; allowUnrated: boolean };
+  save: (change: { ratingCap?: string | null; parental?: object }) => void;
+}) {
+  // The holder's limit hides unrated titles for the whole account unless the holder lets them through.
+  const unratedHidden = !!account?.cap && !account.allowUnrated;
   const tags = (key: 'blockedTags' | 'allowedTags', label: string, hint: string) => {
     const now = (parental?.[key] ?? []).join(', ');
     return (
@@ -62,11 +76,11 @@ function SeeRows({ cap, parental, save }: { cap: string | null; parental: Parent
     <>
       <SettingRow label="Highest rating" hint={cap ? 'Titles rated above this are hidden, and can’t be opened by link. A title is judged by its rating in the country you pick, or its US rating when that country hasn’t rated it.' : undefined}
         control={(ids) => (
-          <select {...ids} value={cap ?? ''} onChange={(e) => save({ ratingCap: e.target.value || null })}>
-            <RatingOptions value={cap} />
-          </select>
+          <RatingSelect {...ids} within={account?.cap} value={cap ?? ''} onChange={(e) => save({ ratingCap: e.target.value || null })} />
         )} />
-      {cap && <SettingSwitch label="Show titles with no rating" hint="When off, a film or show that has no rating is hidden." checked={!!parental?.allowUnrated} onChange={(on) => save({ parental: { allowUnrated: on || null } })} />}
+      {cap && <SettingSwitch label="Show titles with no rating"
+        hint={unratedHidden ? 'Your own account hides titles with no rating, so this profile does too. To change it, turn this on for your own profile first.' : 'When off, a film or show that has no rating is hidden.'}
+        checked={!unratedHidden && !!parental?.allowUnrated} disabled={unratedHidden} onChange={(on) => save({ parental: { allowUnrated: on || null } })} />}
       {tags('blockedTags', 'Hide titles tagged', 'Tags you put on films and shows in your library, separated by commas. While a tag is set here or below, requests, suggestions and movie night are turned off for them, because those pages can’t check tags.')}
       {tags('allowedTags', 'Only show titles tagged', 'Leave empty to show everything the rules above allow. With a tag here, music is turned off too.')}
     </>
@@ -400,6 +414,7 @@ export function Profiles() {
   if (!me) return <Panel title="Profiles" bare><Empty>Profiles are available once Muse 360 has accounts. Add yourself under People first.</Empty></Panel>;
   if (!data) return error ? <Panel title="Who’s watching?" bare><LoadError what="profiles" error={error} retry={reload} /></Panel> : null;
   const current = data.find((p) => p.current);
+  const own = data.find((p) => !p.managed); // the account's own profile: its limits bind the others
   const holder = !current?.managed; // only the account holder manages profiles
   // Leaving a managed profile for the account's own needs its PIN, or the account password when it has none.
   const needs = (p: Profile) => (p.hasPin ? 'pin' : current?.managed && !p.managed ? 'password' : undefined);
@@ -474,7 +489,7 @@ export function Profiles() {
                 <div className="settings-list">
                   <SettingRow label="Name" control={(ids) => <input {...ids} name="name" required maxLength={40} autoFocus autoComplete="off" />} />
                   <SettingRow label="Highest rating" hint="Titles rated above this, or with no rating, are hidden from the profile."
-                    control={(ids) => <select {...ids} name="ratingCap" defaultValue=""><RatingOptions value={null} /></select>} />
+                    control={(ids) => <RatingSelect {...ids} name="ratingCap" within={own?.ratingCap} defaultValue={own?.ratingCap ?? ''} />} />
                   <SettingRow label="PIN" hint="Optional. Asked for when someone switches to this profile."
                     control={(ids) => <input {...ids} name="pin" placeholder="4 to 8 digits" {...pinInput} />} />
                 </div>
@@ -521,7 +536,7 @@ export function Profiles() {
                               {p.avatar && <button type="button" className="pill pill-glass pill-sm" onClick={() => patch(p, { avatar: null })}>Remove picture</button>}
                             </>
                           )} />
-                          <SeeRows cap={p.ratingCap} parental={p.parental} save={(change) => void patch(p, change)} />
+                          <SeeRows cap={p.ratingCap} parental={p.parental} account={own && { cap: own.ratingCap, allowUnrated: !!own.parental?.allowUnrated }} save={(change) => void patch(p, change)} />
                           <HoursEditor who={p.name} value={p.schedule} save={(schedule) => void patch(p, { schedule })} />
                         </>
                       )}
