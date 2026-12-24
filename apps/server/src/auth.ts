@@ -140,7 +140,7 @@ export function authClientIp(req: FastifyRequest): string {
  * Signs out an account everywhere but `keepTokenHash`: its browsers and apps, and those on the managed profiles under
  * it (a lost tablet left on a child's profile must not outlive the account's password).
  */
-async function revokeHousehold(db: pg.Pool, accountId: string, keepTokenHash: string) {
+export async function revokeHousehold(db: pg.Pool, accountId: string, keepTokenHash: string) {
   const { rows } = await db.query<{ id: string }>(`select id from app_user where id = $1 or parent_id = $1`, [accountId]);
   const ids = rows.map((r) => r.id);
   await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
@@ -148,9 +148,29 @@ async function revokeHousehold(db: pg.Pool, accountId: string, keepTokenHash: st
   for (const id of ids) authEvents.emit('user-revoked', id);
 }
 
+/** A browser by name, from its user agent: "Chrome on Mac". */
+export function describeAgent(ua: string | null | undefined): string {
+  if (!ua) return 'Browser';
+  const browser = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : '';
+  return os ? `${browser} on ${os}` : browser;
+}
+
+/** One line in the sign-in log (devices.ts). Never the reason a request fails: a log that cannot be written is skipped. */
+export async function recordAuthEvent(db: Q, e: { userId: string | null; kind: 'sign-in' | 'sign-in-failed' | 'sign-out' | 'signed-out'; device: string | null; address: string | null }) {
+  await db.query(
+    `with old as (delete from auth_event where at < now() - interval '90 days')
+     insert into auth_event (user_id, kind, device, address) values ($1, $2, $3, $4)`,
+    [e.userId, e.kind, e.device?.slice(0, 120) ?? null, e.address],
+  ).catch(() => undefined);
+}
+
 export async function startSession(db: pg.Pool, reply: FastifyReply, userId: string, req?: FastifyRequest) {
   const token = randomBytes(32).toString('base64url');
-  await db.query(`insert into session (token, user_id, expires_at) values ($1, $2, now() + make_interval(days => $3))`, [hashToken(token), userId, SESSION_DAYS]);
+  const agent = typeof req?.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 300) : null;
+  const address = req ? authClientIp(req) : null;
+  await db.query(`insert into session (token, user_id, expires_at, user_agent, address) values ($1, $2, now() + make_interval(days => $3), $4, $5)`, [hashToken(token), userId, SESSION_DAYS, agent, address]);
+  await recordAuthEvent(db, { userId, kind: 'sign-in', device: describeAgent(agent), address });
   // Signing in as someone proves who they are, so earlier wrong tries at their profile PIN are forgotten (profiles.ts).
   await db.query(`update app_user set pin_failures = 0, pin_locked_until = null where id = $1 and pin_failures > 0`, [userId]);
   appendSetCookie(reply, `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
@@ -355,7 +375,10 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
   if (!cookie) return undefined;
   const tokenHash = hashToken(cookie);
   const u = (await db.query<User>(`select u.id, u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota, ${limitsSql('u.')} from session s join app_user u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`, [tokenHash])).rows[0];
-  if (u) req.sessionTokenHash = tokenHash;
+  if (u) {
+    req.sessionTokenHash = tokenHash;
+    void db.query(`update session set last_seen_at = now(), address = $2 where token = $1 and last_seen_at < now() - interval '5 minutes'`, [tokenHash, authClientIp(req)]).catch(() => undefined);
+  }
   return u;
 }
 
@@ -382,7 +405,7 @@ export async function setLibraryAccess(c: Q, userId: string, mode: 'all' | 'sele
 /** Paths reachable without signing in. */
 const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/(?:mobile\/)?discovery$/, /^\/api\/music\/spotify\/callback$/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/, /^\/api\/music\/alexa\/webhook\/[a-f0-9]{32,64}$/, /^\/api\/music\/alexa\/stream\/[A-Za-z0-9_.-]+$/, /^\/api\/video\/signed\/[0-9a-fA-F-]{36}$/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/profiles(\/|$)/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/decision$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
+const MEMBER_WRITES = [/^\/api\/profiles(\/|$)/, /^\/api\/devices\/[^/]+$/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/decision$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
@@ -560,7 +583,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       // Emails aren't unique (a linked Plex account can share one): take an account that has a password, the username match first.
       `select id, password_hash from app_user where (lower(username) = lower($1) or lower(email) = lower($1)) and password_hash is not null
        order by (lower(username) = lower($1)) desc, created_at limit 1`, [req.body.username]);
-    if (!u || !(await checkPassword(req.body.password, u.password_hash))) return reply.code(401).send({ error: 'Wrong username or password' });
+    if (!u || !(await checkPassword(req.body.password, u.password_hash))) {
+      // Logged against the account when there is one; the name that was typed is not kept (people type passwords there).
+      await recordAuthEvent(db, { userId: u?.id ?? null, kind: 'sign-in-failed', device: describeAgent(req.headers['user-agent']), address: authClientIp(req) });
+      return reply.code(401).send({ error: 'Wrong username or password' });
+    }
     await startSession(db, reply, u.id, req);
     return { ok: true };
   });
@@ -569,8 +596,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const cookie = sessionCookie(req);
     if (cookie) {
       const tokenHash = hashToken(cookie);
-      await db.query(`delete from session where token = $1`, [tokenHash]);
+      const { rows: [gone] } = await db.query<{ userId: string; name: string | null; agent: string | null }>(`delete from session where token = $1 returning user_id as "userId", name, user_agent as agent`, [tokenHash]);
       authEvents.emit('session-revoked', tokenHash);
+      if (gone) await recordAuthEvent(db, { userId: gone.userId, kind: 'sign-out', device: gone.name ?? describeAgent(gone.agent), address: authClientIp(req) });
     }
     appendSetCookie(reply, `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
     return { ok: true };

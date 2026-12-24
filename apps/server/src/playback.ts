@@ -19,6 +19,8 @@ export type PlaybackSession = {
   audioStreamIndex: number | null; subtitleStreamIndex: number | null;
   device: { id?: string; name?: string; platform?: string; app?: string; version?: string };
   startedAt: string; updatedAt: string; stoppedAt: string | null;
+  /** What an admin told the viewer when ending this session, if they did. */
+  endMessage: string | null;
 };
 type Report = {
   state?: PlaybackState; positionMs?: number; durationMs?: number; decision?: PlaybackSession['decision'];
@@ -38,7 +40,7 @@ const cols = (t: string) => `${t}id, ${t}user_id as "userId", ${t}file_id as "fi
   ${t}position_ms as "positionMs", ${t}duration_ms as "durationMs", ${t}decision,
   ${t}audio_stream_idx as "audioStreamIndex", ${t}subtitle_stream_idx as "subtitleStreamIndex",
   jsonb_strip_nulls(jsonb_build_object('id', ${t}player->'id', 'name', ${t}player->'title', 'platform', ${t}player->'platform', 'app', ${t}player->'product', 'version', ${t}player->'version')) as device,
-  ${t}started_at as "startedAt", ${t}updated_at as "updatedAt", ${t}stopped_at as "stoppedAt"`;
+  ${t}started_at as "startedAt", ${t}updated_at as "updatedAt", ${t}stopped_at as "stoppedAt", ${t}end_message as "endMessage"`;
 const COLS = cols('s.');
 
 /**
@@ -225,14 +227,19 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return s ?? reply.code(404).send({ error: 'Playback session not found' });
   });
 
-  const report = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, r: Report, anyOwner = false) => {
+  const report = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, r: Report, anyOwner = false, message?: string) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const s = await reportPlayback(db, req.params.id, anyOwner && can(req.user, 'admin') ? null : req.user.id, r);
     if (!s) return reply.code(404).send({ error: 'Playback session not found' });
     if (s.ended) {
       const { ended: _ended, ...session } = s;
       // Stopping twice is fine; anything else on a finished session tells the player to start a new one.
-      return r.state === 'stopped' ? session : reply.code(409).send({ error: 'This playback session has ended. Start a new one.', session });
+      return r.state === 'stopped' ? session : reply.code(409).send({ error: session.endMessage ?? 'This playback session has ended. Start a new one.', code: 'session-ended', session });
+    }
+    // An admin ending someone else's playback can say why; the viewer's player gets it with its next report.
+    if (message && r.state === 'stopped' && s.userId !== req.user.id && can(req.user, 'admin')) {
+      await db.query(`update playback_session set end_message = $2 where id = $1`, [s.id, message]);
+      s.endMessage = message;
     }
     return s;
   };
@@ -246,10 +253,13 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     schema: { params: uuidParam, body: reportBody({}, true) },
   }, (req, reply) => report(req, reply, { ...req.body, state: 'paused' }));
 
-  /** Ends the session. An admin may end anyone's. */
-  app.post<{ Params: { id: string }; Body?: Report }>('/api/playback/sessions/:id/stop', {
-    schema: { params: uuidParam, body: reportBody({}, true) },
-  }, (req, reply) => report(req, reply, { ...req.body, state: 'stopped' }, true));
+  /** Ends the session. An admin may end anyone's, with a `message` for the viewer. */
+  app.post<{ Params: { id: string }; Body?: Report & { message?: string } }>('/api/playback/sessions/:id/stop', {
+    schema: { params: uuidParam, body: reportBody({ message: { type: 'string', minLength: 1, maxLength: 200 } }, true) },
+  }, (req, reply) => {
+    const { message, ...r } = req.body ?? {};
+    return report(req, reply, { ...r, state: 'stopped' }, true, message?.trim() || undefined);
+  });
 
   /** Nothing changed, but the player is still there (paused on a menu, say). Without a report for three minutes a session ends. */
   app.post<{ Params: { id: string } }>('/api/playback/sessions/:id/heartbeat', { schema: { params: uuidParam } }, (req, reply) => report(req, reply, {}));

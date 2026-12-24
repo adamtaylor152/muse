@@ -43,7 +43,7 @@ import {
   type SyncTombstoneDto,
   type SyncTrackDto,
 } from '@muse/music-protocol';
-import { authEvents, can, checkPassword, hashToken, USER_COLS, type User } from './auth.ts';
+import { authClientIp, authEvents, can, checkPassword, hashToken, recordAuthEvent, USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { COVER, streamableAudioSql } from './music.ts';
 import { resolveLanBaseUrl } from './music-connect.ts';
@@ -324,6 +324,9 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
         REFRESH_TOKEN_TTL_DAYS,
       ],
     );
+
+    // An app signing in goes in the sign-in log like a browser does (devices.ts).
+    if (opts.user) await recordAuthEvent(client, { userId: opts.user.id, kind: 'sign-in', device: opts.deviceName.trim().slice(0, 120), address: authClientIp(req) });
 
     const server = await buildDiscoveryInfo(req, {
       serverName: opts.serverName,
