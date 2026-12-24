@@ -524,7 +524,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
         <div className="band-head">
           <div className="band-title-group">
             <div className="band-title-row" style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-              <h2>{standalone ? 'Files & activity' : 'Your copy'}</h2>
+              <h2>{standalone ? 'Files and activity' : 'Your copy'}</h2>
               <MuseIdPill workId={workId} museId={e.museId} externalIds={data.externalIds} admin={admin} onUpdated={reload} />
             </div>
           </div>
@@ -1158,7 +1158,7 @@ export function ReleaseSearch({
                 value={pickedEpisode === undefined ? '' : String(pickedEpisode)}
                 onChange={(e) => setPickedEpisode(e.target.value === '' ? undefined : Number(e.target.value))}
               >
-                <option value="">All in {seasonLabel(pickedSeason)} (packs &amp; episodes)</option>
+                <option value="">All in {seasonLabel(pickedSeason)} (packs and episodes)</option>
                 {seasonEpisodes.map((ep) => (
                   <option key={ep.number} value={String(ep.number)}>
                     E{String(ep.number).padStart(2, '0')}{ep.title ? ` — ${ep.title}` : ''}
@@ -1365,7 +1365,7 @@ export function EditionPicker({ workId, onClose }: { workId: string; onClose: ()
   };
 
   return (
-    <Modal title="Editions &amp; cover art" onClose={onClose}>
+    <Modal title="Editions and cover art" onClose={onClose}>
       <p className="muted">Pick a MusicBrainz pressing to change the expected track list, or switch album cover art (which also refreshes local cover.jpg on disk).</p>
       {!data ? <p className="empty">Looking up editions on MusicBrainz…</p> : (
         <ul className="rows">

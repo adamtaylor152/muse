@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { api, useApi } from '../api.ts';
 import { canDo, useMe } from '../auth.tsx';
 import { toast } from '../library.ts';
@@ -124,6 +124,7 @@ export function Notifications() {
   const admin = canDo(me, 'admin');
   const { data, error, reload } = useApi<{ id: string; name: string; kind: string; eventTypes: string[] }[]>('/notifications');
   const [kind, setKind] = useState<string>();
+  const addLabelId = useId();
   const [events, setEvents] = useState<string[]>(ESSENTIAL_EVENTS);
   const allEventKeys = Object.keys(EVENT_LABEL);
   const toConfig = (v: Record<string, string>) => ({ type: kind, ...clean(v), ...(v.port ? { port: Number(v.port) } : {}), ...(kind === 'email' ? { to: v.to!.split(',').map((s) => s.trim()) } : {}) });
@@ -157,16 +158,27 @@ export function Notifications() {
 
       <div className="settings-list">
         <SettingRow label="Browser notifications" hint="Shows notifications from Muse 360 on this device." control={() => <BrowserPush onDone={reload} />} />
+        {/* The same "add one" row as Download clients and Plex and Jellyfin: a title, a hint, one button per kind. */}
+        {admin && (
+          <div className="setting-row setting-row-block">
+            <div className="setting-row-main">
+              <span className="setting-row-title" id={addLabelId}>Add a channel</span>
+              <small>Pick where messages should go, then enter its details. Muse 360 sends a test before it saves.</small>
+            </div>
+            <div className="toolbar" role="group" aria-labelledby={addLabelId}>
+              {Object.entries(CHANNELS).map(([id, c]) => <button key={id} type="button" className="pill pill-glass pill-sm" aria-expanded={kind === id} onClick={() => setKind(kind === id ? undefined : id)}>{c.label}</button>)}
+            </div>
+          </div>
+        )}
       </div>
 
       {admin && (
         <>
-          <h4 className="settings-subhead">Add a channel</h4>
-          <div className="chips" role="group" aria-label="Add a channel">
-            {Object.entries(CHANNELS).map(([id, c]) => <button key={id} type="button" aria-pressed={kind === id} onClick={() => setKind(kind === id ? undefined : id)}>{c.label}</button>)}
-          </div>
           {kind && (
             <div className="settings-subcard">
+              <div className="subcard-head">
+                <strong>Add {CHANNELS[kind]!.label}</strong>
+              </div>
               <Advanced label={`Messages to send: ${events.length} of ${allEventKeys.length}`}>
                 <div className="toolbar" role="group" aria-label="Choose messages">
                   <button type="button" className="pill pill-glass pill-sm" onClick={() => setEvents(allEventKeys)}>All</button>

@@ -227,8 +227,8 @@ export function MusicMobileAndScrobblePanel() {
       <section className="panel">
         <div className="panel-head">
           <div>
-            <h2>Two-Way Scrobbling (ListenBrainz &amp; Last.fm)</h2>
-            <p className="muted">Real-time Now Playing, automatic scrobbles from web &amp; mobile Subsonic apps, and bidirectional loved-track sync.</p>
+            <h2>Two-Way Scrobbling (ListenBrainz and Last.fm)</h2>
+            <p className="muted">Real-time Now Playing, automatic scrobbles from web and mobile Subsonic apps, and bidirectional loved-track sync.</p>
           </div>
           <button type="button" className="pill pill-glass pill-sm" disabled={busy === 'loved'} onClick={() => void syncLoved()}>
             {busy === 'loved' ? 'Syncing…' : 'Sync loved tracks'}

@@ -265,7 +265,7 @@ const EMPTY_STATS: SessionStats = {
 const KIND_META: { id: ImportKind; label: string; noun: string; plural: string; hint: string; libraryTo: string; accent: string }[] = [
   { id: 'movie', label: 'Movies', noun: 'movie', plural: 'movies', hint: 'Subfolders, nested collections, disc rips, or loose files', libraryTo: '/movies', accent: 'cyan' },
   { id: 'series', label: 'TV shows', noun: 'show', plural: 'shows', hint: 'Show folders, season folders, anime, or loose episodes', libraryTo: '/tv', accent: 'indigo' },
-  { id: 'music', label: 'Music', noun: 'artist', plural: 'artists', hint: 'Artist folders with audio tags & discography matching', libraryTo: '/music', accent: 'violet' },
+  { id: 'music', label: 'Music', noun: 'artist', plural: 'artists', hint: 'Artist folders with audio tags and discography matching', libraryTo: '/music', accent: 'violet' },
 ];
 
 const MONITOR_PRESETS: { id: MonitorPreset; label: string }[] = [
@@ -612,7 +612,7 @@ function ConfirmMatchPopup({
       {inspectOpen && (
         <div className="libimp-inspect-box" role="region" aria-label="Folder and file inspection">
           {inspectLoading ? (
-            <p className="muted">Inspecting files &amp; container metadata…</p>
+            <p className="muted">Inspecting files and container metadata…</p>
           ) : !inspectData ? (
             <p className="muted">Couldn’t inspect files for this folder.</p>
           ) : (
@@ -862,7 +862,7 @@ function EnrichmentProgress({ sessionId, onFinished }: { sessionId: string; onFi
       </div>
       <div className="libimp-enrich-pills">
         {status.breakdown.metadata.total > 0 && (
-          <span className="libimp-sig">Posters &amp; metadata: {status.breakdown.metadata.done}/{status.breakdown.metadata.total}</span>
+          <span className="libimp-sig">Posters and metadata: {status.breakdown.metadata.done}/{status.breakdown.metadata.total}</span>
         )}
         {status.breakdown.episodes.total > 0 && (
           <span className="libimp-sig">Episode lists: {status.breakdown.episodes.done}/{status.breakdown.episodes.total}</span>
@@ -986,7 +986,7 @@ function IgnoreManagerCard({
   return (
     <section className="libimp-card libimp-recent" style={{ marginBottom: 14 }}>
       <div className="libimp-progress-head">
-        <h3 className="libimp-summary-title">Ignored folders &amp; glob patterns</h3>
+        <h3 className="libimp-summary-title">Ignored folders and glob patterns</h3>
         <button type="button" className="pill pill-glass pill-sm" onClick={onClose}>Close</button>
       </div>
 
@@ -1505,7 +1505,7 @@ export function LibraryImportPage() {
         <h1 className="page-title">Import existing library</h1>
       </div>
       <p className="lede">
-        Starting from scratch with an existing media collection? Point Muse 360 at your folder — it reads embedded IDs, <code>.nfo</code> files, Plex/Jellyfin matches, container &amp; audio tags, runtime tie-breakers, Blu-ray/DVD disc rips, and loose files, flags duplicates, and pops open full cover art whenever a title needs confirmation.
+        Starting from scratch with an existing media collection? Point Muse 360 at your folder — it reads embedded IDs, <code>.nfo</code> files, Plex/Jellyfin matches, container and audio tags, runtime tie-breakers, Blu-ray/DVD disc rips, and loose files, flags duplicates, and pops open full cover art whenever a title needs confirmation.
       </p>
 
       {/* Multi-root Batch Import Queue Strip */}
@@ -1606,7 +1606,7 @@ export function LibraryImportPage() {
               </label>
               <div className="toolbar">
                 <button type="submit" className="pill pill-brand pill-lg" disabled={starting || addingRoot || !path.trim()}>
-                  {starting ? 'Starting scan…' : 'Scan & match library'}
+                  {starting ? 'Starting scan…' : 'Scan and match library'}
                 </button>
                 <button
                   type="button"
@@ -1634,7 +1634,7 @@ export function LibraryImportPage() {
                         disabled={!detectedFolders.some((d) => detectedSelected[d.path])}
                         onClick={() => void startBatchQueue(detectedFolders.filter((d) => detectedSelected[d.path]))}
                       >
-                        Queue &amp; scan selected ({detectedFolders.filter((d) => detectedSelected[d.path]).length})
+                        Queue and scan selected ({detectedFolders.filter((d) => detectedSelected[d.path]).length})
                       </button>
                     )}
                     <button type="button" className="link-btn" onClick={() => setDetectedFolders(null)}>Dismiss</button>
@@ -1684,9 +1684,9 @@ export function LibraryImportPage() {
             )}
 
             <div className="libimp-features">
-              <span><strong>Deep matching</strong> — reads <code>{'{tmdb-…}'}</code>, <code>.nfo</code>, container/audio tags, runtime tie-breaks, TVDB romaji &amp; discography</span>
-              <span><strong>Smart layouts</strong> — handles loose movies, grouped TV episodes, anime absolute numbering, <code>BDMV</code>/<code>VIDEO_TS</code> rips &amp; skips NAS junk</span>
-              <span><strong>Visual confirmation</strong> — multiple matches open full cover art with <code>1–6</code> keyboard selection, bulk tags &amp; duplicate controls</span>
+              <span><strong>Deep matching</strong> — reads <code>{'{tmdb-…}'}</code>, <code>.nfo</code>, container/audio tags, runtime tie-breaks, TVDB romaji and discography</span>
+              <span><strong>Smart layouts</strong> — handles loose movies, grouped TV episodes, anime absolute numbering, <code>BDMV</code>/<code>VIDEO_TS</code> rips and skips NAS junk</span>
+              <span><strong>Visual confirmation</strong> — multiple matches open full cover art with <code>1–6</code> keyboard selection, bulk tags and duplicate controls</span>
             </div>
           </section>
 
@@ -1884,7 +1884,7 @@ export function LibraryImportPage() {
                 className="pill pill-white pill-sm"
                 onClick={() => void startScan(undefined, summary.path, summary.kindHint!.suggestedKind)}
               >
-                Switch to {KIND_META.find((m) => m.id === summary.kindHint!.suggestedKind)?.label} &amp; rescan
+                Switch to {KIND_META.find((m) => m.id === summary.kindHint!.suggestedKind)?.label} and rescan
               </button>
             </section>
           )}

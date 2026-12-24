@@ -443,7 +443,7 @@ export function MassEditPanel({
           <span>Remove <strong>{plural(picked.size)}</strong> from your library?</span>
           <label className="mass-edit-check">
             <input type="checkbox" checked={deleteFilesOnRemove} onChange={(e) => setDeleteFilesOnRemove(e.target.checked)} />
-            <span>Also move files on disk to recycle bin &amp; notify media servers</span>
+            <span>Also move files on disk to recycle bin and notify media servers</span>
           </label>
           <span className="inline-form">
             <button
@@ -455,7 +455,7 @@ export function MassEditPanel({
                 void runChunked('remove', { deleteFiles: deleteFilesOnRemove, notifyMediaServers: notifyServers }, { clearSelection: true });
               }}
             >
-              {deleteFilesOnRemove ? 'Remove & recycle files' : 'Remove from library'}
+              {deleteFilesOnRemove ? 'Remove and recycle files' : 'Remove from library'}
             </button>
             <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => setConfirmRemove(false)}>
               Cancel

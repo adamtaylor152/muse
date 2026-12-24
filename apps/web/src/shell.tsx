@@ -519,7 +519,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
           .catch((err: Error) => {
             if (!live || ctrl.signal.aborted) return;
             setRemote([]);
-            setRemoteErr(err.message || 'Online movie & TV search is temporarily unavailable.');
+            setRemoteErr(err.message || 'Online movie and TV search is temporarily unavailable.');
           });
         return;
       }
@@ -536,7 +536,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
         if (active.length > 0 && active.every((s) => s.status === 'rejected')) {
           const firstErr = active.find((s): s is PromiseRejectedResult => s.status === 'rejected')?.reason as Error | undefined;
           setRemote([]);
-          setRemoteErr(firstErr?.message || 'Online movie & TV search is temporarily unavailable.');
+          setRemoteErr(firstErr?.message || 'Online movie and TV search is temporarily unavailable.');
           return;
         }
         const pick = (i: number): R => {
@@ -648,17 +648,17 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
 
   const settingsDeepLinks: PaletteEntry[] = admin ? [
     { kind: 'page', id: 's-setup', label: 'First-time setup wizard', sub: 'Guided onboarding', path: '/setup' },
-    { kind: 'page', id: 's-health', label: 'Health, disk space & tasks', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=health' },
+    { kind: 'page', id: 's-health', label: 'Health, disk space and tasks', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=health' },
     { kind: 'page', id: 's-quality', label: 'Quality targets', sub: 'Settings → Quality and downloads', path: '/settings', hash: '#/settings?s=quality' },
     { kind: 'page', id: 's-devices', label: 'Devices and sign-in history', sub: 'Settings → People and access', path: '/settings', hash: '#/settings?s=devices' },
     { kind: 'page', id: 's-profiles', label: 'Profiles: who’s watching', sub: 'Settings → You', path: '/settings', hash: '#/settings?s=profiles' },
     { kind: 'page', id: 's-libraries', label: 'Libraries', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=libraries' },
     { kind: 'page', id: 's-files', label: 'Naming and importing files', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=files' },
     { kind: 'page', id: 's-subtitles', label: 'Subtitles', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=subtitles' },
-    { kind: 'page', id: 's-indexers', label: 'Indexers (Prowlarr & Jackett)', sub: 'Settings → Quality and downloads', path: '/settings', hash: '#/settings?s=indexers' },
-    { kind: 'page', id: 's-clients', label: 'Download clients & throttling', sub: 'Settings → Quality and downloads', path: '/settings', hash: '#/settings?s=clients' },
+    { kind: 'page', id: 's-indexers', label: 'Indexers (Prowlarr and Jackett)', sub: 'Settings → Quality and downloads', path: '/settings', hash: '#/settings?s=indexers' },
+    { kind: 'page', id: 's-clients', label: 'Download clients and throttling', sub: 'Settings → Quality and downloads', path: '/settings', hash: '#/settings?s=clients' },
     { kind: 'page', id: 's-integrations', label: 'Apps and automation', sub: 'Settings → Integrations', path: '/settings', hash: '#/settings?s=integrations' },
-    { kind: 'page', id: 's-smarthome', label: 'Smart home & Alexa', sub: 'Settings → Integrations', path: '/settings', hash: '#/settings?s=smarthome' },
+    { kind: 'page', id: 's-smarthome', label: 'Smart home and Alexa', sub: 'Settings → Integrations', path: '/settings', hash: '#/settings?s=smarthome' },
     { kind: 'page', id: 's-cleanup', label: 'Storage and clean-up', sub: 'Settings → Library', path: '/settings', hash: '#/settings?s=cleanup' },
     { kind: 'page', id: 's-backup', label: 'Backup and restore', sub: 'Settings → System', path: '/settings', hash: '#/settings?s=backup' },
     { kind: 'page', id: 's-import', label: 'Move from Sonarr / Radarr / Lidarr / Seerr', sub: 'Settings → Integrations', path: '/settings', hash: '#/settings?s=import' },
@@ -752,12 +752,12 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
 
   const quickPages: PaletteEntry[] = [
     ...(playerActions.length > 0 ? playerActions.slice(0, 2) : []),
-    { kind: 'page', id: 'q-movies', label: 'Movies & Franchises', sub: 'Page', path: '/movies' },
+    { kind: 'page', id: 'q-movies', label: 'Movies and franchises', sub: 'Page', path: '/movies' },
     { kind: 'page', id: 'q-tv', label: 'TV', sub: 'Page', path: '/tv' },
     { kind: 'page', id: 'q-music', label: 'Music', sub: 'Page', path: '/music' },
     { kind: 'page', id: 'q-downloads', label: 'Downloads', sub: 'Page', path: '/downloads' },
     ...(admin ? [
-      { kind: 'page', id: 'q-health', label: 'Health, disk space & tasks', sub: 'Settings', path: '/settings', hash: '#/settings?s=health' } as PaletteEntry,
+      { kind: 'page', id: 'q-health', label: 'Health, disk space and tasks', sub: 'Settings', path: '/settings', hash: '#/settings?s=health' } as PaletteEntry,
       adminActions[0]!,
     ] : []),
   ];
@@ -832,18 +832,18 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       <ul id="spotlight-results" role="listbox">
         {!needle ? (
           <>
-            <li role="presentation" className="spotlight-group">Quick jump &amp; actions</li>
+            <li role="presentation" className="spotlight-group">Quick jump and actions</li>
             {quickPages.map((p, i) => renderPalette(p, i))}
           </>
         ) : (
           <>
-            {matchedPages.length > 0 && <li role="presentation" className="spotlight-group">Pages &amp; Settings</li>}
+            {matchedPages.length > 0 && <li role="presentation" className="spotlight-group">Pages and settings</li>}
             {matchedPages.map((p, i) => renderPalette(p, i))}
             {matchedActions.length > 0 && <li role="presentation" className="spotlight-group">Quick actions</li>}
             {matchedActions.map((a, i) => renderPalette(a, actionOffset + i))}
             {matchedTags.length > 0 && <li role="presentation" className="spotlight-group">Tags</li>}
             {matchedTags.map((t, i) => renderPalette(t, tagOffset + i))}
-            {local.length > 0 && <li role="presentation" className="spotlight-group">In your library &amp; catalog</li>}
+            {local.length > 0 && <li role="presentation" className="spotlight-group">In your library and catalog</li>}
             {local.map((h, i) => renderItem(h, localOffset + i))}
             {discover.length > 0 && <li role="presentation" className="spotlight-group">Discover on TMDB</li>}
             {discover.map((h, i) => renderItem(h, discoverOffset + i))}

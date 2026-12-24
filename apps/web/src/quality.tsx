@@ -104,7 +104,7 @@ export function QualityTargets() {
   const makeDefault = async (t: Target) => {
     try {
       await api(`/quality/targets/${t.id}/make-default`, { method: 'POST' });
-      toast(t.config.kind === 'music' ? `Set ${t.name} as the default Music target.` : `Set ${t.name} as the default Movies & TV target.`);
+      toast(t.config.kind === 'music' ? `Set ${t.name} as the default Music target.` : `Set ${t.name} as the default Movies and TV target.`);
       reload();
     } catch (e) {
       toast((e as Error).message);
@@ -143,7 +143,7 @@ export function QualityTargets() {
           })}
         </ul>
       ) : data ? (
-        <Empty>No targets yet. Muse 360 uses “1080p Balanced” for Movies &amp; TV and “Lossless Music (FLAC)” for Music until you create one from a preset below.</Empty>
+        <Empty>No targets yet. Muse 360 uses “1080p Balanced” for Movies and TV and “Lossless Music (FLAC)” for Music until you create one from a preset below.</Empty>
       ) : error ? (
         <LoadError what="your quality targets" error={error} retry={reload} />
       ) : null}
@@ -157,7 +157,7 @@ export function QualityTargets() {
                 <KindTag kind="music" />
               </span>
               <small className="muted">
-                To get MP3 or AAC instead, save the Portable Music preset, which leaves your Movies &amp; TV default as it is.
+                To get MP3 or AAC instead, save the Portable Music preset, which leaves your Movies and TV default as it is.
               </small>
             </div>
             {portablePreset && (
@@ -319,7 +319,7 @@ function Editor({
     <div className="quality-editor">
       <Panel
         title={id ? `Edit ${initial.name}` : 'New quality target'}
-        badge={isMusic ? <KindTag kind="music" /> : <StatusPill tone="info">Movies &amp; TV</StatusPill>}
+        badge={isMusic ? <KindTag kind="music" /> : <StatusPill tone="info">Movies and TV</StatusPill>}
       >
         <div className="settings-list">
           <SettingRow
@@ -332,7 +332,7 @@ function Editor({
               label="Media"
               control={(ids) => (
                 <select {...ids} value={c.kind ?? 'video'} onChange={(e) => setC({ ...c, kind: e.target.value as 'video' | 'music' })}>
-                  <option value="video">Movies &amp; TV</option>
+                  <option value="video">Movies and TV</option>
                   <option value="music">Music</option>
                 </select>
               )}
@@ -353,9 +353,9 @@ function Editor({
           )}
           {!initialIsDefault && (
             <SettingSwitch
-              label={`Use as default for ${isMusic ? 'Music' : 'Movies & TV'}`}
+              label={`Use as default for ${isMusic ? 'Music' : 'Movies and TV'}`}
               hint={isMusic
-                ? 'Applies to every album and track without its own target, and leaves your Movies & TV default as it is.'
+                ? 'Applies to every album and track without its own target, and leaves your Movies and TV default as it is.'
                 : 'Applies to every movie and show without its own target, and leaves your Music default as it is.'}
               checked={makeDefault}
               onChange={setMakeDefault}

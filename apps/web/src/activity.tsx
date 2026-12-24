@@ -784,7 +784,7 @@ export function Calendar() {
             <button aria-pressed={view === 'list'} onClick={() => pickView('list')}>List</button>
             <button aria-pressed={view === 'radar'} onClick={() => pickView('radar')}>Release radar</button>
           </div>
-          {me && <button aria-pressed={mine} onClick={() => setMine((v) => !v)}>My watchlist &amp; shows</button>}
+          {me && <button aria-pressed={mine} onClick={() => setMine((v) => !v)}>My watchlist and shows</button>}
           {me && <button onClick={subscribe}>Add to my calendar app</button>}
         </div>
       </div>
@@ -798,7 +798,7 @@ export function Calendar() {
               </select>
             </label>
             <label className="switch"><input type="checkbox" checked={feedFilter.monitored} onChange={(e) => setFeedFilter({ ...feedFilter, monitored: e.target.checked })} /> <span>Only what Muse 360 will download</span></label>
-            <label className="switch"><input type="checkbox" checked={feedFilter.mine} onChange={(e) => setFeedFilter({ ...feedFilter, mine: e.target.checked })} /> <span>Only my watchlist &amp; watched shows</span></label>
+            <label className="switch"><input type="checkbox" checked={feedFilter.mine} onChange={(e) => setFeedFilter({ ...feedFilter, mine: e.target.checked })} /> <span>Only my watchlist and watched shows</span></label>
           </div>
           <a className="copy" href={feedUrl}>{feedUrl}</a>
         </div>

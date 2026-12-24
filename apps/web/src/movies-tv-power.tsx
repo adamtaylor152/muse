@@ -30,7 +30,7 @@ export function HouseholdActivityPanel() {
     <section className="panel" style={{ padding: '1.1rem 1.25rem', marginTop: '1.25rem' }} aria-label="Household activity">
       <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.6rem' }}>
         <h3 style={{ margin: 0 }}>Household activity</h3>
-        <small className="muted">Recent ratings, watchlists &amp; requests</small>
+        <small className="muted">Recent ratings, watchlists and requests</small>
       </div>
       <ul className="rows">
         {items.slice(0, 12).map((item) => {

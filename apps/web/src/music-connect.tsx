@@ -1172,7 +1172,7 @@ export function PlayerConnectDrawer({
       <div className="lyrics-drawer-head">
         <div className="studio-seg" role="tablist" aria-label="Connect or Jam">
           <button type="button" role="tab" aria-selected={tab === 'devices'} onClick={() => setTab('devices')}>
-            Speakers &amp; Connect ({players.length})
+            Speakers and Connect ({players.length})
           </button>
           <button type="button" role="tab" aria-selected={tab === 'jam'} onClick={() => setTab('jam')}>
             Muse Jam{activeJam ? ` · ${activeJam.code}` : jamSessions.length > 0 ? ` (${jamSessions.length})` : ''}
@@ -1336,7 +1336,7 @@ export function PlayerConnectDrawer({
           )}
 
           {loading ? (
-            <p className="muted" style={{ margin: '0.5rem 0' }}>Loading speakers &amp; Connect devices…</p>
+            <p className="muted" style={{ margin: '0.5rem 0' }}>Loading speakers and Connect devices…</p>
           ) : players.length === 0 ? (
             <div style={{ padding: '0.75rem 0' }}>
               <p className="muted" style={{ margin: '0 0 0.6rem', fontSize: 13 }}>
@@ -1723,7 +1723,7 @@ export function PlayerConnectDrawer({
                             <button
                               type="button"
                               className="pill pill-glass pill-sm"
-                              title="Send TTS or chime announcement (ducks & resumes playback)"
+                              title="Send TTS or chime announcement (ducks and resumes playback)"
                               disabled={busyId === `announce:${p.id}`}
                               onClick={() => setAnnounceTarget(announceTarget?.id === p.id ? null : p)}
                             >

@@ -69,7 +69,7 @@ type VoiceSimResult = {
 
 const VOICE_GROUPS: Array<{ title: string; examples: string[] }> = [
   {
-    title: 'Songs, Artists & Albums',
+    title: 'Songs, Artists and Albums',
     examples: [
       'Play {Song}',
       'Play {Song} by {Artist}',
@@ -78,7 +78,7 @@ const VOICE_GROUPS: Array<{ title: string; examples: string[] }> = [
     ],
   },
   {
-    title: 'Playlists, Genres & Decades',
+    title: 'Playlists, Genres and Decades',
     examples: [
       'Play my playlist {Playlist} / Shuffle my {Playlist} playlist',
       'Play jazz music / Play some synthwave',
@@ -87,7 +87,7 @@ const VOICE_GROUPS: Array<{ title: string; examples: string[] }> = [
     ],
   },
   {
-    title: 'Smart Mixes & Library',
+    title: 'Smart Mixes and Library',
     examples: [
       'Play my liked songs / Shuffle my favorites',
       'Play recently added / Play my most played',
@@ -96,7 +96,7 @@ const VOICE_GROUPS: Array<{ title: string; examples: string[] }> = [
     ],
   },
   {
-    title: 'Queue, Likes & Controls',
+    title: 'Queue, Likes and Controls',
     examples: [
       'Add {Song} to the queue / Play {Song} next',
       'What’s playing? / Who sings this?',

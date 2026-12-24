@@ -350,7 +350,7 @@ function PlexRatingsIn() {
   const set = (on: boolean) => api('/me/plex-ratings', { method: 'PUT', json: { in: on } }).then(() => setData({ ...data, in: on }), (e: Error) => toast(e.message));
   return (
     <SettingSwitch
-      label={`Bring my ratings & favorites from ${target} into Muse 360`}
+      label={`Bring my ratings and favorites from ${target} into Muse 360`}
       hint={`Leave off if another tool sets ratings on ${target}; ratings you make in Muse 360 go to ${target} either way.`}
       checked={data.in} onChange={(on) => void set(on)}
     />

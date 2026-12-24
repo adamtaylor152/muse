@@ -70,7 +70,7 @@ type MusicPreview = {
 };
 
 const MUSIC_LIST_MODES: Record<MusicListMode, string> = {
-  shelf: 'Show it on Home & Music',
+  shelf: 'Show it on Home and Music',
   watchlist: 'Put new picks on my saved music list',
   add: 'Add new picks to the library',
 };
@@ -529,7 +529,7 @@ function MusicSubscribe({ list }: { list: MusicListSummary & { items: MusicListI
         <div className="subscribe-preview" aria-live="polite">
           <p>
             {pre.matching} of {pre.total} picks pass your filters{pre.owned ? `, ${pre.owned} already in the library` : ''}{pre.onWatchlist && mode === 'watchlist' ? `, ${pre.onWatchlist} already saved` : ''}{pre.excluded ? `, ${pre.excluded} excluded` : ''}.
-            {mode === 'shelf' ? ' Nothing is added: the list shows on Home & Music.' : pre.toAct ? ` ${pre.toAct} would ${verb}: ${pre.firstSync} now, then up to ${pre.perSync} each check.` : ` Nothing new would ${verb}.`}
+            {mode === 'shelf' ? ' Nothing is added: the list shows on Home and Music.' : pre.toAct ? ` ${pre.toAct} would ${verb}: ${pre.firstSync} now, then up to ${pre.perSync} each check.` : ` Nothing new would ${verb}.`}
           </p>
           {pre.sample.length > 0 && <div className="subscribe-sample">{pre.sample.map((i) => <MusicCardTile key={`${i.kind}-${i.mbid}`} item={i} />)}</div>}
         </div>
@@ -686,7 +686,7 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
       ))}
 
       {discover?.freshReleases && discover.freshReleases.length > 0 && (
-        <Shelf title="Fresh & upcoming releases" more={{ to: '/lists/music/music-fresh-releases', label: 'See all' }}>
+        <Shelf title="Fresh and upcoming releases" more={{ to: '/lists/music/music-fresh-releases', label: 'See all' }}>
           {discover.freshReleases.map((i) => <MusicCardTile key={i.mbid} item={i} sub={[i.artistName, i.releaseDate].filter(Boolean).join(' · ')} />)}
         </Shelf>
       )}
@@ -807,7 +807,7 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
       )}
 
       {listsData?.lists && listsData.lists.length > 0 && (
-        <MusicListCardsShelf title="Music lists & charts" lists={listsData.lists} />
+        <MusicListCardsShelf title="Music lists and charts" lists={listsData.lists} />
       )}
     </div>
   );
@@ -856,7 +856,7 @@ function MusicListsTab() {
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
         <p className="muted" style={{ margin: 0 }}>
           Subscribe to charts, MusicBrainz Series, or ListenBrainz playlists to auto-add albums or individual songs and sync to Plex / Jellyfin / Navidrome.
-          {me && !lb?.connected && <> <Link to="/settings">Connect ListenBrainz</Link> for Weekly Exploration &amp; personal playlists.</>}
+          {me && !lb?.connected && <> <Link to="/settings">Connect ListenBrainz</Link> for Weekly Exploration and personal playlists.</>}
         </p>
         <form className="lists-search" onSubmit={(e) => void open(e)}>
           <div className="lists-search-wrap">
@@ -881,13 +881,13 @@ function MusicListsTab() {
           )}
           {charts.length > 0 && (
             <section className="list-section" aria-label="ListenBrainz charts">
-              <div className="list-section-head"><h2>Charts &amp; fresh releases</h2><span className="muted">{charts.length} lists</span></div>
+              <div className="list-section-head"><h2>Charts and fresh releases</h2><span className="muted">{charts.length} lists</span></div>
               <div className="grid list-grid list-grid-featured">{charts.map((l) => <MusicListCard key={l.id} list={l} featured />)}</div>
             </section>
           )}
           {series.length > 0 && (
             <section className="list-section" aria-label="Curated MusicBrainz series">
-              <div className="list-section-head"><h2>Essential collections &amp; awards</h2><span className="muted">{series.length} lists</span></div>
+              <div className="list-section-head"><h2>Essential collections and awards</h2><span className="muted">{series.length} lists</span></div>
               <div className="grid list-grid">{series.map((l) => <MusicListCard key={l.id} list={l} />)}</div>
             </section>
           )}
@@ -1585,7 +1585,7 @@ export function MusicArtistPage() {
           <button role="tab" aria-selected={discoTab === 'albums'} onClick={() => setDiscoTab('albums')}>Studio albums ({data.discography.albums.length})</button>
           {data.discography.eps.length > 0 && <button role="tab" aria-selected={discoTab === 'eps'} onClick={() => setDiscoTab('eps')}>EPs ({data.discography.eps.length})</button>}
           {data.discography.singles.length > 0 && <button role="tab" aria-selected={discoTab === 'singles'} onClick={() => setDiscoTab('singles')}>Singles ({data.discography.singles.length})</button>}
-          {data.discography.other.length > 0 && <button role="tab" aria-selected={discoTab === 'other'} onClick={() => setDiscoTab('other')}>Live &amp; compilations ({data.discography.other.length})</button>}
+          {data.discography.other.length > 0 && <button role="tab" aria-selected={discoTab === 'other'} onClick={() => setDiscoTab('other')}>Live and compilations ({data.discography.other.length})</button>}
           <button role="tab" aria-selected={discoTab === 'all'} onClick={() => setDiscoTab('all')}>All ({allReleases.length})</button>
         </div>
 
@@ -1906,7 +1906,7 @@ export function MusicAlbumPage() {
                   </button>
                 )}
                 <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Interactive search</button>
-                <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Editions &amp; cover</button>
+                <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Editions and cover</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeAlbum()}>Remove</button>
               </>
             ) : lib.audioQuality?.upgradeEligible && canDo(me, 'request') ? (
