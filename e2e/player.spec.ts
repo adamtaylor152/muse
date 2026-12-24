@@ -166,6 +166,14 @@ test('leaving part way and coming back resumes there, natively', async ({ page }
   await page.keyboard.press('k'); // pausing reports where it stopped
   await expect.poll(async () => (await (await page.request.get(`/api/works/${film}/watch-state`)).json()).positionMs).toBeGreaterThan(11_000);
 
+  // The title's own page says the same before Play is pressed: where it resumes, and that this browser plays the file as it is.
+  await page.goto(`/#/work/${film}`);
+  const before = page.getByRole('group', { name: 'Before you play' });
+  await expect(before).toContainText(/Resumes\s*from 0:1\d/);
+  await expect(before).toContainText('Plays as it is');
+  await expect(before).toContainText('Audio');
+
+  await page.goto(`/#/play/${film}`);
   await page.reload();
   await expect(page.getByText(/Resumed at 0:1\d/)).toBeVisible();
   expect(await time(page)).toBeGreaterThan(11);

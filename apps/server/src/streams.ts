@@ -336,7 +336,7 @@ type FileStreams = {
 async function fileStreams(db: pg.Pool, where: 'f.id = $1' | 'f.work_id = $1', id: string, allowed: Allowed): Promise<FileStreams[]> {
   const { rows } = await db.query<FileStreams>(
     `select f.id as "fileId", f.work_id as "workId", f.unit_ids as "unitIds", f.duration_ms::float8 as "durationMs",
-            f.streams_probed_at as "probedAt",
+            f.streams_probed_at as "probedAt", f.size::float8 as size,
             coalesce((select json_agg(s order by s.idx) from (select ${STREAM_COLS} from file_stream where file_id = f.id) s), '[]') as streams,
             (select json_build_object('streamIndex', k.stream_idx, 'count', cardinality(k.pts_ms), 'indexedAt', k.indexed_at)
                from file_keyframes k where k.file_id = f.id) as keyframes

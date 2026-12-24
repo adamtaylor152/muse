@@ -1,4 +1,5 @@
 // Library side of a title: monitoring, episodes, manual release search, files and renames. Plus artist pages.
+import { PlayInfo, playedFile, playClock, tracksText, versionText, type FileStreams } from './play-info.tsx';
 import { Icon, localDay } from './ui.tsx';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
@@ -240,6 +241,7 @@ export function WorkPage() {
           <p className="muted">{[e.kind === 'track' ? 'Song' : e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.artistName, e.year, e.contentRating, e.rating ? `★ ${e.rating.toFixed(1)}` : null].filter(Boolean).join(' · ')}</p>
           <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album' && e.kind !== 'track'} rate />
           <PlainPlay workId={id} />
+          {(e.kind === 'movie' || e.kind === 'series') && <PlayInfo key={id} workId={id} />}
           {canDo(me, 'admin') && (e.kind === 'movie' || e.kind === 'series') && (
             <div className="work-identify">
               <p className="muted">No catalogue match yet, so this title has no artwork or details. Pick the match and Muse 360 fetches them.</p>
@@ -274,6 +276,15 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   const { data: watched } = useApi<EpisodeWatch[]>(`/works/${workId}/episode-watchers`, ['watched']);
   const { data: plays } = useWorkPlays(workId);
   const mine = new Set((watched ?? []).filter((w) => w.finished && w.userId === me?.id).map((w) => w.unitId));
+  // For everyone, not only admins: what each episode's file is and where this person left it.
+  const { data: fileTracks } = useApi<FileStreams[]>(me && data?.entry.type === 'tv' ? `/works/${workId}/streams` : null);
+  const { data: state } = useApi<{ units: { unitId: string; watched: boolean; positionMs: number }[] }>(me && data?.entry.type === 'tv' ? `/works/${workId}/watch-state` : null, ['watched', 'activity']);
+  // What an episode row says of its file: the one Play starts, in a few words. Nothing until the file has been read.
+  const tracksOf = (unitId: string) => {
+    const streams = playedFile(fileTracks, unitId)?.streams;
+    return streams && [versionText(streams), tracksText(streams)].filter(Boolean).join('. ');
+  };
+  const leftAt = (unitId: string) => state?.units.find((u) => u.unitId === unitId && !u.watched && u.positionMs > 0)?.positionMs;
   const mark = (body: { watched: boolean; season?: number; unitId?: string }) => markWatched(workId, body);
   const [search, setSearch] = useState<{ season?: number; episode?: number; label: string }>();
   const [rename, setRename] = useState(false);
@@ -455,6 +466,8 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                           <span className="ep-title"><span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span> {ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
                           <small className="muted">{[ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date', ep.runtime && `${ep.runtime} min`].filter(Boolean).join(' · ')}</small>
                           {ep.overview && <p className="ep-overview">{ep.overview}</p>}
+                          {ep.hasFile && tracksOf(ep.id) && <small className="muted ep-tracks">{tracksOf(ep.id)}</small>}
+                          {ep.hasFile && leftAt(ep.id) != null && <Link className="link-btn small" to="/play/$id/$unit" params={{ id: workId, unit: ep.id }}>Resume from {playClock(leftAt(ep.id)!)}</Link>}
                           {me && <button className="link-btn small" aria-pressed={mine.has(ep.id)} onClick={() => mark({ watched: !mine.has(ep.id), unitId: ep.id })}>{mine.has(ep.id) ? 'Watched ✓' : 'Mark watched'}</button>}
                           {ep.hasFile && <AddToButton workId={workId} unitId={ep.id} small />}
                         </div>
@@ -625,7 +638,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                           ))}
                         </dl>
                         <div className="hub-file-foot">
-                          <span className="file-name">{f.path.split('/').pop()}</span>
+                          <span className="file-name">{f.path?.split('/').pop()}</span>
                           <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, f.importedAt && `Added ${ago(f.importedAt)}`, f.facts.releaseGroup && `Released by ${f.facts.releaseGroup}`].filter(Boolean).join(' · ')}</small>
                         </div>
                       </li>
