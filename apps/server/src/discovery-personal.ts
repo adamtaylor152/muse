@@ -567,6 +567,8 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       },
     },
   }, async (req, reply) => {
+    // The caller's own limits (libraries, tags, their country's ratings) first: a title they may not see is not theirs to vote for.
+    if (!(await visibleWorks(db, [req.body.workId], scopeFor(req.user))).has(req.body.workId)) return reply.code(403).send({ error: 'That title exceeds your profile rating cap' });
     const viewerCap = req.user?.ratingCap ?? null;
     if (viewerCap) {
       const { rows: [wk] } = await db.query<{ cert: string | null }>(
@@ -627,9 +629,15 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
 
     if (errorStatus) return reply.code(errorStatus).send({ error: errorMsg });
     publish('activity', { kind: 'movie-night', sessionId: result!.id });
+    // What comes back names only titles the caller may see: other people's votes for the rest, and a winner among them, are left out.
+    const seen = await visibleWorks(db, [...new Set([...Object.values(result!.votes), ...(result!.winnerWorkId ? [result!.winnerWorkId] : [])])], scopeFor(req.user));
+    const winnerWorkId = result!.winnerWorkId && seen.has(result!.winnerWorkId) ? result!.winnerWorkId : null;
     return {
-      ...result!,
-      playUrl: result!.winnerWorkId ? await playUrlForWork(db, result!.winnerWorkId).catch(() => null) : null,
+      id: result!.id,
+      votes: Object.fromEntries(Object.entries(result!.votes).filter(([, w]) => seen.has(w))),
+      tallies: Object.fromEntries(Object.entries(result!.tallies).filter(([w]) => seen.has(w))),
+      winnerWorkId,
+      playUrl: winnerWorkId ? await playUrlForWork(db, winnerWorkId).catch(() => null) : null,
     };
   });
 }

@@ -9,7 +9,7 @@ import { accountToken } from './identity.ts';
 import { getRetentionConfig, rescueFromRetention } from './retention.ts';
 import { connect, withPlex } from './routes-mediaserver.ts';
 import { sanitizeErrorMessage } from './secrets.ts';
-import { scopeFor } from './access.ts';
+import { scopeFor, withinScope } from './access.ts';
 import { continueWatching, foldPeerPlays, latestPlayEventId } from './watch-state.ts';
 
 type ServerRow = Parameters<typeof withPlex>[1];
@@ -854,8 +854,10 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
       `select ${HISTORY_COLS} from play_history h left join app_user u on h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
        where ${visibleTo(1)} and ($2::uuid is null or h.work_id = $2) and ($3::uuid is null or u.id = $3) and ($4::text is null or h.account = $4)
          and ($5::text is null or h.media_type = $5) and ($6::timestamptz is null or h.started_at < $6)
+         -- someone with limits sees plays of titles they may see; a play matched to no title is named only by its text, so it is left out
+         and ($8::jsonb is null or exists (select 1 from work w where w.id = h.work_id and ${withinScope('$8')}))
        order by h.started_at desc limit $7`,
-      [viewer(req), q.workId ?? null, q.userId ?? null, q.account ?? null, q.type ?? null, q.before ?? null, q.limit ?? 50],
+      [viewer(req), q.workId ?? null, q.userId ?? null, q.account ?? null, q.type ?? null, q.before ?? null, q.limit ?? 50, scopeFor(req.user)],
     )).rows;
   });
 

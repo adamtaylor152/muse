@@ -358,7 +358,7 @@ test('a TV signed in by someone with limits reaches nothing outside them through
   assert.equal((await get('/api/v1/me/continue', kidTv)).statusCode, 403, 'the unscoped shelf stays closed to them');
   // A rating limit alone leaves most of the server open to the teen, so the routes that take no account of limits are
   // closed to them, and the ones that take a title by id treat a hidden one as an id that does not exist.
-  for (const u of ['/api/franchises', '/api/household/dropping-today', '/api/tv/season-pack-candidates', '/api/tags', '/api/history', '/api/now-playing', '/api/stats', '/api/stats/wrapped', '/api/smart-collections']) {
+  for (const u of ['/api/franchises', '/api/household/dropping-today', '/api/tv/season-pack-candidates', '/api/tags', '/api/now-playing', '/api/stats', '/api/stats/wrapped', '/api/stats/music', '/api/quality/targets', '/api/smart-collections']) {
     assert.equal((await get(`/api/v1${u.slice(4)}`, teenTv)).statusCode, 403, `teen ${u}`);
     assert.notEqual((await get(`/api/v1${u.slice(4)}`, parentTv)).statusCode, 403, `parent ${u}`);
   }
@@ -366,9 +366,24 @@ test('a TV signed in by someone with limits reaches nothing outside them through
   await db.query(`update app_user set roles = '{request,create_issues}' where username = 'tv-teen'`);
   assert.equal((await post('/api/v1/issues', teenTv, { workId: harsh.id, kind: 'video', message: 'what is this?' })).statusCode, 404, 'a report cannot be used to learn a hidden title');
   assert.equal((await post('/api/v1/issues', teenTv, { workId: gentle.id, kind: 'video', message: 'it stutters' })).statusCode, 201);
-  assert.ok(!(await get('/api/v1/issues', teenTv)).body.includes(HIDDEN));
+  // A report made before the limit was set no longer names its title, and where a file is on disk is not for members.
+  await db.query(`insert into issue (work_id, file_id, user_id, kind, message) values ($1, $2, $3, 'video', 'from before'), ($4, $5, $3, 'audio', 'quiet')`, [harsh.id, harsh.fileId, teen, gentle.id, gentle.fileId]);
+  const mine = await get('/api/v1/issues', teenTv);
+  assert.ok(!mine.body.includes(HIDDEN) && !mine.body.includes('/lounge/'));
+  assert.equal((mine.json() as { filePath: string | null }[]).length, 2);
+  assert.ok((await get('/api/v1/issues', parentTv)).statusCode === 200);
+  // Their history stays open to them: their own plays, of titles they may still see (the query applies the limit).
+  const plays = await get('/api/v1/history', teenTv);
+  assert.deepEqual([plays.statusCode, plays.body.includes(HIDDEN)], [200, false]);
   const night = await post('/api/v1/movie-night/sessions', teenTv, { candidateWorkIds: [gentle.id, harsh.id] });
   assert.deepEqual([night.statusCode, night.body.includes(HIDDEN)], [400, false], 'a hidden title is not a candidate and is not named back');
+  // On someone else's ballot the teen may vote for what they may see, not for the rest, and the answer to their vote
+  // names neither the hidden title others voted for nor a winner among them.
+  const ballot = (await post('/api/v1/movie-night/sessions', parentTv, { candidateWorkIds: [gentle.id, harsh.id] })).json() as { id: string };
+  assert.equal((await post(`/api/v1/movie-night/sessions/${ballot.id}/vote`, parentTv, { workId: harsh.id })).statusCode, 200);
+  assert.equal((await post(`/api/v1/movie-night/sessions/${ballot.id}/vote`, teenTv, { workId: harsh.id })).statusCode, 403);
+  const voted = await post(`/api/v1/movie-night/sessions/${ballot.id}/vote`, teenTv, { workId: gentle.id });
+  assert.deepEqual([voted.statusCode, voted.body.includes(harsh.id), voted.body.includes(gentle.id)], [200, false, true]);
   // A library's count is of what the person may see: the teen's Lounge has one film, the parent's has the hidden ones too.
   const counts = async (tv: Tv) => ((await get('/api/v1/libraries', tv)).json() as { id: string; works: number }[]).find((l) => l.id === lounge)!.works;
   assert.equal(await counts(teenTv), 1);

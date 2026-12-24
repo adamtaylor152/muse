@@ -15,7 +15,7 @@ import type pg from 'pg';
 import { addToBlocklist, notifyHook, qualityLabel, recycle, type NotifyPayload } from './acquire.ts';
 import { parse } from '@muse/parser';
 import { can, USER_COLS, type User } from './auth.ts';
-import { allowedRatings, canAccessWork, capLabel, capTop, overCap, scopeFor, withinCap } from './access.ts';
+import { allowedRatings, canAccessWork, capLabel, capTop, overCap, scopeFor, withinCap, withinScope } from './access.ts';
 export { allowedRatings, capTop, overCap, withinCap };
 import { resolveBin } from './bins.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
@@ -1028,11 +1028,13 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, agg, fetch: f, mu
 
   // ---------- Issues ----------
   app.get<{ Querystring: { status?: string } }>('/api/issues', async (req) => (await db.query(
+    // Where the file is on disk and what it was released as are for whoever handles problems; a report on a title the
+    // caller may no longer see (a limit set since) is left out.
     `select i.id, i.kind, i.message, i.status, i.created_at as "createdAt", i.resolved_at as "resolvedAt", w.id as "workId", w.title, u.username,
-            f.path as "filePath", f.release_title as "releaseTitle", (select count(*) from issue_comment c where c.issue_id = i.id)::int as comments
+            case when $3 then f.path end as "filePath", case when $3 then f.release_title end as "releaseTitle", (select count(*) from issue_comment c where c.issue_id = i.id)::int as comments
      from issue i join work w on w.id = i.work_id left join app_user u on u.id = i.user_id left join file f on f.id = i.file_id
-     where ($1::text is null or i.status = $1) and ($2::uuid is null or i.user_id = $2) order by i.status = 'open' desc, i.created_at desc limit 200`,
-    [req.query.status ?? null, can(req.user, 'manage_issues') ? null : req.user?.id ?? null],
+     where ($1::text is null or i.status = $1) and ($2::uuid is null or i.user_id = $2) and ${withinScope('$4')} order by i.status = 'open' desc, i.created_at desc limit 200`,
+    [req.query.status ?? null, can(req.user, 'manage_issues') ? null : req.user?.id ?? null, can(req.user, 'manage_issues'), scopeFor(req.user)],
   )).rows);
 
   app.post<{ Body: { workId: string; unitId?: string; kind: 'video' | 'audio' | 'subtitles' | 'wrong' | 'other'; message: string } }>('/api/issues', {

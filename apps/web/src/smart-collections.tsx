@@ -82,7 +82,7 @@ function ruleChips(c: SmartCollectionRow): string[] {
 
 export function SmartCollectionsPanel() {
   const admin = canDo(useMe(), 'admin');
-  const { data, reload } = useApi<SmartCollectionRow[]>('/smart-collections');
+  const { data, error, reload } = useApi<SmartCollectionRow[]>('/smart-collections');
   const [creating, setCreating] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [inspectId, setInspectId] = useState<string>();
@@ -304,7 +304,7 @@ export function SmartCollectionsPanel() {
         </div>
       )}
 
-      {!data ? <p className="empty">Loading…</p> : !data.length ? (
+      {!data ? <p className="empty">{error ?? 'Loading…'}</p> : !data.length ? (
         <div className="empty-card">
           <LogoMark size={28} />
           <p className="empty">No smart collections yet. Pick a preset above or build your own rule-based hub to sync automatically to Plex and Jellyfin.</p>

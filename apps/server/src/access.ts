@@ -294,11 +294,12 @@ export function restrictedMayCall(method: string, route: string): RouteVerdict {
 // ---------- Routes closed to anyone with any limit ----------
 // A rating limit alone does not put a person on the list above (they still request, vote and browse discovery), so
 // each route they reach must apply the limit itself. These do not: they answer from the whole library. Closed to
-// everyone with a limit until they do. `/api/issues` and movie night check the titles named in their handlers.
+// everyone with a limit until they do. `/api/issues`, `/api/history` and movie night apply the limits in their handlers.
 const UNSCOPED_ROUTES: Record<string, readonly string[]> = {
   GET: [
     '/api/franchises', '/api/household/dropping-today', '/api/tv/season-pack-candidates', '/api/tags',
-    '/api/history', '/api/now-playing', '/api/stats', '/api/stats/wrapped', // other people's plays, and whole-library counts
+    '/api/now-playing', '/api/stats', '/api/stats/wrapped', '/api/stats/music', // other people's plays, and whole-library counts
+    '/api/quality/targets', // counts titles per target over the whole library
     '/api/smart-collections', '/api/smart-collections/:id/items', // the rules name titles; /api/collections is the scoped way in
   ],
   POST: ['/api/franchises/:collectionId/request-missing'],

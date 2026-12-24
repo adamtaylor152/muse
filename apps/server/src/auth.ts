@@ -1105,10 +1105,12 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
 
   const jellyfinServer = () => jellyfinServerOf(db, f);
 
-  /** Adds everyone with an account on the Jellyfin or Emby server. A MUSE account with the same username and no link gets linked instead. */
+  /** Adds everyone with an account on the Jellyfin or Emby server (importJellyfinPeople says who is linked and who is left alone). */
   app.post('/api/users/import-jellyfin', async (_req, reply) => {
     const done = await importJellyfinPeople(db, f);
-    return done ? { added: done.added, linked: done.linked, kind: done.kind } : reply.code(400).send({ error: 'Connect Jellyfin or Emby first (Settings → Plex and Jellyfin).' });
+    if (!done) return reply.code(400).send({ error: 'Connect Jellyfin or Emby first (Settings → Plex and Jellyfin).' });
+    // `notLinked`: a Muse account has the name and is not linked (left alone; link it by hand). `limited`: added with no libraries.
+    return { added: done.added, linked: done.linked, kind: done.kind, notLinked: done.people.filter((p) => p.action === 'clash').map((p) => p.name), limited: done.people.filter((p) => p.limited).map((p) => p.name) };
   });
 
   /** Accounts on Plex and on Jellyfin or Emby that a MUSE account can be linked to, for the People page. */
@@ -1129,7 +1131,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     reply: FastifyReply,
     srv: { kind: 'jellyfin' | 'emby'; settings: { url: string } },
     jfClient: JellyfinServer,
-    auth: { token: string; user: { id: string; name: string; isAdmin: boolean; maxParentalRating?: number; hasAvatar?: boolean } },
+    auth: { token: string; user: { id: string; name: string; isAdmin: boolean; maxParentalRating?: number; hasAvatar?: boolean; enableAllFolders?: boolean } },
     fallbackUsername: string,
     invite?: string,
   ): Promise<{ ok: true } | { done: true } | ReturnType<FastifyReply['send']>> => {
@@ -1179,7 +1181,10 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
           return redeemed ?? 'invite-gone';
         }
         try {
-          return await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap });
+          const id = await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap });
+          // As on import: someone the server limits to chosen libraries starts with none here, until an admin chooses.
+          if (!auth.user.isAdmin && auth.user.enableAllFolders === false) await db.query(`update app_user set library_access = 'selected' where id = $1`, [id]);
+          return id;
         } catch (e) {
           if ((e as { code?: string }).code === '23505') {
             const race = (await db.query<{ id: string }>(`select id from app_user where jellyfin_id = $1`, [auth.user.id])).rows[0];
