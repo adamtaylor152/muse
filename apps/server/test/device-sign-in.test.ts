@@ -153,5 +153,14 @@ test('codes cannot be guessed or flooded', { skip }, async () => {
   const waiting = (await db.query<{ id: string }>(`select client_device_id as id from device_sign_in where decided_at is null and expires_at > now() and address = '127.0.0.1' order by created_at`)).rows.map((r) => r.id);
   assert.deepEqual(waiting, ['tv-6', 'tv-7', 'tv-8'], 'one address keeps its newest three: codes left waiting cannot crowd out a real TV');
   assert.equal((await call('POST', '/api/auth/device/start', {}, { ...TV, clientDeviceId: 'tv-too-many' })).statusCode, 429, 'ten codes per address in ten minutes');
+  // A forwarding header anyone can send does not move the count to another address...
+  const from = { 'x-forwarded-for': '198.51.100.7', 'cf-ray': 'made-up', 'cf-connecting-ip': '198.51.100.8' };
+  assert.equal((await call('POST', '/api/auth/device/start', from, { ...TV, clientDeviceId: 'tv-spoofed' })).statusCode, 429, 'a forwarding header from nobody in particular is not believed');
+  // ...unless it comes from a reverse proxy the owner named.
+  process.env.MUSE_TRUSTED_PROXIES = '127.0.0.1';
+  try {
+    assert.equal((await call('POST', '/api/auth/device/start', from, { ...TV, clientDeviceId: 'tv-proxied' })).statusCode, 201, 'the named proxy says who is asking');
+    assert.equal((await db.query(`select address from device_sign_in where client_device_id = 'tv-proxied'`)).rows[0].address, '198.51.100.7');
+  } finally { delete process.env.MUSE_TRUSTED_PROXIES; }
   await a.close();
 });

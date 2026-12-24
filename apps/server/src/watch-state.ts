@@ -2,6 +2,7 @@
 // Muse's own playback write it directly; plays and marks on Plex/Jellyfin are folded in for people who linked an account.
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { type Scope, withinScope } from './access.ts';
 import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
 
@@ -192,8 +193,10 @@ export async function unmarkPeerGone(db: Db, items: (WatchTarget & { userId: str
  * Continue watching for one person: what they stopped partway through (more than a minute in, unless changed), and the
  * next episode of shows they are watching: the first one after their latest watched episode that is in the library or
  * on a media server and that they have not watched. One row per title, last 60 days (unless changed), newest first.
+ * `scope` is what the person may see (scopeFor, access.ts): titles outside it are left out before the newest 20 are
+ * taken, so history of titles since hidden from them does not crowd out what they can still watch.
  */
-export async function continueWatching(db: Db, userId: string) {
+export async function continueWatching(db: Db, userId: string, scope: Scope) {
   const { resumeAfterSeconds, continueDays } = await getWatchingConfig(db);
   return (await db.query(
     `with mine as (
@@ -202,6 +205,7 @@ export async function continueWatching(db: Db, userId: string) {
      ), last as (
        select distinct on (work_id) * from mine
         where updated_at > now() - make_interval(days => $2::int) and (watched or position_ms > 0)
+          and work_id in (select w.id from work w where w.id in (select work_id from mine) and ${withinScope('$4')})
         order by work_id, updated_at desc, s desc nulls last, e desc nulls last
      )
      select l.work_id as "workId", l.updated_at as at,
@@ -221,7 +225,7 @@ export async function continueWatching(db: Db, userId: string) {
        ) n on true
      where l.position_ms > $3::int * 1000 or n.id is not null
      order by l.updated_at desc limit 20`,
-    [userId, continueDays, resumeAfterSeconds],
+    [userId, continueDays, resumeAfterSeconds, scope],
   )).rows;
 }
 

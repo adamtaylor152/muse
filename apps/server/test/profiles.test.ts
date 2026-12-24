@@ -186,9 +186,15 @@ test('devices, API keys and password changes', { skip }, async () => {
      values ($1, 'tv-1', 'Living room TV', 'ios', $2, $3, now() + interval '1 hour', now() + interval '30 days')`, [granId, sha('device-token'), sha('device-refresh')]);
   const device = { authorization: 'Bearer device-token' };
   assert.equal((await call('GET', '/api/me', device)).json().username, 'gran');
+  const linksReset = async () => (await db.query(`select links_reset_at from app_user where id = $1`, [granId])).rows[0].links_reset_at as Date | null;
+  const before = await linksReset();
   assert.equal((await switchTo(kidId, device)).statusCode, 200);
   assert.equal((await call('GET', '/api/me', device)).json().username, 'Grandkid');
+  // Addresses signed for gran stop working (they are tied to this time, video.ts): the TV is the child's now.
+  const after = await linksReset();
+  assert.ok(after && (!before || after > before), 'the links of the person left are reset');
   assert.deepEqual([(await switchTo(granId, device)).statusCode, (await switchTo(granId, device, { pin: '0000' })).statusCode], [400, 403]);
+  assert.equal((await db.query(`select links_reset_at from app_user where id = $1`, [kidId])).rows[0].links_reset_at, null, 'a switch that is refused resets nothing');
   assert.equal((await call('GET', '/api/me', device)).json().username, 'Grandkid');
   assert.equal((await switchTo(granId, device, { pin: '5555' })).statusCode, 200);
   assert.equal((await call('GET', '/api/me', device)).json().username, 'gran');

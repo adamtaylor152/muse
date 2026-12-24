@@ -75,18 +75,9 @@ test('H2: Music-Only Remote Mode blocks percent-encoded paths, LAN-only music pa
   assert.equal(isAllowedInMusicOnlyMode('/api/music/radio/stations', 'GET'), true);
   assert.equal(isAllowedInMusicOnlyMode('/api/bad%ZZpath', 'GET'), false);
 
-  // Spoofed leftmost XFF entry must NOT override rightmost real client IP
-  const reqSpoof = {
-    ip: '127.0.0.1',
-    headers: { 'x-forwarded-for': '1.2.3.4, 203.0.113.9' },
-  };
-  assert.equal(clientIpForRateLimit(reqSpoof), '203.0.113.9');
-  // Spoofed CF-Connecting-IP without cf-ray must not be trusted
-  const reqFakeCf = {
-    ip: '127.0.0.1',
-    headers: { 'cf-connecting-ip': '1.1.1.1', 'x-forwarded-for': '203.0.113.42' },
-  };
-  assert.equal(clientIpForRateLimit(reqFakeCf), '203.0.113.42');
+  // A forwarding header from a peer nobody named as a proxy is not believed, whatever it claims
+  assert.equal(clientIpForRateLimit({ ip: '127.0.0.1', headers: { 'x-forwarded-for': '1.2.3.4, 203.0.113.9' } }), '127.0.0.1');
+  assert.equal(clientIpForRateLimit({ ip: '127.0.0.1', headers: { 'cf-connecting-ip': '1.1.1.1', 'cf-ray': 'made-up' } }), '127.0.0.1');
   // Spoofed private leftmost XFF cannot mask a real public rightmost XFF in isRemoteRequest
   const reqRemoteMask = {
     ip: '127.0.0.1',

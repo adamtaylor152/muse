@@ -150,6 +150,37 @@ export function isRemote(req: FastifyRequest): boolean {
   return true;
 }
 
+/**
+ * The address a request really came from, for limits counted per address and for what the owner is shown. The
+ * connection's own address, unless that is a reverse proxy the owner named in MUSE_TRUSTED_PROXIES: then the last
+ * address in X-Forwarded-For that is not one of those proxies (the proxy must set that header itself), or, with
+ * MUSE_TRUST_CLOUDFLARE=1, Cloudflare's CF-Connecting-IP. A forwarding header from anyone else is not believed:
+ * anyone can send one, and so choose whose count their wrong tries go on.
+ */
+let warned = false;
+export function clientAddress(req: Pick<FastifyRequest, 'ip' | 'headers'>): string {
+  const peer = (req.ip ?? '').trim();
+  const trusted = trustedProxies();
+  const xff = String(req.headers['x-forwarded-for'] ?? '');
+  if (!trusted || !inList(trusted, peer)) {
+    // Said once: behind a proxy nobody named, everyone shares the proxy's address and so one count of wrong tries.
+    if (!warned && xff && inList(HOME, peer)) {
+      warned = true;
+      console.warn('[muse] A request came through a reverse proxy that is not named in MUSE_TRUSTED_PROXIES. Sign-in limits and the sign-in log use the proxy\'s address for everyone until it is named there.');
+    }
+    return peer || 'unknown';
+  }
+  const cf = req.headers['cf-connecting-ip'];
+  if (process.env.MUSE_TRUST_CLOUDFLARE === '1' && typeof cf === 'string' && isIP(cf.trim())) return cf.trim();
+  // From the right, the first hop that is not a named proxy is who asked. One that is not an address (a port added,
+  // "unknown") ends the walk at the proxy: anything further left is whatever the caller typed.
+  for (const hop of xff.split(',').map((h) => h.trim()).filter(Boolean).reverse()) {
+    if (isIP(hop.replace(/^::ffff:/i, '')) === 0) break;
+    if (!inList(trusted, hop)) return hop;
+  }
+  return peer || 'unknown';
+}
+
 /** Route templates that play something, and those that download. The guard refuses them by policy before any handler runs. */
 const PLAY_ROUTES = new Set([
   'GET /api/video/files/:id/stream', 'POST /api/video/files/:id/stream-url', 'GET /api/video/files/:id/subtitles', 'GET /api/video/files/:id/subtitles/:track',

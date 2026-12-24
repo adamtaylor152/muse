@@ -11,6 +11,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
+import { clientAddress } from './playback-policy.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -257,26 +258,8 @@ export function createRateLimiter({ maxAttempts = 15, windowMs = 10 * 60_000 }: 
   };
 }
 
-/**
- * Resolves the client IP for rate-limiting.
- * Uses the direct socket peer (`req.ip`) by default; only trusts sanitized `CF-Connecting-IP` or
- * `X-Forwarded-For` headers when the direct socket peer is a verified local/private reverse proxy
- * (loopback or RFC1918/Docker bridge) so direct clients cannot spoof headers to bypass rate limits.
- */
-export function clientIpForRateLimit(req: Pick<FastifyRequest, 'headers' | 'ip'>): string {
-  const peerIp = (req.ip || '').trim();
-  const fromTrustedLocalProxy = peerIp !== '' && isPrivateOrLoopbackIp(peerIp);
-  if (fromTrustedLocalProxy) {
-    const trustCf = Boolean(req.headers['cf-ray']) || process.env.MUSE_TRUST_CLOUDFLARE === '1';
-    if (trustCf) {
-      const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
-      if (cfIp && net.isIP(cfIp)) return cfIp;
-    }
-    const xff = rightmostForwardedIp(req.headers['x-forwarded-for']);
-    if (xff) return xff;
-  }
-  return peerIp || 'unknown';
-}
+/** The address the sign-in and pairing limits count: the same rule as every other sign-in route (clientAddress). */
+export const clientIpForRateLimit = (req: Pick<FastifyRequest, 'headers' | 'ip'>): string => clientAddress(req);
 
 /** Resolves effective remote publicUrl honoring explicit `mode: 'none'` (LAN-only) over MUSE_PUBLIC_URL env fallback. */
 export function resolveEffectivePublicUrl(

@@ -286,6 +286,13 @@ test('a TV signed in by someone with limits reaches nothing outside them through
     await db.query(`insert into watch_state (user_id, work_id, position_ms, duration_ms) values ($1, $2, 120000, 6000000)`, [id, harsh.id]);
     await db.query(`insert into watch_state (user_id, work_id, unit_id, position_ms, duration_ms) values ($1, $2, $3, 120000, 6000000)`, [id, show, ep]);
   }
+  // The teen left a film they may still see part way through a week ago, and since then twenty films now hidden from
+  // them: the shelf is the newest twenty of what they may see, so the film is still on it.
+  await db.query(`insert into watch_state (user_id, work_id, position_ms, duration_ms, updated_at) values ($1, $2, 120000, 6000000, now() - interval '7 days')`, [teen, gentle.id]);
+  for (let n = 0; n < 20; n++) {
+    const more = await film(`${HIDDEN} Harsh ${n}`, loungeFolder, 'R');
+    await db.query(`insert into watch_state (user_id, work_id, position_ms, duration_ms) values ($1, $2, 120000, 6000000)`, [teen, more.id]);
+  }
 
   // Each signs a TV in by code, as a client would.
   const tvFor = async (who: string) => {
@@ -337,6 +344,11 @@ test('a TV signed in by someone with limits reaches nothing outside them through
     assert.equal((await post('/api/v1/playback/decision', tv, { fileId: file, profile })).statusCode, 404, `${name} decision`);
     assert.equal((await post('/api/v1/playback/sessions', tv, { fileId: file })).statusCode, 404, `${name} session`);
   }
+  const shelf = (await get('/api/v1/playback/continue', teenTv)).json() as { items: { title: string }[] };
+  assert.deepEqual(shelf.items.map((i) => i.title), ['Lounge Gentle Film'], 'history of titles now hidden does not crowd out what they may still watch');
+  // The older shelf (a rating limit alone does not close it) leaves the hidden titles out too.
+  const older = await get('/api/v1/me/continue', teenTv);
+  assert.deepEqual([older.statusCode, (older.json() as { workId: string }[]).map((l) => l.workId)], [200, [gentle.id]]);
   // The kid is limited by library: the other library's page and its episode are not there for them.
   assert.equal((await get(`/api/v1/playback/libraries/${attic}/titles`, kidTv)).statusCode, 404);
   assert.equal((await get(`/api/v1/playback/episodes/${ep}`, kidTv)).statusCode, 404);
