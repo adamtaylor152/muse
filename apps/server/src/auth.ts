@@ -763,14 +763,16 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const cookie = sessionCookie(req);
     if (cookie) {
       const tokenHash = hashToken(cookie);
-      const { rows: [gone] } = await db.query<{ userId: string; name: string | null; agent: string | null }>(`delete from session where token = $1 returning user_id as "userId", name, user_agent as agent`, [tokenHash]);
+      // Signed stream addresses made for this person stop with the sign-out (a shared computer keeps none that work),
+      // in the same statement that ends the session: one cannot happen without the other, so a sign-out that failed
+      // can be tried again.
+      // ponytail: this ends the person's links on their other devices too; players ask for a new plan. Per-device links if that hurts.
+      const { rows: [gone] } = await db.query<{ userId: string; name: string | null; agent: string | null }>(
+        `with gone as (delete from session where token = $1 returning user_id, name, user_agent),
+              reset as (update app_user set links_reset_at = now() where id in (select user_id from gone))
+         select user_id as "userId", name, user_agent as agent from gone`, [tokenHash]);
       authEvents.emit('session-revoked', tokenHash);
-      if (gone) {
-        await recordAuthEvent(db, { userId: gone.userId, kind: 'sign-out', device: gone.name ?? describeAgent(gone.agent), address: authClientIp(req) });
-        // Signed stream addresses made for this person stop with the sign-out (a shared computer keeps none that work).
-        // ponytail: this ends the person's links on their other devices too; players ask for a new plan. Per-device links if that hurts.
-        await db.query(`update app_user set links_reset_at = now() where id = $1`, [gone.userId]);
-      }
+      if (gone) await recordAuthEvent(db, { userId: gone.userId, kind: 'sign-out', device: gone.name ?? describeAgent(gone.agent), address: authClientIp(req) });
     }
     appendSetCookie(reply, `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
     return { ok: true };
@@ -1139,14 +1141,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     await clampProfiles(db, id, nextCap);
     await savePlexToken(db, id, token, pu);
     // The browser's session becomes the profile's: the old one ends.
-    const cookie = sessionCookie(req);
-    if (cookie) {
-      const oldHash = hashToken(cookie);
-      await db.query(`delete from session where token = $1`, [oldHash]);
-      authEvents.emit('session-revoked', oldHash);
-    }
-    // As when switching Muse's own profiles: stream addresses made as the person left stop here.
-    await db.query(`update app_user set links_reset_at = now() where id = $1`, [req.user.id]);
+    // As when switching Muse's own profiles, stream addresses made as the person left stop here, in the statement
+    // that ends their session.
+    const oldHash = hashToken(sessionCookie(req) ?? '');
+    await db.query(`with gone as (delete from session where token = $1) update app_user set links_reset_at = now() where id = $2`, [oldHash, req.user.id]);
+    authEvents.emit('session-revoked', oldHash);
     await startSession(db, reply, id, req);
     return { ok: true, username: pu.username || profile.username };
   });
@@ -1465,7 +1464,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   /** Ends the caller's API key (a new one is made with POST). */
   app.delete('/api/me/api-key', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
-    await db.query(`update app_user set api_key = null where id = $1`, [req.user.id]);
+    // A key ends itself, not the one made since: a request it sent just before it was replaced leaves the new key be.
+    const sent = req.headers['x-api-key'];
+    await db.query(`update app_user set api_key = null where id = $1 and ($2::text is null or api_key = $2)`, [req.user.id, typeof sent === 'string' ? hashToken(sent) : null]);
     return { ok: true };
   });
 

@@ -106,7 +106,13 @@ test('a TV signs in by code: asked for, approved by a signed-in person, collecte
   }
   assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 200, 'and the key was not replaced');
   assert.equal((await call('POST', '/api/calendar/subscribe-key', amy)).statusCode, 200, 'the person themself still can');
+  // A key can end itself, and the person can end it from their browser.
+  assert.equal((await call('DELETE', '/api/me/api-key', { 'x-api-key': key })).statusCode, 200);
+  assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 401);
+  const secondKey = (await call('POST', '/api/me/api-key', amy)).json().apiKey as string;
+  assert.equal((await call('GET', '/api/me', { 'x-api-key': secondKey })).statusCode, 200);
   assert.equal((await call('DELETE', '/api/me/api-key', amy)).statusCode, 200);
+  assert.equal((await call('GET', '/api/me', { 'x-api-key': secondKey })).statusCode, 401);
   assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 401);
   // Signing out ends the stream addresses signed for the person (they are tied to this time, video.ts).
   const reset = async () => (await db.query(`select links_reset_at from app_user where username = 'amy'`)).rows[0].links_reset_at as Date | null;

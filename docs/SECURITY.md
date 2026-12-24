@@ -15,8 +15,9 @@ To report a problem, open a private security advisory on the repository rather t
 - Everyone else needs a session, an app token or an API key. A non-admin may write only to a fixed list of routes:
   their own account, requests, problems, watch state, playlists, playback, and the shared household features (players,
   listening together, movie night, notifications).
-- **An admin's API key is the admin.** It can do everything the admin can, including making accounts and
-  invitations and setting passwords.
+- **An admin's API key is very nearly the admin.** It can make accounts and invitations, set passwords and change
+  every setting. What it cannot do is listed under Signing in: the few steps that need the person's own browser
+  session, such as making another key or linking a Plex account.
 - **Anyone the connected Plex server is shared with, or who has an account on the connected Jellyfin or Emby server,
   can sign in** and is given an account, with the libraries and rules chosen for such accounts. A Plex sign-in is
   matched to an existing account by email address.
@@ -55,7 +56,9 @@ exactly as an id that does not exist.
   External subtitle files are also size-limited and given a fixed format.
 - Converted video is written under a folder only the server's user can read, in a subfolder with a random name. The
   default folder, in the shared temporary folder, is used only when it is a real folder of the server's own; otherwise
-  a fresh private one is. At start only folders the server named itself are removed.
+  a private one is. At start the server removes, from the converting folder, every entry named like its own
+  (a process number, as `1234` or `1234.0`) whose process is no longer running. It does not check who made them, so a
+  folder named in `MUSE_TRANSCODE_DIR` must be for one Muse server and nothing else.
 - A backup file written during a restore is readable by the server's user only.
 
 ## Signing in
@@ -79,7 +82,9 @@ exactly as an id that does not exist.
   link. What is left is under "Knowingly left open".
 - A device removed on the Devices page is signed out at once; its tokens and its event stream stop.
 - Tokens other services give Muse (Plex, Jellyfin, indexers, download clients) are stored encrypted with AES-256-GCM;
-  the key is kept in a file outside the database, so a database backup alone does not reveal them.
+  the key is kept outside the database, in `secret.key` in the config folder or in `MUSE_SECRET_KEY` when that is
+  set, so a database backup alone does not reveal them. Keep whichever you use: without it those tokens cannot be
+  read again.
 
 ## Network
 
@@ -89,7 +94,8 @@ exactly as an id that does not exist.
   pointed at another host.
 - A connection from outside is served with the server's own certificate. Apps trust it by the fingerprint they learned
   when paired at home, not by a certificate authority.
-- A viewer is "at home" only from a private address that did not come through a proxy. The carrier range
+- A viewer is "at home" from a private address that did not come through a proxy, or, through a reverse proxy named
+  in `MUSE_TRUSTED_PROXIES`, when the address that proxy reports for them is private. The carrier range
   (100.64.0.0/10, which Tailscale uses) and Tailscale's IPv6 range count as away.
 - No route allows other sites to call the API from a browser (no CORS), except one that only answers "ok".
 

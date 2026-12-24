@@ -225,7 +225,15 @@ const MAX_PER_PERSON = 3; // and never every slot the server has: see create()
 const FREE_SEGMENTS = 12;
 const IDLE_KILL_MS = 45_000, IDLE_REMOVE_MS = 15 * 60_000, SEGMENT_TIMEOUT_MS = 60_000;
 
-export const transcodeRoot = () => process.env.MUSE_TRANSCODE_DIR?.trim() || join(tmpdir(), 'muse-transcode');
+/** Where converted video goes: the folder named in MUSE_TRANSCODE_DIR, else the default, else the private folder used in its place (below). */
+export const transcodeRoot = () => process.env.MUSE_TRANSCODE_DIR?.trim() || inPlaceOfDefault || join(tmpdir(), 'muse-transcode');
+let inPlaceOfDefault: string | undefined;
+const oursAlone = (path: string) => {
+  try {
+    const s = lstatSync(path);
+    return s.isDirectory() && (typeof process.getuid !== 'function' || s.uid === process.getuid());
+  } catch { return false; }
+};
 
 let instances = 0;
 const swept = new Set<string>();
@@ -245,14 +253,16 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   if (opts.root === undefined && process.env.MUSE_TRANSCODE_DIR?.trim()) {
     try { chmodSync(root, 0o700); } catch { /* a share that keeps its own permissions */ }
   } else {
-    const made = lstatSync(root);
-    const ours = made.isDirectory() && (typeof process.getuid !== 'function' || made.uid === process.getuid());
     try {
-      if (!ours) throw new Error('not ours');
+      if (!oursAlone(root)) throw new Error('not ours');
       if (process.platform !== 'win32') chmodSync(root, 0o700);
     } catch {
       const was = root;
-      root = mkdtempSync(join(tmpdir(), 'muse-transcode-'));
+      // One made at an earlier start is used again, so what a crashed server left in it is found and removed below.
+      const earlier = readdirSync(tmpdir()).filter((n) => /^muse-transcode-[A-Za-z0-9]{6}$/.test(n)).map((n) => join(tmpdir(), n)).find(oursAlone);
+      root = earlier ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
+      if (process.platform !== 'win32') chmodSync(root, 0o700);
+      if (opts.root === undefined) inPlaceOfDefault = root; // the settings page and the health check look where the video is
       recordLog('warn', 'transcode', `The converting folder ${was} is a link, belongs to someone else or cannot be made private. Using ${root} instead; set MUSE_TRANSCODE_DIR to a folder of Muse's own.`);
     }
   }

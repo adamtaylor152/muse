@@ -1362,7 +1362,10 @@ async function runPg(name: 'pg_dump' | 'pg_restore', args: string[], out?: NodeJ
 }
 
 export async function dumpToFile(path: string) {
-  const out = createWriteStream(path, { mode: 0o600 }); // the whole database, accounts included: the owner's eyes only
+  // The whole database, accounts included: the owner's eyes only. The mode counts only when the file is made, so one
+  // already there (today's backup, written before this was private) is removed first.
+  await rm(path, { force: true });
+  const out = createWriteStream(path, { mode: 0o600 });
   await runPg('pg_dump', ['--format=custom', '--no-owner'], out);
 }
 
