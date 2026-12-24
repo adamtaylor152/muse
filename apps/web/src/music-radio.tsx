@@ -259,7 +259,7 @@ export function LiveRadioView() {
             <button
               type="button"
               className="pill pill-glass pill-sm"
-              title="Play & cast to multi-room speakers"
+              title="Play and cast to multi-room speakers"
               onClick={() => playStation(st, true)}
             >
               Cast

@@ -244,7 +244,7 @@ export function MusicCarModeOverlay({
       {/* Main Content */}
       {pickerOpen ? (
         <div style={{ overflowY: 'auto', display: 'grid', gap: 14, alignContent: 'start' }}>
-          <h2 style={{ margin: 0, fontSize: 22 }}>Quick Mixes &amp; Offline Downloads</h2>
+          <h2 style={{ margin: 0, fontSize: 22 }}>Quick Mixes and Offline Downloads</h2>
           {loadingMixes && <p style={{ color: '#94a3b8', fontSize: 16 }}>Loading mixes…</p>}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 14 }}>
             {offlineBundles.map((b) => (

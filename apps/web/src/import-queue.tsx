@@ -242,11 +242,11 @@ export const IMPORT_SERVICE_META: {
   placeholder: string;
   mediaHint?: 'movie' | 'tv' | 'music';
 }[] = [
-  { id: 'sonarr', name: 'Sonarr', tagline: 'TV shows, seasons & episode files', placeholder: 'http://127.0.0.1:8989', mediaHint: 'tv' },
-  { id: 'radarr', name: 'Radarr', tagline: 'Movies, files, collections & profiles', placeholder: 'http://127.0.0.1:7878', mediaHint: 'movie' },
-  { id: 'lidarr', name: 'Lidarr', tagline: 'Artists, albums & lossless tracks', placeholder: 'http://127.0.0.1:8686', mediaHint: 'music' },
-  { id: 'seerr', name: 'Seerr / Overseerr', tagline: 'Household users, requests & watchlists', placeholder: '/config/seerr' },
-  { id: 'tautulli', name: 'Tautulli', tagline: 'Historical Plex watch & play stats', placeholder: '/config/tautulli/tautulli.db' },
+  { id: 'sonarr', name: 'Sonarr', tagline: 'TV shows, seasons and episode files', placeholder: 'http://127.0.0.1:8989', mediaHint: 'tv' },
+  { id: 'radarr', name: 'Radarr', tagline: 'Movies, files, collections and profiles', placeholder: 'http://127.0.0.1:7878', mediaHint: 'movie' },
+  { id: 'lidarr', name: 'Lidarr', tagline: 'Artists, albums and lossless tracks', placeholder: 'http://127.0.0.1:8686', mediaHint: 'music' },
+  { id: 'seerr', name: 'Seerr / Overseerr', tagline: 'Household users, requests and watchlists', placeholder: '/config/seerr' },
+  { id: 'tautulli', name: 'Tautulli', tagline: 'Historical Plex watch and play stats', placeholder: '/config/tautulli/tautulli.db' },
 ];
 
 export const IMPORT_COUNT_LABEL: Record<string, string> = {
@@ -275,10 +275,10 @@ export const IMPORT_COUNT_LABEL: Record<string, string> = {
 const PHASE_LABEL: Record<string, string> = {
   queued: 'Waiting in queue',
   connecting: 'Connecting to service…',
-  settings: 'Importing folders, quality profiles & integrations…',
+  settings: 'Importing folders, quality profiles and integrations…',
   reading: 'Reading source database…',
-  importing: 'Importing library items & files…',
-  finalizing: 'Finalizing & registering sync…',
+  importing: 'Importing library items and files…',
+  finalizing: 'Finalizing and registering sync…',
   completed: 'Completed',
   failed: 'Failed',
   cancelled: 'Cancelled',
@@ -695,8 +695,8 @@ export function ServiceQueueCollector({
     const unmapped = (entry.rootFolderAudit ?? []).filter((r) => !r.readableInMuse && !autoMap[r.sourcePath]).length;
     toast(
       unmapped > 0
-        ? `Verified & saved ${entry.label} — map ${unmapped} folder path${unmapped === 1 ? '' : 's'} below before starting.`
-        : `Verified & saved ${entry.label}${summary ? ` (${summary})` : ''} — ready to queue.`,
+        ? `Verified and saved ${entry.label} — map ${unmapped} folder path${unmapped === 1 ? '' : 's'} below before starting.`
+        : `Verified and saved ${entry.label}${summary ? ` (${summary})` : ''} — ready to queue.`,
     );
     advanceToNextService(entry.app, next);
   };
@@ -1199,7 +1199,7 @@ export function ServiceQueueCollector({
                           </StatusPill>
                         </div>
                         <small className="muted">
-                          {item.label} uses container paths Muse 360 can’t see directly. Map each folder to the path Muse sees (e.g. <code>/media/movies</code>) so imported titles &amp; files match immediately, or update your Docker mounts and restart — this list is saved.
+                          {item.label} uses container paths Muse 360 can’t see directly. Map each folder to the path Muse sees (e.g. <code>/media/movies</code>) so imported titles and files match immediately, or update your Docker mounts and restart — this list is saved.
                         </small>
                         <div className="wizard-pathmap-rows">
                           {auditRows.map((row) => {
@@ -1811,7 +1811,7 @@ export function ImportQueueBanner({
             {showLiveComplete && (
               <>
                 <button type="button" className="pill pill-brand pill-sm" onClick={openCelebration}>
-                  View celebration &amp; stats
+                  View celebration and stats
                 </button>
                 <button
                   type="button"
@@ -1883,9 +1883,9 @@ export function ImportQueueBanner({
           <div className="import-top-nudge">
             <span className="import-top-nudge-text">
               {showServerNudge && showArrNudges
-                ? 'While this runs in the background, connect Plex or Jellyfin for playback & watch sync, or add more *arr apps:'
+                ? 'While this runs in the background, connect Plex or Jellyfin for playback and watch sync, or add more *arr apps:'
                 : showServerNudge
-                  ? 'All your *arr apps are queued — connect Plex or Jellyfin next for instant streaming & watch sync:'
+                  ? 'All your *arr apps are queued — connect Plex or Jellyfin next for instant streaming and watch sync:'
                   : 'Complete your import while this runs — queue another *arr app:'}
             </span>
             <div className="import-top-nudge-chips">
@@ -2018,7 +2018,7 @@ export function ImportCelebrationModal({
   const stats: { label: string; value: string; hint?: string; accent?: string }[] = [];
   if (totals.files > 0) {
     stats.push({
-      label: totals.series > 0 && totals.movies === 0 ? 'Episodes & files' : 'Library files',
+      label: totals.series > 0 && totals.movies === 0 ? 'Episodes and files' : 'Library files',
       value: totals.files.toLocaleString(),
       hint: totals.totalSizeBytes > 0 ? bytes(totals.totalSizeBytes) : undefined,
       accent: 'cyan',

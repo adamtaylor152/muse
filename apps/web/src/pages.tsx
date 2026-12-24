@@ -858,7 +858,7 @@ function AnimeWatchOrderSection({ data, onChanged }: { data?: AnimeRelationsData
     <section className="title-band anime-band" aria-labelledby="anime-order-heading">
       <div className="band-head">
         <div className="band-title-group">
-          <h2 id="anime-order-heading">Watch order &amp; AniList</h2>
+          <h2 id="anime-order-heading">Watch order and AniList</h2>
         </div>
         {hasMeta && (
           <div className="anime-meta-strip">

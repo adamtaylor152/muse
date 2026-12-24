@@ -264,7 +264,7 @@ export function MusicPlaylistsShelf() {
     <section className="music-playlists-section" aria-label="Shared and collaborative playlists">
       <div className="band-head" style={{ paddingInline: 'var(--gutter, 24px)', marginBottom: '0.5rem' }}>
         <div className="toolbar" style={{ gap: 8 }}>
-          <h2 style={{ margin: 0 }}>Shared &amp; collaborative playlists</h2>
+          <h2 style={{ margin: 0 }}>Shared and collaborative playlists</h2>
           {offlineMode && <span className="tag">Offline snapshot</span>}
         </div>
         <div className="toolbar" style={{ gap: 8 }}>
@@ -299,7 +299,7 @@ export function MusicPlaylistsShelf() {
           />
           <label className="playlist-check">
             <input type="checkbox" checked={newCollab} onChange={(e) => setNewCollab(e.target.checked)} />
-            Collaborative (household can add &amp; reorder)
+            Collaborative (household can add and reorder)
           </label>
           <label className="playlist-check">
             <input type="checkbox" checked={newShared} onChange={(e) => setNewShared(e.target.checked)} />

@@ -18,6 +18,7 @@ import { AlexaSkillCard } from './music-alexa.tsx';
 import { GROUPS, isSection, PAGE, type SectionId, type SettingsPage } from './settings/pages.ts';
 import { Account } from './settings/account.tsx';
 import { Backup } from './settings/backup.tsx';
+import { Network } from './settings/network.tsx';
 import { Cleanup } from './settings/cleanup.tsx';
 import { Clients } from './settings/clients.tsx';
 import { ConfigPanel } from './settings/config.tsx';
@@ -85,6 +86,7 @@ const BODY: Record<SectionId, () => ReactNode> = {
   import: () => <><MoveFromServer /><Import /></>,
   health: SystemHealthPanel,
   backup: Backup,
+  network: Network,
   profiles: Profiles,
   account: Account,
 };

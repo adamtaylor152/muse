@@ -335,7 +335,7 @@ export function Blocklist() {
         <label className="select-label grow"><span className="sr-only">Filter</span><input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter by title or release" /></label>
         {picked.size > 0 && (
           <>
-            <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void remove({ ids: [...picked], search: true })}>Unblock {picked.size} &amp; search</button>
+            <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void remove({ ids: [...picked], search: true })}>Unblock {picked.size} and search</button>
             <button className="pill pill-glass pill-sm" disabled={busy} onClick={() => void remove({ ids: [...picked], search: false })}>Unblock {picked.size}</button>
           </>
         )}
@@ -370,7 +370,7 @@ export function Blocklist() {
                 <td className="col-actions">
                   <div className="row-actions">
                     <button className="pill pill-glass pill-sm" disabled={busy} onClick={() => void remove({ ids: [b.id], search: false })}>Unblock</button>
-                    {b.workId && <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void remove({ ids: [b.id], search: true })}>Unblock &amp; search</button>}
+                    {b.workId && <button className="pill pill-white pill-sm" disabled={busy} onClick={() => void remove({ ids: [b.id], search: true })}>Unblock and search</button>}
                   </div>
                 </td>
               </tr>

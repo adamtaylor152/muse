@@ -73,7 +73,7 @@ export function ExpandedMixesShelf() {
   if (!data?.mixes.length) return null;
 
   return (
-    <Shelf title="Made For You · Mixes & Capsules">
+    <Shelf title="Made For You · Mixes and Capsules">
       {data.mixes.map((mix) => (
         <article
           key={mix.id}
@@ -358,7 +358,7 @@ export function RadioAndDjsView() {
     <div className="studio-section" style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }}>
       <div className="studio-section-head">
         <div>
-          <h1 className="studio-h1">Radio, Guest DJs &amp; Sonic Intelligence</h1>
+          <h1 className="studio-h1">Radio, Guest DJs and Sonic Intelligence</h1>
         </div>
         <div className="toolbar" style={{ gap: 8 }}>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
@@ -501,7 +501,7 @@ export function RadioAndDjsView() {
             {[5, 8, 12, 16].map((n) => <option key={n} value={n}>{n} tracks</option>)}
           </select>
           <button type="submit" className="pill pill-brand pill-sm" disabled={busy === 'adventure'}>
-            {busy === 'adventure' ? 'Charting…' : 'Chart & Play'}
+            {busy === 'adventure' ? 'Charting…' : 'Chart and Play'}
           </button>
         </form>
       </section>

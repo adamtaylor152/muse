@@ -711,7 +711,7 @@ export function DownloadsCenter() {
           {([
             ['all', 'All', counts.all],
             ['active', 'Active', counts.active],
-            ['attention', 'Ready & review', counts.attention],
+            ['attention', 'Ready or needs review', counts.attention],
             ['external', 'External', counts.external],
             ['failed', 'Failed', counts.failed],
             ['completed', 'Imported', counts.completed],
@@ -1353,7 +1353,7 @@ function ManualImportDrawer({
       <div className="dl-sheet" ref={sheetRef} tabIndex={-1}>
         <div className="dl-sheet-head">
           <div className="dl-sheet-title-wrap">
-            <h2>Manual import &amp; inspector</h2>
+            <h2>Manual import and inspector</h2>
             <p className="dl-sheet-sub">{item.workTitle}{item.unitLabel ? ` · ${item.unitLabel}` : ''}</p>
           </div>
           <button type="button" className="dl-icon-close" disabled={busy} aria-label="Close inspector" onClick={onClose}>×</button>
@@ -1495,7 +1495,7 @@ function ManualImportDrawer({
             </div>
             <label className="dl-force-check">
               <input type="checkbox" checked={forceImport} onChange={(e) => setForceImport(e.target.checked)} />
-              <span>Override quality &amp; sample checks</span>
+              <span>Override quality and sample checks</span>
             </label>
           </div>
 
@@ -1566,7 +1566,7 @@ function ManualImportDrawer({
           <div>
             {item.grabId && (
               <button type="button" className="dl-btn-text dl-danger" disabled={busy} onClick={() => void blocklistAndRetry()}>
-                Blocklist &amp; grab next
+                Blocklist and grab next
               </button>
             )}
           </div>

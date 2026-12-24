@@ -529,7 +529,7 @@ function FocusTracksView({
                   {admin && (
                     <div className="toolbar" style={{ justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <a className="pill pill-brand pill-sm" href="#/library-import?kind=music">Import music folder</a>
-                      <a className="pill pill-glass pill-sm" href="#/settings">Check folders &amp; path mapping</a>
+                      <a className="pill pill-glass pill-sm" href="#/settings">Check folders and path mapping</a>
                     </div>
                   )}
                 </>
@@ -1522,7 +1522,7 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
                 )}
               </small>
               <div className="toolbar" style={{ gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-                <button type="button" className="player-quality-tag" style={{ padding: 0, border: 0, background: 'none' }} title="Open Audio Engine & EQ" onClick={togglePlayerEq}>
+                <button type="button" className="player-quality-tag" style={{ padding: 0, border: 0, background: 'none' }} title="Open Audio Engine and EQ" onClick={togglePlayerEq}>
                   <QualityPill track={{ ...cur, lossless: Boolean(cur.audioFormat && /flac|alac|wav/i.test(cur.audioFormat)), hiRes: Boolean((cur.bitDepth ?? 0) >= 24 || (cur.sampleRateKhz ?? 0) > 48) }} />
                 </button>
                 <button type="button" className="link-btn" style={{ fontSize: 11 }} onClick={() => togglePlayerStage(true)}>Stage ⤢</button>
@@ -1717,9 +1717,9 @@ export function MusicStudio({
           {(
             [
               // The desktop app's sidebar already has a Home, so Music's own is Overview there.
-              [null, [['home', desktopBridge() ? 'Overview' : 'Home'], ['discover', 'Discover'], ['dj', 'Radio & DJs'], ['radio', 'Live Radio']]],
-              ['Library', [['artists', 'Artists'], ['albums', 'Albums'], ['songs', 'Songs'], ['lists', 'Lists & charts'], ['offline', 'Offline'], ['focus', 'Focus Library']]],
-              ['More', [['wrapped', 'Muse Wrapped'], ['spotify', 'Import Spotify'], ['health', 'Health & Mobile']]],
+              [null, [['home', desktopBridge() ? 'Overview' : 'Home'], ['discover', 'Discover'], ['dj', 'Radio and DJs'], ['radio', 'Live Radio']]],
+              ['Library', [['artists', 'Artists'], ['albums', 'Albums'], ['songs', 'Songs'], ['lists', 'Lists and charts'], ['offline', 'Offline'], ['focus', 'Focus Library']]],
+              ['More', [['wrapped', 'Muse Wrapped'], ['spotify', 'Import Spotify'], ['health', 'Health and Mobile']]],
             ] as const
           ).map(([group, items]) => (
             <div key={group ?? 'top'} className="studio-rail-group" role="group" aria-label={group ?? 'Listen'}>

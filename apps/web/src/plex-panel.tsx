@@ -156,8 +156,8 @@ export function PlexWorkTab({ workId, files }: { workId: string; files: { id: st
   return (
     <div className="plex-tab">
       <div className="chips" role="tablist" aria-label="Media server tools">
-        <button role="tab" aria-selected={subTab === 'streams'} onClick={() => setSubTab('streams')}>Stream inspector & subtitles</button>
-        <button role="tab" aria-selected={subTab === 'art'} onClick={() => setSubTab('art')}>Artwork & metadata</button>
+        <button role="tab" aria-selected={subTab === 'streams'} onClick={() => setSubTab('streams')}>Stream inspector and subtitles</button>
+        <button role="tab" aria-selected={subTab === 'art'} onClick={() => setSubTab('art')}>Artwork and metadata</button>
       </div>
 
       {subTab === 'streams' && (

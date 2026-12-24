@@ -3385,7 +3385,7 @@ function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: Player
     <div className={inline ? 'studio-inline-panel' : 'lyrics-drawer eq-drawer'} role="region" aria-label="Audio engine, equalizer, loudness, and stream quality">
       <div className="lyrics-drawer-head">
         <div>
-          <strong>Audio Engine &amp; 10-Band EQ</strong>
+          <strong>Audio Engine and 10-Band EQ</strong>
           <small className="muted">
             {' · '}
             {rg.source === 'album'
@@ -3798,7 +3798,7 @@ export function PlayerTrackMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`More actions for ${track.title}`}
-        title="Track actions & navigation"
+        title="Track actions and navigation"
         onClick={(e) => {
           e.stopPropagation();
           setOpen((v) => !v);
@@ -3826,7 +3826,7 @@ export function PlayerTrackMenu({
           )}
           {!track.isLiveRadio && (
             <button type="button" role="menuitem" onClick={() => { setOpen(false); void goTo(track, 'song'); }}>
-              Go to Song &amp; Credits
+              Go to Song and Credits
             </button>
           )}
           {!track.isLiveRadio && <div className="player-menu-sep" role="separator" />}
@@ -3877,7 +3877,7 @@ export function PlayerTrackMenu({
             <>
               <div className="player-menu-sep" role="separator" />
               <button type="button" role="menuitem" onClick={() => { setOpen(false); togglePlayerEq(); }}>
-                Audio Engine &amp; EQ
+                Audio Engine and EQ
               </button>
             </>
           )}
@@ -3912,7 +3912,7 @@ export function PlayerSignalPathPanel({
         <div className="studio-signal-step">
           <span className="studio-signal-dot is-cyan" />
           <div>
-            <strong>Source &amp; Transport</strong>
+            <strong>Source and Transport</strong>
             <small className="muted">
               {formatQualityLabel(cur)}
               {cur.bitrateKbps ? ` · ${cur.bitrateKbps.toLocaleString()} kbps` : ''}
@@ -3956,7 +3956,7 @@ export function PlayerSignalPathPanel({
         <div className="studio-signal-step">
           <span className="studio-signal-dot is-indigo" />
           <div>
-            <strong>Transitions &amp; Track DNA</strong>
+            <strong>Transitions and Track DNA</strong>
             <small className="muted">
               {cur.crossfadeSec === 'sweet'
                 ? 'Sweet Fades (Adaptive intro/outro overlap)'
@@ -3989,7 +3989,7 @@ export function PlayerSignalPathPanel({
         </div>
       </div>
       <div className="toolbar" style={{ gap: 8, marginTop: '0.85rem', flexWrap: 'wrap' }}>
-        <button type="button" className="pill pill-glass pill-sm" onClick={togglePlayerEq}>Audio Engine &amp; EQ</button>
+        <button type="button" className="pill pill-glass pill-sm" onClick={togglePlayerEq}>Audio Engine and EQ</button>
         {!cur.isLiveRadio && (cur.albumMbid || cur.album) && (
           <button type="button" className="pill pill-glass pill-sm" onClick={() => void goTo(cur, 'album')}>Open Album</button>
         )}
@@ -4068,7 +4068,7 @@ export function PlayerTrackInfoPanel({
           <button type="button" className="player-info-card" onClick={() => void goTo(cur, 'song')}>
             <span className="player-info-thumb preview-art-ph" aria-hidden="true">ⓘ</span>
             <span className="player-info-card-text">
-              <small className="muted">Song &amp; Liner Notes</small>
+              <small className="muted">Song and Liner Notes</small>
               <strong>{cur.title}</strong>
             </span>
             <span className="muted" aria-hidden="true">›</span>
@@ -4094,7 +4094,7 @@ export function PlayerTrackInfoPanel({
 
       {groupedCredits.length > 0 && (
         <div className="player-info-section">
-          <strong className="player-info-heading">Credits &amp; Personnel</strong>
+          <strong className="player-info-heading">Credits and Personnel</strong>
           <dl className="credits-list" style={{ marginTop: 8 }}>
             {groupedCredits.map(([role, people]) => (
               <div key={role} className="credit-row">
@@ -5010,7 +5010,7 @@ function MobilePlayerSheet({
                   <option value="8">Fade 8s</option>
                 </select>
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => setTab('lyrics')}>Lyrics</button>
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => setTab('audio')}>EQ &amp; Audio</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => setTab('audio')}>EQ and Audio</button>
               </div>
             )}
           </div>
@@ -5561,7 +5561,7 @@ export function MusicPreviewBar() {
                   type="button"
                   className={`tag ${cur.isFullTrack ? 'tag-res' : ''} player-quality-tag`}
                   style={{ fontSize: 10 }}
-                  title="Open Audio Engine & EQ"
+                  title="Open Audio Engine and EQ"
                   onClick={togglePlayerEq}
                 >
                   {formatQualityLabel(cur)}
@@ -5748,14 +5748,14 @@ export function MusicPreviewBar() {
               EQ{cur.playbackRate !== 1 ? ` · ${cur.playbackRate}×` : ''}
             </button>
             <PlayerSleepTimerMenu placement="up" variant="chip" />
-            <button type="button" className="player-chip" aria-pressed={Boolean(cur.connectOpen)} title="Multi-room speakers, Muse Connect & Jam" onClick={() => togglePlayerConnect()}>
+            <button type="button" className="player-chip" aria-pressed={Boolean(cur.connectOpen)} title="Multi-room speakers, Muse Connect and Jam" onClick={() => togglePlayerConnect()}>
               Devices
             </button>
             <button
               type="button"
               className="player-chip"
               aria-pressed={carModeOpen}
-              title="Car / Driving Mode (large high-contrast controls & screen wake lock)"
+              title="Car / Driving Mode (large high-contrast controls and screen wake lock)"
               onClick={() => setCarModeOpen(true)}
             >
               Car
@@ -5890,7 +5890,7 @@ export function MusicMixesShelf() {
             <h2 style={{ margin: 0 }}>Smart mixes</h2>
             {usingOfflineMixes && <span className="tag">Offline snapshot</span>}
           </div>
-          <span className="muted" style={{ fontSize: 13 }}>Built from your library &amp; listening history</span>
+          <span className="muted" style={{ fontSize: 13 }}>Built from your library and listening history</span>
         </div>
         {admin && data.hasMediaServers && autoSync && (
           <div className="mix-autosync-bar">
@@ -6123,7 +6123,7 @@ export function MusicConcertsShelf() {
             disabled={savingAlert}
             onClick={() => void saveAlerts({ enabled: true, city, country })}
           >
-            {savingAlert ? 'Saving…' : 'Save & enable'}
+            {savingAlert ? 'Saving…' : 'Save and enable'}
           </button>
           {alertCfg.enabled && (
             <button type="button" className="pill pill-glass pill-sm" disabled={savingAlert} onClick={() => void saveAlerts({ enabled: false })}>
@@ -6440,8 +6440,8 @@ export function PlaylistImportPanel() {
           <strong>Import a playlist</strong>
           <p className="muted" style={{ margin: '0.15rem 0 0', fontSize: 13 }}>
             {admin
-              ? 'Paste M3U text, “Artist - Song” lines, or a public Spotify / Apple Music playlist link to match & add individual songs.'
-              : 'Paste M3U text or “Artist - Song” lines to match & request individual songs.'}
+              ? 'Paste M3U text, “Artist - Song” lines, or a public Spotify / Apple Music playlist link to match and add individual songs.'
+              : 'Paste M3U text or “Artist - Song” lines to match and request individual songs.'}
           </p>
         </div>
         <button className="pill pill-glass" onClick={() => setOpen(true)}><Icon.plus /> Import playlist</button>
@@ -6611,7 +6611,7 @@ function MusicTagSurgeryPanel() {
     <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <h3 style={{ margin: 0 }}>Tag, Embedded Cover Art &amp; ReplayGain Surgery</h3>
+          <h3 style={{ margin: 0 }}>Tag, Embedded Cover Art and ReplayGain Surgery</h3>
           <p className="muted" style={{ margin: '0.25rem 0 0', fontSize: 13 }}>
             Audit on-disk audio tags with <code>ffprobe</code> and apply lossless <code>ffmpeg -c copy</code> fixes (normalize MusicBrainz tags, embed album <code>cover.jpg</code>, or write EBU R128 ReplayGain tags).
           </p>
@@ -6712,7 +6712,7 @@ export function MusicHealthTab() {
   if (!admin) {
     return analysisStatus && analysisStatus.totalFiles > 0 ? (
       <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
-        <h3 style={{ margin: 0 }}>Audio Analysis · EBU R128, Sweet Fades &amp; Waveforms</h3>
+        <h3 style={{ margin: 0 }}>Audio Analysis · EBU R128, Sweet Fades and Waveforms</h3>
         <p className="muted" style={{ margin: '0.25rem 0 0', fontSize: 13 }}>
           {analysisStatus.analyzedFiles.toLocaleString()} / {analysisStatus.totalFiles.toLocaleString()} tracks analyzed
         </p>
@@ -6751,7 +6751,7 @@ export function MusicHealthTab() {
     <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <h3 style={{ margin: 0 }}>Audio Analysis · EBU R128, Sweet Fades &amp; Waveforms</h3>
+          <h3 style={{ margin: 0 }}>Audio Analysis · EBU R128, Sweet Fades and Waveforms</h3>
           <p className="muted" style={{ margin: '0.25rem 0 0', fontSize: 13 }}>
             {analysisStatus.analyzedFiles.toLocaleString()} / {analysisStatus.totalFiles.toLocaleString()} tracks analyzed
             {analysisStatus.pendingFiles > 0
