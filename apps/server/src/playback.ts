@@ -5,8 +5,10 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 import { withinAllowed } from './library.ts';
+import { enqueue } from './jobs.ts';
 import { refreshPlaysSoon } from './plays.ts';
 import { allowedRatings } from './routes-people.ts';
+import { recordProgress } from './watch-state.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
 export type PlaybackSession = {
@@ -87,6 +89,13 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
       `select ${COLS} from playback_session s where s.id = $1 and ($2::uuid is null or s.user_id = $2)`, [sessionId, userId],
     );
     return ended && { ...ended, ended: true };
+  }
+  // The person's own watch state: where to resume, and watched once they are nearly through. Plex and Jellyfin hear of it too.
+  if (r.positionMs !== undefined) {
+    const { userId: uid, workId, unitId } = session;
+    if (await recordProgress(db, { userId: uid, workId, unitId, positionMs: session.positionMs, durationMs: session.durationMs })) {
+      await enqueue(db, 'push-watched', { userId: uid, workId, unitId }, { dedupeKey: `push-watched:${uid}:${unitId ?? workId}` });
+    }
   }
   if (session.state === 'stopped') await refreshPlaysSoon(db);
   return session;

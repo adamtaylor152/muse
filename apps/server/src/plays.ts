@@ -9,6 +9,7 @@ import { accountToken } from './identity.ts';
 import { getRetentionConfig, rescueFromRetention } from './retention.ts';
 import { connect, withPlex } from './routes-mediaserver.ts';
 import { sanitizeErrorMessage } from './secrets.ts';
+import { continueWatching, foldPeerPlays, latestPlayEventId } from './watch-state.ts';
 
 type ServerRow = Parameters<typeof withPlex>[1];
 const MAX_STOP_ATTEMPTS = 3;
@@ -94,7 +95,13 @@ const accountOf = (raw: string | undefined, owner: string | undefined) => (raw =
 
 /** Asks for the play history to be rebuilt soon (several stops in a row make one refresh). */
 export const refreshPlaysSoon = (db: pg.Pool) => enqueue(db, 'refresh-plays', {}, { dedupeKey: 'refresh-plays', runAfter: new Date(Date.now() + 10_000) });
-export const refreshPlays = (db: pg.Pool) => db.query(`refresh materialized view concurrently play_history`);
+/** Rebuilds play_history, then brings what changed on Plex and Jellyfin into each person's native watch state. */
+export async function refreshPlays(db: pg.Pool) {
+  const upTo = await latestPlayEventId(db);
+  await db.query(`refresh materialized view concurrently play_history`);
+  // History is fresh either way: a fold that fails is retried on the next refresh, and must not fail the caller.
+  await foldPeerPlays(db, upTo).catch((err) => console.error('Folding Plex/Jellyfin plays into watch state failed', err));
+}
 
 /** Removes media_item (and child/external_id) rows atomically when Plex WebSocket reports timeline state 9 (deleted) or after a merge. */
 export async function removeDeletedPlexItems(db: pg.Pool, serverId: string, itemIds: string[]): Promise<number> {
@@ -979,31 +986,7 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
    */
   app.get('/api/me/continue', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
-    return (await db.query(
-      `with mine as (
-         select h.* from play_history h join app_user me on me.id = $1 and h.account in (me.plex_id, me.jellyfin_id, 'muse:' || me.id::text) where h.work_id is not null
-       ), last as (
-         select distinct on (work_id) * from mine where stopped_at > now() - interval '60 days' order by work_id, stopped_at desc
-       )
-       select l.work_id as "workId", l.stopped_at as at,
-         case when l.complete then 'next' else 'resume' end as kind,
-         coalesce(n.id, l.unit_id) as "unitId", coalesce(n.s, lu.s) as season, coalesce(n.e, lu.e) as episode, coalesce(n.title, lu.title) as "episodeTitle",
-         case when l.complete then null else l.position_ms end as "positionMs", case when l.complete then null else l.duration_ms end as "durationMs"
-       from last l
-         left join lateral (select u.title, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e from unit u where u.id = l.unit_id) lu on true
-         left join lateral (
-           select u.id, u.title, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e
-           from unit u
-           where l.complete and u.work_id = l.work_id and u.kind = 'episode' and (u.numbering->'aired'->>'season')::int > 0
-             and ((u.numbering->'aired'->>'season')::int, (u.numbering->'aired'->>'episode')::int) > (lu.s, lu.e)
-             and (exists (select 1 from file f where u.id = any(f.unit_ids)) or exists (select 1 from media_item mi where mi.unit_id = u.id))
-             and not exists (select 1 from mine m where m.unit_id = u.id and m.complete)
-           order by 3, 4 limit 1
-         ) n on true
-       where (not l.complete and l.position_ms > 60000) or n.id is not null
-       order by l.stopped_at desc limit 20`,
-      [req.user.id],
-    )).rows;
+    return continueWatching(db, req.user.id);
   });
 
   app.get('/api/me/sharing', async (req, reply) => {

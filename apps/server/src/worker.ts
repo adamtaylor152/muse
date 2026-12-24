@@ -28,7 +28,7 @@ import { enforceSeedingGoals } from './seeding.ts';
 import { checkReleaseRadar } from './routes-acquire.ts';
 import { backupJob, retentionJob } from './routes-people.ts';
 import { syncWatchlists } from './watchlist.ts';
-import { syncPlexWatched } from './watched.ts';
+import { pushWatchedJob, syncPlexWatched } from './watched.ts';
 import { syncLists, syncSubscription } from './lists.ts';
 import { syncMusicLists, syncMusicSubscription } from './music-lists.ts';
 import { checkMusicRadar, runScheduledSmartMixSync, syncListenBrainzScrobbles } from './music-power.ts';
@@ -496,6 +496,7 @@ export function coreHandlers(
     },
     'index-streams': async () => indexStreamsJob(db),
     'reap-playback': async () => { await reapStalePlayback(db); },
+    'push-watched': async (payload) => pushWatchedJob(db, f, payload),
     'probe-work': async ({ workId }) => {
       if (!(await ffprobeAvailable())) return;
       const { rows } = await db.query<{ id: string; path: string }>(

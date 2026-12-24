@@ -1,15 +1,19 @@
-// Marking things watched or unwatched in MUSE: kept as plays in MUSE (so rings, history and stats show it) and sent to
-// the person's own Plex account, with their own token, so Plex agrees. And the other way: what people mark on Plex comes in.
+// Marking things watched or unwatched in MUSE. MUSE keeps the state itself (watch_state, see watch-state.ts) and a
+// finished play (so rings, history and stats show it); nobody needs a Plex or Jellyfin account. For people who linked
+// one, it is a sync peer: marks go to their own account there, and what they mark or watch there comes in.
 import { explainFailure } from './explain.ts';
 import { createHash } from 'node:crypto';
 import { HttpError, plexResources, type Fetch, type JellyfinServer, type PlexResource } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
+import { withinAllowed } from './library.ts';
+import { allowedRatings } from './routes-people.ts';
 import { raise, resolve } from './jobs.ts';
 import { refreshPlays } from './plays.ts';
 import { applyPlexRatings } from './ratings.ts';
 import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
+import { markPeerSeen, setWatched, unmarkPeerGone, type WatchTarget } from './watch-state.ts';
 
 type Item = {
   serverId: string; serverKind: 'plex' | 'jellyfin' | 'emby'; key: string; parentKey: string | null;
@@ -94,10 +98,131 @@ export async function serverToken(token: string, machineId: string | undefined, 
   return resources.find((r) => r.clientIdentifier === machineId)?.accessToken;
 }
 
+type Linked = { plexId: string | null; jellyfinId: string | null };
+type Selection = { season?: number; unitId?: string };
+
+const linkedAccounts = async (db: pg.Pool, userId: string) => {
+  const { rows: [u] } = await db.query<Linked>(`select plex_id as "plexId", jellyfin_id as "jellyfinId" from app_user where id = $1`, [userId]);
+  const kinds: ('plex' | 'jellyfin' | 'emby')[] = [];
+  if (u?.plexId) kinds.push('plex');
+  if (u?.jellyfinId) kinds.push('jellyfin', 'emby');
+  return { u: u ?? { plexId: null, jellyfinId: null }, kinds };
+};
+
+/**
+ * Tells the person's own Plex and Jellyfin/Emby accounts that these items are watched or not. `notes` say, in words for
+ * the person, what a server did not take; a server being away is a note, not an error.
+ */
+async function pushToPeers(db: pg.Pool, f: Fetch | undefined, userId: string, u: Linked, workId: string, sel: Selection, watched: boolean, items: Item[]) {
+  const plexList = items.filter((it) => it.serverKind === 'plex');
+  const jfList = items.filter((it) => it.serverKind === 'jellyfin' || it.serverKind === 'emby');
+  let onPlex = false;
+  let onJellyfin = false;
+  const notes: string[] = [];
+  /** A whole show is marked as the show, not episode by episode. */
+  const split = async (serverId: string, list: Item[]) => {
+    const wholeShow = sel.season === undefined && sel.unitId === undefined && list.every((it) => it.type === 'episode');
+    const showKeys = wholeShow
+      ? (await db.query<{ key: string }>(`select key from media_item where server_id = $1 and work_id = $2 and type = 'show'`, [serverId, workId])).rows.map((r) => r.key)
+      : [];
+    const showKeySet = new Set(showKeys);
+    return { showKeys, remaining: showKeySet.size ? list.filter((it) => !it.parentKey || !showKeySet.has(it.parentKey)) : list };
+  };
+
+  if (plexList.length) {
+    const token = await userPlexToken(db, userId);
+    if (!token) {
+      notes.push('Sign in with Plex once so MUSE can mark this on your Plex account too.');
+    } else {
+      let plexOk = 0;
+      for (const [serverId, list] of Map.groupBy(plexList, (it) => it.serverId)) {
+        const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
+        if (!row) continue;
+        try {
+          const access = await serverToken(token, row.settings.machineId, f);
+          if (!access) {
+            notes.push(`${row.name} isn’t shared with your Plex account.`);
+            continue;
+          }
+          const { showKeys, remaining } = await split(serverId, list);
+          await withPlex(db, { ...row, settings: { ...row.settings, token: access } }, f, async (plex) => {
+            for (const key of showKeys) await plex.setWatched(key, watched);
+            for (const it of remaining) await plex.setWatched(it.key, watched);
+          });
+          plexOk++;
+        } catch (e) {
+          if (e instanceof HttpError && e.status === 401) invalidateServerToken(token, f);
+          if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+          notes.push(`Marked in MUSE, but Plex didn’t take it: ${e.message}`);
+        }
+      }
+      onPlex = plexOk > 0;
+    }
+  }
+
+  if (jfList.length && u.jellyfinId) {
+    const grouped = Map.groupBy(jfList, (it) => it.serverId);
+    let jfOk = 0;
+    for (const [serverId, list] of grouped) {
+      const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
+      if (!row) continue;
+      try {
+        const jf = connect(row, f) as JellyfinServer;
+        const { showKeys, remaining } = await split(serverId, list);
+        for (const key of showKeys) await jf.markPlayed(u.jellyfinId, key, watched);
+        for (const it of remaining) await jf.markPlayed(u.jellyfinId, it.key, watched);
+        jfOk++;
+      } catch (e) {
+        if (e instanceof HttpError && e.status === 404 && grouped.size > 1) continue; // user may belong to another JF/Emby server
+        if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+        notes.push(`Marked in MUSE, but ${row.name} didn’t take it: ${e.message}`);
+      }
+    }
+    onJellyfin = jfOk > 0;
+  }
+  return { onPlex, onJellyfin, hasJellyfin: jfList.length > 0, notes };
+}
+
+/** Something became watched by being played in MUSE: the person's Plex and Jellyfin/Emby accounts are told. */
+export async function pushWatchedJob(db: pg.Pool, f: Fetch | undefined, payload: Record<string, unknown> | undefined) {
+  const { userId, workId, unitId } = (payload ?? {}) as { userId?: string; workId?: string; unitId?: string | null };
+  if (!userId || !workId) return;
+  const { u, kinds } = await linkedAccounts(db, userId);
+  const sel = unitId ? { unitId } : {};
+  const items = await serverItems(db, workId, { ...sel, kinds });
+  if (!items.length) return;
+  const { notes } = await pushToPeers(db, f, userId, u, workId, sel, true, items);
+  if (notes.length) console.warn(`push-watched for ${userId}: ${notes.join(' ')}`);
+}
+
+/**
+ * A finished play with no time watched for things marked that no media server has (so rings, history and stats show
+ * them without adding watch time), under the person's own MUSE account; unwatched takes those marks back.
+ */
+async function markNative(db: pg.Pool, me: { id: string; username: string }, targets: WatchTarget[], watched: boolean) {
+  if (!targets.length) return;
+  const args = [me.id, targets.map((t) => t.workId), targets.map((t) => t.unitId)];
+  if (!watched) {
+    await db.query(
+      `delete from play_event e using unnest($2::uuid[], $3::uuid[]) as t(work_id, unit_id)
+        where e.server_id is null and e.session = 'manual:' || $1::text || ':' || coalesce(t.unit_id, t.work_id)::text`, args);
+    return;
+  }
+  await db.query(
+    `insert into play_event (server_id, session, item_key, account, account_name, media_type, title, show_title, season, episode, work_id, unit_id, state, source)
+     select null, 'manual:' || $1::text || ':' || coalesce(t.unit_id, t.work_id)::text, coalesce(t.unit_id, t.work_id)::text, 'muse:' || $1::text, $4,
+       case when t.unit_id is null then 'movie' else 'episode' end, coalesce(un.title, w.title), case when t.unit_id is not null then w.title end,
+       (un.numbering->'aired'->>'season')::int, (un.numbering->'aired'->>'episode')::int, t.work_id, t.unit_id, 'stopped', 'plex_history'
+     from unnest($2::uuid[], $3::uuid[]) as t(work_id, unit_id) join work w on w.id = t.work_id left join unit un on un.id = t.unit_id
+     where not exists (select 1 from play_event e where e.server_id is null and e.session = 'manual:' || $1::text || ':' || coalesce(t.unit_id, t.work_id)::text)`,
+    [...args, me.username]);
+}
+
 export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
   /**
-   * Mark a title watched or unwatched for yourself: all of it, one season, or one episode. Your real viewing history in
-   * MUSE stays either way; unwatched takes back what you marked here and clears it on Plex.
+   * Mark a title watched or unwatched for yourself: all of it, one season, or one episode. MUSE keeps the state itself,
+   * so this needs no Plex or Jellyfin account; with one linked, the mark goes there too. Your real viewing history
+   * stays either way.
    */
   app.put<{ Params: { id: string }; Body: { watched: boolean; season?: number; unitId?: string } }>('/api/works/:id/watched', {
     schema: {
@@ -107,24 +232,21 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   }, async (req, reply) => {
     const me = req.user;
     if (!me) return reply.code(401).send({ error: 'Sign in first' });
-    const { rows: [u] } = await db.query<{ plexId: string | null; jellyfinId: string | null }>(
-      `select plex_id as "plexId", jellyfin_id as "jellyfinId" from app_user where id = $1`,
-      [me.id],
-    );
-    if (!u?.plexId && !u?.jellyfinId) {
-      return reply.code(400).send({ error: 'Link your Plex or Jellyfin/Emby account first (Settings → Your account), so MUSE knows whose watching this is.' });
-    }
-    const kinds: ('plex' | 'jellyfin' | 'emby')[] = [];
-    if (u.plexId) kinds.push('plex');
-    if (u.jellyfinId) kinds.push('jellyfin', 'emby');
-    const items = await serverItems(db, req.params.id, { ...req.body, kinds });
-    if (!items.length) return reply.code(404).send({ error: 'This isn’t on your media server yet, so there’s nothing to mark.' });
+    const { watched } = req.body;
+    const sel: Selection = { season: req.body.season, unitId: req.body.unitId };
+    const { u, kinds } = await linkedAccounts(db, me.id);
+    // Only titles this person may see (their rating cap), as everywhere else.
+    const { rowCount: visible } = await db.query(`select 1 from work w where w.id = $1 and ${withinAllowed('$2')}`, [req.params.id, allowedRatings(me.ratingCap)]);
+    if (!visible) return reply.code(404).send({ error: 'There’s nothing here to mark yet.' });
+    const targets = await setWatched(db, me.id, req.params.id, sel, watched);
+    const items = await serverItems(db, req.params.id, { ...sel, kinds });
+    if (!targets.length && !items.length) return reply.code(404).send({ error: 'There’s nothing here to mark yet.' });
 
     // In MUSE: a finished play with no time watched (so it counts as seen without adding to watch-time stats).
     const session = (it: Item) => `manual:${me.id}:${it.key}`;
     const accountFor = (it: Item) => (it.serverKind === 'plex' ? u.plexId! : u.jellyfinId!);
     for (const it of items) {
-      if (req.body.watched) {
+      if (watched) {
         await db.query(
           `insert into play_event (server_id, session, item_key, account, account_name, media_type, title, show_title, season, episode, work_id, unit_id, state, source)
            values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'stopped', 'plex_history') on conflict do nothing`,
@@ -133,88 +255,25 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
         await db.query(`delete from play_event where server_id = $1 and session = $2`, [it.serverId, session(it)]);
       }
     }
+    // What no linked server has is marked under their MUSE account instead.
+    const onServer = new Set(items.map((it) => it.unitId ?? it.workId));
+    await markNative(db, me, targets.filter((t) => !onServer.has(t.unitId ?? t.workId)), watched);
     await refreshPlays(db);
 
-    const plexList = items.filter((it) => it.serverKind === 'plex');
-    const jfList = items.filter((it) => it.serverKind === 'jellyfin' || it.serverKind === 'emby');
-    let onPlex = false;
-    let onJellyfin = false;
-    const notes: string[] = [];
+    const { onPlex, onJellyfin, hasJellyfin, notes } = await pushToPeers(db, f, me.id, u, req.params.id, sel, watched, items);
 
-    if (plexList.length) {
-      const token = await userPlexToken(db, me.id);
-      if (!token) {
-        notes.push('Sign in with Plex once so MUSE can mark this on your Plex account too.');
-      } else {
-        let plexOk = 0;
-        for (const [serverId, list] of Map.groupBy(plexList, (it) => it.serverId)) {
-          const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
-          if (!row) continue;
-          try {
-            const access = await serverToken(token, row.settings.machineId, f);
-            if (!access) {
-              notes.push(`${row.name} isn’t shared with your Plex account.`);
-              continue;
-            }
-            const wholeShow = req.body.season === undefined && req.body.unitId === undefined && list.every((it) => it.type === 'episode');
-            const showKeys = wholeShow
-              ? (await db.query<{ key: string }>(`select key from media_item where server_id = $1 and work_id = $2 and type = 'show'`, [serverId, req.params.id])).rows.map((r) => r.key)
-              : [];
-            const showKeySet = new Set(showKeys);
-            const remaining = showKeySet.size ? list.filter((it) => !it.parentKey || !showKeySet.has(it.parentKey)) : list;
-            await withPlex(db, { ...row, settings: { ...row.settings, token: access } }, f, async (plex) => {
-              for (const key of showKeys) await plex.setWatched(key, req.body.watched);
-              for (const it of remaining) await plex.setWatched(it.key, req.body.watched);
-            });
-            plexOk++;
-          } catch (e) {
-            if (e instanceof HttpError && e.status === 401) invalidateServerToken(token, f);
-            if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
-            notes.push(`Marked in MUSE, but Plex didn’t take it: ${e.message}`);
-          }
-        }
-        onPlex = plexOk > 0;
-      }
-    }
-
-    if (jfList.length && u.jellyfinId) {
-      const grouped = Map.groupBy(jfList, (it) => it.serverId);
-      let jfOk = 0;
-      for (const [serverId, list] of grouped) {
-        const { rows: [row] } = await db.query<ServerRow>(`select id, kind, name, settings from media_server where id = $1`, [serverId]);
-        if (!row) continue;
-        try {
-          const jf = connect(row, f) as JellyfinServer;
-          const wholeShow = req.body.season === undefined && req.body.unitId === undefined && list.every((it) => it.type === 'episode');
-          const showKeys = wholeShow
-            ? (await db.query<{ key: string }>(`select key from media_item where server_id = $1 and work_id = $2 and type = 'show'`, [serverId, req.params.id])).rows.map((r) => r.key)
-            : [];
-          const showKeySet = new Set(showKeys);
-          const remaining = showKeySet.size ? list.filter((it) => !it.parentKey || !showKeySet.has(it.parentKey)) : list;
-          for (const key of showKeys) await jf.markPlayed(u.jellyfinId, key, req.body.watched);
-          for (const it of remaining) await jf.markPlayed(u.jellyfinId, it.key, req.body.watched);
-          jfOk++;
-        } catch (e) {
-          if (e instanceof HttpError && e.status === 404 && grouped.size > 1) continue; // user may belong to another JF/Emby server
-          if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
-          notes.push(`Marked in MUSE, but ${row.name} didn’t take it: ${e.message}`);
-        }
-      }
-      onJellyfin = jfOk > 0;
-    }
-
-    if (!req.body.watched && (onPlex || onJellyfin)) {
+    if (!watched && (onPlex || onJellyfin)) {
       const accounts = [u.plexId, u.jellyfinId].filter((a): a is string => Boolean(a));
       const { rows: [k] } = await db.query<{ n: number }>(
         `select count(distinct (server_id, item_key))::int as n from play_history where account = any($1::text[]) and complete and (server_id, item_key) in (select * from unnest($2::uuid[], $3::text[]))`,
         [accounts, items.map((it) => it.serverId), items.map((it) => it.key)],
       );
-      if (k!.n) notes.push('Marked unwatched on the server. MUSE still counts it as watched, because you watched it.');
+      if (k!.n) notes.push('Marked unwatched. The times you really watched it stay in your history.');
     }
     return {
-      marked: items.length,
+      marked: targets.length || items.length,
       onPlex,
-      ...(jfList.length ? { onJellyfin } : {}),
+      ...(hasJellyfin ? { onJellyfin } : {}),
       ...(notes.length ? { note: notes.join(' ') } : {}),
     };
   });
@@ -228,6 +287,7 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
  */
 export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: string, opts: { jellyfinOnly?: boolean } = {}) {
   let changed = false;
+  const takenBack: (WatchTarget & { userId: string; readAt: Date })[] = []; // marks Plex or Jellyfin no longer has
   const plexUnratedByUser = new Map<string, { serverId: string; key: string }[]>();
   if (!opts.jellyfinOnly) {
     const { rows: people } = await db.query<{ id: string; username: string; plexId: string; ratingsIn: boolean }>(
@@ -270,12 +330,17 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
              from unnest($5::text[], $6::float8[]) as x(key, at) join media_item mi on mi.server_id = $1 and mi.key = x.key and mi.type in ('movie', 'episode')
                left join media_item sh on sh.server_id = mi.server_id and sh.key = mi.parent_key
              where not exists (select 1 from play p where p.server_id = $1 and p.item_key = mi.key and p.account = $3 and p.complete)
+               -- Already watched in MUSE (played here and told to the server): no second finished play.
+               and not exists (select 1 from watch_state ws where ws.user_id = ($2::text)::uuid and ws.item_id = coalesce(mi.unit_id, mi.work_id) and ws.watched)
              on conflict do nothing`,
             [row.id, u.id, u.plexId, u.username, keys, keys.map((k) => seen.get(k) ?? null)]);
           const gone = await db.query(
             `delete from play_event e using media_item mi where e.server_id = $1 and e.session = 'manual:' || $2 || ':' || e.item_key
-               and mi.server_id = e.server_id and mi.key = e.item_key and mi.section_key = any($3) and not (e.item_key = any($4))`,
+               and mi.server_id = e.server_id and mi.key = e.item_key and mi.section_key = any($3) and not (e.item_key = any($4))
+             returning mi.work_id as "workId", mi.unit_id as "unitId"`,
             [row.id, u.id, read, keys]);
+          await markPeerSeen(db, u.id, row.id, keys, keys.map((k) => seen.get(k) ?? null));
+          for (const g of gone.rows) if (g.workId) takenBack.push({ userId: u.id, readAt: since, ...g });
           changed ||= Boolean(added.rowCount || gone.rowCount);
         } catch (err) {
           if (err instanceof HttpError && err.status === 401) invalidateServerToken(token, f);
@@ -308,6 +373,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
       for (const row of jfServers) {
         try {
           const jf = connect(row, f) as JellyfinServer;
+          const since = new Date();
           const seen = new Map<string, number | null>();
           for (let start = 0; ; ) {
             const page = await jf.items({ userId: u.jellyfinId, includeItemTypes: ['Movie', 'Episode'], isPlayed: true, startIndex: start, limit: 500 });
@@ -327,14 +393,19 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
              from unnest($5::text[], $6::float8[]) as x(key, at) join media_item mi on mi.server_id = $1 and mi.key = x.key and mi.type in ('movie', 'episode')
                left join media_item sh on sh.server_id = mi.server_id and sh.key = mi.parent_key
              where not exists (select 1 from play p where p.server_id = $1 and p.item_key = mi.key and p.account = $3 and p.complete)
+               -- Already watched in MUSE (played here and told to the server): no second finished play.
+               and not exists (select 1 from watch_state ws where ws.user_id = ($2::text)::uuid and ws.item_id = coalesce(mi.unit_id, mi.work_id) and ws.watched)
              on conflict do nothing`,
             [row.id, u.id, u.jellyfinId, u.username, keys, keys.map((k) => seen.get(k) ?? null)],
           );
           const gone = await db.query(
             `delete from play_event e using media_item mi where e.server_id = $1 and e.session = 'manual:' || $2 || ':' || e.item_key
-               and mi.server_id = e.server_id and mi.key = e.item_key and mi.type in ('movie', 'episode') and not (e.item_key = any($3))`,
+               and mi.server_id = e.server_id and mi.key = e.item_key and mi.type in ('movie', 'episode') and not (e.item_key = any($3))
+             returning mi.work_id as "workId", mi.unit_id as "unitId"`,
             [row.id, u.id, keys],
           );
+          await markPeerSeen(db, u.id, row.id, keys, keys.map((k) => seen.get(k) ?? null));
+          for (const g of gone.rows) if (g.workId) takenBack.push({ userId: u.id, readAt: since, ...g });
           changed ||= Boolean(added.rowCount || gone.rowCount);
 
           // Inbound Jellyfin/Emby Favorites sync when the user opted into bringing server ratings into MUSE:
@@ -396,6 +467,7 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
     }
   }
   if (changed) await refreshPlays(db);
+  await unmarkPeerGone(db, takenBack);
 }
 
 /** Alias reflecting multi-server (Plex, Jellyfin & Emby) watched-state sync. */
