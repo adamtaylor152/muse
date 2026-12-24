@@ -85,7 +85,7 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   assert.deepEqual(await playRoutes(ann), [200, 200, 200, 200, 200, 201]);
   assert.deepEqual(await playRoutes(ann, AWAY), [200, 200, 200, 200, 200, 201]);
   const me = (await call('GET', '/api/me', ann)).json();
-  assert.deepEqual(me.playback, { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null });
+  assert.deepEqual(me.playback, { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null, schedules: [] });
   const signed = (await call('POST', `/api/video/files/${fileId}/stream-url`, ann)).json().url as string;
 
   // Only an admin sets them, and only with known keys and sane values.
