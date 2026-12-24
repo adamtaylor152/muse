@@ -143,6 +143,20 @@ test('connect an indexer, a client and Plex; pick a release, and it downloads, l
   await expect.poll(async () => (await fetch('http://127.0.0.1:4200/plex-refreshes')).json(), { timeout: 20_000 }).toContain(join(movies, 'Quiet Harbour (2003)'));
 });
 
+test('a stream Muse serves itself shows under Playing now and can be stopped there', async ({ page }) => {
+  await signIn(page);
+  const { items } = await (await page.request.get('/api/library/page?type=movie&status=available&limit=1')).json();
+  const work = await (await page.request.get(`/api/works/${items[0].id}`)).json();
+  const started = await page.request.post('/api/playback/sessions', { data: { fileId: work.files[0].id, positionMs: 60_000, durationMs: 600_000, device: { id: 'e2e-tv', name: 'Test TV' } } });
+  expect(started.status()).toBe(201);
+  await page.goto('/#/history');
+  const card = page.locator('.now-card', { hasText: 'Test TV' });
+  await expect(card).toContainText('Muse');
+  await card.getByRole('button', { name: /^Stop / }).click();
+  await expect(card).toHaveCount(0);
+  expect((await (await page.request.get(`/api/playback/sessions/${(await started.json()).id}`)).json()).stoppedAt).toBeTruthy();
+});
+
 test('settings search finds a setting, and one bar saves the page', async ({ page }) => {
   await signIn(page);
   await page.goto('/#/settings');

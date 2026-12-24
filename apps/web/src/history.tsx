@@ -271,6 +271,22 @@ function NowPlaying() {
   }, [reload]);
   if (!data?.length) return null;
 
+  // A stream Muse serves itself: its own session API ends it, and there is no player message to send. Anyone may stop their own.
+  const isNative = (n: Live) => n.serverKind === 'muse';
+  const mine = (n: Live) => !!me && n.account === `muse:${me.id}`;
+  const stopNative = async (n: Live) => {
+    setBusy(true);
+    try {
+      await api(`/playback/sessions/${n.id}/stop`, { method: 'POST' });
+      toast(mine(n) ? `Stopped ${n.title}.` : `Stopped ${n.name}’s stream of ${n.title}.`);
+      reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const target1080 = targets?.find((t) => /1080p/i.test(t.name) || ((t.config?.resolutions?.['1080p'] === 'must' || t.config?.resolutions?.['1080p'] === 'prefer') && t.config?.resolutions?.['2160p'] !== 'must' && t.config?.resolutions?.['2160p'] !== 'prefer'));
   const grab1080p = async (n: Live) => {
     if (!n.workId || !target1080) return;
@@ -315,8 +331,9 @@ function NowPlaying() {
                   <small className="muted">
                     {n.name}{n.player?.title && ` on ${n.player.title}`}{n.state === 'paused' && ' · Paused'}
                   </small>
-                  {(n.decision || tags.length > 0) && (
+                  {(n.decision || tags.length > 0 || n.serverName) && (
                     <div className="now-tags">
+                      {n.serverName && <span className="now-tag">{n.serverName}</span>}
                       {n.decision && <span className={`now-tag ${n.decision === 'transcode' ? 'now-tag-warn' : 'now-tag-ok'}`}>{DECISION[n.decision] ?? n.decision}</span>}
                       {tags.map((t) => <span key={t} className="now-tag">{t}</span>)}
                     </div>
@@ -324,12 +341,13 @@ function NowPlaying() {
                   <div className="progress" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label="How far through"><span style={{ width: `${pct}%` }} /></div>
                 </div>
               </div>
-              {admin && (transcoding4k || ['plex', 'jellyfin', 'emby'].includes(n.serverKind)) && (
+              {(isNative(n) ? admin || mine(n) : admin && (transcoding4k || ['plex', 'jellyfin', 'emby'].includes(n.serverKind))) && (
                 <div className="now-actions">
                   {transcoding4k && <button className="pill pill-brand pill-sm" onClick={() => void grab1080p(n)}>Also grab 1080p copy</button>}
                   {['plex', 'jellyfin', 'emby'].includes(n.serverKind) && (
                     <button className="pill pill-glass pill-sm" aria-label={`Stop ${n.name}’s stream`} onClick={() => { setStopping(n); setReason(transcoding4k ? STOP_PRESETS[0][1] : STOP_PRESETS[1][1]); }}>Stop stream</button>
                   )}
+                  {isNative(n) && <button className="pill pill-glass pill-sm" disabled={busy} aria-label={mine(n) ? `Stop ${n.title}` : `Stop ${n.name}’s stream of ${n.title}`} onClick={() => void stopNative(n)}>Stop stream</button>}
                 </div>
               )}
             </li>
