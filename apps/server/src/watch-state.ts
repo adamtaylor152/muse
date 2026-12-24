@@ -2,12 +2,28 @@
 // Muse's own playback write it directly; plays and marks on Plex/Jellyfin are folded in for people who linked an account.
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { can } from './auth.ts';
+import { getSetting } from './jobs.ts';
 
 type Db = pg.Pool | pg.ClientBase;
 export type WatchTarget = { workId: string; unitId: string | null };
 
-/** A film or episode counts as watched from here on (the same line `play` draws for Plex and Jellyfin streams). */
-export const WATCHED_FRACTION = 0.9;
+/**
+ * The household's lines for what Muse plays itself (Settings → Watched and resume):
+ * how far through a film or episode counts as watched, how far in before it is worth resuming, and how long a title
+ * someone stopped watching stays in Continue watching.
+ */
+export type WatchingConfig = { watchedPercent: number; resumeAfterSeconds: number; continueDays: number };
+export const WATCHING_DEFAULTS: WatchingConfig = { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 60 };
+/** What a saved value may be. At 100% nothing would ever count: players stop reporting just short of the end. */
+const WATCHING_RANGE: Record<keyof WatchingConfig, [number, number]> = { watchedPercent: [50, 99], resumeAfterSeconds: [0, 600], continueDays: [1, 365] };
+const watchingKeys = Object.keys(WATCHING_RANGE) as (keyof WatchingConfig)[];
+/** The saved lines, each falling back to its default when it is missing or not a whole number in range (a restored or hand-edited row). */
+export async function getWatchingConfig(db: Db): Promise<WatchingConfig> {
+  const saved = (await getSetting<Partial<Record<keyof WatchingConfig, unknown>>>(db, 'watching')) ?? {};
+  const ok = (k: keyof WatchingConfig) => Number.isInteger(saved[k]) && (saved[k] as number) >= WATCHING_RANGE[k][0] && (saved[k] as number) <= WATCHING_RANGE[k][1];
+  return Object.fromEntries(watchingKeys.map((k) => [k, ok(k) ? saved[k] : WATCHING_DEFAULTS[k]])) as WatchingConfig;
+}
 
 /**
  * Marks a film, a whole show, one season or one episode watched or not for one person. A whole show means its regular
@@ -38,12 +54,12 @@ export async function setWatched(db: Db, userId: string, workId: string, sel: { 
 }
 
 /**
- * Where someone is in a film or episode they are playing through Muse. Past WATCHED_FRACTION it becomes watched and the
- * resume point clears. Music and files with no episode are left alone. Returns true when this report is what made it watched.
+ * Where someone is in a film or episode they are playing through Muse. Past the household's watched line (90% unless
+ * changed) it becomes watched and the resume point clears. Music and files with no episode are left alone. Returns true when this report is what made it watched.
  */
 export async function recordProgress(db: Db, p: { userId: string; workId: string | null; unitId: string | null; positionMs: number; durationMs: number | null }): Promise<boolean> {
   if (!p.workId) return false;
-  const done = p.durationMs !== null && p.durationMs > 0 && p.positionMs >= WATCHED_FRACTION * p.durationMs;
+  const done = p.durationMs !== null && p.durationMs > 0 && p.positionMs >= ((await getWatchingConfig(db)).watchedPercent / 100) * p.durationMs;
   const { rows: [row] } = await db.query<{ was: boolean | null }>(
     `insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, duration_ms, updated_at)
      select $1, w.id, u.id, $6, case when $6 then now() end, case when $6 then 0 else $4::int end, $5::int, now()
@@ -173,18 +189,19 @@ export async function unmarkPeerGone(db: Db, items: (WatchTarget & { userId: str
 }
 
 /**
- * Continue watching for one person: what they stopped partway through (more than a minute in), and the next episode
- * of shows they are watching: the first one after their latest watched episode that is in the library or on a media
- * server and that they have not watched. One row per title, last 60 days, newest first.
+ * Continue watching for one person: what they stopped partway through (more than a minute in, unless changed), and the
+ * next episode of shows they are watching: the first one after their latest watched episode that is in the library or
+ * on a media server and that they have not watched. One row per title, last 60 days (unless changed), newest first.
  */
 export async function continueWatching(db: Db, userId: string) {
+  const { resumeAfterSeconds, continueDays } = await getWatchingConfig(db);
   return (await db.query(
     `with mine as (
        select ws.*, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e, u.title as unit_title
          from watch_state ws left join unit u on u.id = ws.unit_id where ws.user_id = $1
      ), last as (
        select distinct on (work_id) * from mine
-        where updated_at > now() - interval '60 days' and (watched or position_ms > 0)
+        where updated_at > now() - make_interval(days => $2::int) and (watched or position_ms > 0)
         order by work_id, updated_at desc, s desc nulls last, e desc nulls last
      )
      select l.work_id as "workId", l.updated_at as at,
@@ -202,13 +219,25 @@ export async function continueWatching(db: Db, userId: string) {
             and not exists (select 1 from mine m where m.unit_id = u.id and m.watched)
           order by 3, 4 limit 1
        ) n on true
-     where l.position_ms > 60000 or n.id is not null
+     where l.position_ms > $3::int * 1000 or n.id is not null
      order by l.updated_at desc limit 20`,
-    [userId],
+    [userId, continueDays, resumeAfterSeconds],
   )).rows;
 }
 
 export function watchStateRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  // The household's watched and resume lines. Admin only: the write through the auth guard, the read here.
+  app.get('/api/settings/watching', async (req, reply) => (can(req.user, 'admin') ? getWatchingConfig(db) : reply.code(403).send({ error: 'Only an admin can see these settings' })));
+  app.put<{ Body: Partial<WatchingConfig> }>('/api/settings/watching', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: {
+      ...Object.fromEntries(watchingKeys.map((k) => [k, { type: 'integer', minimum: WATCHING_RANGE[k][0], maximum: WATCHING_RANGE[k][1] }])),
+    } } },
+  }, async (req) => {
+    // Merged in one statement, so two people each changing one line at the same moment both keep their change.
+    await db.query(`insert into setting (key, value) values ('watching', $1) on conflict (key) do update set value = case when jsonb_typeof(setting.value) = 'object' then setting.value || excluded.value else excluded.value end`, [JSON.stringify(req.body ?? {})]);
+    return getWatchingConfig(db);
+  });
+
   /** Your own watched state and resume point for a title: the film itself, or each episode you have touched. */
   app.get<{ Params: { id: string } }>('/api/works/:id/watch-state', {
     schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
