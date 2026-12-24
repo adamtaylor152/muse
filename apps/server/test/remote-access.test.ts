@@ -303,21 +303,25 @@ test('the Network page’s answers: what is open, what a test from outside found
   await put({ portMapping: false, externalPort: null });
   asks.length = 0;
   slow = 60;
-  const [, last] = await Promise.all([put({ portMapping: true }), new Promise((r) => setTimeout(r, 10)).then(() => put({ portMapping: false }))]);
+  const turningOn = remote.save({ portMapping: true });
+  while (!asks.length) await new Promise((r) => setTimeout(r, 2)); // the router is being asked, with the switch on
+  await Promise.all([turningOn, remote.save({ portMapping: false })]);
   slow = 0;
-  assert.deepEqual([asks.at(-1)!.lifetimeSec, (last as { state: string }).state, (await get()).mapping], [0, 'off', null]);
+  const last = await get();
+  assert.deepEqual([asks.map((a) => a.lifetimeSec), last.state, last.mapping], [[7200, 0], 'off', null]);
 
   // Two tests asked for at once are one test: the second waits for the first's answer instead of spoiling it.
   await put({ externalPort: 8443 });
   const before = asked.length;
   const ran = (await get()).tests.tests;
-  let release!: () => void;
-  verdict = () => new Promise((r) => { release = () => r({ reachable: true, address: '203.0.113.7' }); });
-  const both = [runTest(), runTest()];
-  while (asked.length === before) await new Promise((r) => setTimeout(r, 5));
-  release();
+  let answerNow!: () => void;
+  const held = new Promise<void>((r) => { answerNow = r; });
+  verdict = () => held.then(() => ({ reachable: true, address: '203.0.113.7' }));
+  const both = [remote.test(), remote.test()];
+  while (asked.length === before) await new Promise((r) => setTimeout(r, 2));
+  answerNow();
   const [one, other] = await Promise.all(both);
-  assert.deepEqual([one.state, other.state, asked.length - before, one.tests.tests - ran], ['reachable', 'reachable', 1, 1]);
+  assert.deepEqual([one!.reachable, other === one, asked.length - before, (await get()).tests.tests - ran], [true, true, 1, 1]);
   // The cloud answering nonsense is a failed test, not a crash.
   verdict = () => null as never;
   assert.equal((await runTest()).test.reachable, false);
