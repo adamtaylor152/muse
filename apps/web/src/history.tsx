@@ -264,6 +264,8 @@ function NowPlaying() {
   const { data: targets } = useApi<{ id: string; name: string; config?: { resolutions?: Record<string, string> } }[]>(admin ? '/quality/targets' : null);
   const [stopping, setStopping] = useState<Live>();
   const [reason, setReason] = useState<string>(STOP_PRESETS[0][1]);
+  const [ending, setEnding] = useState<string>();
+  const heading = useRef<HTMLHeadingElement>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     const t = setInterval(reload, 15_000);
@@ -274,8 +276,6 @@ function NowPlaying() {
   // A stream Muse serves itself: its own session API ends it, and there is no player message to send. Anyone may stop their own.
   const isNative = (n: Live) => n.serverKind === 'muse';
   const mine = (n: Live) => !!me && n.account === `muse:${me.id}`;
-  const [ending, setEnding] = useState<string>();
-  const heading = useRef<HTMLHeadingElement>(null);
   const stopNative = async (n: Live) => {
     const what = `${itemLabel(n)}${n.player?.title ? ` on ${n.player.title}` : ''}`;
     // Someone else's stream gets a question first, as the Plex flow does; your own just stops.
