@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
+import type { ServerCert } from './server-cert.ts';
 import {
   AUTOMOTIVE_SEARCH_QUERY_SCHEMA,
   AUTOMOTIVE_TREE_QUERY_SCHEMA,
@@ -184,7 +185,9 @@ function buildLyricsUrl(artist: string, title: string, fileId: string): string {
   return `/api/music/lyrics?${qs.toString()}`;
 }
 
-export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: { db: pg.Pool; aggregatorUrl?: string | null }) {
+export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cert }: { db: pg.Pool; aggregatorUrl?: string | null; cert?: () => Promise<ServerCert> }) {
+  /** The server's own certificate as an app pins it (server-cert.ts). */
+  const certificatePin = async () => { const info = (await cert?.().catch(() => undefined))?.info; return info && { sha256: info.sha256, spkiSha256: info.spkiSha256 }; };
   let cachedServerId: string | null = null;
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
@@ -403,7 +406,8 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
         appVersion: req.body.appVersion,
       });
       await client.query('commit');
-      return session;
+      const certificate = await certificatePin();
+      return certificate ? { ...session, certificate } : session;
     } catch (err) {
       await client.query('rollback').catch(() => undefined);
       throw err;
@@ -438,7 +442,9 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
       [normalizedHash, req.user?.id ?? null, ownerKey, info.serverName, info.lanUrl, info.publicUrl, PAIR_TTL_MINUTES],
     );
 
+    const certificate = await certificatePin();
     const qrUri = buildMobilePairingUri({
+      pin: certificate && Buffer.from(certificate.spkiSha256, 'base64').toString('base64url'),
       code,
       lanUrl: info.lanUrl,
       publicUrl: info.publicUrl,
@@ -455,6 +461,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
       serverName: info.serverName,
       lanUrl: info.lanUrl,
       publicUrl: info.publicUrl,
+      ...(certificate ? { certificate } : {}),
     };
     return reply.code(201).send(out);
   });
@@ -538,7 +545,8 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
         [pairRow.id, session.deviceId],
       );
       await client.query('commit');
-      return session;
+      const certificate = await certificatePin();
+      return certificate ? { ...session, certificate } : session;
     } catch (err) {
       await client.query('rollback').catch(() => undefined);
       throw err;

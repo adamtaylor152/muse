@@ -71,7 +71,8 @@ test('a TV app signs in, browses, plays and resumes using only the documented AP
   assert.deepEqual(keys(await json(await app.inject({ method: 'POST', url: '/api/v1/devices/sign-in/check', headers: { cookie }, payload: { userCode: started.userCode } }))), ['address', 'deviceName', 'expiresAt', 'platform']);
   await json(await app.inject({ method: 'POST', url: '/api/v1/devices/sign-in/approve', headers: { cookie }, payload: { userCode: started.userCode } }));
   const signedIn = await json(await app.inject({ method: 'POST', url: '/api/v1/auth/device/poll', payload: { deviceCode: started.deviceCode } }));
-  assert.deepEqual(keys(signedIn), ['accessExpiresAt', 'accessToken', 'deviceId', 'refreshExpiresAt', 'refreshToken', 'status', 'user']);
+  assert.deepEqual(keys(signedIn), ['accessExpiresAt', 'accessToken', 'deviceId', 'refreshExpiresAt', 'refreshToken', 'server', 'status', 'user']);
+  assert.deepEqual([keys(signedIn.server), keys(signedIn.server.certificate)], [['certificate'], ['sha256', 'spkiSha256']]);
   assert.deepEqual(keys(signedIn.user), ['avatar', 'id', 'username']);
   const tv = { authorization: `Bearer ${signedIn.accessToken}` };
   const get = async (u: string, status = 200) => json(await app.inject({ url: u, headers: tv }), status);

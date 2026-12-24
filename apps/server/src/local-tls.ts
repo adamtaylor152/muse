@@ -33,15 +33,15 @@ export function isPrivateIpv4(ip: string): boolean {
 
 // ---------- A PKCS#10 CSR for an EC P-256 key and one DNS name (DER by hand: Node has no CSR API) ----------
 const len = (n: number) => (n < 0x80 ? Buffer.from([n]) : n < 0x100 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 0xff]));
-const tlv = (tag: number, ...parts: Buffer[]) => {
+export const tlv = (tag: number, ...parts: Buffer[]) => {
   const body = Buffer.concat(parts);
   return Buffer.concat([Buffer.from([tag]), len(body.length), body]);
 };
-const seq = (...p: Buffer[]) => tlv(0x30, ...p);
-const OID_CN = Buffer.from('0603550403', 'hex');
+export const seq = (...p: Buffer[]) => tlv(0x30, ...p);
+export const OID_CN = Buffer.from('0603550403', 'hex');
 const OID_SAN = Buffer.from('0603551d11', 'hex');
 const OID_EXT_REQ = Buffer.from('06092a864886f70d01090e', 'hex');
-const ALG_ECDSA_SHA256 = seq(Buffer.from('06082a8648ce3d040302', 'hex'));
+export const ALG_ECDSA_SHA256 = seq(Buffer.from('06082a8648ce3d040302', 'hex'));
 
 export function makeCsr(host: string, keyPem: string): string {
   const key = createPrivateKey(keyPem);
@@ -124,12 +124,20 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
 /**
  * Lets `server` (Fastify's, already listening) answer TLS on the same port: connections whose first byte is a TLS
  * handshake (0x16) are decrypted with the current certificate, then handed to the HTTP server like any other.
+ * A client that names a server (a browser on the local HTTPS name) gets `secureContext`'s certificate; one that
+ * connects by address, or when there is none, gets `own` (the server's own certificate, which apps pin).
  */
-export function acceptTlsOnSamePort(server: Server, secureContext: () => tls.SecureContext | undefined) {
+export function acceptTlsOnSamePort(server: Server, secureContext: () => tls.SecureContext | undefined, own?: { key: string; cert: string }, lanHost?: () => string | null | undefined) {
   const plain = server.listeners('connection') as ((s: Socket) => void)[];
   server.removeAllListeners('connection');
   const toHttp = (s: Socket) => { for (const l of plain) l.call(server, s); };
-  const tlsServer = tls.createServer({ SNICallback: (_name, cb) => cb(null, secureContext()) }, toHttp);
+  // A client that walks away mid-handshake (it does not trust the certificate, or it is a scanner) says nothing more:
+  // ten seconds, not Node's two minutes, before its socket is closed.
+  // With `lanHost`, the local HTTPS certificate goes only to a client that asked for that name. Any other name (the
+  // owner's own domain or a dynamic-DNS name pointed at the port) and no name at all get `own`: an app that pinned
+  // the server's certificate at pairing must see that one however it found its way here.
+  const forName = (name: string) => (!lanHost || name.toLowerCase() === lanHost()?.toLowerCase() ? secureContext() : undefined);
+  const tlsServer = tls.createServer({ key: own?.key, cert: own?.cert, handshakeTimeout: 10_000, SNICallback: (name, cb) => cb(null, forName(name)) }, toHttp);
   tlsServer.on('tlsClientError', (_err, s) => s.destroy());
   server.on('connection', (sock: Socket) => {
     // A socket that never says anything shouldn't sit here forever.

@@ -11,6 +11,7 @@
 import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
+import type { ServerCert } from './server-cert.ts';
 import { authClientIp, authEvents, createAuthRateLimiter, hashToken, PRINTABLE, recordAuthEvent, sessionCookie } from './auth.ts';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I: read off a TV across a room
@@ -33,7 +34,7 @@ const codeBody = { type: 'object', required: ['userCode'], additionalProperties:
 
 type Pending = { id: string; deviceName: string; platform: string; address: string | null; expiresAt: string };
 
-export function deviceSignInRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+export function deviceSignInRoutes(app: FastifyInstance, { db, cert }: { db: pg.Pool; cert?: () => Promise<ServerCert> }) {
   const starts = createAuthRateLimiter(10, 10 * 60_000);   // codes one address may ask for
   const polls = createAuthRateLimiter(400, 10 * 60_000);   // one device asks every few seconds for ten minutes
   const pollsFrom = createAuthRateLimiter(4000, 10 * 60_000); // and several devices can sit behind one address
@@ -121,11 +122,15 @@ export function deviceSignInRoutes(app: FastifyInstance, { db }: { db: pg.Pool }
       await c.query('commit');
       for (const e of earlier) authEvents.emit('session-revoked', e.hash);
       await recordAuthEvent(db, { userId: user.id, kind: 'sign-in', device: row.deviceName, address: authClientIp(req) });
+      // The sign-in is already done by now: a certificate that cannot be read costs the device its pin, not its token.
+      const pin = (await cert?.().catch(() => undefined))?.info;
       return {
         status: 'approved', deviceId: device!.id,
         accessToken, accessExpiresAt: new Date(device!.accessExpiresAt).toISOString(),
         refreshToken, refreshExpiresAt: new Date(device!.refreshExpiresAt).toISOString(),
         user: { id: user.id, username: user.username, avatar: user.avatar },
+        // What the device keeps to recognise this server when it later connects from outside (server-cert.ts).
+        ...(pin ? { server: { certificate: { sha256: pin.sha256, spkiSha256: pin.spkiSha256 } } } : {}),
       };
     } catch (e) {
       await c.query('rollback').catch(() => undefined);

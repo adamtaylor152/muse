@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { buildApp } from './app.ts';
 import { acceptTlsOnSamePort, localTls } from './local-tls.ts';
+import { serverCert } from './server-cert.ts';
 import { startImportQueueWorker } from './import-queue.ts';
 import { startWorker } from './jobs.ts';
 import { migrate } from './migrate.ts';
@@ -79,7 +80,8 @@ const outbound: typeof fetch = markLiveFetch(
 );
 // Local HTTPS on the LAN (<id>.lan.muse360.tv, certificates through the aggregator). MUSE_LOCAL_HTTPS=off turns it off.
 const lanTls = agg && process.env.MUSE_LOCAL_HTTPS !== 'off' ? localTls(db, agg) : undefined;
-const app = buildApp({ db, tmdb, hasDirectTmdbKey, aggregator: agg, fetch: outbound, probeFetch: fetch, localTls: lanTls });
+const ownCert = await serverCert(db);
+const app = buildApp({ db, tmdb, hasDirectTmdbKey, aggregator: agg, fetch: outbound, probeFetch: fetch, localTls: lanTls, serverCert: ownCert });
 
 const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
@@ -160,7 +162,8 @@ if (existsSync(join(web, 'index.html'))) app.register(async (scope) => serveWeb(
 const port = Number(process.env.PORT ?? 4000);
 const host = process.env.HOST ?? '127.0.0.1';
 await app.listen({ port, host });
-if (lanTls) acceptTlsOnSamePort(app.server, lanTls.secureContext);
+// TLS on the same port: the local HTTPS name for browsers, and the server's own certificate for apps that pinned it at pairing.
+acceptTlsOnSamePort(app.server, () => lanTls?.secureContext(), ownCert, () => lanTls?.status().host);
 console.log(`MUSE server on http://localhost:${port}${tmdb ? '' : ' (no TMDB_API_KEY and the metadata cache is off: discovery and adding are disabled)'}`);
 process.send?.({ type: 'ready', port, host });
 
