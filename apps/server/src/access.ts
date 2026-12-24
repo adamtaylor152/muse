@@ -121,7 +121,7 @@ export async function canUseMusic(db: Db, user: Viewer | undefined | null): Prom
 // Adding a route here is a security decision: read its handler first, and extend test/access.test.ts.
 const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
   GET: [
-    '/api/health', '/api/me', '/api/profiles', '/api/me/logins', '/api/me/views', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id',
+    '/api/health', '/api/me', '/api/profiles', '/api/devices', '/api/me/logins', '/api/me/views', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id',
     '/api/library', '/api/library/index', '/api/library/search', '/api/library/page', '/api/library/ids',
     '/api/works/:id', '/api/works/:id/streams', '/api/works/:id/watch-state', '/api/works/:id/rating',
     '/api/files/:id/streams', '/api/files/:id/keyframes',
@@ -136,8 +136,8 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     '/api/playback/sessions/:id/stop', '/api/playback/sessions/:id/heartbeat',
   ],
   PUT: ['/api/me/views', '/api/me/play-target', '/api/works/:id/watched', '/api/works/:id/rating'],
-  PATCH: ['/api/profiles/:id'],
-  DELETE: ['/api/profiles/:id', '/api/library/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
+  PATCH: ['/api/profiles/:id', '/api/devices/:id'],
+  DELETE: ['/api/profiles/:id', '/api/devices/:id', '/api/library/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
 };
 const MUSIC_ROUTE = /^\/(api\/music|rest)(\/|$)/;
 const OWN_ACCOUNT = /^\/api\/auth\//; // sign-in, sign-out and the caller's own password and sessions

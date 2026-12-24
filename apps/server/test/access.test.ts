@@ -170,6 +170,10 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await get('/api/calendar', guest)).statusCode, 403);
   assert.equal((await get('/api/stats', guest)).statusCode, 403);
   assert.equal((await get('/api/users', guest)).statusCode, 403);
+  // Their own devices are theirs to see and sign out; the sign-in log and signing others out are not.
+  assert.equal((await get('/api/devices', guest)).statusCode, 200);
+  assert.equal((await get('/api/activity/sign-ins', guest)).statusCode, 403);
+  assert.equal((await app.inject({ method: 'POST', url: `/api/users/${guestId}/sign-out`, headers: guest })).statusCode, 403);
   assert.equal(restrictedMayCall('GET', '/api/some/new/route'), 'deny', 'a new route is closed until it is listed');
   assert.equal(restrictedMayCall('HEAD', '/api/library'), 'allow');
   assert.equal(restrictedMayCall('DELETE', '/api/works/:id'), 'deny');
