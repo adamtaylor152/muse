@@ -62,6 +62,15 @@ const OIDC_COOKIE = 'muse_oidc_nonce';
 const readCookie = (req: FastifyRequest, name: string) =>
   req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1);
 export const sessionCookie = (req: FastifyRequest) => readCookie(req, COOKIE);
+/**
+ * Signed in by this browser's own session: not an API key, a calendar link or an app's token. Anything that hands out
+ * a new long-lived sign-in (pairing a phone, carrying the session to another address, a first password) asks for this,
+ * so a leaked key cannot be turned into something that outlives it.
+ */
+export const isBrowserSession = (req: FastifyRequest): boolean => {
+  const cookie = sessionCookie(req);
+  return !req.mobileDeviceId && !!cookie && req.sessionTokenHash === hashToken(cookie);
+};
 export const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 
 function shouldSetSecureCookie(req?: FastifyRequest): boolean {
@@ -731,7 +740,12 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       const tokenHash = hashToken(cookie);
       const { rows: [gone] } = await db.query<{ userId: string; name: string | null; agent: string | null }>(`delete from session where token = $1 returning user_id as "userId", name, user_agent as agent`, [tokenHash]);
       authEvents.emit('session-revoked', tokenHash);
-      if (gone) await recordAuthEvent(db, { userId: gone.userId, kind: 'sign-out', device: gone.name ?? describeAgent(gone.agent), address: authClientIp(req) });
+      if (gone) {
+        await recordAuthEvent(db, { userId: gone.userId, kind: 'sign-out', device: gone.name ?? describeAgent(gone.agent), address: authClientIp(req) });
+        // Signed stream addresses made for this person stop with the sign-out (a shared computer keeps none that work).
+        // ponytail: this ends the person's links on their other devices too; players ask for a new plan. Per-device links if that hurts.
+        await db.query(`update app_user set links_reset_at = now() where id = $1`, [gone.userId]);
+      }
     }
     appendSetCookie(reply, `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
     return { ok: true };
@@ -1121,6 +1135,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     }
     const { rows: [u] } = await db.query<{ password_hash: string | null }>(`select password_hash from app_user where id = $1`, [req.user.id]);
     if (u?.password_hash && !(await checkPassword(req.body.current ?? '', u.password_hash))) return reply.code(401).send({ error: 'Your current password is wrong' });
+    // A first password has no current one to prove who is asking, so it is set only from the person's own browser session.
+    if (!u?.password_hash && !isBrowserSession(req)) return reply.code(403).send({ error: 'Set your first password from Muse in a browser, signed in as yourself.' });
     await db.query(`update app_user set password_hash = $2 where id = $1`, [req.user.id, await hashPassword(req.body.password)]);
     // Revoke all other browser sessions and mobile device tokens on password change.
     const currentHash = req.sessionTokenHash ?? '';
@@ -1408,6 +1424,13 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const key = randomBytes(24).toString('base64url');
     await db.query(`update app_user set api_key = $2 where id = $1`, [req.user.id, hashToken(key)]);
     return { apiKey: key };
+  });
+
+  /** Ends the caller's API key (a new one is made with POST). */
+  app.delete('/api/me/api-key', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    await db.query(`update app_user set api_key = null where id = $1`, [req.user.id]);
+    return { ok: true };
   });
 
   /** Saved library views (filters + sort), per person. */

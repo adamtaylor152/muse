@@ -105,6 +105,9 @@ test('report → name and certificate from the aggregator; the hand-off code sig
     assert.deepEqual(again.status(), { host: HOST, ready: true });
 
     // Hand-off: only over HTTPS, only once.
+    // Carrying the session across is for a browser session: an API key cannot be turned into one.
+    const { apiKey } = (await app.inject({ method: 'POST', url: '/api/me/api-key', headers: { cookie } })).json() as { apiKey: string };
+    assert.equal((await app.inject({ method: 'POST', url: '/api/me/local-https/handoff', headers: { 'x-api-key': apiKey } })).statusCode, 403);
     const { code } = (await app.inject({ method: 'POST', url: '/api/me/local-https/handoff', headers: { cookie } })).json() as { code: string };
     assert.equal((await app.inject({ method: 'POST', url: '/api/auth/local-https/claim', payload: { code } })).statusCode, 400, 'plain HTTP refused');
     // Over the real HTTPS listener with the certificate we just got: the code becomes a session cookie, once.

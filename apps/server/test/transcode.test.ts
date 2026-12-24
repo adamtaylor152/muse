@@ -1,7 +1,7 @@
 // Converting while playing: the playlist known up front, segments that line up wherever ffmpeg starts, and who may use it.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,7 +46,7 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
 
   const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 2, video: 'copy', audio: 'copy', videoCodec: 'hevc', audioCodec: 'aac', height: null, videoKbps: null, tonemap: false, burnSubtitleStreamIndex: null };
   const copy = ffmpegArgs({ path: '/m/film.mkv', plan, segments: s, dir: '/t' }, 1, 4).join(' ');
-  assert.match(copy, /-ss 7\.502 -copyts -start_at_zero -i \/m\/film\.mkv -map 0:0 -map 0:2 /, 'the seek lands on the keyframe or before it');
+  assert.match(copy, /-ss 7\.502 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film\.mkv -map 0:0 -map 0:2 /, 'the seek lands on the keyframe or before it');
   assert.match(copy, /-c:v copy -tag:v hvc1 -bsf:v noise=drop='lt\(pts\*tb,7\.498\)' -c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts\*tb,7\.498\)'/, 'and what comes before it is dropped');
   assert.match(copy, /-hls_time 0\.001 .*-hls_fmp4_init_filename init\.4\.mp4 .*-start_number 3 \/t\/run\.4\.m3u8$/, 'files are numbered by group of pictures');
   const encode = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
@@ -75,12 +75,12 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.doesNotMatch(filtered({ tonemap: true }, null, false), /zscale/, 'an ffmpeg without zimg');
   assert.doesNotMatch(filtered({ tonemap: false }), /zscale/);
   const burned = filtered({ burnSubtitleStreamIndex: 4, sourceWidth: 1920, sourceHeight: 800 });
-  assert.match(burned, / -copyts -start_at_zero -i \/m\/film.mkv -copyts -start_at_zero -i \/m\/film.mkv -map \[out\] -map 0:2 .* -filter_complex \[0:0\]scale=1728:720\[v\];\[1:4\]scale=1728:720:force_original_aspect_ratio=decrease\[s\];\[v\]\[s\]overlay=\(W-w\)\/2:\(H-h\)\/2\[out\] -pix_fmt yuv420p /);
+  assert.match(burned, / -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -map \[out\] -map 0:2 .* -filter_complex \[0:0\]scale=1728:720\[v\];\[1:4\]scale=1728:720:force_original_aspect_ratio=decrease\[s\];\[v\]\[s\]overlay=\(W-w\)\/2:\(H-h\)\/2\[out\] -pix_fmt yuv420p /);
   assert.doesNotMatch(burned, / -vf | -map 0:0 | -color_trc /);
   // A run that starts later reads the subtitles from half a minute before it (or the start of the file).
   const later = (from: number) => ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808, burnSubtitleStreamIndex: 4 }, segments: evenSegments(120), dir: '/t' }, from, 1).join(' ');
-  assert.match(later(2), / -ss 12\.000 -copyts -start_at_zero -i \/m\/film.mkv -ss 0\.000 -copyts /);
-  assert.match(later(10), / -ss 60\.000 -copyts -start_at_zero -i \/m\/film.mkv -ss 30\.000 -copyts /);
+  assert.match(later(2), / -ss 12\.000 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -ss 0\.000 -copyts /);
+  assert.match(later(10), / -ss 60\.000 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -ss 30\.000 -copyts /);
   assert.match(filtered({ burnSubtitleStreamIndex: 4, tonemap: true }, 'vaapi'), /\[0:0\]scale=1280:720,zscale\S+format=yuv420p\[v\];.*overlay=\S+,format=nv12,hwupload\[out\]/, 'no size known: 16:9');
   assert.doesNotMatch(ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, burnSubtitleStreamIndex: 4, tonemap: true }, segments: keyframeSegments([0, 5000], 60), dir: '/t' }, 0, 1).join(' '), /filter_complex|zscale/, 'a copied picture is left alone');
 });
@@ -529,6 +529,17 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
   await run('mkdir', ['-p', join(root, '999999999', 'left-behind')]); // no process has this id
   let clock = Date.now();
   const transcoder = createTranscoder({ root, now: () => clock, maxConcurrent: () => 1 });
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(root).mode & 0o777, 0o700, 'the converting folder is the server’s alone');
+    // A link left where the folder should be is refused, not followed; and only folders named as ours are ever removed.
+    const other = await mkdtemp(join(tmpdir(), 'muse-transcode-other-'));
+    await run('mkdir', ['-p', join(other, 'not-ours')]);
+    await run('ln', ['-s', other, join(other, 'trap')]);
+    assert.throws(() => createTranscoder({ root: join(other, 'trap') }), /link or belongs to someone else/);
+    await (createTranscoder({ root: other })).close();
+    assert.ok(existsSync(join(other, 'not-ours')));
+    await rm(other, { recursive: true, force: true });
+  }
   try {
     assert.match((await readdir(root)).join(), new RegExp(`^${process.pid}\\.\\d+$`));
     const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 1, video: 'h264', audio: 'aac', videoCodec: 'mpeg2video', audioCodec: 'ac3', height: 180, videoKbps: 500, tonemap: false, burnSubtitleStreamIndex: null };

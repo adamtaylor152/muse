@@ -73,6 +73,9 @@ test('a TV signs in by code: asked for, approved by a signed-in person, collecte
   assert.equal((await call('POST', '/api/devices/sign-in/approve', { 'x-api-key': key }, { userCode: second.userCode })).statusCode, 403, 'nor can an API key');
   assert.equal((await call('POST', '/api/devices/sign-in/check', { 'x-api-key': key, ...amy }, { userCode: second.userCode })).statusCode, 403, 'even with a cookie beside it');
   assert.equal((await poll(second.deviceCode)).statusCode, 202);
+  // Nor can a key make something that outlives it: a pairing code for a phone. (A signed-in app may pair another.)
+  assert.equal((await call('POST', '/api/music/mobile/pair', { 'x-api-key': key }, {})).statusCode, 403);
+  assert.equal((await call('POST', '/api/music/mobile/pair', amy, {})).statusCode, 201);
   const listed = (await call('GET', '/api/devices', amy)).json() as { id: string; kind: string; name: string; platform: string | null }[];
   assert.deepEqual(listed.filter((d) => d.kind === 'app').map((d) => [d.id, d.name, d.platform]), [[token.deviceId, 'Living room TV', 'tvos']]);
   assert.ok(!(await call('GET', '/api/devices', bob)).json().some((d: { id: string }) => d.id === token.deviceId));
@@ -86,6 +89,23 @@ test('a TV signs in by code: asked for, approved by a signed-in person, collecte
   assert.equal((await call('GET', '/api/me', tv2)).statusCode, 401, 'signed out on the Devices page');
   const log = (await db.query<{ kind: string; device: string }>(`select kind, device from auth_event where device = 'Living room TV' order by id`)).rows.map((e) => e.kind);
   assert.deepEqual(log, ['sign-in', 'signed-out']);
+  // A first password has no current one to prove who asks: not with a key, only from the person's browser.
+  const { rows: [was] } = await db.query<{ hash: string }>(`select password_hash as hash from app_user where username = 'amy'`);
+  await db.query(`update app_user set password_hash = null where username = 'amy'`);
+  assert.equal((await call('POST', '/api/me/password', { 'x-api-key': key }, { password: 'a-first-password-1' })).statusCode, 403);
+  assert.equal((await call('POST', '/api/me/password', amy, { password: 'a-first-password-1' })).statusCode, 200);
+  // A key can be ended, not only replaced.
+  assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 200);
+  assert.equal((await call('DELETE', '/api/me/api-key', amy)).statusCode, 200);
+  assert.equal((await call('GET', '/api/me', { 'x-api-key': key })).statusCode, 401);
+  // Signing out ends the stream addresses signed for the person (they are tied to this time, video.ts).
+  const reset = async () => (await db.query(`select links_reset_at from app_user where username = 'amy'`)).rows[0].links_reset_at as Date | null;
+  const before = await reset();
+  const again = await call('POST', '/api/auth/login', {}, { username: 'amy', password: 'a-first-password-1' });
+  assert.equal(again.statusCode, 200, again.body);
+  assert.equal((await call('POST', '/api/auth/logout', { cookie: String(again.headers['set-cookie']).split(';')[0]! })).statusCode, 200);
+  assert.ok((await reset()) && (await reset())?.getTime() !== before?.getTime());
+  await db.query(`update app_user set password_hash = $1 where username = 'amy'`, [was!.hash]); // as the tests below expect
 });
 
 test('a refused, expired or abandoned code signs nothing in', { skip }, async () => {

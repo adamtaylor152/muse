@@ -13,7 +13,7 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, si
 import type { Server, Socket } from 'node:net';
 import * as tls from 'node:tls';
 import type pg from 'pg';
-import { startSession } from './auth.ts';
+import { can, isBrowserSession, startSession } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { seal, unseal } from './secrets.ts';
 
@@ -104,6 +104,7 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
     ready,
     enabled: Boolean(agg),
     status: () => ({ host: state.host ?? null, ready: Boolean(ctx) }),
+    address: () => state.ip ?? null,
     secureContext: () => ctx,
     /** A signed-in browser reached us on `ip`: point our name there (first time: get a name) and make sure we have a certificate. */
     async report(ip: string) {
@@ -180,12 +181,18 @@ export function localTlsRoutes(app: FastifyInstance, { db, tls: lt }: { db: pg.P
   }, async (req, reply) => {
     if (!lt?.enabled) return off(reply);
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    // The first address may come from anyone signed in; moving the name to another one is the admin's to do, or one
+    // member could point everybody's HTTPS name at another machine on the network.
+    const now = lt.address();
+    if (now && now !== req.body.ip && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change the address this server is reached on' });
     return lt.report(req.body.ip);
   });
 
   app.post('/api/me/local-https/handoff', async (req, reply) => {
     if (!lt?.enabled) return off(reply);
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    // The code becomes a browser session at the HTTPS name: only a browser session may ask for one.
+    if (!isBrowserSession(req)) return reply.code(403).send({ error: 'Only from Muse in a browser, signed in as yourself' });
     return { code: issueHandoff(req.user.id) };
   });
 

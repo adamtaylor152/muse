@@ -59,7 +59,7 @@ async function generate(file: Source, hdr: boolean): Promise<Trickplay | null> {
     `fps=1/${INTERVAL_SEC}:round=up:eof_action=pass`, `scale=w=${WIDTH}:h=trunc(${WIDTH}/dar/2)*2`, 'setsar=1', ...(hdr && await canTonemap() ? [TONEMAP] : []),
     ...(count ? ['tpad=stop_mode=clone:stop=-1', `trim=end_frame=${count}`] : []), `tile=${COLS}x${ROWS}`,
   ].join(',');
-  const made = await run('ffmpeg', ['-nostdin', '-v', 'error', '-skip_frame', 'nokey', '-i', file.path, '-map', '0:V:0', '-an', '-sn', '-dn',
+  const made = await run('ffmpeg', ['-nostdin', '-v', 'error', '-skip_frame', 'nokey', '-protocol_whitelist', 'file', '-i', file.path, '-map', '0:V:0', '-an', '-sn', '-dn',
     '-vf', filters, '-q:v', '6', '-start_number', '0', join(tmp, '%d.jpg')]);
   const sheets = made === null ? 0 : (await readdir(tmp)).length;
   // A sheet is cols by rows pictures, the last one padded out, so its own size says how big a picture is.

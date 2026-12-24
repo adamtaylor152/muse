@@ -1300,7 +1300,7 @@ export function peopleRoutes(app: FastifyInstance, { db, tmdb, agg, fetch: f, mu
       try {
         await mkdir(dir, { recursive: true });
         await dumpToFile(safety);
-        await writeFile(file, body);
+        await writeFile(file, body, { mode: 0o600 });
         const pgEnv = pgToolEnv();
         await runPg('pg_restore', ['--clean', '--if-exists', '--no-owner', '--single-transaction', '--dbname', pgEnv.PGDATABASE || 'postgres', file]);
       } catch (err) {
@@ -1362,7 +1362,7 @@ async function runPg(name: 'pg_dump' | 'pg_restore', args: string[], out?: NodeJ
 }
 
 export async function dumpToFile(path: string) {
-  const out = createWriteStream(path);
+  const out = createWriteStream(path, { mode: 0o600 }); // the whole database, accounts included: the owner's eyes only
   await runPg('pg_dump', ['--format=custom', '--no-owner'], out);
 }
 

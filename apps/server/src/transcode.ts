@@ -5,7 +5,7 @@
 // In this process for now; everything goes through the object createTranscoder returns, so it can move to a worker.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -143,10 +143,10 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
     : plan.audio === 'aac' ? ['-c:a', 'aac', '-ac', '2', '-b:a', `${AUDIO_KBPS}k`] : [];
   return [
     '-nostdin', '-v', 'error', ...(hw?.input() ?? []),
-    ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-i', t.path,
+    ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-protocol_whitelist', 'file', '-i', t.path,
     // Subtitles drawn in are read from the file a second time, from a little earlier: one that came on screen before
     // this run's first frame is then still there, as it would be in a run from the start.
-    ...(burn != null ? [...(at > 0 ? ['-ss', Math.max(0, at - BURN_LEAD_SEC).toFixed(3)] : []), '-copyts', '-start_at_zero', '-i', t.path] : []),
+    ...(burn != null ? [...(at > 0 ? ['-ss', Math.max(0, at - BURN_LEAD_SEC).toFixed(3)] : []), '-copyts', '-start_at_zero', '-protocol_whitelist', 'file', '-i', t.path] : []),
     '-map', burn != null ? '[out]' : `0:${plan.videoStreamIndex}`, ...(plan.audioStreamIndex != null ? ['-map', `0:${plan.audioStreamIndex}`] : []),
     '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
     ...video, ...audio,
@@ -222,8 +222,14 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   // Folders are named <process id>.<n>. Left behind by a server that crashed: those of processes that no longer exist,
   // and those under this process's id from before it started. An ffmpeg that outlived such a server fails on its next
   // write, once its folder is gone, and exits (one that was paused at the time stays until the machine restarts).
-  mkdirSync(root, { recursive: true });
+  // The folder holds what people are watching: ours alone (0700), a real folder and not a link someone left in the
+  // shared temporary folder, and only folders with our own kind of name are ever removed from it.
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const rootStat = lstatSync(root);
+  if (!rootStat.isDirectory() || (typeof process.getuid === 'function' && rootStat.uid !== process.getuid())) throw new Error(`The converting folder ${root} is a link or belongs to someone else. Remove it, or set MUSE_TRANSCODE_DIR to a folder of Muse's own.`);
+  if (process.platform !== 'win32') chmodSync(root, 0o700);
   if (!swept.has(root)) for (const name of readdirSync(root)) {
+    if (!/^\d+(\.\d+)?$/.test(name)) continue;
     const pid = Number(name.split('.')[0]);
     let alive = Number.isInteger(pid) && pid !== process.pid;
     if (alive) try { process.kill(pid, 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; }
@@ -231,7 +237,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   }
   swept.add(root);
   const mine = join(root, `${process.pid}.${instances++}`);
-  mkdirSync(mine, { recursive: true });
+  mkdirSync(mine, { recursive: true, mode: 0o700 });
 
   const all = new Map<string, Transcode>();
   const file = (t: Transcode, n: number) => join(t.dir, `${n}.m4s`);
