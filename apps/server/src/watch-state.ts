@@ -3,7 +3,7 @@
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { getSetting, setSetting } from './jobs.ts';
+import { getSetting } from './jobs.ts';
 
 type Db = pg.Pool | pg.ClientBase;
 export type WatchTarget = { workId: string; unitId: string | null };
@@ -233,9 +233,9 @@ export function watchStateRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       ...Object.fromEntries(watchingKeys.map((k) => [k, { type: 'integer', minimum: WATCHING_RANGE[k][0], maximum: WATCHING_RANGE[k][1] }])),
     } } },
   }, async (req) => {
-    const next = { ...(await getWatchingConfig(db)), ...req.body };
-    await setSetting(db, 'watching', next);
-    return next;
+    // Merged in one statement, so two people each changing one line at the same moment both keep their change.
+    await db.query(`insert into setting (key, value) values ('watching', $1) on conflict (key) do update set value = case when jsonb_typeof(setting.value) = 'object' then setting.value || excluded.value else excluded.value end`, [JSON.stringify(req.body ?? {})]);
+    return getWatchingConfig(db);
   });
 
   /** Your own watched state and resume point for a title: the film itself, or each episode you have touched. */
