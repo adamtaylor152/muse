@@ -6,14 +6,16 @@ import type { Tmdb } from '@muse/metadata';
 import { upgradesWanted, whatWouldBeatThis } from '@muse/quality';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { applyLibraryRename, currentFileFromRow, refreshHook, removeEmptyFolders, targetFor } from './acquire.ts';
+import { applyLibraryRename, currentFileFromRow, recycle, refreshHook, removeEmptyFolders, targetFor } from './acquire.ts';
 import { authEvents, can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
+import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
-import { entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, runMuseIdLinkTick, upsertWork } from './library.ts';
+import { entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, removeFromLibrary, runMuseIdLinkTick, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { exportLibraryNfoSidecars, writeWorkNfoSidecars } from './nfo.ts';
 import { isAbsoluteCrossPlatform, isRunningInContainer, normalizeRootPath } from './paths.ts';
+import { refreshMediaServers } from './routes-mediaserver.ts';
 import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
 import { mapFileUnits, withScannerExclusion } from './scanner.ts';
@@ -538,17 +540,249 @@ export function coreRoutes(
     return { total: rows.length, probed };
   });
 
-  /** Admin bulk operations over selected library works. */
+  /** Admin bulk operations over selected library works (Sonarr/Radarr-grade Mass Editor). */
+  type BulkAction =
+    | 'edit'
+    | 'monitor'
+    | 'unmonitor'
+    | 'monitor-preset'
+    | 'set-target'
+    | 'set-root'
+    | 'set-ordering'
+    | 'rename'
+    | 'search'
+    | 'refresh-metadata'
+    | 'notify-servers'
+    | 'keep'
+    | 'add-collection'
+    | 'add-tag'
+    | 'remove-tag'
+    | 'remove';
+  type BulkError = { workId: string; title?: string; error: string };
+
+  const normalizeTagName = (raw: string) => raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '');
+
+  const notifyServersForPaths = async (paths: string[]): Promise<number> => {
+    const clean = [...new Set(paths.map((p) => p.trim()).filter(Boolean))];
+    if (!clean.length) return 0;
+    const outer = clean.filter((p) => !clean.some((q) => q !== p && p.startsWith(`${q}${sep}`)));
+    const { rows: servers } = await db.query<{ id: string }>(`select id from media_server`);
+    if (refreshHook.refresh) {
+      await refreshHook.refresh(db, outer).catch(() => undefined);
+    } else if (servers.length > 0) {
+      await refreshMediaServers(db, outer, fetchImpl).catch(() => undefined);
+    }
+    return servers.length;
+  };
+
+  const moveWorksToRoot = async (
+    ids: string[],
+    rootFolderId: string | null,
+    moveFiles: boolean,
+    notifyMediaServers: boolean,
+  ): Promise<{ updated: number; movedFiles: number; notifiedServers: number; errors: BulkError[] }> => {
+    let destRootPath: string | null = null;
+    if (rootFolderId) {
+      const { rows: [known] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [rootFolderId]);
+      if (!known) throw Object.assign(new Error('Unknown root folder'), { statusCode: 400 });
+      destRootPath = resolvePath(known.path);
+    }
+
+    if (!moveFiles || !destRootPath) {
+      const r = await db.query(`update work set root_folder_id = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, rootFolderId ?? null]);
+      return { updated: r.rowCount ?? 0, movedFiles: 0, notifiedServers: 0, errors: [] };
+    }
+
+    const SIDECAR_RE = /\.(srt|ass|ssa|vtt|sub|nfo|jpg|jpeg|png)$/i;
+    const FOLDER_SIDECAR_RE = /^(poster|folder|cover|fanart|backdrop|banner|clearlogo|logo|thumb)\.(jpg|jpeg|png)$|^(tvshow|movie|album|artist)\.nfo$/i;
+    const { rows: works } = await db.query<{ id: string; title: string; year: number | null; path: string | null; old_root: string | null }>(
+      `select w.id, w.title, w.year, w.path, r.path as old_root
+       from work w left join root_folder r on r.id = w.root_folder_id
+       where w.id = any ($1::uuid[])`,
+      [ids],
+    );
+    const touchedDirs = new Set<string>();
+    const errors: BulkError[] = [];
+    let updated = 0;
+    let movedFiles = 0;
+
+    const moveNoClobber = async (from: string, to: string) => {
+      await mkdir(dirname(to), { recursive: true });
+      try {
+        await link(from, to);
+        await unlink(from);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'EXDEV') {
+          await copyFile(from, to, fsConstants.COPYFILE_EXCL);
+          await unlink(from);
+        } else if (code === 'EEXIST') {
+          throw Object.assign(new Error(`Destination file already exists: ${to}`), { statusCode: 409 });
+        } else {
+          throw err;
+        }
+      }
+    };
+    const pathExistsOnDisk = async (p: string): Promise<boolean> => {
+      try {
+        await lstat(p);
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw err;
+      }
+    };
+
+    for (const w of works) {
+      try {
+        await withScannerExclusion(w.id, async () => {
+          const safeFolder = w.path
+            ? (w.old_root && resolvePath(w.path).startsWith(resolvePath(w.old_root) + sep)
+              ? relative(resolvePath(w.old_root), resolvePath(w.path))
+              : basename(w.path))
+            : `${w.title.replace(/[<>:"/\\|?*]+/g, '').trim() || w.id}${w.year ? ` (${w.year})` : ''}`;
+          const newWorkPath = join(destRootPath, safeFolder);
+          const { rows: files } = await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id]);
+
+          // Phase 1: pre-validate source stat errors and destination collisions (DB + disk) before moving anything.
+          type PlannedMove = { fileId: string; from: string; to: string; sidecars: { from: string; to: string }[] };
+          const planned: PlannedMove[] = [];
+          const folderSidecars: { from: string; to: string }[] = [];
+          const plannedDests = new Set<string>();
+          const plannedSrcs = new Set<string>();
+          for (const f of files) {
+            const absFrom = resolvePath(f.path);
+            let rel = basename(absFrom);
+            if (w.path && absFrom.startsWith(resolvePath(w.path) + sep)) rel = relative(resolvePath(w.path), absFrom);
+            const absTo = join(newWorkPath, rel);
+            if (absTo === absFrom) continue;
+
+            let srcStat;
+            try {
+              srcStat = await stat(absFrom);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+              throw err;
+            }
+            if (!srcStat.isFile()) continue;
+
+            if (plannedDests.has(absTo)) {
+              throw Object.assign(new Error(`Destination path collision for ${basename(absTo)}`), { statusCode: 409 });
+            }
+            const { rows: dup } = await db.query(`select 1 from file where path = $1 and id <> $2`, [absTo, f.id]);
+            if (dup.length > 0 || (await pathExistsOnDisk(absTo))) {
+              throw Object.assign(new Error(`Destination file already exists: ${basename(absTo)}`), { statusCode: 409 });
+            }
+            plannedDests.add(absTo);
+            plannedSrcs.add(absFrom);
+
+            // Discover matching subtitle/NFO/artwork sidecars next to the media file so they travel with it.
+            const sidecars: { from: string; to: string }[] = [];
+            const srcDir = dirname(absFrom);
+            const dstDir = dirname(absTo);
+            const stem = basename(absFrom, extname(absFrom));
+            const entries = await readdir(srcDir, { withFileTypes: true }).catch(() => []);
+            for (const e of entries) {
+              if (!e.isFile() || !SIDECAR_RE.test(e.name) || !e.name.startsWith(`${stem}.`)) continue;
+              const sFrom = join(srcDir, e.name);
+              const sTo = join(dstDir, e.name);
+              if (sTo === sFrom || plannedSrcs.has(sFrom)) continue;
+              if (plannedDests.has(sTo) || (await pathExistsOnDisk(sTo))) {
+                throw Object.assign(new Error(`Destination sidecar already exists: ${e.name}`), { statusCode: 409 });
+              }
+              plannedDests.add(sTo);
+              plannedSrcs.add(sFrom);
+              sidecars.push({ from: sFrom, to: sTo });
+            }
+            planned.push({ fileId: f.id, from: absFrom, to: absTo, sidecars });
+          }
+
+          // Also bring along work-folder NFO/artwork sidecars (poster.jpg, tvshow.nfo, movie.nfo, etc.) when the work has a folder.
+          if (w.path && resolvePath(w.path) !== newWorkPath) {
+            const oldWorkDir = resolvePath(w.path);
+            const dirEntries = await readdir(oldWorkDir, { withFileTypes: true }).catch(() => []);
+            for (const e of dirEntries) {
+              if (!e.isFile() || !FOLDER_SIDECAR_RE.test(e.name)) continue;
+              const sFrom = join(oldWorkDir, e.name);
+              const sTo = join(newWorkPath, e.name);
+              if (sTo === sFrom || plannedSrcs.has(sFrom) || plannedDests.has(sTo) || (await pathExistsOnDisk(sTo))) continue;
+              plannedDests.add(sTo);
+              plannedSrcs.add(sFrom);
+              folderSidecars.push({ from: sFrom, to: sTo });
+            }
+          }
+
+          // Phase 2: perform atomic no-clobber moves, then commit DB updates in a transaction; roll back files on error.
+          const movedPairs: { from: string; to: string }[] = [];
+          const client = await db.connect();
+          try {
+            for (const item of planned) {
+              await moveNoClobber(item.from, item.to);
+              movedPairs.push({ from: item.from, to: item.to });
+              for (const sc of item.sidecars) {
+                await moveNoClobber(sc.from, sc.to);
+                movedPairs.push(sc);
+              }
+            }
+            for (const sc of folderSidecars) {
+              await moveNoClobber(sc.from, sc.to);
+              movedPairs.push(sc);
+            }
+            await client.query('begin');
+            for (const item of planned) {
+              await client.query(`update file set path = $2 where id = $1`, [item.fileId, item.to]);
+            }
+            await client.query(`update work set root_folder_id = $2, path = $3, updated_at = now() where id = $1`, [w.id, rootFolderId, newWorkPath]);
+            await client.query('commit');
+          } catch (err) {
+            await client.query('rollback').catch(() => undefined);
+            for (const pair of movedPairs.reverse()) {
+              await moveNoClobber(pair.to, pair.from).catch(() => undefined);
+            }
+            throw err;
+          } finally {
+            client.release();
+          }
+
+          for (const item of planned) {
+            touchedDirs.add(dirname(item.from));
+            touchedDirs.add(dirname(item.to));
+            movedFiles++;
+            if (w.old_root) await removeEmptyFolders(dirname(item.from), resolvePath(w.old_root)).catch(() => undefined);
+          }
+          if (w.path && w.old_root && folderSidecars.length) {
+            await removeEmptyFolders(resolvePath(w.path), resolvePath(w.old_root)).catch(() => undefined);
+          }
+          updated++;
+        });
+      } catch (err) {
+        errors.push({ workId: w.id, title: w.title, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    let notifiedServers = 0;
+    if (notifyMediaServers && touchedDirs.size) {
+      notifiedServers = await notifyServersForPaths([...touchedDirs]);
+    }
+    return { updated, movedFiles, notifiedServers, errors };
+  };
+
   app.post<{
     Body: {
       workIds: string[];
-      action: 'monitor' | 'unmonitor' | 'monitor-preset' | 'set-target' | 'set-root' | 'rename' | 'search' | 'keep' | 'add-collection' | 'add-tag' | 'remove-tag';
+      action: BulkAction;
+      monitored?: boolean;
       targetId?: string | null;
       rootFolderId?: string | null;
       moveFiles?: boolean;
       preset?: MonitorPreset;
+      ordering?: 'aired' | 'dvd' | 'absolute';
       collectionId?: string;
       tag?: string;
+      addTags?: string[];
+      removeTags?: string[];
+      notifyMediaServers?: boolean;
+      deleteFiles?: boolean;
     };
   }>('/api/works/bulk', {
     schema: {
@@ -558,13 +792,24 @@ export function coreRoutes(
         additionalProperties: false,
         properties: {
           workIds: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'string', format: 'uuid' } },
-          action: { enum: ['monitor', 'unmonitor', 'monitor-preset', 'set-target', 'set-root', 'rename', 'search', 'keep', 'add-collection', 'add-tag', 'remove-tag'] },
+          action: {
+            enum: [
+              'edit', 'monitor', 'unmonitor', 'monitor-preset', 'set-target', 'set-root', 'set-ordering',
+              'rename', 'search', 'refresh-metadata', 'notify-servers', 'keep', 'add-collection', 'add-tag', 'remove-tag', 'remove',
+            ],
+          },
+          monitored: { type: 'boolean' },
           targetId: { type: ['string', 'null'], format: 'uuid' },
           rootFolderId: { type: ['string', 'null'], format: 'uuid' },
           moveFiles: { type: 'boolean' },
           preset: { enum: ['all', 'future', 'missing', 'first-season', 'latest-season', 'none'] },
+          ordering: { enum: ['aired', 'dvd', 'absolute'] },
           collectionId: { type: 'string', format: 'uuid' },
           tag: { type: 'string', minLength: 1, maxLength: 40 },
+          addTags: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 40 } },
+          removeTags: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 40 } },
+          notifyMediaServers: { type: 'boolean' },
+          deleteFiles: { type: 'boolean' },
         },
       },
     },
@@ -572,10 +817,77 @@ export function coreRoutes(
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can run bulk actions' });
     const ids = [...new Set(req.body.workIds)];
     const { action } = req.body;
+    const shouldNotify = req.body.notifyMediaServers !== false;
     let updated = 0;
     let movedFiles = 0;
+    let notifiedServers = 0;
+    const errors: BulkError[] = [];
 
-    if (action === 'monitor' || action === 'unmonitor') {
+    if (action === 'edit') {
+      const hasPreset = req.body.preset !== undefined;
+      const hasMonitored = req.body.monitored !== undefined;
+      const hasTarget = req.body.targetId !== undefined;
+      const hasRoot = req.body.rootFolderId !== undefined;
+      const hasOrdering = req.body.ordering !== undefined;
+      const addTags = [...new Set((req.body.addTags ?? []).map(normalizeTagName).filter(Boolean))];
+      const removeTags = [...new Set((req.body.removeTags ?? []).map(normalizeTagName).filter(Boolean))];
+      if (!hasPreset && !hasMonitored && !hasTarget && !hasRoot && !hasOrdering && !addTags.length && !removeTags.length) {
+        return reply.code(400).send({ error: 'Choose at least one field to change' });
+      }
+      if (hasTarget && req.body.targetId) {
+        const known = await db.query(`select 1 from quality_target where id = $1`, [req.body.targetId]);
+        if (!known.rowCount) return reply.code(400).send({ error: 'Unknown quality target' });
+      }
+      if (hasRoot && req.body.rootFolderId) {
+        const known = await db.query(`select 1 from root_folder where id = $1`, [req.body.rootFolderId]);
+        if (!known.rowCount) return reply.code(400).send({ error: 'Unknown root folder' });
+      }
+      if (hasPreset && req.body.preset) {
+        let count = 0;
+        for (const id of ids) count += await applyMonitorPreset(id, req.body.preset);
+        updated = Math.max(updated, count);
+      } else if (hasMonitored) {
+        const r = await db.query(`update work set monitored = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, req.body.monitored]);
+        updated = Math.max(updated, r.rowCount ?? 0);
+      }
+      if (hasTarget) {
+        const r = await db.query(`update work set target_id = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, req.body.targetId ?? null]);
+        updated = Math.max(updated, r.rowCount ?? 0);
+      }
+      if (hasOrdering && req.body.ordering) {
+        const { rows: seriesRows } = await db.query<{ id: string }>(
+          `update work set metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('ordering', $2::text), updated_at = now()
+           where id = any ($1::uuid[]) and kind = 'series' returning id`,
+          [ids, req.body.ordering],
+        );
+        for (const s of seriesRows) await mapFileUnits(db, s.id).catch(() => undefined);
+        updated = Math.max(updated, seriesRows.length);
+      }
+      for (const tag of addTags) {
+        const r = await db.query(
+          `update work set tags = (select array_agg(distinct t order by t) from unnest(array_append(tags, $2)) t), updated_at = now() where id = any ($1::uuid[])`,
+          [ids, tag],
+        );
+        updated = Math.max(updated, r.rowCount ?? 0);
+      }
+      for (const tag of removeTags) {
+        const r = await db.query(`update work set tags = array_remove(tags, $2), updated_at = now() where id = any ($1::uuid[])`, [ids, tag]);
+        updated = Math.max(updated, r.rowCount ?? 0);
+      }
+      if (hasRoot) {
+        const res = await moveWorksToRoot(ids, req.body.rootFolderId ?? null, Boolean(req.body.moveFiles), shouldNotify);
+        updated = Math.max(updated, res.updated);
+        movedFiles += res.movedFiles;
+        notifiedServers = Math.max(notifiedServers, res.notifiedServers);
+        errors.push(...res.errors);
+      }
+      if (req.body.notifyMediaServers === true && !notifiedServers) {
+        const { rows: fileDirs } = await db.query<{ p: string }>(`select path as p from file where work_id = any ($1::uuid[])`, [ids]);
+        const { rows: workDirs } = await db.query<{ p: string }>(`select path as p from work where id = any ($1::uuid[]) and path is not null`, [ids]);
+        const dirs = [...fileDirs.map((r) => dirname(r.p)), ...workDirs.map((r) => r.p)];
+        if (dirs.length) notifiedServers = await notifyServersForPaths(dirs);
+      }
+    } else if (action === 'monitor' || action === 'unmonitor') {
       const r = await db.query(`update work set monitored = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, action === 'monitor']);
       updated = r.rowCount ?? 0;
     } else if (action === 'monitor-preset') {
@@ -588,154 +900,29 @@ export function coreRoutes(
       }
       const r = await db.query(`update work set target_id = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, req.body.targetId ?? null]);
       updated = r.rowCount ?? 0;
+    } else if (action === 'set-ordering') {
+      if (!req.body.ordering) return reply.code(400).send({ error: 'Pick an episode ordering first' });
+      const { rows: seriesRows } = await db.query<{ id: string }>(
+        `update work set metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('ordering', $2::text), updated_at = now()
+         where id = any ($1::uuid[]) and kind = 'series' returning id`,
+        [ids, req.body.ordering],
+      );
+      for (const s of seriesRows) await mapFileUnits(db, s.id).catch(() => undefined);
+      updated = seriesRows.length;
     } else if (action === 'set-root') {
-      let destRootPath: string | null = null;
-      if (req.body.rootFolderId) {
-        const { rows: [known] } = await db.query<{ path: string }>(`select path from root_folder where id = $1`, [req.body.rootFolderId]);
-        if (!known) return reply.code(400).send({ error: 'Unknown root folder' });
-        destRootPath = resolvePath(known.path);
-      }
-
-      if (req.body.moveFiles && destRootPath) {
-        const SUB_SIDECAR_RE = /\.(srt|ass|ssa|vtt|sub)$/i;
-        const { rows: works } = await db.query<{ id: string; title: string; year: number | null; path: string | null; old_root: string | null }>(
-          `select w.id, w.title, w.year, w.path, r.path as old_root
-           from work w left join root_folder r on r.id = w.root_folder_id
-           where w.id = any ($1::uuid[])`,
-          [ids],
-        );
-        const touchedDirs = new Set<string>();
-        const moveNoClobber = async (from: string, to: string) => {
-          await mkdir(dirname(to), { recursive: true });
-          try {
-            await link(from, to);
-            await unlink(from);
-          } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code;
-            if (code === 'EXDEV') {
-              await copyFile(from, to, fsConstants.COPYFILE_EXCL);
-              await unlink(from);
-            } else if (code === 'EEXIST') {
-              throw Object.assign(new Error(`Destination file already exists: ${to}`), { statusCode: 409 });
-            } else {
-              throw err;
-            }
-          }
-        };
-        const pathExistsOnDisk = async (p: string): Promise<boolean> => {
-          try {
-            await lstat(p);
-            return true;
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
-            throw err;
-          }
-        };
-        for (const w of works) {
-          await withScannerExclusion(w.id, async () => {
-            const safeFolder = w.path
-              ? (w.old_root && resolvePath(w.path).startsWith(resolvePath(w.old_root) + sep)
-                ? relative(resolvePath(w.old_root), resolvePath(w.path))
-                : basename(w.path))
-              : `${w.title.replace(/[<>:"/\\|?*]+/g, '').trim() || w.id}${w.year ? ` (${w.year})` : ''}`;
-            const newWorkPath = join(destRootPath, safeFolder);
-            const { rows: files } = await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1`, [w.id]);
-
-            // Phase 1: pre-validate source stat errors and destination collisions (DB + disk) before moving anything.
-            type PlannedMove = { fileId: string; from: string; to: string; sidecars: { from: string; to: string }[] };
-            const planned: PlannedMove[] = [];
-            const plannedDests = new Set<string>();
-            for (const f of files) {
-              const absFrom = resolvePath(f.path);
-              let rel = basename(absFrom);
-              if (w.path && absFrom.startsWith(resolvePath(w.path) + sep)) rel = relative(resolvePath(w.path), absFrom);
-              const absTo = join(newWorkPath, rel);
-              if (absTo === absFrom) continue;
-
-              let srcStat;
-              try {
-                srcStat = await stat(absFrom);
-              } catch (err) {
-                if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-                throw err;
-              }
-              if (!srcStat.isFile()) continue;
-
-              if (plannedDests.has(absTo)) {
-                throw Object.assign(new Error(`Destination path collision for ${basename(absTo)}`), { statusCode: 409 });
-              }
-              const { rows: dup } = await db.query(`select 1 from file where path = $1 and id <> $2`, [absTo, f.id]);
-              if (dup.length > 0 || (await pathExistsOnDisk(absTo))) {
-                throw Object.assign(new Error(`Destination file already exists: ${basename(absTo)}`), { statusCode: 409 });
-              }
-              plannedDests.add(absTo);
-
-              // Discover matching subtitle sidecars next to the video so they travel with it.
-              const sidecars: { from: string; to: string }[] = [];
-              const srcDir = dirname(absFrom);
-              const dstDir = dirname(absTo);
-              const stem = basename(absFrom, extname(absFrom));
-              const entries = await readdir(srcDir, { withFileTypes: true }).catch(() => []);
-              for (const e of entries) {
-                if (!e.isFile() || !SUB_SIDECAR_RE.test(e.name) || !e.name.startsWith(`${stem}.`)) continue;
-                const sFrom = join(srcDir, e.name);
-                const sTo = join(dstDir, e.name);
-                if (sTo === sFrom) continue;
-                if (plannedDests.has(sTo) || (await pathExistsOnDisk(sTo))) {
-                  throw Object.assign(new Error(`Destination subtitle already exists: ${e.name}`), { statusCode: 409 });
-                }
-                plannedDests.add(sTo);
-                sidecars.push({ from: sFrom, to: sTo });
-              }
-              planned.push({ fileId: f.id, from: absFrom, to: absTo, sidecars });
-            }
-
-            // Phase 2: perform atomic no-clobber moves, then commit DB updates in a transaction; roll back files on error.
-            const movedPairs: { from: string; to: string }[] = [];
-            const client = await db.connect();
-            try {
-              for (const item of planned) {
-                await moveNoClobber(item.from, item.to);
-                movedPairs.push({ from: item.from, to: item.to });
-                for (const sc of item.sidecars) {
-                  await moveNoClobber(sc.from, sc.to);
-                  movedPairs.push(sc);
-                }
-              }
-              await client.query('begin');
-              for (const item of planned) {
-                await client.query(`update file set path = $2 where id = $1`, [item.fileId, item.to]);
-              }
-              await client.query(`update work set root_folder_id = $2, path = $3, updated_at = now() where id = $1`, [w.id, req.body.rootFolderId, newWorkPath]);
-              await client.query('commit');
-            } catch (err) {
-              await client.query('rollback').catch(() => undefined);
-              for (const pair of movedPairs.reverse()) {
-                await moveNoClobber(pair.to, pair.from).catch(() => undefined);
-              }
-              throw err;
-            } finally {
-              client.release();
-            }
-
-            for (const item of planned) {
-              touchedDirs.add(dirname(item.from));
-              touchedDirs.add(dirname(item.to));
-              movedFiles++;
-              if (w.old_root) await removeEmptyFolders(dirname(item.from), resolvePath(w.old_root)).catch(() => undefined);
-            }
-            updated++;
-          });
-        }
-        if (touchedDirs.size) await refreshHook.refresh?.(db, [...touchedDirs]).catch(() => undefined);
-      } else {
-        const r = await db.query(`update work set root_folder_id = $2, updated_at = now() where id = any ($1::uuid[])`, [ids, req.body.rootFolderId ?? null]);
-        updated = r.rowCount ?? 0;
-      }
+      const res = await moveWorksToRoot(ids, req.body.rootFolderId ?? null, Boolean(req.body.moveFiles), shouldNotify);
+      updated = res.updated;
+      movedFiles = res.movedFiles;
+      notifiedServers = res.notifiedServers;
+      errors.push(...res.errors);
     } else if (action === 'rename') {
-      const res = await applyLibraryRename(db, ids);
+      const res = await applyLibraryRename(db, ids, { notifyMediaServers: shouldNotify });
       updated = res.works;
       movedFiles = res.renamed;
+      if (shouldNotify && res.touchedDirs.length) {
+        const { rows: servers } = await db.query<{ id: string }>(`select id from media_server`);
+        notifiedServers = servers.length;
+      }
     } else if (action === 'search') {
       const r = await db.query(
         `insert into job (kind, payload, run_after, dedupe_key, priority)
@@ -745,6 +932,27 @@ export function coreRoutes(
         [ids],
       );
       updated = r.rowCount ?? 0;
+    } else if (action === 'refresh-metadata') {
+      const { rows: works } = await db.query<{ id: string; kind: string }>(`select id, kind from work where id = any ($1::uuid[])`, [ids]);
+      let idx = 0;
+      for (const w of works) {
+        const runAfter = new Date(Date.now() + idx * 1500);
+        idx++;
+        if (w.kind === 'artist') {
+          await enqueue(db, 'sync-albums', { workId: w.id }, { dedupeKey: `sync-albums:${w.id}`, runAfter, priority: -2 });
+        } else if (w.kind === 'album') {
+          await enqueue(db, 'sync-album-tracks', { workId: w.id }, { dedupeKey: `sync-album-tracks:${w.id}`, runAfter, priority: -2 });
+        } else {
+          await enqueue(db, 'refresh-metadata', { workId: w.id, force: true }, { dedupeKey: `refresh-metadata:${w.id}`, runAfter, priority: -2 });
+        }
+        updated++;
+      }
+    } else if (action === 'notify-servers') {
+      const { rows: fileDirs } = await db.query<{ p: string }>(`select path as p from file where work_id = any ($1::uuid[])`, [ids]);
+      const { rows: workDirs } = await db.query<{ p: string }>(`select path as p from work where id = any ($1::uuid[]) and path is not null`, [ids]);
+      const dirs = [...fileDirs.map((r) => dirname(r.p)), ...workDirs.map((r) => r.p)];
+      notifiedServers = await notifyServersForPaths(dirs);
+      updated = ids.length;
     } else if (action === 'keep') {
       for (const id of ids) {
         await db.query(
@@ -762,17 +970,62 @@ export function coreRoutes(
       await db.query(`update smart_collection set rules = rules || jsonb_build_object('workIds', $2::jsonb) where id = $1`, [req.body.collectionId, JSON.stringify(merged)]);
       updated = ids.length;
     } else if (action === 'add-tag' || action === 'remove-tag') {
-      const clean = (req.body.tag ?? '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '');
+      const clean = normalizeTagName(req.body.tag ?? '');
       if (!clean) return reply.code(400).send({ error: 'Enter a tag name first' });
       const r = action === 'add-tag'
         ? await db.query(`update work set tags = (select array_agg(distinct t order by t) from unnest(array_append(tags, $2)) t), updated_at = now() where id = any ($1::uuid[])`, [ids, clean])
         : await db.query(`update work set tags = array_remove(tags, $2), updated_at = now() where id = any ($1::uuid[])`, [ids, clean]);
       updated = r.rowCount ?? 0;
+    } else if (action === 'remove') {
+      const deleteFiles = Boolean(req.body.deleteFiles);
+      const touchedDirs = new Set<string>();
+      for (const id of ids) {
+        try {
+          if (deleteFiles) {
+            const { rows: [w] } = await db.query<{ title: string }>(`select title from work where id = $1`, [id]);
+            const { rows: files } = await db.query<{ path: string; root: string | null }>(
+              `select f.path, r.path as root from file f join work w on w.id = f.work_id left join root_folder r on r.id = w.root_folder_id where f.work_id = $1`,
+              [id],
+            );
+            for (const f of files) {
+              await recycle(db, f.path, f.root);
+              touchedDirs.add(dirname(f.path));
+              if (f.root) await removeEmptyFolders(dirname(f.path), resolvePath(f.root)).catch(() => undefined);
+              movedFiles++;
+            }
+            await db.query(`delete from file where work_id = $1`, [id]);
+            await db.query(`delete from retention_item where work_id = $1`, [id]);
+            await removeFromLibrary(db, id);
+            void dispatchAutomationHooks(db, { event: 'delete', workId: id, title: w?.title, message: `Removed ${w?.title ?? 'title'} (${files.length} files)` }).catch(() => undefined);
+            updated++;
+          } else {
+            const removed = await removeFromLibrary(db, id);
+            if (removed) updated++;
+          }
+        } catch (err) {
+          errors.push({ workId: id, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      if (deleteFiles && shouldNotify && touchedDirs.size) {
+        notifiedServers = await notifyServersForPaths([...touchedDirs]);
+      }
     }
 
     forgetWanted();
-    await logActivity(db, { kind: 'bulk-action', message: `Applied “${action}” to ${updated} ${updated === 1 ? 'title' : 'titles'}${movedFiles ? ` (${movedFiles} files moved/renamed)` : ''}`, data: { action, count: updated, movedFiles } });
-    return { ok: true, action, updated, ...(movedFiles ? { movedFiles } : {}) };
+    const parts = [
+      `Applied “${action}” to ${updated} ${updated === 1 ? 'title' : 'titles'}`,
+      movedFiles ? `(${movedFiles} files ${action === 'remove' ? 'recycled' : 'moved/renamed'})` : '',
+      notifiedServers ? `(notified ${notifiedServers} media ${notifiedServers === 1 ? 'server' : 'servers'})` : '',
+    ].filter(Boolean).join(' ');
+    await logActivity(db, { kind: 'bulk-action', message: parts, data: { action, count: updated, movedFiles, notifiedServers, errorCount: errors.length } });
+    return {
+      ok: true,
+      action,
+      updated,
+      ...(movedFiles ? { movedFiles } : {}),
+      ...(notifiedServers ? { notifiedServers } : {}),
+      ...(errors.length ? { errors } : {}),
+    };
   });
 
   // ---------- Library health: what MUSE can't fully account for ----------

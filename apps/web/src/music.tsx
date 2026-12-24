@@ -8,6 +8,7 @@ import { hue, img, STATUS_LABEL, type Item, type Status } from './data.ts';
 import { Watchers } from './history.tsx';
 import { entryToItem, reloadLibrary, remember, toast, type Entry } from './library.ts';
 import { LogoMark } from './logo.tsx';
+import { MassEditPanel, useShiftSelection, type QualityTargetOption, type RootFolderOption } from './mass-edit.tsx';
 import { Art, Badge, HeroTitleLogo, Icon, Shelf } from './ui.tsx';
 import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
 import { addToMusicQueue, ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, startMusicRadio, type PlayableTrack } from './music-extras.tsx';
@@ -544,7 +545,7 @@ function MusicSubscribe({ list }: { list: MusicListSummary & { items: MusicListI
 // ---------- Music Hub (/music): Spotify-style 3-column Muse Music Studio ----------
 const STUDIO_TABS = new Set<StudioSection>(['home', 'focus', 'liked', 'dj', 'wrapped', 'radio', 'spotify', 'offline', 'discover', 'artists', 'albums', 'songs', 'lists', 'health']);
 type Sort = 'added' | 'title' | 'year' | 'size';
-type Filters = { status: Status | 'all'; q: string; decade: string; genre?: string; tag?: string; monitored: '' | 'yes' | 'no'; sort: Sort; dir?: 'asc' | 'desc' };
+type Filters = { status: Status | 'all'; q: string; decade: string; genre?: string; tag?: string; monitored: '' | 'yes' | 'no'; targetId?: string; rootFolderId?: string; sort: Sort; dir?: 'asc' | 'desc' };
 const NO_FILTERS: Filters = { status: 'all', q: '', decade: '', monitored: '', sort: 'added' };
 type LibPage = { total: number; items: Entry[]; decades: number[]; genres: string[]; tags?: string[] };
 type SavedView = { name: string; type: string; filters: Filters };
@@ -915,18 +916,15 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
   const [view, setView] = useState<'posters' | 'list'>(() => kind === 'track' ? 'list' : ((localStorage.getItem('muse.view') as 'list') ?? 'posters'));
   const [selecting, setSelecting] = useState(false);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
-  const [bulkTarget, setBulkTarget] = useState('');
-  const [bulkRoot, setBulkRoot] = useState('');
-  const [bulkTag, setBulkTag] = useState('');
-  const [bulkBusy, setBulkBusy] = useState(false);
-  const { data: targets } = useApi<{ id: string; name: string }[]>(selecting && admin ? '/quality/targets' : null);
-  const { data: roots } = useApi<{ id: string; path: string; kind: string }[]>(selecting && admin ? '/root-folders' : null);
+  const { data: targets } = useApi<QualityTargetOption[]>(admin ? '/quality/targets' : null);
+  const { data: roots } = useApi<RootFolderOption[]>(admin ? '/root-folders' : null);
 
   const qs = new URLSearchParams({
     type: 'music', kind, sort: f.sort, ...(f.dir ? { dir: f.dir } : {}), ...(qDebounced.trim() ? { q: qDebounced.trim() } : {}),
     ...(f.status === 'available' || f.status === 'wanted' || f.status === 'skipped' ? { status: f.status } : {}),
     ...(f.decade ? { decade: f.decade } : {}), ...(f.genre ? { genre: f.genre } : {}), ...(f.tag ? { tag: f.tag } : {}),
     ...(f.monitored ? { monitored: String(f.monitored === 'yes') } : {}),
+    ...(f.targetId ? { targetId: f.targetId } : {}), ...(f.rootFolderId ? { rootFolderId: f.rootFolderId } : {}),
   }).toString();
 
   const [page, setPage] = useState<LibPage & { qs: string; loading: boolean; epoch: number }>();
@@ -1028,7 +1026,10 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
   const filtered = JSON.stringify(f) !== JSON.stringify(NO_FILTERS);
   const mine = (views ?? []).filter((v) => v.type === viewKey || (kind === 'artist' && v.type === 'music'));
   const pickView = (v: 'posters' | 'list') => { setView(v); localStorage.setItem('muse.view', v); };
-  const togglePick = (id: string) => setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const { togglePick, resetAnchor } = useShiftSelection(entries, setPicked);
+  const musicRoots = (roots ?? []).filter((r) => r.kind === 'music');
+  const filterRoots = musicRoots.length > 0 ? musicRoots : (roots ?? []);
+  const targetNames = new Map((targets ?? []).map((t) => [t.id, t.name]));
 
   const saveViews = async (next: SavedView[]) => {
     try {
@@ -1041,38 +1042,6 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
   const saveView = () => {
     const name = prompt('Name this view', f.q || f.genre || STATUS_LABEL[f.status as Status] || 'My music view');
     if (name) void saveViews([...(views ?? []).filter((v) => !(v.type === viewKey && v.name === name)), { name, type: viewKey, filters: f }]);
-  };
-
-  const BULK_LIMIT = 500;
-  const runBulk = async (action: 'monitor' | 'unmonitor' | 'set-target' | 'set-root' | 'search' | 'add-tag' | 'remove-tag', extra: Record<string, unknown> = {}) => {
-    if (!picked.size) return;
-    setBulkBusy(true);
-    const ids = [...picked];
-    let updated = 0;
-    const failedIds: string[] = [];
-    let lastError = '';
-    try {
-      for (let i = 0; i < ids.length; i += BULK_LIMIT) {
-        const batch = ids.slice(i, i + BULK_LIMIT);
-        try {
-          const r = await api<{ updated: number }>('/works/bulk', { json: { workIds: batch, action, ...extra } });
-          updated += r.updated;
-        } catch (e) {
-          failedIds.push(...batch);
-          lastError = (e as Error).message;
-        }
-      }
-      if (failedIds.length === 0) {
-        toast(`Updated ${updated} ${updated === 1 ? noun : `${noun}s`}.`);
-        setPicked(new Set());
-      } else if (updated > 0) {
-        toast(`Updated ${updated} ${updated === 1 ? noun : `${noun}s`}, but ${failedIds.length} failed: ${lastError}`);
-        setPicked(new Set(failedIds));
-      } else {
-        toast(lastError || 'Bulk update failed.');
-      }
-      if (updated > 0) void reloadLibrary();
-    } finally { setBulkBusy(false); }
   };
 
   const sortDir = f.dir ?? (f.sort === 'title' ? 'asc' : 'desc');
@@ -1119,6 +1088,20 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
           <select aria-label="Downloading new releases" value={f.monitored} onChange={(e) => setF({ ...f, monitored: e.target.value as Filters['monitored'] })}>
             <option value="">Downloading or not</option><option value="yes">Downloading new releases</option><option value="no">Not downloading</option>
           </select>
+          {admin && targets && targets.length > 0 && (
+            <select aria-label="Quality profile" value={f.targetId ?? ''} onChange={(e) => setF({ ...f, targetId: e.target.value || undefined })}>
+              <option value="">Any quality</option>
+              <option value="default">Default profile</option>
+              {targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+          )}
+          {admin && filterRoots.length > 1 && (
+            <select aria-label="Root folder" value={f.rootFolderId ?? ''} onChange={(e) => setF({ ...f, rootFolderId: e.target.value || undefined })}>
+              <option value="">Any folder</option>
+              <option value="none">No root folder</option>
+              {filterRoots.map((r) => <option key={r.id} value={r.id}>{r.path}</option>)}
+            </select>
+          )}
           <select aria-label="Sort" value={f.sort} onChange={(e) => setF({ ...f, sort: e.target.value as Sort, dir: undefined })}>
             <option value="added">Recently added</option><option value="title">Name</option><option value="year">Newest first</option><option value="size">Largest first</option>
           </select>
@@ -1128,8 +1111,8 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
           {filtered && <button className="link-btn" onClick={saveView}>Save this view</button>}
           {total > 0 && <span className="muted filter-count">{total} {total === 1 ? noun : `${noun}s`}</span>}
           {admin && entries.length > 0 && (
-            <button className="pill pill-glass pill-sm" aria-pressed={selecting} onClick={() => { setSelecting((s) => !s); setPicked(new Set()); }}>
-              {selecting ? 'Done selecting' : 'Select'}
+            <button className="pill pill-glass pill-sm" aria-pressed={selecting} onClick={() => { setSelecting((s) => !s); setPicked(new Set()); resetAnchor(); }}>
+              {selecting ? 'Done editing' : 'Mass edit'}
             </button>
           )}
           {entries.length > 0 && (
@@ -1142,42 +1125,18 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
       </div>
 
       {selecting && admin && entries.length > 0 && (
-        <div className="panel bulk-panel" role="region" aria-label="Bulk actions">
-          <div className="toolbar">
-            <strong>{picked.size} selected</strong>
-            <button className="link-btn" onClick={() => setPicked(picked.size === entries.length ? new Set() : new Set(entries.map((e) => e.id)))}>
-              {picked.size === entries.length ? 'Clear all' : `Select all ${entries.length}`}
-            </button>
-            <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('monitor')}>Monitor</button>
-            <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('unmonitor')}>Unmonitor</button>
-            <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('search')}>Search now</button>
-            {targets && targets.length > 0 && (
-              <span className="inline-form">
-                <select aria-label="Bulk quality target" value={bulkTarget} onChange={(e) => setBulkTarget(e.target.value)}>
-                  <option value="">Quality target…</option>{targets.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-                </select>
-                {bulkTarget && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('set-target', { targetId: bulkTarget })}>Apply</button>}
-              </span>
-            )}
-            {roots && roots.length > 0 && (
-              <span className="inline-form">
-                <select aria-label="Bulk root folder" value={bulkRoot} onChange={(e) => setBulkRoot(e.target.value)}>
-                  <option value="">Root folder…</option>{roots.map((r) => <option key={r.id} value={r.id}>{r.path}</option>)}
-                </select>
-                {bulkRoot && <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => void runBulk('set-root', { rootFolderId: bulkRoot })}>Move</button>}
-              </span>
-            )}
-            <span className="inline-form">
-              <input aria-label="Bulk tag" placeholder="Tag (e.g. vinyl)" value={bulkTag} onChange={(e) => setBulkTag(e.target.value)} />
-              {bulkTag.trim() && (
-                <>
-                  <button className="pill pill-white pill-sm" disabled={!picked.size || bulkBusy} onClick={() => { const t = bulkTag.trim(); setBulkTag(''); void runBulk('add-tag', { tag: t }); }}>+ Tag</button>
-                  <button className="pill pill-glass pill-sm" disabled={!picked.size || bulkBusy} onClick={() => { const t = bulkTag.trim(); setBulkTag(''); void runBulk('remove-tag', { tag: t }); }}>− Tag</button>
-                </>
-              )}
-            </span>
-          </div>
-        </div>
+        <MassEditPanel
+          mediaType="music"
+          noun={noun}
+          entries={entries}
+          total={total}
+          filterQs={qs}
+          picked={picked}
+          setPicked={setPicked}
+          onDone={() => { setSelecting(false); setPicked(new Set()); resetAnchor(); }}
+          targets={targets}
+          roots={roots}
+        />
       )}
 
       {!current ? (
@@ -1203,13 +1162,23 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
           <table className="lib-table">
             <thead>
               <tr>
-                {selecting && <th className="col-check" />}
+                {selecting && (
+                  <th className="col-check">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all visible"
+                      checked={entries.length > 0 && entries.every((e) => picked.has(e.id))}
+                      onChange={() => setPicked(entries.every((e) => picked.has(e.id)) ? new Set() : new Set(entries.map((e) => e.id)))}
+                    />
+                  </th>
+                )}
                 <th style={{ width: 38 }} aria-label="Play" />
                 {th('title', kind === 'track' ? 'Song' : kind === 'album' ? 'Album' : 'Artist', 'col-title')}
                 {(kind === 'album' || kind === 'track') && <th className="col-extra">Artist</th>}
                 {kind === 'track' && <th className="col-extra">Album</th>}
                 {th('year', 'Year', 'col-year')}
                 <th className="col-status">Status</th>
+                {admin && <th className="col-extra">Quality</th>}
                 <th className="col-extra">{kind === 'track' ? 'Length' : kind === 'album' ? 'Tracks' : 'Albums'}</th>
                 {th('size', 'On disk', 'col-extra')}
                 {th('added', 'Added', 'col-extra')}
@@ -1221,8 +1190,18 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
                   ? { to: kind === 'artist' ? '/music/artist/$mbid' as const : kind === 'track' ? '/music/song/$mbid' as const : '/music/album/$mbid' as const, params: { mbid: e.mbid } }
                   : { to: '/work/$id' as const, params: { id: e.id } };
                 return (
-                  <tr key={e.id}>
-                    {selecting && <td className="col-check"><input type="checkbox" aria-label={`Select ${e.title}`} checked={picked.has(e.id)} onChange={() => togglePick(e.id)} /></td>}
+                  <tr key={e.id} className={selecting && picked.has(e.id) ? 'is-selected' : undefined}>
+                    {selecting && (
+                      <td className="col-check">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${e.title}`}
+                          checked={picked.has(e.id)}
+                          onClick={(ev) => togglePick(e.id, ev.shiftKey)}
+                          onChange={() => undefined}
+                        />
+                      </td>
+                    )}
                     <td style={{ width: 38 }}>
                       {e.status === 'available' && (
                         <button
@@ -1236,7 +1215,14 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
                         </button>
                       )}
                     </td>
-                    <td className="col-title"><Link {...link}>{e.title}</Link></td>
+                    <td className="col-title">
+                      <Link {...link}>{e.title}</Link>
+                      {e.tags && e.tags.length > 0 && (
+                        <span className="lib-table-tags">
+                          {e.tags.slice(0, 3).map((t) => <span key={t} className="tag">#{t}</span>)}
+                        </span>
+                      )}
+                    </td>
                     {(kind === 'album' || kind === 'track') && <td className="muted col-extra">{e.artistName ?? ''}</td>}
                     {kind === 'track' && (
                       <td className="muted col-extra">
@@ -1252,6 +1238,7 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
                         {e.status === 'available' && e.audioFormat && <span className="tag tag-res">{e.audioFormat}</span>}
                       </span>
                     </td>
+                    {admin && <td className="col-extra muted">{e.targetId ? (targetNames.get(e.targetId) ?? 'Custom') : 'Default'}</td>}
                     <td className="col-extra">{kind === 'track' ? fmtDuration(e.lengthMs) : kind === 'album' ? (e.tracks ? `${e.tracks.have} of ${e.tracks.total}` : '') : (e.albums ? `${e.albums.have} of ${e.albums.total}` : '')}</td>
                     <td className="col-extra">{e.sizeOnDisk ? bytes(e.sizeOnDisk) : ''}</td>
                     <td className="col-extra">{new Date(e.addedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</td>
@@ -1315,8 +1302,15 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
             );
             return selecting ? (
               <div key={e.id} style={{ position: 'relative' }}>
-                <input type="checkbox" aria-label={`Select ${e.title}`} checked={picked.has(e.id)} onChange={() => togglePick(e.id)} style={{ position: 'absolute', top: 10, left: 10, zIndex: 4, width: 20, height: 20, cursor: 'pointer' }} />
-                <div onClick={(ev) => { ev.preventDefault(); togglePick(e.id); }} style={{ outline: picked.has(e.id) ? '2px solid var(--brand-cyan)' : undefined, borderRadius: 'var(--radius)', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  aria-label={`Select ${e.title}`}
+                  checked={picked.has(e.id)}
+                  onClick={(ev) => { ev.stopPropagation(); togglePick(e.id, ev.shiftKey); }}
+                  onChange={() => undefined}
+                  style={{ position: 'absolute', top: 10, left: 10, zIndex: 4, width: 20, height: 20, cursor: 'pointer' }}
+                />
+                <div onClick={(ev) => { ev.preventDefault(); togglePick(e.id, ev.shiftKey); }} style={{ outline: picked.has(e.id) ? '2px solid var(--brand-cyan)' : undefined, borderRadius: 'var(--radius)', cursor: 'pointer' }}>
                   {card}
                 </div>
               </div>

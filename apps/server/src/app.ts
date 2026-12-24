@@ -3,7 +3,7 @@ import Fastify from 'fastify';
 import pg from 'pg';
 import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
-import { addToLibrary, hydratePageArtwork, libraryIndex, libraryLookup, libraryPage, librarySearch, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
+import { addToLibrary, hydratePageArtwork, libraryIndex, libraryLookup, libraryMatchingIds, libraryPage, librarySearch, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { importRoutes } from './routes-import.ts';
 import { libraryImportRoutes } from './routes-library-import.ts';
@@ -191,12 +191,27 @@ export function buildApp({
     schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
       type: { enum: ['movie', 'tv', 'music'] }, kind: { enum: ['artist', 'album', 'track'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted', 'skipped'] },
       decade: { type: 'integer', minimum: 1800, maximum: 2200 }, genre: { type: 'string', maxLength: 100 }, tag: { type: 'string', maxLength: 60 }, monitored: { type: 'boolean' },
+      targetId: { type: 'string', maxLength: 64 }, rootFolderId: { type: 'string', maxLength: 64 },
       sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
       offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
     } } },
   }, async (req) => {
     const page = await libraryPage(db, req.query, allowedRatings(req.user?.ratingCap));
     return { ...page, items: await hydratePageArtwork(db, tmdb, page.items, { agg, hasDirectTmdbKey: canDirectTmdb }) };
+  });
+
+  /** Admin: all work IDs matching the active library filter (for Mass Editor "Select all matching"). */
+  app.get<{ Querystring: LibraryQuery }>('/api/library/ids', {
+    schema: { querystring: { type: 'object', required: ['type'], additionalProperties: false, properties: {
+      type: { enum: ['movie', 'tv', 'music'] }, kind: { enum: ['artist', 'album', 'track'] }, q: { type: 'string', maxLength: 200 }, status: { enum: ['available', 'wanted', 'skipped'] },
+      decade: { type: 'integer', minimum: 1800, maximum: 2200 }, genre: { type: 'string', maxLength: 100 }, tag: { type: 'string', maxLength: 60 }, monitored: { type: 'boolean' },
+      targetId: { type: 'string', maxLength: 64 }, rootFolderId: { type: 'string', maxLength: 64 },
+      sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
+      limit: { type: 'integer', minimum: 1, maximum: 5000 },
+    } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can list bulk IDs' });
+    return libraryMatchingIds(db, req.query, allowedRatings(req.user?.ratingCap));
   });
 
   app.post<{ Body: { type: TmdbType; tmdbId: number; monitored?: boolean; search?: boolean } }>(
