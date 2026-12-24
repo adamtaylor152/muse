@@ -149,3 +149,79 @@ export function formatTrackContext(opts: {
   }
   return parts.length > 0 ? parts.join(' · ') : null;
 }
+
+export type QueueDedupeResult<T> = {
+  queue: T[];
+  currentIndex: number;
+  removedCount: number;
+};
+
+/**
+ * Deduplicates a play queue by track `key` while always preserving the currently
+ * playing track at its relative position and adjusting `currentIndex` accurately.
+ */
+export function dedupeQueueKeepingCurrent<T extends { key: string }>(
+  queue: T[],
+  currentIndex: number,
+): QueueDedupeResult<T> {
+  if (queue.length <= 1) return { queue: [...queue], currentIndex, removedCount: 0 };
+  const clampedIdx = Math.max(0, Math.min(queue.length - 1, currentIndex));
+  const currentKey = queue[clampedIdx]?.key;
+  const seen = new Set<string>();
+  const out: T[] = [];
+  let nextIdx = 0;
+
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i]!;
+    if (i === clampedIdx) {
+      seen.add(item.key);
+      nextIdx = out.length;
+      out.push(item);
+      continue;
+    }
+    if (item.key === currentKey || seen.has(item.key)) continue;
+    seen.add(item.key);
+    out.push(item);
+  }
+
+  return {
+    queue: out,
+    currentIndex: nextIdx,
+    removedCount: queue.length - out.length,
+  };
+}
+
+/**
+ * Returns indices into `queue` matching `query` against title, artist, or album.
+ * Empty query returns all indices.
+ */
+export function filterQueueIndices<T extends { title: string; artist: string; album?: string | null }>(
+  queue: T[],
+  query: string,
+): number[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return queue.map((_, i) => i);
+  const out: number[] = [];
+  for (let i = 0; i < queue.length; i++) {
+    const t = queue[i]!;
+    const hay = `${t.title} ${t.artist} ${t.album ?? ''}`.toLowerCase();
+    if (hay.includes(needle)) out.push(i);
+  }
+  return out;
+}
+
+export const MIN_LYRICS_SCALE = 0.85;
+export const MAX_LYRICS_SCALE = 1.45;
+
+export function clampLyricsScale(scale: unknown): number {
+  const n = Number(scale);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.max(MIN_LYRICS_SCALE, Math.min(MAX_LYRICS_SCALE, n)) * 100) / 100;
+}
+
+export function formatLyricQuoteText(lines: string[], title: string, artist: string): string {
+  const clean = lines.map((l) => l.trim()).filter(Boolean);
+  if (!clean.length) return '';
+  return `“${clean.join('\n')}”\n— ${title} · ${artist}`;
+}
+

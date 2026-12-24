@@ -6874,3 +6874,106 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
   border: 1px solid rgb(255 255 255 / 0.18);
   color: #fff;
 }
+
+/* ---------- Waveform A-B Pins, Queue Filter/Undo, Lyrics Scale/Quote & Ambient Stage ---------- */
+.waveform-ab-pin {
+  position: absolute;
+  top: -5px;
+  transform: translateX(-50%);
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: rgb(var(--player-accent, 139 92 246));
+  color: #090910;
+  font-size: 9px;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  cursor: ew-resize;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 0.45);
+  user-select: none;
+  z-index: 3;
+}
+.queue-undo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: rgb(139 92 246 / 0.14);
+  border: 1px solid rgb(139 92 246 / 0.30);
+}
+.queue-filter-bar {
+  margin-bottom: 8px;
+}
+.queue-filter-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: rgb(255 255 255 / 0.05);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.queue-filter-input:focus {
+  border-color: var(--hairline-strong);
+  outline: none;
+}
+
+.karaoke-list {
+  font-size: calc(1rem * var(--lyrics-scale, 1));
+}
+.karaoke-list .karaoke-line {
+  font-size: calc(1em * var(--lyrics-scale, 1));
+}
+.karaoke-line.is-quote-selected {
+  background: rgb(var(--player-accent, 139 92 246) / 0.24);
+  border-radius: 8px;
+  color: #fff;
+}
+.lyrics-quote-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.06);
+  border: 1px solid rgb(255 255 255 / 0.12);
+}
+
+.stage-ambient-clock {
+  position: fixed;
+  top: 20px;
+  right: 26px;
+  z-index: 20;
+  font-size: 1.35rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: rgb(255 255 255 / 0.65);
+  letter-spacing: 0.03em;
+  pointer-events: none;
+  transition: opacity 400ms ease;
+}
+.music-stage-overlay.is-ambient-idle .music-stage-top,
+.music-stage-overlay.is-ambient-idle .music-stage-transport,
+.music-stage-overlay.is-ambient-idle .music-stage-volume,
+.music-stage-overlay.is-ambient-idle .music-stage-right-head {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 450ms ease;
+}
+.music-stage-overlay.is-ambient .music-stage-top,
+.music-stage-overlay.is-ambient .music-stage-transport,
+.music-stage-overlay.is-ambient .music-stage-volume,
+.music-stage-overlay.is-ambient .music-stage-right-head {
+  transition: opacity 250ms ease;
+}
+.music-stage-overlay.is-ambient-idle {
+  cursor: none;
+}
