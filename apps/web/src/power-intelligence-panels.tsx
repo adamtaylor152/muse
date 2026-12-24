@@ -138,7 +138,7 @@ export function QualityPacksAndDebuggerPanel() {
     <>
       <Panel
         title="TRaSH Guides quality packs"
-        lede="One-click, versioned community quality profiles with trusted release groups and LQ/3D/DV-trap protection. Zero YAML or Recyclarr sidecar required."
+        lede="One-click, versioned community quality profiles with low-quality, 3D and DV-trap protection. Packs carry no release groups; add your own to a profile. Zero YAML or Recyclarr sidecar required."
         badge={packsData ? <StatusPill tone={packsData.source === 'aggregator' ? 'ok' : 'info'}>{packsData.source === 'aggregator' ? `Synced · v${packsData.version}` : `Built-in · v${packsData.version}`}</StatusPill> : undefined}
       >
         {!packsData ? (

@@ -475,7 +475,7 @@ const PRESET_DESC: Record<string, string> = {
   balanced1080p: 'Crisp 1080p WEB-DL and Blu-ray releases with sensible file sizes. Great for most setups.',
   smallFast: 'Compact H.265/AV1 encodes that save storage and direct-play easily over any connection.',
   archiveRemux: 'Untouched 4K & 1080p Blu-ray Remux discs with lossless audio for dedicated home theaters.',
-  anime: 'Dual-audio & original Japanese releases from trusted Blu-ray and WEB-DL encoders.',
+  anime: 'Dual-audio & original Japanese releases from Blu-ray and WEB-DL sources.',
   losslessMusic: 'Requires FLAC (24-bit or 16-bit), ALAC, or WAV and skips lossy transcodes.',
   portableMusic: 'Compact MP3 320 / V0, AAC, or Opus files tuned for phones and modest storage.',
 };
