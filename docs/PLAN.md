@@ -1,5 +1,7 @@
 # MUSE — Product & Technical Plan
 
+> **Design note, kept for its reasoning.** This is a plan written before the work it describes; it is not a guide to Muse 360 as it is today. For that, start at [the documentation index](README.md).
+
 _Product name: **MUSE** (trademark search still to do). Audit date: 2026-12-07._
 
 ## 1. Context

@@ -1,5 +1,7 @@
 # Plex integration and analytics: plan
 
+> **Design note, kept for its reasoning.** This is a plan written before the work it describes; it is not a guide to Muse 360 as it is today. For that, start at [the documentation index](README.md).
+
 Research done 2026-12-08. Full reports:
 - [research/tautulli.md](research/tautulli.md): how Tautulli records plays, its schema, its stats, and what to avoid.
 - [research/plex-api-and-seerr.md](research/plex-api-and-seerr.md): plex.tv sign-in, servers, Seerr's user model, library sync, partial scans, sources of play history.

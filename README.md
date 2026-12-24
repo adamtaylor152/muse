@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://muse360.tv">
-  <img src="https://muse360.tv/assets/og-card.jpg?v=2" alt="Muse 360 — Movies, TV, and Music. One living-room home." width="100%" />
+  <img src="https://muse360.tv/assets/og-card.jpg?v=2" alt="Muse 360: a media server and library manager for films, shows and music." width="100%" />
 </a>
 
 <br />
@@ -9,9 +9,9 @@
 
 # Muse 360
 
-**Movies, TV, and Music. One living-room home.**
+**A media server and library manager for your films, shows and music.**
 
-*One stunning self-hosted home for your movies, TV shows, and lossless music — effortless automation, household requests, watch analytics, and Smart Collections in a single PostgreSQL app.*
+*Muse 360 plays your own files in the browser, converts them for the device that asks, and keeps the library organised. It runs on its own, or alongside Plex and Jellyfin.*
 
 <p>
   <a href="https://muse360.tv"><img src="https://img.shields.io/badge/Website-muse360.tv-64d2ff?style=flat-square&labelColor=0b0b12" alt="Website" /></a>
@@ -22,192 +22,169 @@
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22.18-7d7aff?style=flat-square&labelColor=0b0b12" alt="Node.js >= 22.18" />
   <img src="https://img.shields.io/badge/React-19-64d2ff?style=flat-square&labelColor=0b0b12" alt="React 19" />
   <img src="https://img.shields.io/badge/PostgreSQL-17-bf5af2?style=flat-square&labelColor=0b0b12" alt="PostgreSQL 17" />
-  <img src="https://img.shields.io/badge/Plex%20%7C%20Jellyfin%20%7C%20Emby-Native-30d158?style=flat-square&labelColor=0b0b12" alt="Plex Jellyfin Emby" />
 </p>
 
 <p>
-  <a href="#visual-tour">Visual Tour</a> ·
-  <a href="#music-lossless-discographies--plexamp-sync">Music</a> ·
-  <a href="#metadata-identity--platform-ratings">Metadata &amp; Ratings</a> ·
-  <a href="#why-households-switch">Compare</a> ·
-  <a href="#quick-start-docker-compose">Quick Start</a> ·
-  <a href="#local-development">Development</a> ·
-  <a href="#architecture">Architecture</a>
+  <a href="#what-muse-360-does">What it does</a> ·
+  <a href="#a-look-around">A look around</a> ·
+  <a href="#alongside-plex-and-jellyfin">Plex and Jellyfin</a> ·
+  <a href="#quick-start-docker-compose">Quick start</a> ·
+  <a href="docs/GETTING_STARTED.md">Getting started</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="#local-development">Development</a>
 </p>
 
 </div>
 
 ---
 
-## One Clean-Room Platform Instead of Seven Separate Apps
+## What Muse 360 does
 
-Muse 360 is built from scratch in TypeScript (**Node + React 19 + PostgreSQL 17**) to unify personal media library management, plain-language quality rules, household requests, watch analytics, Smart Collections, and automated space cleanup into **one container + PostgreSQL**.
+Point Muse 360 at the folders that hold your films, shows and music. It reads them, matches each title to its artwork and details, and plays them. One container and one PostgreSQL database; written from scratch in TypeScript (Node, React 19, PostgreSQL 17).
 
-No SQLite lock stalls. No 2,800-line regex spreadsheets. No juggling separate databases, auth portals, or YAML sync scripts.
+**It plays your files.**
+
+- A player in the browser, on a phone as an installable web app, and through a documented [client API](docs/API.md) for other apps.
+- Files a device can play are sent as they are. Anything else is converted while it plays, in software, or with hardware acceleration where the machine has it. Apple VideoToolbox is tested on a Mac running Muse 360 outside Docker; the Intel, AMD and NVIDIA encoders are built in but not yet proven on real hardware, and AMD needs a driver added to the image. See [docs/FFMPEG.md](docs/FFMPEG.md).
+- Audio and subtitle tracks to choose from, subtitles drawn into the picture when a device cannot show them, HDR converted for ordinary screens, previews over the seek bar, and resume where you left off.
+- Each title page says which file will play and whether it has to be converted before you press Play.
+
+**It is a home for a household.**
+
+- Accounts for each person, and profiles under an account with an optional PIN.
+- Per person: which libraries they see, an age-rating limit, how many streams at once, whether they may play away from home and at what bitrate.
+- Watched state, Continue watching and a watchlist for each profile.
+- Collections, made by hand or by rules, and playlists.
+
+**It can be reached from outside your home.**
+
+- Muse 360 can ask the router to open a port, can test from outside whether it is reachable, and tells you plainly when it is not.
+- Works behind a reverse proxy, under a subpath if you want one.
+- No relay: your streams go from your server to your device and nowhere else.
+
+**It manages the library.**
+
+- Folders are watched and scanned; you see the scan as it runs.
+- Matching against TMDB, TheTVDB, TVmaze, MusicBrainz and others, with one stable identity per title so that changes upstream do not create duplicates.
+- Naming and folder rules, subtitle fetching, duplicate and health checks, disk space per folder, and a clean-up queue that keeps anything someone starts watching.
+- Requests from the household, with approval rules and quotas.
+- Watch statistics, a dashboard of what the server is doing now, and notifications.
 
 ---
 
-## Visual Tour
+## Alongside Plex and Jellyfin
 
-### 1. Living-Room Cinema UI & Full-Parity Mobile PWA
+You do not need another media server to use Muse 360. If you already run one, connect it as a peer:
 
-Browse Movies, TV, and Music under one obsidian interface. Switch between poster-first living-room shelves and dense sortable tables, or hit `⌘K` to search your library, external catalogs, indexers, and settings in a single keystroke.
+- Sign in with a Plex or Jellyfin account, and bring people, watch history, collections and playlists across (**Settings → Move from another app**), with a preview of what will change before anything does.
+- Watch history and now-playing from Plex, Jellyfin and Emby feed the same statistics as Muse 360's own player.
+- Collections made in Muse 360 can be shown on the other server's home screen.
+- The Play button offers every place a title can be played, with your preferred one first.
+
+Details and setup: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
+
+---
+
+## A look around
+
+### Home and the library
 
 <table>
   <tr>
     <td width="76%" valign="top">
       <a href="https://muse360.tv/assets/screenshots/01-home-cinema.png">
-        <img src="https://muse360.tv/assets/screenshots/01-home-cinema.png" alt="Muse 360 Home Cinema UI" />
+        <img src="https://muse360.tv/assets/screenshots/01-home-cinema.png" alt="Muse 360 home page" />
       </a>
     </td>
     <td width="24%" valign="top">
       <a href="https://muse360.tv/assets/screenshots/07-mobile-pwa.png">
-        <img src="https://muse360.tv/assets/screenshots/07-mobile-pwa.png" alt="Muse 360 Mobile PWA" />
+        <img src="https://muse360.tv/assets/screenshots/07-mobile-pwa.png" alt="Muse 360 on a phone" />
       </a>
     </td>
   </tr>
   <tr>
-    <td align="center"><sub><strong>Desktop Cinema UI</strong> — Full-bleed hero, continue watching, live queue progress &amp; universal <code>⌘K</code> search</sub></td>
-    <td align="center"><sub><strong>Mobile PWA</strong> — Installable on iOS &amp; Android with full parity</sub></td>
+    <td align="center"><sub>Home on a desktop: continue watching, recently added, and search with <code>⌘K</code></sub></td>
+    <td align="center"><sub>The same app on a phone, installable on iOS and Android</sub></td>
   </tr>
 </table>
 
-- **Server-side everything:** PostgreSQL full-text + trigram search keeps 100,000-episode libraries fast and virtualized at 60 fps.
-- **Live SSE updates:** Downloads, imports, and now-playing streams update in real time with zero manual refreshes.
-- **Accessible by design:** WCAG AA contrast, keyboard navigation, undoable destructive actions, and an Okabe-Ito color-blind palette.
+- Poster shelves or dense sortable tables, and one search across the library and settings.
+- Pages update live while scans, conversions and streams run.
+- Keyboard reachable throughout, with undo for destructive actions.
 
----
-
-### 2. Unified Title Detail, Multi-Version & Household Rings
-
-Everything about a movie or series lives on one page: hero artwork, aggregated ratings (**IMDb, Rotten Tomatoes, Metacritic, TMDB**), multi-version files on disk, visual season & episode monitoring, and live household watch progress rings.
+### A title page
 
 <p align="center">
   <a href="https://muse360.tv/assets/screenshots/02-title-detail.png">
-    <img src="https://muse360.tv/assets/screenshots/02-title-detail.png" alt="Muse 360 Unified Title Detail Page" width="100%" />
+    <img src="https://muse360.tv/assets/screenshots/02-title-detail.png" alt="A title page in Muse 360" width="100%" />
   </a>
 </p>
 
-- **Native multi-version copies:** Assign multiple Quality Targets to a single title (e.g., *4K Dolby Vision Archive* + *1080p Travel*) without running duplicate instances.
-- **Alternative episode orderings:** Switch cleanly between **Aired**, **DVD**, and **Absolute** numbering per series for anime and special broadcasts.
-- **Stored parsed facts:** Quality attributes are persisted at import time, eliminating endless rename-induced upgrade loops.
+- Artwork, ratings from several sources, cast, seasons and episodes.
+- Every version of the title on disk, the one that will play, and its audio and subtitle languages.
+- Who in the household has watched it, and how far.
 
----
-
-### 3. Plain-Language Quality Targets (Zero Regex)
-
-Describe what good looks like using **Must / Prefer / Avoid / Never** chips, per-target size budgets, trusted/blocked release groups, and release delay windows — then replay live release verdicts before you save.
-
-<p align="center">
-  <a href="https://muse360.tv/assets/screenshots/03-quality-targets.png">
-    <img src="https://muse360.tv/assets/screenshots/03-quality-targets.png" alt="Muse 360 Plain-Language Quality Targets Editor" width="100%" />
-  </a>
-</p>
-
-- **Structured release parser:** Resolution, source, HDR/Dolby Vision, Atmos/TrueHD/DTS-X, codec, language, and edition parsing built in.
-- **Live verdict tester:** Instantly see which candidate wins, why each alternative ranked lower, and why rejected releases were excluded.
-
----
-
-### 4. Unified Downloads Queue & Auto-Recovery
-
-Track movies, TV episodes, and hi-res music albums in one transparent queue showing why each release was selected, active delay holds, hardlink-only import status, and automatic stall detection.
-
-<p align="center">
-  <a href="https://muse360.tv/assets/screenshots/04-downloads-queue.png">
-    <img src="https://muse360.tv/assets/screenshots/04-downloads-queue.png" alt="Muse 360 Unified Downloads Queue" width="100%" />
-  </a>
-</p>
-
-- **Built-in release delay holds:** Hold grabs while waiting for a preferred 4K edition and swap automatically if one arrives first.
-- **Stall detection & one-click recovery:** Flags zero-peer or stalled transfers so you can blocklist and retry cleanly.
-- **Hardlink-first imports:** Zero duplicated disk usage when download and library paths share a filesystem mount.
-
----
-
-### 5. Built-In Household Requests, OIDC & Plex Home Guardrails
-
-Discovery *is* the request flow — no separate request portal to maintain. Household members sign in via **OIDC** (Authentik, Authelia, Pocket ID, Keycloak), **Plex SSO**, **Jellyfin**, or local accounts and request movies, individual TV seasons, episodes, or albums right from the title page.
+### People, requests and statistics
 
 <p align="center">
   <a href="https://muse360.tv/assets/screenshots/05-requests-household.png">
-    <img src="https://muse360.tv/assets/screenshots/05-requests-household.png" alt="Muse 360 Household Requests and OIDC Profiles" width="100%" />
+    <img src="https://muse360.tv/assets/screenshots/05-requests-household.png" alt="Household requests and profiles in Muse 360" width="100%" />
   </a>
 </p>
-
-- **Plex Home profile switching:** Kids and Teen profiles enforce G / PG / PG-13 rating caps with separate watchlists.
-- **Quotas & routing rules:** Configure weekly request limits, auto-approve tiers, and automatic folder/target overrides by genre, language, or era.
-
----
-
-### 6. Household Analytics, Smart Collections & Leaving Soon
-
-Native watch analytics, seasonal collection pinning, and safe space reclamation — all without extra containers or YAML files.
 
 <p align="center">
   <a href="https://muse360.tv/assets/screenshots/06-stats-analytics.png">
-    <img src="https://muse360.tv/assets/screenshots/06-stats-analytics.png" alt="Muse 360 Watch Analytics, Heatmaps and Leaving Soon" width="100%" />
+    <img src="https://muse360.tv/assets/screenshots/06-stats-analytics.png" alt="Watch statistics in Muse 360" width="100%" />
   </a>
 </p>
 
-- **Deep playback insights:** Direct Play vs. Transcode visibility, 7×24 household viewing heatmaps, top watchers, and **Year in Rewind**.
-- **Smart Collections & seasonal pinning:** Visual rule builders (e.g., *4K Dolby Vision*, *Unwatched Gems 7.5+*, *Holiday Classics*) auto-pinned directly to Plex, Jellyfin, and Emby Home screens.
-- **Rescue-on-play retention (*Leaving Soon*):** Queue unwatched space for cleanup with a grace period — if anyone hits Play, the title is rescued automatically.
-- **Stream guardrails:** Dry-run or enforce 4K transcode alerts, paused-stream auto-stop, and concurrent stream caps.
+- Sign-in with a local account, OIDC (Authentik, Authelia, Pocket ID, Keycloak), Plex or Jellyfin.
+- Requests are part of browsing: someone asks for a film, a season or an album from its page, and an admin approves it or a rule does.
+- Statistics show what played directly and what was converted, when the household watches, and a yearly look back.
+- Stream rules: limits on streams at once, paused streams that end by themselves, and alerts.
 
----
-
-## Music: Lossless Discographies & Plexamp Sync
-
-First-class album and artist management lives right alongside Movies & TV — no separate music container needed.
+### Music
 
 <p align="center">
   <a href="https://muse360.tv/assets/screenshots/08-music-library.png">
-    <img src="https://muse360.tv/assets/screenshots/08-music-library.png" alt="Muse 360 Lossless Music Library" width="100%" />
+    <img src="https://muse360.tv/assets/screenshots/08-music-library.png" alt="The music library in Muse 360" width="100%" />
   </a>
 </p>
 
-- **MusicBrainz & Cover Art Archive:** Follow complete artist discographies, monitor upcoming album drops, and choose preferred editions (Studio LP, 24-bit Deluxe Master, Live Sessions) with high-res square artwork.
-- **AcoustID audio fingerprinting:** Uses Chromaprint (`fpcalc`) to verify raw audio waveforms before writing clean tags and organizing `/Artist/Album (Year)/` folders.
-- **Lossless-first Quality Targets:** Require FLAC 24-bit/96kHz, FLAC 16-bit, or ALAC while automatically rejecting lossy transcodes.
-- **Floating Mini Player & Chrome Auto Picture-in-Picture:** Automatically pops out an interactive Document Picture-in-Picture mini player when you switch away from the Muse Music tab in Chrome (with canvas Video PiP fallback and `P` shortcut), and floats an always-on-top native mini player when Muse 360 Desktop is minimized.
-- **Plexamp & Jellyfin Music:** Household members can request albums next to movies, with listening plays rolled into analytics and Year in Rewind.
+- Artists, albums and tracks from MusicBrainz and the Cover Art Archive, with AcoustID fingerprints to identify files that carry no tags.
+- A player with a queue, a mini player, and an OpenSubsonic API for music apps.
 
 ---
 
-## Metadata, Identity & Platform Ratings
+## Optional: automation for media you have the rights to
 
-Rather than relying on a single brittle upstream ID, Muse 360 assigns every work a **canonical internal UUID** bridged across authoritative catalogs via **Wikidata** — with automatic ID-merge redirects and a **7-day deletion quarantine** so upstream churn never duplicates cards or deletes files.
+Muse 360 can also keep a wanted list and work with download software you already run. This is off until you connect something, and nothing in Muse 360 supplies content or a source of it. It is for media you own, record yourself, or that is free to share.
 
-| Domain | Providers | What Muse 360 Pulls |
-| :--- | :--- | :--- |
-| **Movies, TV & Episodes** | **TMDB**, **TheTVDB**, **TVmaze**, **Wikidata** | Core catalogs, posters & backdrops, regional release dates/certifications, Aired/DVD/Absolute episode orders, broadcast schedules, and cross-provider ID bridging. |
-| **Actors, Crew & Artists** | **TMDB**, **MusicBrainz**, **Cover Art Archive**, **AcoustID** | Full actor/director/writer person pages (biographies, combined credits, *Known For*, and *In Your Library* badges), artist discographies, album art, and acoustic track fingerprints. |
-| **Ratings & Platform Stats** | **IMDb**, **Rotten Tomatoes**, **Metacritic**, **OMDb**, **Trakt** | Unified critic & audience scores displayed on every title hero and filterable in Smart Collections, plus Trakt trending charts and curated list sync. |
+- Quality rules in plain language (must, prefer, avoid, never) with a tester that explains each decision.
+- One queue for the download clients you connect, with imports that link files instead of copying them when they share a disk.
+- Importers that bring an existing library, its rules and its history across from Sonarr, Radarr, Lidarr, Seerr or Overseerr, and Tautulli, with a dry run first.
 
 ---
 
-## Why Households Switch
+## Where details come from
 
-| Capability | Legacy Multi-App Stack | Muse 360 |
-| :--- | :--- | :--- |
-| **Containers & Databases** | 5–8 containers, separate SQLite DBs, repeated settings | **1 app container + PostgreSQL 17**, configured once |
-| **Quality Management** | Custom format score spreadsheets + thousands of regexes + sync tools | **Plain-language Quality Targets** + live verdict replay tester |
-| **Multi-Version (4K + 1080p)** | Run duplicate instances of the same app | **Native multi-target assignment** per title |
-| **Household Requests & Auth** | Separate request app; limited OIDC & no music requests | **Built-in Movies/TV/Music requests** + OIDC + Plex Home caps |
-| **Analytics, Collections & Cleanup** | 3 additional apps + YAML configs | **Built-in Stats, Heatmaps, Smart Collections & Leaving Soon** |
-| **Metadata Churn** | Broken duplicate cards or hard-deleted episodes | **Canonical UUID identity**, 7-day quarantine & automatic redirects |
-| **Safe Migration** | Manual exports & fragile scripts | **Dry-run importers + 30-minute read-only side-by-side sync** for Sonarr, Radarr, Lidarr, Seerr/Overseerr & Tautulli |
+| What | Providers |
+| :--- | :--- |
+| Films, shows and episodes | TMDB, TheTVDB, TVmaze, Wikidata |
+| People, artists and albums | TMDB, MusicBrainz, Cover Art Archive, AcoustID |
+| Ratings | IMDb, Rotten Tomatoes, Metacritic, OMDb, Trakt |
+
+Every title has one internal identity linked to these catalogues, so a merged or removed entry upstream is followed rather than duplicated, and nothing is deleted from disk because a catalogue changed.
 
 ---
 
-## Quick Start (Docker Compose)
+## Quick start (Docker Compose)
 
 1. **Clone and configure environment variables:**
    ```bash
    cp .env.example .env
    ```
-   Edit `.env` to set your timezone (`TZ`), file ownership (`PUID`, `PGID`, `UMASK` — defaults `1000:1000` / `002`; Unraid typically uses `PUID=99`, `PGID=100`, `UMASK=002`), database password (`POSTGRES_PASSWORD`, before the first start), and optional metadata API keys (`TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `ACOUSTID_KEY`, `OPENSUBTITLES_API_KEY`).
+   Edit `.env` to set the folder on this machine that holds your films, shows and music (`MEDIA_DIR`; it appears inside the container as `/media`, and defaults to `./media`), your timezone (`TZ`), file ownership (`PUID`, `PGID`, `UMASK` — defaults `1000:1000` / `002`; Unraid typically uses `PUID=99`, `PGID=100`, `UMASK=002`), database password (`POSTGRES_PASSWORD`, before the first start), and optional metadata API keys (`TMDB_API_KEY`, `TVDB_API_KEY`, `OMDB_API_KEY`, `ACOUSTID_KEY`, `OPENSUBTITLES_API_KEY`).
 
 2. **Start PostgreSQL 17 and Muse 360 (prebuilt multi-arch `amd64`/`arm64` image from GHCR):**
    ```bash
@@ -216,11 +193,11 @@ Rather than relying on a single brittle upstream ID, Muse 360 assigns every work
    Pulls `ghcr.io/adamtaylor152/muse:latest` automatically. Set `MUSE_IMAGE_TAG=0.1.255` to pin a specific release, or append `--build` to build locally from source.
 
 3. **Open Muse 360:**
-   Visit **`http://localhost:4000`** (migrations run automatically).
+   Visit **`http://localhost:4000`** (migrations run automatically). Setup asks for an owner account and your media folders, scans them while you watch, and you can press Play as soon as the first titles appear. Connecting Plex, Jellyfin or anything else is optional. Next: [Getting started](docs/GETTING_STARTED.md).
 
-> **1-Click Docker Auto-Setup:** `compose.yaml` mounts `/var/run/docker.sock:/var/run/docker.sock:ro` by default so the first-time setup wizard can auto-detect sibling Sonarr, Radarr, Lidarr, Prowlarr, Jackett, Plex, Jellyfin, Emby, qBittorrent, SABnzbd, NZBGet, and Transmission containers, extract API keys server-side, and compute exact volume/path mappings automatically. Once setup completes, Muse 360 prompts you to remove that single volume line and run `docker compose --profile app up -d` to harden your container (or point `MUSE_DOCKER_HOST` at a read-only `docker-socket-proxy`).
+> **Finding your other apps during setup (optional):** start once with `docker compose -f compose.yaml -f compose.autodiscover.yaml --profile app up -d` and the setup wizard can find other media apps running beside it (Plex, Jellyfin, Emby, and library managers or download clients you already use), read their connection details on the server, and work out the path mappings for you. This gives the container the Docker socket, which is full control of Docker on that machine, so when setup is done go back to `docker compose --profile app up -d`, or point `MUSE_DOCKER_HOST` at a read-only `docker-socket-proxy` instead. The plain `compose.yaml` does not mount it.
 >
-> **Tip for instant hardlinks:** Mount your media library and download paths under the same container path (e.g., `/media`) so imports complete instantaneously with zero extra disk usage.
+> **One mount for everything:** mount your media under one container path (for example `/media`). Files that are moved or imported within it are linked rather than copied, so they take no extra space.
 >
 > **Reverse proxy and "at home only" playback:** if you limit someone to playing at home, or cap their bitrate away from home, and Muse sits behind a reverse proxy, set `MUSE_TRUSTED_PROXIES` to the proxy's address (or a CIDR range, comma-separated) and have the proxy set `X-Forwarded-For`. Until the proxy is named there: a request that carries a forwarding header counts as away from home, and a proxy on a private address that adds no such header makes everyone look at home. Once it is named, a request from it without `X-Forwarded-For` counts as away. So name the proxy either way. The same setting decides whose address the limits on sign-in attempts count: without it every request through the proxy counts as coming from the proxy, so wrong passwords from anywhere share one count; with it the address the proxy reports is used (or Cloudflare's `CF-Connecting-IP` when `MUSE_TRUST_CLOUDFLARE=1` is also set). A forwarding header from anything that is not a named proxy is ignored.
 >
@@ -228,11 +205,11 @@ Rather than relying on a single brittle upstream ID, Muse 360 assigns every work
 
 ### Unraid
 
-Install **Muse360** from the official Unraid Community Applications template repository ([`adamtaylor152/unraid-templates`](https://github.com/adamtaylor152/unraid-templates)). Point `DATABASE_URL` at a PostgreSQL 17 container and map your unified media/downloads share (e.g. `/mnt/user/data`) to `/media` for instant hardlinks.
+Install **Muse360** from the official Unraid Community Applications template repository ([`adamtaylor152/unraid-templates`](https://github.com/adamtaylor152/unraid-templates)). Point `DATABASE_URL` at a PostgreSQL 17 container and map your media share (for example `/mnt/user/data`) to `/media`.
 
 ---
 
-## Local Development
+## Local development
 
 **Requirements:** Node.js `>= 22.18`, `pnpm` (`11.x`), and Docker (for local PostgreSQL 17).
 
@@ -248,7 +225,7 @@ pnpm db:migrate
 pnpm dev
 ```
 
-### Useful Scripts
+### Useful scripts
 
 | Command | Description |
 | :--- | :--- |
@@ -267,34 +244,33 @@ pnpm dev
 ```text
 .
 ├── apps/
-│   ├── server/          # Node TypeScript API, SSE live events, worker scheduler, PostgreSQL 17 migrations
-│   └── web/             # React 19 + Vite living-room cinema SPA & installable Mobile PWA
+│   ├── server/          # Node TypeScript API, playback and transcoding, live events, background jobs, migrations
+│   └── web/             # React 19 + Vite web app: library, player, settings; installable on phones
 ├── packages/
-│   ├── acquire/         # Download client integrations, queue orchestration, delay holds & stall recovery
+│   ├── acquire/         # Optional download client integrations and their queue
 │   ├── cache/           # Metadata & artwork caching layer
 │   ├── importers/       # Dry-run & side-by-side sync importers (Sonarr, Radarr, Lidarr, Seerr, Tautulli)
 │   ├── mediaserver/     # Native Plex (SSO/Home/Scans/Collections), Jellyfin & Emby integrations
 │   ├── metadata/        # TMDB, TheTVDB, TVmaze, Wikidata, OMDb, Trakt, MusicBrainz, ListenBrainz & AcoustID
 │   ├── notify/          # Household & operator notifications
-│   ├── parser/          # Structured media & audio release filename parser
-│   └── quality/         # Plain-language Quality Targets & explainable verdict engine
-├── docs/                # API reference, integrations, Plex setup, demo guide & conventions
+│   ├── parser/          # Reads titles, years and technical facts out of file names
+│   └── quality/         # Plain-language quality rules and the decisions they explain
+├── docs/                # Getting started, API reference, integrations, ffmpeg and demo guides
 ├── e2e/                 # Playwright end-to-end test suite
 ├── Dockerfile           # Single-container production build
 └── compose.yaml         # PostgreSQL 17 + Muse 360 Docker Compose stack
 ```
 
-### Additional Documentation
-- [API Reference](docs/API.md)
-- [Integrations Guide](docs/INTEGRATIONS.md)
-- [Plex Setup & SSO Guide](docs/PLEX.md)
-- [Demo Walkthrough](docs/DEMO.md)
-- [ffmpeg Build, Codec Licences & Hardware Transcoding](docs/FFMPEG.md)
-- [Engineering Conventions](docs/CONVENTIONS.md)
+### Documentation
+
+- [Getting started: playback, remote access and profiles](docs/GETTING_STARTED.md)
+- [Running it day to day: health, backups, upgrades](docs/OPERATIONS.md)
+- [All documentation](docs/README.md)
+- [API reference](docs/API.md) and [integrations](docs/INTEGRATIONS.md)
 
 ---
 
-## Responsible Use & Attributions
+## Responsible use and attributions
 
 Muse 360 is strictly self-hosted library organization, metadata, request, and analytics software for media you legally own, record, archive from the public domain, or manage on your personal server. Muse 360 is not intended to infringe upon any copyright holders’ rights. Please use it responsibly.
 

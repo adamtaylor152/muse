@@ -60,6 +60,8 @@ Users' own keys are set at `PUT /api/settings/metadata-keys` and override the en
 
 ## Indexers (`packages/acquire/src/indexers`)
 
+Optional, and off until an admin connects something. Muse plays and organises a library without any of this section or the next. These connect Muse to software and services the owner already runs; Muse supplies no content and no source of it, and they are for media the owner has the rights to (see [Responsible use](README.md#responsible-use)).
+
 | Kind | Notes |
 |---|---|
 | Newznab | Usenet indexers. `settings: { url, apiKey, ... }`. 2-step auth test (`t=caps` + lightweight search probe), HTML/Cloudflare challenge detection, typed XML error codes (`100`–`102`, `429`, `500`, `501`, `910`), `usenetdate`, automatic rejection of password-protected archives (`password=1`), media-kind default category scoping (`2000`/`5000`/`3000` when custom categories are blank), and automatic text fallback when an ID query returns 0 hits or a `200`–`203` parameter error. |

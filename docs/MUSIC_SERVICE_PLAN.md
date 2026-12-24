@@ -1,5 +1,7 @@
 # Muse Music — Product & Engineering Plan (First-Class Local Music Service)
 
+> **Design note, kept for its reasoning.** This is a plan written before the work it describes; it is not a guide to Muse 360 as it is today. For that, start at [the documentation index](README.md).
+
 _Vision: Transform Muse 360’s music stack into a first-class, Spotify-rivaling local music service and full Music Assistant replacement — starting on Web / Desktop / PWA (Phase 1) and designed cleanly for a Native iOS / Android / CarPlay / Android Auto app (Phase 2)._
 
 ---

@@ -365,7 +365,7 @@ Muse can be reached from outside the home by a direct connection: it asks the ro
 | POST | `/api/queue/retry-failed` | Admin. Blocklist all failed downloads and queue fresh searches for their works. |
 | DELETE | `/api/queue/failed` | Admin. Clear failed downloads from the queue without retrying. |
 | GET | `/api/queue/pending` | Releases currently held by a Quality Target's release delay ("waiting for a better release"). |
-| POST | `/api/queue/pending/:id/grab` | Admin. Bypass the release delay and grab a pending release immediately. |
+| POST | `/api/queue/pending/:id/grab` | Admin. Skip the release delay and send a pending release to the download client now. |
 | DELETE | `/api/queue/pending/:id` | Admin. Cancel a pending delayed release. |
 | GET, POST | `/api/downloads/throttle` | Streaming-aware QoS status; POST (admin) `{ limited, limitKbps? }` manually engages or releases download throttling across enabled clients. |
 | GET | `/api/downloads/overview` | Unified real-time Downloads overview: live client telemetry (`speed`, `freeSpaceBytes`, `paused`, `reachable`), tracked Muse grabs + external/untracked category downloads with artwork, episode labels, structured `statusMessages`, and aggregate summary counts. |
