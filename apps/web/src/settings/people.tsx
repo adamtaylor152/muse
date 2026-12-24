@@ -4,32 +4,18 @@ import { useMe } from '../auth.tsx';
 import { toast } from '../library.ts';
 import { clean, CopyBox, Empty, Form, LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
 import { Face } from '../history.tsx';
-import { del } from './shared.ts';
+import { del, squareImage } from './shared.ts';
+import { PersonAccess, type Playback } from './access.tsx';
 
 // ---------- People ----------
-const ROLES: [string, string][] = [['admin', 'Full control'], ['request', 'Can ask for titles'], ['auto_approve', 'Requests are added without approval'], ['manage_requests', 'Can approve requests'], ['create_issues', 'Can report problems'], ['manage_issues', 'Can fix reported problems']];
-export type UserRow = { id: string; username: string; email: string | null; avatar: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plexId: string | null; jellyfinId: string | null; sso: boolean; password: boolean; requests: number };
+/** A managed profile can only ask for titles and report problems (the server holds it to these). */
+const PROFILE_ROLES = ['request', 'create_issues'];
+const ROLES: [string, string][] = [['admin', 'Full control'], ['request', 'Can ask for titles'], ['auto_approve', 'Requests are added without approval'], ['manage_requests', 'Can approve requests'], ['delete', 'Can remove titles from the library'], ['create_issues', 'Can report problems'], ['manage_issues', 'Can fix reported problems']];
+export type UserRow = { id: string; username: string; email: string | null; avatar: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plexId: string | null; jellyfinId: string | null; sso: boolean; password: boolean; requests: number; libraryIds: string[] | null; parentId: string | null; playback: Playback };
 type Account = { id: string; name: string; thumb: string | null };
 type Accounts = { plex: Account[] | null; jellyfin: Account[] | null; jellyfinKind: 'jellyfin' | 'emby' | null };
 type PlexShareRow = { userId: string | null; plexId: string | null; username: string; email: string | null; pending: boolean; libraries: string[] };
 type Sharing = { available: false } | { available: true; server: string; libraries: { key: string; title: string; type: string }[]; shares: PlexShareRow[] };
-
-/** Shrinks a picked image to a 160px square (centre crop), small enough to keep with the account. */
-function squareImage(file: File): Promise<string> {
-  return new Promise((done, fail) => {
-    const img = new Image();
-    img.onload = () => {
-      const c = document.createElement('canvas');
-      c.width = c.height = 160;
-      const side = Math.min(img.width, img.height);
-      c.getContext('2d')!.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 160, 160);
-      URL.revokeObjectURL(img.src);
-      done(c.toDataURL('image/jpeg', 0.85));
-    };
-    img.onerror = () => { URL.revokeObjectURL(img.src); fail(new Error('That file isn’t an image Muse 360 can read.')); };
-    img.src = URL.createObjectURL(file);
-  });
-}
 
 export function People() {
   const { data, error, reload } = useApi<UserRow[]>('/users');
@@ -281,7 +267,7 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
         <Face name={u.username} avatar={u.avatar} size={40} />
         <span className="member-head">
           <span className="row-title">{u.username}{you && <StatusPill tone="info">You</StatusPill>}</span>
-          <small className="muted">{[u.email, signIns, `${u.requests} ${u.requests === 1 ? 'request' : 'requests'}`].filter(Boolean).join(' · ')}</small>
+          <small className="muted">{[u.parentId && `Profile on ${people.find((p) => p.id === u.parentId)?.username ?? 'another account'}`, u.email, u.parentId ? null : signIns, `${u.requests} ${u.requests === 1 ? 'request' : 'requests'}`].filter(Boolean).join(' · ')}</small>
         </span>
         <small className="muted member-role">{u.roles.includes('admin') ? 'Full control' : u.roles.length ? ROLES.filter(([r]) => u.roles.includes(r)).map(([, l], i) => (i ? l.replace(/^Can /, '').replace(/^./, (c) => c.toLowerCase()) : l)).join(', ') : 'Can only browse'}</small>
         <span className="member-chevron" aria-hidden>›</span>
@@ -302,8 +288,8 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
                   {u.avatar && <button type="button" className="pill pill-glass pill-sm" onClick={() => patch({ avatar: null })}>Remove picture</button>}
                 </>
               )} />
-            {accounts?.plex && link('plexId', accounts.plex, 'Plex')}
-            {accounts?.jellyfin && link('jellyfinId', accounts.jellyfin, jfName)}
+            {accounts?.plex && !u.parentId && link('plexId', accounts.plex, 'Plex')}
+            {accounts?.jellyfin && !u.parentId && link('jellyfinId', accounts.jellyfin, jfName)}
           </div>
           {!(accounts && (accounts.plex || accounts.jellyfin)) && <p className="settings-note">Connect Plex, Jellyfin or Emby under Plex and Jellyfin to link accounts.</p>}
 
@@ -327,20 +313,15 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
 
           <h4 className="settings-subhead">What they can do</h4>
           <div className="settings-list">
-            {ROLES.map(([r, l]) => (
+            {ROLES.filter(([r]) => !u.parentId || PROFILE_ROLES.includes(r)).map(([r, l]) => (
               <SettingSwitch key={r} label={l} checked={u.roles.includes(r)} disabled={you && r === 'admin'} onChange={(on) => void patch({ roles: on ? [...u.roles, r] : u.roles.filter((x) => x !== r) })} />
             ))}
           </div>
 
-          <h4 className="settings-subhead">Limits</h4>
+          <PersonAccess u={u} patch={patch} />
+
+          <h4 className="settings-subhead">Request limits</h4>
           <div className="settings-list">
-            <SettingRow label="Highest rating"
-              control={(ids) => (
-                <select {...ids} value={u.ratingCap ?? ''} onChange={(e) => patch({ ratingCap: e.target.value || null })}>
-                  <option value="">No limit</option>
-                  {['G', 'PG', 'PG-13', 'R', 'TV-Y7', 'TV-PG', 'TV-14'].map((r) => <option key={r}>{r}</option>)}
-                </select>
-              )} />
             <SettingRow label="Movie requests"
               control={(ids) => <span className="with-unit"><input {...ids} type="number" min={0} placeholder="No limit" defaultValue={u.quota.movie?.limit ?? ''} onBlur={(e) => patch({ quota: { ...u.quota, movie: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} /><span>per week</span></span>} />
             <SettingRow label="Season requests"
@@ -354,16 +335,17 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
   );
 }
 
-type InviteRow = { id: string; email: string | null; note: string | null; accessDays?: number | null; expiresAt: string; usedAt: string | null; usedBy: string | null };
+type InviteRow = { id: string; email: string | null; note: string | null; accessDays?: number | null; expiresAt: string; usedAt: string | null; usedBy: string | null; libraryIds?: string[] | null; playback?: Playback };
 function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: true }>; onDone: () => void }) {
   const { data, error, reload } = useApi<InviteRow[]>('/invites');
+  const { data: libraries } = useApi<{ id: string; name: string }[]>('/libraries');
   const [link, setLink] = useState<string>();
   const [making, setMaking] = useState(false);
   const open = data?.filter((i) => !i.usedAt && new Date(i.expiresAt) > new Date()) ?? [];
   return (
     <Panel
       title="Invites"
-      lede="One-time links that let someone create their own account, with Plex libraries shared if you choose."
+      lede="One-time links that let someone create their own account, limited to the libraries and playback you choose."
       actions={
         !making && <button className="pill pill-glass" onClick={() => { setLink(undefined); setMaking(true); }}>Invite someone</button>
       }
@@ -383,13 +365,19 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
             { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] },
             { name: 'accessDays', label: 'Plex access ends after', type: 'number', unit: 'days', zero: 'Never', hint: 'Leave empty to keep sharing; otherwise Plex is unshared when the time is up.' },
             { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' },
+            ...((libraries?.length ?? 0) > 1 ? libraries!.map((l, i) => ({ name: `lib:${l.id}`, label: l.name, type: 'checkbox' as const, ...(i === 0 ? { group: 'Libraries they can see', hint: 'Leave all off and they see every library.' } : {}) })) : []),
+            { name: 'maxStreams', label: 'Streams at once', type: 'number', zero: 'No limit', group: 'Playback' },
+            { name: 'homeOnly', label: 'Only play at home', type: 'checkbox', hint: 'They can’t play from outside your home network.' },
             ...(sharing?.libraries.map((l, i) => ({ name: `plex:${l.key}`, label: `Share ${l.title} on Plex`, type: 'checkbox' as const, ...(i === 0 ? { group: `Share libraries on ${sharing.server}`, hint: `${sharing.server} is shared with them now; Plex emails them to accept.` } : {}) })) ?? []),
           ]}
             onSubmit={async (v) => {
               const send = v.send === 'true';
               const plexLibraries = Object.keys(v).filter((k) => k.startsWith('plex:') && v[k] === 'true').map((k) => k.slice(5));
               const accessDays = Number(v.accessDays) || 0;
-              const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(accessDays > 0 ? { accessDays } : {}), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}), ...(plexLibraries.length ? { plexLibraries } : {}) } });
+              const libraryIds = Object.keys(v).filter((k) => k.startsWith('lib:') && v[k] === 'true').map((k) => k.slice(4));
+              const maxStreams = Math.floor(Number(v.maxStreams)) || 0;
+              const playback = { ...(maxStreams > 0 ? { maxStreams } : {}), ...(v.homeOnly === 'true' ? { remote: false } : {}) };
+              const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(accessDays > 0 ? { accessDays } : {}), ...(libraryIds.length ? { libraryIds } : {}), ...(Object.keys(playback).length ? { playback } : {}), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}), ...(plexLibraries.length ? { plexLibraries } : {}) } });
               if (plexLibraries.length) onDone();
               if (r.token) setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
               else toast(`Invite emailed to ${v.email}.`);
@@ -404,7 +392,7 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
             <li key={i.id} className="row">
               <div className="row-main">
                 <span className="row-title">{i.note || i.email || 'Invite link'}</span>
-                <small className="muted">{[i.email, i.accessDays ? `${i.accessDays}-day Plex access` : null, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(' · ')}</small>
+                <small className="muted">{[i.email, i.accessDays ? `${i.accessDays}-day Plex access` : null, i.libraryIds?.length ? `${i.libraryIds.length} ${i.libraryIds.length === 1 ? 'library' : 'libraries'}` : null, i.playback?.maxStreams ? `${i.playback.maxStreams} at once` : null, i.playback?.remote === false ? 'At home only' : null, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(' · ')}</small>
               </div>
               <div className="row-actions">
                 <button type="button" className="pill pill-glass pill-sm pill-danger" onClick={() => del(`/invites/${i.id}`, 'this invite', reload)}>Cancel invite</button>

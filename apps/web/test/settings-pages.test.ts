@@ -21,6 +21,6 @@ test('links made before the pages were regrouped still open a page', () => {
   assert.equal(isSection(null), false);
 });
 
-test('people who are not admins see their account, lists, notifications and their player choices', () => {
-  assert.deepEqual(PAGES.filter((p) => p.member).map((p) => p.id).sort(), ['account', 'lists', 'notifications', 'player']);
+test('people who are not admins see their account, profiles, devices, lists, notifications and their player choices', () => {
+  assert.deepEqual(PAGES.filter((p) => p.member).map((p) => p.id).sort(), ['account', 'devices', 'lists', 'notifications', 'player', 'profiles']);
 });

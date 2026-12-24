@@ -32,6 +32,7 @@ import { PlaybackPolicies } from './settings/notifications.tsx';
 import { RequestRulesPanel } from './settings/people.tsx';
 import { Servers } from './settings/servers.tsx';
 import { SignInSettings } from './settings/signin.tsx';
+import { Devices, Profiles } from './settings/access.tsx';
 import { SubtitlesPanel } from './settings/subtitles.tsx';
 import { type UserRow } from './settings/people.tsx';
 import { searchIndex } from './settings/search-index.ts';
@@ -71,6 +72,7 @@ const BODY: Record<SectionId, () => ReactNode> = {
   lists: ListSettings,
   people: People,
   requests: Requests,
+  devices: Devices,
   signin: SignInSettings,
   notifications: NotificationsPage,
   newsletter: NewsletterStudioPanel,
@@ -80,6 +82,7 @@ const BODY: Record<SectionId, () => ReactNode> = {
   import: Import,
   health: SystemHealthPanel,
   backup: Backup,
+  profiles: Profiles,
   account: Account,
 };
 

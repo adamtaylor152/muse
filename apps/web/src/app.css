@@ -7035,3 +7035,25 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 .music-stage-overlay.is-ambient-idle {
   cursor: none;
 }
+
+/* Settings → Profiles and Devices (settings/access.tsx) */
+.profile-tiles { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.profile-tile { display: grid; justify-items: center; gap: 10px; width: 132px; padding: 18px 10px 14px; border-radius: 16px; border: 1px solid transparent; color: inherit; text-align: center; transition: background 0.15s, border-color 0.15s; }
+.profile-tile:hover:not(:disabled) { background: rgb(255 255 255 / 0.06); border-color: var(--hairline-strong); }
+.profile-tile:hover:not(:disabled) .avatar { box-shadow: 0 0 0 3px rgb(255 255 255 / 0.9); }
+.profile-tile:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+.profile-tile[aria-current] { background: var(--surface-1); border-color: var(--hairline); cursor: default; }
+.profile-tile .avatar { transition: box-shadow 0.15s; }
+.profile-name { max-width: 100%; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-tile small { min-height: 1.3em; font-size: 12px; }
+.profile-proof { margin-top: 16px; max-width: 460px; }
+.profile-proof label { font-size: 13px; font-weight: 600; }
+.profile-proof-row, .profile-pin, .device-rename { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.profile-proof-row input { flex: 1; min-width: 140px; }
+.profile-pin input { width: 132px; }
+.device-rename input { flex: 1; min-width: 160px; max-width: 320px; }
+.device-group + .device-group { margin-top: 22px; }
+.device-group > header { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.device-group > header h4 { flex: 1; margin: 0; font-family: var(--font); font-size: 14px; font-weight: 600; letter-spacing: 0; }
+.sign-ins time { flex: none; font-size: 13px; font-variant-numeric: tabular-nums; }
+.setting-nested { display: grid; margin-left: 2px; padding-left: 18px; border-left: 2px solid var(--hairline-strong); }

@@ -1,6 +1,6 @@
 // The Settings map: every page, grouped by what an admin is doing. The shell, the search box and the phone list all read this.
 // A new page is one entry here plus its body in settings.tsx. Pages planned next and where they go:
-// Transcoder, Playback defaults → Playback; Devices → People and access; Network → System.
+// Transcoder, Playback defaults → Playback; Network → System.
 
 export type SettingsPage = {
   id: string;
@@ -37,7 +37,8 @@ export const GROUPS = [
     { id: 'lists', label: 'Lists', description: 'Lists you follow, and titles a list must not add again.', panels: ['Your subscriptions', 'Excluded titles'], member: true },
   ]],
   ['People and access', [
-    { id: 'people', label: 'People', description: 'Who can use Muse 360 and what each person may do.', panels: ['Invites'] },
+    { id: 'people', label: 'People', description: 'Who can use Muse 360, which libraries each person sees and what they may do.', panels: ['Invites'] },
+    { id: 'devices', label: 'Devices', description: 'Every browser and app signed in to Muse 360, and who signed in when.', member: true, memberDescription: 'The browsers and apps signed in as you.' },
     { id: 'requests', label: 'Requests', description: 'How requests are approved and where approved requests are sent.', panels: ['Request routing rules', 'Automatic approval', 'Voting on requests'] },
     { id: 'signin', label: 'Sign-in', description: 'How people sign in to Muse 360.' },
   ]],
@@ -56,6 +57,7 @@ export const GROUPS = [
     { id: 'backup', label: 'Backup', description: 'Everything Muse 360 knows (library, history, settings and people) in one file. Your media files are not included.' },
   ]],
   ['You', [
+    { id: 'profiles', label: 'Profiles', description: 'The people who share your account. Each has their own watch history, watchlist and limits.', member: true },
     { id: 'account', label: 'Your account', description: 'Your own preferences, connected services and how you sign in.', memberDescription: 'Your own preferences, connected services and how you sign in.', panels: ['Connected services', 'Sign-in and security'], member: true },
   ]],
 ] as const satisfies readonly (readonly [string, readonly SettingsPage[]])[];
