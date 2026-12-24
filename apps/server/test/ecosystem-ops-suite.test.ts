@@ -119,6 +119,14 @@ test('pure helpers: overlay badge resolution, filtergraph, log redaction, and se
   assert.ok(!scrubbed.includes('s3cr3t'));
   assert.ok(!scrubbed.includes('deadbeef123'));
   assert.ok(!scrubbed.includes('abcdef123456789'));
+  // A signed stream address, an OpenSubsonic call and tokens printed from a JSON body never reach a log line.
+  const lines = redactText([
+    'GET /api/v1/video/signed/5b2f0c1e-0000-4000-8000-000000000001?u=7c1d&e=1790000000&s=SIGNATUREVALUE failed',
+    'GET /rest/stream.view?u=amy&t=TOKENHASH&s=SALTVALUE&id=tr-1 502',
+    'refresh said {"accessToken":"ACCESSVALUE","refreshToken":"REFRESHVALUE"} and callback?code=OIDCCODE&state=x',
+  ].join('\n'));
+  for (const secret of ['SIGNATUREVALUE', 'TOKENHASH', 'SALTVALUE', 'ACCESSVALUE', 'REFRESHVALUE', 'OIDCCODE']) assert.ok(!lines.includes(secret), secret);
+  assert.ok(lines.includes('/api/v1/video/signed/5b2f0c1e-0000-4000-8000-000000000001?[REDACTED]') && lines.includes('/rest/stream.view?[REDACTED]'), 'what was asked for stays readable');
 
   assert.ok(compareSemver('0.1.0', '0.2.0') > 0);
   assert.ok(compareSemver('0.2.0', 'v0.2.0') === 0);

@@ -28,7 +28,12 @@ let seq = 0;
 const ring: LogEntry[] = [];
 
 const SECRET_TEXT_PATTERNS: [RegExp, string][] = [
-  [/([?&](?:apikey|api_key|key|token|x-plex-token|password|pass|secret)=)[^&\s]+/gi, '$1[REDACTED]'],
+  // A signed stream address and an OpenSubsonic call are a sign-in in themselves: nothing after the `?` is kept.
+  [/(\/api(?:\/v1)?\/video\/signed\/[^?\s"']+\?)[^\s"']+/gi, '$1[REDACTED]'],
+  [/(\/rest\/[\w.]+\?)[^\s"']+/gi, '$1[REDACTED]'],
+  [/([?&](?:apikey|api_key|key|token|access_token|refresh_token|x-plex-token|password|pass|secret|sig|signature|code)=)[^&\s]+/gi, '$1[REDACTED]'],
+  // Tokens as they appear in a JSON body or an object printed into a message.
+  [/(["']?(?:accessToken|refreshToken|access_token|refresh_token|apiKey|deviceCode|userCode|password|token)["']?\s*:\s*["'])[^"']+/gi, '$1[REDACTED]'],
   [/(https?:\/\/)[^:@\s/]+:[^@\s/]+@/gi, '$1[REDACTED]@'],
   [/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]'],
   [/(authorization|x-api-key|x-plex-token)\s*[:=]\s*(?:Bearer\s+|Basic\s+)?\S+/gi, '$1=[REDACTED]'],
