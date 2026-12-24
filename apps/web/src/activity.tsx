@@ -366,9 +366,7 @@ export function Attention() {
         <h1 className="page-title">
           Needs attention
           {summary && summary.total > 0 && (
-            <span className="muted" style={{ fontSize: '0.55em', fontWeight: 500, marginLeft: '0.5rem' }}>
-              ({summary.total.toLocaleString()})
-            </span>
+            <span className="page-title-count">{summary.total.toLocaleString()}</span>
           )}
         </h1>
       </div>

@@ -106,7 +106,7 @@ export function CollectionsPage({ tab }: { tab: 'collections' | 'playlists' }) {
       <div className="page-head">
         <div className="page-title-block">
           <h1 className="page-title">{tab === 'collections' ? 'Collections' : 'Playlists'}</h1>
-          <p className="muted">{tab === 'collections' ? 'Films and shows grouped for everyone in the household.' : 'Your own running order of films and episodes. Only you see these.'}</p>
+          <p className="lede">{tab === 'collections' ? 'Films and shows grouped for everyone in the household.' : 'Your own running order of films and episodes. Only you see these.'}</p>
         </div>
         {mayAdd && !adding && <button className="pill pill-white" onClick={() => setAdding(true)}><Icon.plus /> New {one}</button>}
       </div>

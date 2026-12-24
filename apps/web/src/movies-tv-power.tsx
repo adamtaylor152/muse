@@ -21,16 +21,25 @@ type HouseholdItem = {
 };
 
 /** Unified household activity feed (ratings, watchlist adds, requests) mounted in Requests/Household views. */
+/** What someone did, as the rest of a sentence that starts with their name. The server's `detail` carries the figures. */
+function did(item: HouseholdItem) {
+  if (item.kind === 'rated') return `rated it ${item.detail.replace(/^Rated\s*/, '').replace('★', ' out of 5')}`;
+  if (item.kind === 'watchlisted') return 'added it to their watchlist';
+  if (item.kind === 'watched') return 'watched it';
+  const [what, status] = item.detail.split(' · ');
+  return `requested it${what?.includes('4K') ? ' in 4K' : ''}${status ? ` (${status})` : ''}`;
+}
+
 export function HouseholdActivityPanel() {
   const { data } = useApi<{ items: HouseholdItem[] }>('/household/activity?limit=20', ['activity', 'request']);
   const items = data?.items ?? [];
   if (!items.length) return null;
 
   return (
-    <section className="panel" style={{ padding: '1.1rem 1.25rem', marginTop: '1.25rem' }} aria-label="Household activity">
-      <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.6rem' }}>
-        <h3 style={{ margin: 0 }}>Household activity</h3>
-        <small className="muted">Recent ratings, watchlists and requests</small>
+    <section className="household" aria-labelledby="household-activity">
+      <div className="household-head">
+        <h2 id="household-activity">What the household has been doing</h2>
+        <small className="muted">Ratings, watchlists and requests, newest first</small>
       </div>
       <ul className="rows">
         {items.slice(0, 12).map((item) => {
@@ -43,17 +52,15 @@ export function HouseholdActivityPanel() {
             <li key={item.id} className="row">
               <div className="row-main">
                 <span className="row-title">
-                  <strong>{item.username}</strong>{' '}
-                  <span className="muted">· {item.detail} ·</span>{' '}
                   {target ? (
                     <Link to={target.to} params={target.params}>{item.title}{item.year ? ` (${item.year})` : ''}</Link>
                   ) : (
                     <span>{item.title}{item.year ? ` (${item.year})` : ''}</span>
                   )}
                 </span>
-                <small className="muted">{ago(item.at)}</small>
+                <small className="muted">{item.username} {did(item)}, {ago(item.at)}</small>
               </div>
-              <span className="tag">{item.mediaType.toUpperCase()}</span>
+              <span className="tag">{{ movie: 'Film', tv: 'Show', music: 'Music' }[item.mediaType]}</span>
             </li>
           );
         })}
