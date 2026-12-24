@@ -143,6 +143,20 @@ Events: `grabbed`, `imported`, `upgraded`, `failed`, `request.created`, `request
 
 The API hides indexer and client secrets; reading the database or a backup fills them in (`secrets.ts`), or the user supplies them (`/api/import/:id/secrets` or directly on the Downloads step of the Setup Wizard). For large libraries (including 300,000+ episode Sonarr installs), the setup wizard and Settings → Move from another app use fast lightweight probes (`/api/import/probe`, `/api/import/tautulli/stage`) that verify credentials, inspect *arr root folders against Muse's container filesystem (auto-suggesting Muse equivalents when path structures differ), and report library counts in ~1 s without fetching per-series or per-artist file lists. Verified services and their `rootFolderMap` remappings persist immediately in PostgreSQL (`/api/import/staged`, credentials encrypted at rest) alongside step-by-step wizard state (`/api/system/onboarding/wizard`) so users can safely edit Docker mounts, restart the container, and resume right where they left off before launching the persistent sequential queue (`import_queue`, `/api/import/queue`). A dedicated sequential background runner (`apps/server/src/import-queue.ts`) streams each service one after another in bounded chunks (`streamSonarr`, `streamRadarr`, `streamLidarr`, plus chunked Seerr and Tautulli passes) with encrypted credentials, `rootFolderMap` prefix rewriting (also preserved for 30-minute side-by-side syncs), batch checkpoints for pause/resume and crash recovery, failure isolation, and live admin SSE `import-queue` progress updates without blocking the main job worker or setup completion. Existing imported root folders can also be remapped atomically at any time via `POST /api/root-folders/:id/remap`. Titles keep the date they were added in the old app, and each file keeps the date the old app got it (`dateAdded`, stored as `file.imported_at`), so the stats growth chart shows the library's real history; a file with no usable date counts from the day of the import.
 
+### From a connected Plex, Jellyfin or Emby server (`apps/server/src/migration.ts`)
+
+Settings → Move from another app checks a connected server first and shows what would change, then brings in the parts the admin ticks. It uses only the reads the media server clients already had: nothing is added, changed or removed on the other server. (A Jellyfin or Emby server connected with a username and password is signed in to once per pass, as for every sync; with an API key every request is a GET.)
+
+| Part | Reads | Becomes in MUSE |
+|---|---|---|
+| Libraries and folders | Plex library sections and their locations; Jellyfin and Emby virtual folders | A library of the same name and kind with the folders MUSE can read. A folder the server sees under another path needs a folder mapping first. |
+| People | Plex: the people the owner's account shares with and Home users. Jellyfin and Emby: the server's users | A MUSE person linked to that account, or a link on the person who is already there (same email for Plex, same username for Jellyfin and Emby) |
+| Watched and resume points | Play history; Jellyfin and Emby played and resume state | Plays in MUSE's history, watched marks and resume points for linked people |
+| Collections | Plex collections per section; Jellyfin and Emby box sets | A MUSE collection holding the titles MUSE has matched. Once brought in it is left as it is. |
+| Playlists | Jellyfin and Emby playlists per person | That person's own MUSE playlist. Plex playlists are not read. |
+
+Not brought in: which libraries each person may see on the other server, ratings and favourites, and Plex playlists.
+
 ## Sign-in providers
 
 - **Plex** and **Jellyfin/Emby** accounts (above).

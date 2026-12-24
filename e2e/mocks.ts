@@ -60,6 +60,9 @@ createServer(async (req, res) => {
   if (u.pathname === '/plex/identity') return plex({ machineIdentifier: 'e2e', version: '1.41.0' });
   if (u.pathname === '/plex/library/sections') return plex({ Directory: [{ key: '1', title: 'Movies', type: 'movie', agent: 'tv.plex.agents.movie', Location: [{ path: '/' }] }] });
   if (u.pathname === '/plex/library/sections/1/all' && req.method === 'GET') return plex({ Metadata: [], totalSize: 0 });
+  // One collection, holding a title Muse has not matched (the move-in check lists it and leaves it out).
+  if (u.pathname === '/plex/library/sections/1/collections') return plex({ Metadata: [{ ratingKey: '7001', title: 'Mock shelf', subtype: 'movie', childCount: 1 }] });
+  if (u.pathname === '/plex/library/collections/7001/children') return plex({ Metadata: [{ ratingKey: '7002' }] });
   if (u.pathname === '/plex/library/sections/1/all' && req.method === 'PUT') {
     const labels: string[] = [];
     const removed: string[] = [];

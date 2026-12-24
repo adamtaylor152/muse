@@ -6,6 +6,7 @@ import { gzip } from 'node:zlib';
 import { addToLibrary, hydratePageArtwork, libraryIndex, libraryLookup, libraryMatchingIds, libraryPage, librarySearch, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
 import { libraryRoutes } from './libraries.ts';
+import { migrationRoutes } from './migration.ts';
 import { streamRoutes } from './streams.ts';
 import { playbackRoutes } from './playback.ts';
 import { importRoutes } from './routes-import.ts';
@@ -269,6 +270,7 @@ export function buildApp({
   playbackPreferenceRoutes(app, { db });
   localTlsRoutes(app, { db, tls: localTls });
   libraryRoutes(app, { db });
+  migrationRoutes(app, { db, fetch: fetchImpl });
   streamRoutes(app, { db });
   playbackRoutes(app, { db });
   coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
