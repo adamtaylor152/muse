@@ -128,6 +128,7 @@ test('an admin checks what moving in from Plex would change, then brings in the 
   await expect(panel.getByRole('region')).toHaveCount(2);
   await expect(panel.getByRole('region', { name: 'Collections' })).toContainText('Nothing changed');
   await expect(panel).toContainText('Last brought in on');
+});
 
 // Home from the library (Settings → Libraries → Home screen). Here for the shared sign-in, like the test above.
 test('Home is built from library titles once an admin turns that on', async ({ page }) => {
