@@ -7225,3 +7225,11 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
   .mobile-sheet-item[aria-current='page'] .mobile-sheet-icon { color: var(--text); }
   .household-head { flex-direction: column; gap: 2px; }
 }
+
+/* Title page, lower sections: the same section heading as everywhere, underlined tabs, and the quality goal as a status line */
+.band-title-group h2 { font-size: 17px; font-weight: 620; letter-spacing: -0.01em; }
+.hub-tabs { gap: 4px 22px; padding: 0; border: 0; border-radius: 0; background: none; }
+.hub-tabs button, .hub-tabs button:hover, .hub-tabs button[aria-selected='true'] { height: 36px; padding: 0 2px; border: 0; border-radius: 0; background: none; box-shadow: inset 0 -2px 0 transparent; font-weight: 500; }
+.hub-tabs button[aria-selected='true'] { box-shadow: inset 0 -2px 0 var(--text); }
+.hub-goal { display: grid; gap: 4px; font-size: 13px; line-height: 1.45; }
+.nav-solid { background: #07070c; }
