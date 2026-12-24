@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import type { ServerCert } from './server-cert.ts';
-import { authClientIp, authEvents, createAuthRateLimiter, hashToken, PRINTABLE, recordAuthEvent, sessionCookie } from './auth.ts';
+import { authClientIp, authEvents, createAuthRateLimiter, endPairedStreams, hashToken, PRINTABLE, recordAuthEvent, sessionCookie } from './auth.ts';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I: read off a TV across a room
 export const CODE_TTL_MINUTES = 10;
@@ -109,11 +109,11 @@ export function deviceSignInRoutes(app: FastifyInstance, { db, cert }: { db: pg.
         ? await c.query<{ id: string; username: string; avatar: string | null }>(`select id, username, avatar from app_user where id = $1`, [row.approvedBy]) : { rows: [] };
       if (!user) { await c.query(`update device_sign_in set redeemed_at = now() where id = $1`, [row.id]); await c.query('commit'); return reply.code(410).send({ error: 'This sign-in was refused. Start again.', code: 'device-code-gone' }); }
       // One sign-in per device and household: signing the same device in again, as any profile of the account, replaces its earlier token.
-      const { rows: earlier } = await c.query<{ hash: string }>(
+      const { rows: earlier } = await c.query<{ id: string; hash: string }>(
         `update mobile_device set revoked_at = now()
           where client_device_id = $2 and revoked_at is null and (owner_key = $1::text or user_id in (
             select p.id from app_user me join app_user p on coalesce(p.parent_id, p.id) = coalesce(me.parent_id, me.id) where me.id = $1::uuid))
-          returning access_token_hash as hash`, [user.id, row.clientDeviceId]);
+          returning id, access_token_hash as hash`, [user.id, row.clientDeviceId]);
       const [accessToken, refreshToken] = [`muse_ma_${randomBytes(32).toString('base64url')}`, `muse_mr_${randomBytes(32).toString('base64url')}`];
       const { rows: [device] } = await c.query<{ id: string; accessExpiresAt: string; refreshExpiresAt: string }>(
         `insert into mobile_device (user_id, owner_key, client_device_id, device_name, platform, app_version, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at)
@@ -123,6 +123,7 @@ export function deviceSignInRoutes(app: FastifyInstance, { db, cert }: { db: pg.
       await c.query(`update device_sign_in set redeemed_at = now() where id = $1`, [row.id]);
       await c.query('commit');
       for (const e of earlier) authEvents.emit('session-revoked', e.hash);
+      await endPairedStreams(db, earlier.map((e) => e.id));
       await recordAuthEvent(db, { userId: user.id, kind: 'sign-in', device: row.deviceName, address: authClientIp(req) });
       // The sign-in is already done by now: a certificate that cannot be read costs the device its pin, not its token.
       const pin = (await cert?.().catch(() => undefined))?.info;
