@@ -91,7 +91,7 @@ import {
 } from '@muse/cache';
 import { openFields, unsealRecord } from './secrets.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
-import { canAccessWork, scopeFor } from './access.ts';
+import { canAccessWork, capLabel, scopeFor } from './access.ts';
 
 // Calendar dates (air dates) stay 'YYYY-MM-DD' text end to end. As JS Dates they become local midnight, and their
 // UTC form lands on the previous day for anyone east of UTC.
@@ -488,7 +488,7 @@ export function buildApp({
     // A single title (and its videos, images, seasons) gets the same check as /api/title: lists are filtered below.
     const single = /^(movie|tv)\/(\d+)(\/|$)/.exec(path);
     if (single && !withinCap(certification(await titleRecord(single[1] as 'movie' | 'tv', Number(single[2])).catch(() => ({}))), cap)) {
-      return reply.code(403).send({ error: `This is outside your limit of ${cap}` });
+      return reply.code(403).send({ error: `This is outside your limit of ${capLabel(cap)}` });
     }
     // A person's page keeps the person, but only their titles within the cap.
     const cc = data?.combined_credits;
@@ -519,7 +519,7 @@ export function buildApp({
     const t = await titleRecord(kind, id, query);
     const cert = certification(t);
     const cap = req.user?.ratingCap;
-    if (cap && !withinCap(cert, cap)) return reply.code(403).send({ error: cert && cert !== 'NR' ? `This is rated ${cert}, above your limit of ${cap}` : `This has no age rating, so it’s outside your limit of ${cap}` });
+    if (cap && !withinCap(cert, cap)) return reply.code(403).send({ error: cert && cert !== 'NR' ? `This is rated ${cert}, above your limit of ${capLabel(cap)}` : `This has no age rating, so it’s outside your limit of ${capLabel(cap)}` });
     if (!cap) return t;
     // "More like this" too: a copy with only what's within the cap (the cached record stays whole).
     const more = async (k: 'recommendations' | 'similar') => {

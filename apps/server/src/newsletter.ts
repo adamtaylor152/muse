@@ -4,10 +4,10 @@
 import { escapeHtml, notify, sendMail, type ChannelConfig } from '@muse/notify';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { can } from './auth.ts';
+import { can, USER_COLS, type User } from './auth.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
-import { allowedRatings } from './routes-people.ts';
+import { capLabel, ratingScope, scopeFor, withinScope, type Scope } from './access.ts';
 
 export type NewsletterConfig = {
   enabled: boolean;
@@ -128,13 +128,14 @@ async function playUrlMap(db: pg.Pool, workIds: string[]): Promise<Map<string, s
 export async function buildNewsletterPayload(
   db: pg.Pool,
   cfg: NewsletterConfig,
-  opts: { ratingCap?: string | null; libraries?: string[] | null } = {},
+  opts: { ratingCap?: string | null; libraries?: string[] | null; scope?: Scope } = {},
 ): Promise<NewsletterPayload> {
-  const ratingCap = cfg.respectRatingCaps ? (opts.ratingCap ?? null) : null;
-  const allowed = allowedRatings(ratingCap);
-  // The libraries the recipient is limited to (null: all). A title in no library is left out for them, as everywhere else.
-  const libraries = opts.libraries ?? null;
-  const inLibraries = (p: string) => `(${p}::text[] is null or exists (select 1 from root_folder rf where rf.id = w.root_folder_id and rf.library_id::text = any (${p}::text[])))`;
+  // What the recipient may see, by the same check as everywhere else (access.ts): `scope` for a person, or a rating
+  // limit and libraries given on their own. Rating limits are a setting here (respectRatingCaps); the rest always applies.
+  const given: Scope = opts.scope !== undefined ? opts.scope
+    : opts.ratingCap || opts.libraries ? { ...(ratingScope(opts.ratingCap) ?? { ratings: null }), libraries: opts.libraries ?? null } : null;
+  const within: Scope = given && !cfg.respectRatingCaps ? { ratings: null, libraries: given.libraries, blockedTags: given.blockedTags, allowedTags: given.allowedTags } : given;
+  const scope = within && (within.ratings || within.account || within.libraries || within.blockedTags || within.allowedTags) ? JSON.stringify(within) : null;
 
   const [recentRes, leavingRes] = await Promise.all([
     db.query<{
@@ -164,16 +165,11 @@ export async function buildNewsletterPayload(
        left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
        where f.imported_at > now() - make_interval(days => $1)
          and w.kind in ('movie', 'series', 'album')
-         and (
-           $2::text[] is null
-           or w.kind = 'album'
-           or coalesce(tmdb_certification(s.payload), w.metadata->>'certification') = any ($2::text[])
-         )
-         and ${inLibraries('$3')}
+         and ${withinScope('$2')}
        group by w.id, s.payload
        order by max(f.imported_at) desc
        limit 120`,
-      [cfg.lookbackDays, allowed, libraries],
+      [cfg.lookbackDays, scope],
     ),
     cfg.includeLeavingSoon
       ? db.query<{
@@ -191,11 +187,10 @@ export async function buildNewsletterPayload(
            left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
            left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
            where ri.status = 'queued'
-             and ($1::text[] is null or coalesce(tmdb_certification(s.payload), w.metadata->>'certification') = any ($1::text[]))
-             and ${inLibraries('$3')}
+             and ${withinScope('$1')}
            order by ri.expires_at asc
            limit $2`,
-          [allowed, cfg.maxItemsPerSection, libraries],
+          [scope, cfg.maxItemsPerSection],
         )
       : Promise.resolve({ rows: [] as { workId: string; title: string; year: number | null; kind: string; expiresAt: Date; posterPath: string | null }[] }),
   ]);
@@ -248,7 +243,7 @@ export async function buildNewsletterPayload(
   return {
     subject: parts.length ? `${cfg.title}: ${parts.join(', ')}` : cfg.title,
     generatedAt: new Date().toISOString(),
-    ratingCap,
+    ratingCap: cfg.respectRatingCaps && opts.ratingCap ? capLabel(opts.ratingCap) : null, // shown in the digest; with `scope`, only that
     itemCount,
     movies,
     shows,
@@ -380,13 +375,10 @@ export async function sendNewsletterDigest(
   }
 
   const { rows: channels } = await db.query<{
-    id: string; name: string; kind: string; config: ChannelConfig; user_id: string | null; rating_cap: string | null; libraries: string[] | null;
+    id: string; name: string; kind: string; config: ChannelConfig; user_id: string | null;
   }>(
-    `select c.id, c.name, c.kind, c.config, c.user_id, u.rating_cap,
-            case when u.library_access = 'selected' and not ('admin' = any (u.roles))
-                 then coalesce((select array_agg(ul.library_id::text order by ul.library_id) from user_library ul where ul.user_id = u.id), '{}') end as libraries
+    `select c.id, c.name, c.kind, c.config, c.user_id
      from notification_channel c
-     left join app_user u on u.id = c.user_id
      where c.enabled and 'media.digest' = any (c.event_types)`,
   );
 
@@ -407,12 +399,13 @@ export async function sendNewsletterDigest(
   const errors: string[] = [];
 
   for (const ch of channels) {
-    const capKey = cfg.respectRatingCaps && ch.rating_cap ? ch.rating_cap.toUpperCase() : '';
-    // Library limits always apply (they are access, not a preference like respectRatingCaps).
-    const cacheKey = ch.libraries ? `${capKey}|${ch.libraries.join(',')}` : capKey;
+    // The recipient's whole scope: libraries, tags and (when respectRatingCaps is on) their rating limit and their account's.
+    const recipient = ch.user_id ? (await db.query<User>(`select ${USER_COLS} from app_user where id = $1`, [ch.user_id])).rows[0] : undefined;
+    const scope = scopeFor(recipient);
+    const cacheKey = scope ? JSON.stringify([scope, cfg.respectRatingCaps]) : '';
     let payload = payloadCache.get(cacheKey);
     if (!payload) {
-      payload = await buildNewsletterPayload(db, cfg, { ratingCap: capKey || null, libraries: ch.libraries });
+      payload = await buildNewsletterPayload(db, cfg, { scope, ratingCap: scope ? recipient?.ratingCap : null });
       payloadCache.set(cacheKey, payload);
     }
     if (!payload.itemCount && !opts.force) continue;

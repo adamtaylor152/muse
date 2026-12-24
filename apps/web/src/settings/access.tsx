@@ -13,19 +13,112 @@ import { squareImage } from './shared.ts';
 export const RATINGS: readonly string[] = ['G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'];
 
 /** A person's playback rules as stored: a rule that is absent allows. */
-export type Playback = { play?: boolean; remote?: boolean; transcode?: boolean; download?: boolean; maxStreams?: number; maxRemoteBitrateKbps?: number };
+export type Playback = { play?: boolean; remote?: boolean; transcode?: boolean; download?: boolean; maxStreams?: number; maxRemoteBitrateKbps?: number; schedule?: { days: number[]; from: string; to: string }[] };
 type Library = { id: string; name: string; kind: string };
-type Limited = { id: string; username: string; roles: string[]; ratingCap: string | null; libraryIds: string[] | null; parentId: string | null; playback: Playback };
+type Limited = { id: string; username: string; roles: string[]; ratingCap: string | null; libraryIds: string[] | null; parentId: string | null; playback: Playback; parental?: Parental };
 
 const QUALITY: [number, string][] = [[20000, '20 Mbps (1080p, high)'], [12000, '12 Mbps'], [8000, '8 Mbps (1080p)'], [4000, '4 Mbps (720p)'], [2000, '2 Mbps']];
 
-/** A rating limit, including one this page does not list (set from an app or the API). */
+type Parental = { allowUnrated?: boolean; blockedTags?: string[]; allowedTags?: string[] };
+type Hours = { days: number[]; from: string; to: string };
+type RatingSystems = { us: string[]; systems: { country: string; name: string; ratings: string[] }[] };
+
+/** How a limit reads: "PG-13", or "12 (GB)" for one in another country's system (stored as "GB:12"). */
+const capText = (cap: string) => (cap[2] === ':' ? `${cap.slice(3)} (${cap.slice(0, 2)})` : cap);
+
+/** Every rating a limit can be set to: US ones, then each other country's. A stored one this list lacks is still shown. */
 function RatingOptions({ value }: { value: string | null }) {
+  const { data } = useApi<RatingSystems>('/ratings');
+  const known = value && (RATINGS.includes(value) || data?.systems.some((s) => s.ratings.some((r) => `${s.country}:${r}` === value)));
   return (
     <>
       <option value="">No limit</option>
-      {value && !RATINGS.includes(value) && <option>{value}</option>}
-      {RATINGS.map((r) => <option key={r}>{r}</option>)}
+      {value && !known && <option value={value}>{capText(value)}</option>}
+      <optgroup label="United States">{RATINGS.map((r) => <option key={r}>{r}</option>)}</optgroup>
+      {data?.systems.map((s) => (
+        <optgroup key={s.country} label={s.name}>
+          {[...new Set(s.ratings)].map((r) => <option key={r} value={`${s.country}:${r}`}>{capText(`${s.country}:${r}`)}</option>)}
+        </optgroup>
+      ))}
+    </>
+  );
+}
+
+const tagList = (text: string) => [...new Set(text.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean))];
+
+/** The rows that decide which titles someone sees: a rating limit, unrated titles, and tags. */
+function SeeRows({ cap, parental, save }: { cap: string | null; parental: Parental | undefined; save: (change: { ratingCap?: string | null; parental?: object }) => void }) {
+  const tags = (key: 'blockedTags' | 'allowedTags', label: string, hint: string) => {
+    const now = (parental?.[key] ?? []).join(', ');
+    return (
+      <SettingRow label={label} hint={hint}
+        control={(ids) => (
+          <input {...ids} key={now} defaultValue={now} placeholder="None" autoComplete="off" maxLength={600}
+            onBlur={(e) => { const next = tagList(e.target.value); if (next.join(', ') !== now) save({ parental: { [key]: next.length ? next : null } }); else e.target.value = now; }} />
+        )} />
+    );
+  };
+  return (
+    <>
+      <SettingRow label="Highest rating" hint={cap ? 'Titles rated above this are hidden, and can’t be opened by link. A title is judged by its rating in the country you pick, or its US rating when that country hasn’t rated it.' : undefined}
+        control={(ids) => (
+          <select {...ids} value={cap ?? ''} onChange={(e) => save({ ratingCap: e.target.value || null })}>
+            <RatingOptions value={cap} />
+          </select>
+        )} />
+      {cap && <SettingSwitch label="Show titles with no rating" hint="When off, a film or show that has no rating is hidden." checked={!!parental?.allowUnrated} onChange={(on) => save({ parental: { allowUnrated: on || null } })} />}
+      {tags('blockedTags', 'Hide titles tagged', 'Tags you put on films and shows in your library, separated by commas. While a tag is set here or below, requests, suggestions and movie night are turned off for them, because those pages can’t check tags.')}
+      {tags('allowedTags', 'Only show titles tagged', 'Leave empty to show everything the rules above allow. With a tag here, music is turned off too.')}
+    </>
+  );
+}
+
+const DAYS: [number, string, string][] = [[1, 'M', 'Monday'], [2, 'T', 'Tuesday'], [3, 'W', 'Wednesday'], [4, 'T', 'Thursday'], [5, 'F', 'Friday'], [6, 'S', 'Saturday'], [0, 'S', 'Sunday']];
+const hoursOk = (w: Hours) => w.days.length > 0 && !!w.from && !!w.to && w.from < w.to;
+
+/** The hours someone may play in. Saved as soon as every row makes sense; a half-edited row waits. */
+function HoursEditor({ who, value, save }: { who: string; value: Hours[] | null | undefined; save: (schedule: Hours[] | null) => void }) {
+  const stored = JSON.stringify(value ?? null);
+  const [rows, setRows] = useState<Hours[] | null>(value ?? null);
+  useEffect(() => setRows(JSON.parse(stored) as Hours[] | null), [stored]);
+  const change = (next: Hours[] | null) => {
+    const kept = next?.length ? next : null;
+    setRows(kept);
+    if (!kept || kept.every(hoursOk)) save(kept);
+  };
+  const withPart = (i: number, part: Partial<Hours>) => rows!.map((w, n) => (n === i ? { ...w, ...part } : w));
+  const edit = (i: number, part: Partial<Hours>) => change(withPart(i, part));
+  // A time is typed a part at a time: keep it here, and save when the box is left.
+  const typing = (i: number, part: Partial<Hours>) => setRows(withPart(i, part));
+  return (
+    <>
+      <SettingRow label="Hours" hint={rows ? 'Nothing plays outside these hours, by this server’s clock. An end of 00:00 means midnight; for hours that run past midnight, add a second row.' : undefined}
+        control={(ids) => (
+          <select {...ids} value={rows ? 'set' : 'any'} onChange={(e) => change(e.target.value === 'any' ? null : [{ days: [0, 1, 2, 3, 4, 5, 6], from: '07:00', to: '20:00' }])}>
+            <option value="any">Any time</option>
+            <option value="set">Only at set hours</option>
+          </select>
+        )} />
+      {rows && (
+        <div className="setting-nested" role="group" aria-label={`Hours ${who} can play`}>
+          {rows.map((w, i) => (
+            <div className="hours-row" key={i}>
+              <div className="chips hours-days" role="group" aria-label="Days">
+                {DAYS.map(([d, short, long]) => (
+                  <button type="button" key={d} aria-pressed={w.days.includes(d)} aria-label={long} title={long}
+                    onClick={() => edit(i, { days: w.days.includes(d) ? w.days.filter((x) => x !== d) : [...w.days, d] })}>{short}</button>
+                ))}
+              </div>
+              <input type="time" aria-label="From" value={w.from} onChange={(e) => typing(i, { from: e.target.value })} onBlur={() => change(rows)} />
+              <span className="muted">to</span>
+              <input type="time" aria-label="Until" value={w.to === '24:00' ? '00:00' : w.to} onChange={(e) => typing(i, { to: e.target.value === '00:00' ? '24:00' : e.target.value })} onBlur={() => change(rows)} />
+              <button type="button" className="pill pill-glass pill-sm" aria-label="Remove these hours" onClick={() => change(rows.filter((_, n) => n !== i))}>Remove</button>
+            </div>
+          ))}
+          {!rows.every(hoursOk) && <p className="settings-note" role="status">Pick at least one day, and an end later than the start. Not saved yet.</p>}
+          {rows.length < 14 && <div><button type="button" className="pill pill-glass pill-sm" onClick={() => change([...rows, { days: [6, 0], from: '08:00', to: '21:00' }])}>Add more hours</button></div>}
+        </div>
+      )}
     </>
   );
 }
@@ -40,14 +133,8 @@ export function PersonAccess({ u, patch }: { u: Limited; patch: (body: object) =
   const rules = u.playback ?? {};
   // A rule is stored only when it forbids or limits; null removes it.
   const allow = (key: 'play' | 'remote' | 'transcode' | 'download') => (on: boolean) => void patch({ playback: { [key]: on ? null : false } });
-  const rating = (
-    <SettingRow label="Highest rating" hint={u.ratingCap ? 'Titles rated above this, or with no rating, are hidden and can’t be opened by link.' : undefined}
-      control={(ids) => (
-        <select {...ids} value={u.ratingCap ?? ''} onChange={(e) => void patch({ ratingCap: e.target.value || null })}>
-          <RatingOptions value={u.ratingCap} />
-        </select>
-      )} />
-  );
+  const see = <SeeRows cap={u.ratingCap} parental={u.parental} save={(change) => void patch(change)} />;
+  const hours = <HoursEditor who={u.username} value={rules.schedule} save={(schedule) => void patch({ playback: { schedule } })} />;
   if (u.roles.includes('admin')) {
     return (
       <>
@@ -60,8 +147,8 @@ export function PersonAccess({ u, patch }: { u: Limited; patch: (body: object) =
     return (
       <>
         <h4 className="settings-subhead">What they can see</h4>
-        <div className="settings-list">{rating}</div>
-        <p className="settings-note">A profile sees the libraries its account sees and plays under its account’s rules. Change those on the account.</p>
+        <div className="settings-list">{see}{hours}</div>
+        <p className="settings-note">A profile also sees only the libraries its account sees, and plays under its account’s rules. Change those on the account.</p>
       </>
     );
   }
@@ -93,7 +180,7 @@ export function PersonAccess({ u, patch }: { u: Limited; patch: (body: object) =
             ))}
           </div>
         )}
-        {rating}
+        {see}
       </div>
       {librariesError && !libraries && <p className="settings-note">Couldn’t load the libraries, so this can’t be changed right now.</p>}
       {chosen && libraries && !libraries.length && <p className="settings-note">There are no libraries yet. Add one under Libraries.</p>}
@@ -102,6 +189,7 @@ export function PersonAccess({ u, patch }: { u: Limited; patch: (body: object) =
       <div className="settings-list">
         <SettingSwitch label="Play movies, shows and music" checked={rules.play !== false} onChange={allow('play')} />
         <SettingSwitch label="Play away from home" hint="Away is anywhere outside your home network." checked={rules.remote !== false} disabled={rules.play === false} onChange={allow('remote')} />
+        {hours}
         <SettingSwitch label="Convert files their device can’t play" hint="Converting uses this server’s processor. When off, they can only play files as they are." checked={rules.transcode !== false} disabled={rules.play === false} onChange={allow('transcode')} />
         <SettingSwitch label="Download music to play offline" checked={rules.download !== false} disabled={rules.play === false} onChange={allow('download')} />
         <SettingRow label="Streams at once" hint="Up to 10. Counted across their profiles."
@@ -234,7 +322,7 @@ export function Devices() {
 }
 
 // ---------- Profiles ----------
-type Profile = { id: string; name: string; avatar: string | null; hasPin: boolean; managed: boolean; ratingCap: string | null; current: boolean };
+type Profile = { id: string; name: string; avatar: string | null; hasPin: boolean; managed: boolean; ratingCap: string | null; current: boolean; parental?: Parental; schedule?: Hours[] | null };
 
 /** Asks for digits only, hidden as they are typed. */
 /** `one-time-code` keeps password managers from offering to save a PIN as the account's password. */
@@ -284,11 +372,11 @@ export function Profiles() {
           {data.map((p) => (
             <li key={p.id}>
               <button type="button" className="profile-tile" aria-current={p.current || undefined} disabled={busy || p.current}
-                aria-label={[p.name, p.current ? 'in use' : null, !p.current && p.ratingCap ? `up to ${p.ratingCap}` : null, !p.current && p.hasPin ? 'needs a PIN' : null].filter(Boolean).join(', ')}
+                aria-label={[p.name, p.current ? 'in use' : null, !p.current && p.ratingCap ? `up to ${capText(p.ratingCap)}` : null, !p.current && p.hasPin ? 'needs a PIN' : null].filter(Boolean).join(', ')}
                 onClick={() => (needs(p) ? setAsking(p) : void enter(p))}>
                 <Face name={p.name} avatar={p.avatar} size={72} />
                 <span className="profile-name">{p.name}</span>
-                <small className="muted">{p.current ? 'In use' : [p.ratingCap && `Up to ${p.ratingCap}`, p.hasPin && 'PIN'].filter(Boolean).join(' · ') || ' '}</small>
+                <small className="muted">{p.current ? 'In use' : [p.ratingCap && `Up to ${capText(p.ratingCap)}`, p.hasPin && 'PIN'].filter(Boolean).join(' · ') || ' '}</small>
               </button>
             </li>
           ))}
@@ -343,7 +431,7 @@ export function Profiles() {
                   <Face name={p.name} avatar={p.avatar} size={40} />
                   <span className="member-head">
                     <span className="row-title">{p.name}{!p.managed && <StatusPill tone="info">Your account</StatusPill>}</span>
-                    <small className="muted">{[p.ratingCap ? `Up to ${p.ratingCap}` : 'No rating limit', p.hasPin ? 'Has a PIN' : 'No PIN'].join(' · ')}</small>
+                    <small className="muted">{[p.ratingCap ? `Up to ${capText(p.ratingCap)}` : 'No rating limit', p.schedule?.length && 'Set hours', p.hasPin ? 'Has a PIN' : 'No PIN'].filter(Boolean).join(' · ')}</small>
                   </span>
                   <span className="member-chevron" aria-hidden>›</span>
                 </button>
@@ -372,12 +460,8 @@ export function Profiles() {
                               {p.avatar && <button type="button" className="pill pill-glass pill-sm" onClick={() => patch(p, { avatar: null })}>Remove picture</button>}
                             </>
                           )} />
-                          <SettingRow label="Highest rating" hint="Titles rated above this are hidden from the profile, and can’t be opened by link."
-                            control={(ids) => (
-                              <select {...ids} value={p.ratingCap ?? ''} onChange={(e) => void patch(p, { ratingCap: e.target.value || null })}>
-                                <RatingOptions value={p.ratingCap} />
-                              </select>
-                            )} />
+                          <SeeRows cap={p.ratingCap} parental={p.parental} save={(change) => void patch(p, change)} />
+                          <HoursEditor who={p.name} value={p.schedule} save={(schedule) => void patch(p, { schedule })} />
                         </>
                       )}
                       <SettingRow label="PIN" hint={p.managed ? 'Asked for when someone switches to this profile.' : 'Asked for when someone on another profile switches to yours. Without one, your account password is asked for.'}
