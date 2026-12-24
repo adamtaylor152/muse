@@ -500,7 +500,7 @@ test('Prowlarr prowlarrInspect imports H&R fields, appProfile options, failing s
 test('Jackett jackettIndexers discovers individual trackers via API-key-only endpoint and detects /all/ anti-pattern', async () => {
   assert.equal(isJackettAllUrl('http://localhost:9117/api/v2.0/indexers/all/results/torznab/api'), true);
   assert.equal(isJackettAllUrl('http://localhost:9117/jackett/api/v2.0/indexers/all/results/torznab/'), true);
-  assert.equal(isJackettAllUrl('http://localhost:9117/api/v2.0/indexers/1337x/results/torznab/api'), false);
+  assert.equal(isJackettAllUrl('http://localhost:9117/api/v2.0/indexers/trackerone/results/torznab/api'), false);
 
   const stub = stubFetch((req) => {
     const u = new URL(req.url);
@@ -509,16 +509,16 @@ test('Jackett jackettIndexers discovers individual trackers via API-key-only end
     assert.equal(u.searchParams.get('configured'), 'true');
     assert.equal(u.searchParams.get('apikey'), 'jkey');
     return xml(`<?xml version="1.0"?><indexers>
-      <indexer id="1337x" configured="true"><title>1337x</title><type>public</type><caps><categories><category id="2000" name="Movies"/></categories></caps></indexer>
-      <indexer id="torrentleech" configured="true"><title>TorrentLeech</title><type>private</type><caps><categories><category id="2000" name="Movies"/><category id="5000" name="TV"/></categories></caps></indexer>
+      <indexer id="trackerone" configured="true"><title>trackerone</title><type>public</type><caps><categories><category id="2000" name="Movies"/></categories></caps></indexer>
+      <indexer id="trackertwo" configured="true"><title>TrackerTwo</title><type>private</type><caps><categories><category id="2000" name="Movies"/><category id="5000" name="TV"/></categories></caps></indexer>
     </indexers>`);
   });
 
   const list = await jackettIndexers({ url: 'http://nas:9117/jackett/UI/Dashboard', apiKey: 'jkey', fetch: stub.fetch });
   assert.equal(list.length, 2);
-  assert.equal(list[0]!.url, 'http://nas:9117/jackett/api/v2.0/indexers/1337x/results/torznab/api');
+  assert.equal(list[0]!.url, 'http://nas:9117/jackett/api/v2.0/indexers/trackerone/results/torznab/api');
   assert.equal(list[0]!.privacy, 'public');
-  assert.equal(list[1]!.name, 'TorrentLeech');
+  assert.equal(list[1]!.name, 'TrackerTwo');
   assert.equal(list[1]!.privacy, 'private');
   assert.deepEqual(list[1]!.categories, [2000, 5000]);
 });

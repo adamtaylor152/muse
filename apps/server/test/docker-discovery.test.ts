@@ -386,8 +386,8 @@ describe('docker-discovery & 1-click auto-config routes', () => {
         if (url.endsWith('/system/status')) return Response.json({ version: '1.25.0' });
         if (url.endsWith('/indexer')) {
           return Response.json([
-            { id: 1, name: 'NZBGeek', protocol: 'usenet', enable: true, priority: 20, appProfileId: 1, fields: [] },
-            { id: 2, name: '1337x', protocol: 'torrent', enable: true, priority: 25, appProfileId: 1, fields: [] },
+            { id: 1, name: 'NZBExample', protocol: 'usenet', enable: true, priority: 20, appProfileId: 1, fields: [] },
+            { id: 2, name: 'trackerone', protocol: 'torrent', enable: true, priority: 25, appProfileId: 1, fields: [] },
           ]);
         }
         if (url.endsWith('/appprofile') || url.endsWith('/indexerstatus') || url.endsWith('/health')) return Response.json([]);
@@ -526,7 +526,7 @@ describe('docker-discovery & 1-click auto-config routes', () => {
 
       // Verify indexers were imported
       const idx = await db.query<{ name: string }>(`select name from indexer order by name`);
-      assert.deepEqual(idx.rows.map((r) => r.name), ['1337x', 'NZBGeek']);
+      assert.deepEqual(idx.rows.map((r) => r.name), ['NZBExample', 'trackerone']);
 
       // Verify download clients connected & path mappings auto-created
       const clients = await db.query<{ implementation: string; enabled: boolean }>(`select implementation, enabled from download_client order by implementation`);

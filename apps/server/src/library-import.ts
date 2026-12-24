@@ -763,7 +763,7 @@ export function numeralVariantQueries(title: string): string[] {
 }
 
 const EDITION_NOISE = /\b(?:extended(?:\s+cut|\s+edition)?|director'?s?\s+cut|final\s+cut|theatrical(?:\s+cut|\s+edition)?|unrated|remastered|imax|criterion|special\s+edition|ultimate\s+edition|collector'?s?\s+edition|(?:\d+(?:st|nd|rd|th)\s+)?anniversary(?:\s+edition)?|open\s+matte|uncut|complete(?:\s+series|\s+collection)?|multi|dual[\s._-]*audio|proper|repack(?:\s*\d+)?|internal)\b/gi;
-const TECH_NOISE = /\b(?:2160p|1080p|720p|576p|480p|4k|uhd|hdr10(?:\+|[\s._-]*plus)?|hdr|dv|dovi|dolby[\s._-]*vision|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdrip|hdtv|dvdrip|x265|x264|h\.?265|h\.?264|hevc|avc|av1|xvid|divx|10[\s._-]*bit|8[\s._-]*bit|truehd|atmos|dts-?hd(?:\s*ma)?|dts-?x|dts|ddp?\d\.\d|ac3|aac|flac|upscaled|reseed|eng(?:lish)?\s+subs?|yts(?:\.[a-z]+)?|yify|rarbg|psa|qxr|tigole|amzn|nf|dsnp|atvp|hmax)\b/gi;
+const TECH_NOISE = /\b(?:2160p|1080p|720p|576p|480p|4k|uhd|hdr10(?:\+|[\s._-]*plus)?|hdr|dv|dovi|dolby[\s._-]*vision|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdrip|hdtv|dvdrip|x265|x264|h\.?265|h\.?264|hevc|avc|av1|xvid|divx|10[\s._-]*bit|8[\s._-]*bit|truehd|atmos|dts-?hd(?:\s*ma)?|dts-?x|dts|ddp?\d\.\d|ac3|aac|flac|upscaled|reseed|eng(?:lish)?\s+subs?|amzn|nf|dsnp|atvp|hmax)\b/gi;
 // Split-file markers ("- Part 2 of 2", "Part 1/2", "CD1", "Disc 2", or hyphen-glued "-part1"/"-part2").
 // Leaves real sequel titles ("Dune: Part Two", "Part 2") intact.
 const SPLIT_PART_NOISE = /(?:(?:\s*[-–—]\s*|\s+)(?:(?:part|pt\.?|disc|disk|cd|dvd)\s*\d+\s*(?:of|\/)\s*\d+|(?:disc|disk|cd|dvd)\s*[._-]?\s*\d+)|-(?:part|pt|disc|disk|cd)\d+)\s*$/i;
@@ -911,7 +911,7 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
   if (leadingBracketMatch && /[a-z]/i.test(leadingBracketMatch[2]!.replace(/[(\[]\s*(?:19|20)\d{2}(?:\s*[-–—]\s*(?:(?:19|20)\d{2})?)?\s*[)\]]/g, ''))) {
     const tag = leadingBracketMatch[1]!.trim();
     // Preserve short alphanumeric bracketed title tokens (e.g. "[C] The Money of Soul and Possibility Control",
-    // "[REC]") as an altTitle while stripping release-group prefixes like "[YTS.MX]" or "[SubsPlease]" cleanly.
+    // "[REC]") as an altTitle while stripping other bracketed prefixes cleanly.
     const isShortTitleToken = /^[A-Za-z0-9]{1,3}$/.test(tag) && !TECH_NOISE.test(tag);
     TECH_NOISE.lastIndex = 0;
     if (isShortTitleToken) {

@@ -2743,12 +2743,12 @@ export function previewNaming(input: Partial<NamingFormat>, colons: Config['medi
   const movieVars = {
     title: 'Dune: Part Two', year: 2024, quality: '2160p WEB-DL Dolby Vision', resolution: '2160p', source: 'WEB-DL',
     hdr: 'Dolby Vision', videoCodec: 'H.265', audioCodec: 'Atmos', audioChannels: '5.1', edition: 'IMAX',
-    releaseGroup: 'FLUX', tmdbId: '693134', imdbId: 'tt15239678', museId: 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0K1',
+    releaseGroup: 'GROUP', tmdbId: '693134', imdbId: 'tt15239678', museId: 'ms_m_01KCH8A2B3C4D5E6F7G8H9J0K1',
   };
   const tvVars = {
     title: 'Severance', year: 2022, season: 2, episode: 1, episodeTitle: 'Hello, Ms. Cobel',
     quality: '2160p WEB-DL HDR10', resolution: '2160p', source: 'WEB-DL', hdr: 'HDR10',
-    videoCodec: 'H.265', audioCodec: 'DD+', audioChannels: '5.1', releaseGroup: 'NTb',
+    videoCodec: 'H.265', audioCodec: 'DD+', audioChannels: '5.1', releaseGroup: 'GROUP',
     tmdbId: '95396', tvdbId: '371980', imdbId: 'tt11280740', museId: 'ms_s_01KCH8A2B3C4D5E6F7G8H9J0K2',
   };
   const musicVars = {

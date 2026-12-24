@@ -4,16 +4,16 @@ import { parse } from '@muse/parser';
 import { evaluate, type QualityTarget } from '../src/index.ts';
 
 test('parser detects Dolby Vision Profile 5 (no HDR10 fallback) vs hybrid DV+HDR10/Profile 8 safely', () => {
-  const p5WebDl = parse('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-FLUX');
+  const p5WebDl = parse('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-ZQFA');
   assert.equal(p5WebDl.dvProfile5, true);
 
   const explicitP5 = parse('Movie.2024.2160p.WEB-DL.DoVi.Profile.5.H.265-GRP');
   assert.equal(explicitP5.dvProfile5, true);
 
-  const hybridHdr10 = parse('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-FLUX');
+  const hybridHdr10 = parse('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-ZQFA');
   assert.equal(hybridHdr10.dvProfile5, false);
 
-  const hybridHdr = parse('Movie.2024.2160p.UHD.BluRay.Remux.DV.HDR.HEVC-FraMeSToR');
+  const hybridHdr = parse('Movie.2024.2160p.UHD.BluRay.Remux.DV.HDR.HEVC-ZqMiXeDa');
   assert.equal(hybridHdr.dvProfile5, false);
 
   const profile8 = parse('Movie.2024.2160p.WEB-DL.DV.P8.H.265-GRP');
@@ -28,8 +28,8 @@ test('Quality Target dvNoHdr never blocks Profile 5 and avoid ranks DV+HDR10 abo
     criteriaOrder: ['resolution', 'hdr', 'source'],
   };
 
-  const p5Title = 'Oppenheimer.2023.2160p.WEB-DL.DV.DDP5.1.H.265-FLUX';
-  const hybridTitle = 'Oppenheimer.2023.2160p.WEB-DL.DV.HDR10.DDP5.1.H.265-FLUX';
+  const p5Title = 'Oppenheimer.2023.2160p.WEB-DL.DV.DDP5.1.H.265-ZQFA';
+  const hybridTitle = 'Oppenheimer.2023.2160p.WEB-DL.DV.HDR10.DDP5.1.H.265-ZQFA';
 
   const resP5 = evaluate({ release: parse(p5Title), title: p5Title }, blockTarget);
   assert.equal(resP5.accepted, false);

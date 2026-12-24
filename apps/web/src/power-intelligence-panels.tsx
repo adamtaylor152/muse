@@ -233,7 +233,7 @@ export function QualityPacksAndDebuggerPanel() {
               <span>Release name</span>
               <input
                 type="text"
-                placeholder="Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos-FraMeSToR"
+                placeholder="Big.Buck.Bunny.2008.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos-GROUP"
                 value={releaseTitle}
                 onChange={(e) => setReleaseTitle(e.target.value)}
               />
@@ -248,7 +248,7 @@ export function QualityPacksAndDebuggerPanel() {
               <span>Optional: compare as upgrade over current file</span>
               <input
                 type="text"
-                placeholder="Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1-FLUX"
+                placeholder="Big.Buck.Bunny.2008.1080p.WEB-DL.DDP5.1-GROUP"
                 value={currentTitle}
                 onChange={(e) => setCurrentTitle(e.target.value)}
               />

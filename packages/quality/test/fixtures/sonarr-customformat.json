@@ -81,7 +81,7 @@
       "order": 0,
       "name": "value",
       "label": "Value",
-      "value": "^(BadGrp|YIFY)$"
+      "value": "^(BadGrp|ZQLA)$"
      }
     ]
    }
@@ -184,7 +184,7 @@
       "order": 0,
       "name": "value",
       "label": "Value",
-      "value": "^(FLUX|NTb)$"
+      "value": "^(ZQFA|ZQb)$"
      }
     ]
    }

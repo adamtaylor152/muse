@@ -1580,7 +1580,6 @@ a.row-title:hover { text-decoration: underline; }
 .health .panel > p, .dupes-head p { max-width: 80ch; }
 .health h3 { margin: 0; font-size: 15px; }
 .health-item { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--hairline); }
-.group-lists { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
 .dup-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .dupes-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
 .dupes-head p { max-width: 65ch; margin: 6px 0 0; }

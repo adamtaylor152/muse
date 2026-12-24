@@ -45,8 +45,8 @@ test('sonarr: aliases, seasons, files, tags and API key header', async () => {
     path: '/tv/The Expanse/Season 01/The Expanse - S01E01.mkv',
     size: 2147483648,
     quality: 'Bluray-1080p',
-    releaseGroup: 'NTb',
-    sceneName: 'The.Expanse.S01E01.1080p.BluRay.x264-NTb',
+    releaseGroup: 'ZQb',
+    sceneName: 'The.Expanse.S01E01.1080p.BluRay.x264-ZQb',
     addedAt: '2021-03-04T05:06:07Z',
   });
   assert.equal(expanse!.files![1]!.path, '/tv/The Expanse/Season 01/The Expanse - S01E02.mkv', 'path built from relativePath');
@@ -87,17 +87,17 @@ test('masked secrets are flagged, warned about and filled from database rows', a
   const plan = await readSonarr({ url: URL_, apiKey: KEY, fetch });
   const geek = plan.indexers[0]!;
   assert.deepEqual(geek.settings.apiKey, { masked: true });
-  assert.equal(geek.settings.baseUrl, 'https://api.nzbgeek.info');
+  assert.equal(geek.settings.baseUrl, 'https://api.nzbexample.info');
   assert.equal(geek.enabled, true);
   assert.deepEqual(geek.tags, ['4k']);
   assert.equal(plan.indexers[1]!.enabled, false);
   assert.deepEqual(plan.downloadClients[0]!.settings.password, { masked: true });
   assert.equal(plan.warnings.length, 2);
-  assert.match(plan.warnings[0]!, /Indexer "NZBgeek": apiKey hidden/);
+  assert.match(plan.warnings[0]!, /Indexer "NZBexample": apiKey hidden/);
   assert.match(plan.warnings[1]!, /Download client "SABnzbd": apiKey, password hidden/);
 
   const filled = fillMaskedSecrets(plan, {
-    indexers: [{ id: 1, name: 'NZBgeek', implementation: 'Newznab', settings: JSON.stringify({ baseUrl: 'https://api.nzbgeek.info', apiKey: 'geek-key' }) }],
+    indexers: [{ id: 1, name: 'NZBexample', implementation: 'Newznab', settings: JSON.stringify({ baseUrl: 'https://api.nzbexample.info', apiKey: 'geek-key' }) }],
     // matched by name when ids differ; password missing from the row stays masked
     downloadClients: [{ id: 9, name: 'SABnzbd', implementation: 'Sabnzbd', settings: { host: 'sabnzbd', apiKey: 'sab-key' } }],
   });

@@ -23,12 +23,7 @@ export type QualityPack = {
   target: QualityTarget;
 };
 
-const BANNED_LQ_GROUPS = [
-  'YTS', 'YIFY', 'PSA', 'MeGusta', 'BONE', 'd3g', 'x0r', 'STUTTERSHIT', 'EVO',
-  'ION10', 'RARBG', 'BRSHNKV', 'RMTeam', 'H264-FGT', 'FGT', 'SWTYBLZ',
-];
-
-const NO_PIRATED_SOURCES = { telesync: 'never', cam: 'never' } as const;
+const NO_LOW_QUALITY_SOURCES = { telesync: 'never', cam: 'never' } as const;
 
 const COMMON_VIDEO_TRAP_RULES: NonNullable<QualityTarget['customRules']> = [
   { pattern: '\\b(?:BDMV|BR-?DISK|BDISO|DVD-?R|COMPLETE\\.?BLURAY)\\b', rule: 'never', label: 'Block raw disc images (BR-DISK)' },
@@ -49,21 +44,17 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
     tagline: 'Reference-grade 4K Blu-ray remuxes with lossless audio and HDR/DV safety.',
-    description: 'Prioritizes untouched 2160p Remux releases with Dolby Vision + HDR10 fallback and lossless TrueHD Atmos / DTS-HD MA audio from top-tier remux groups while blocking LQ, 3D, upscales, and raw BR-DISK dumps.',
-    highlights: ['2160p Remux + Bluray', 'TrueHD Atmos / DTS-HD MA', 'DV w/ HDR10 guard', 'Tier-1 Remux groups'],
+    description: 'Prioritizes untouched 2160p Remux releases with Dolby Vision + HDR10 fallback and lossless TrueHD Atmos / DTS-HD MA audio while blocking 3D, upscales, and raw disc images.',
+    highlights: ['2160p Remux + Bluray', 'TrueHD Atmos / DTS-HD MA', 'DV w/ HDR10 guard', 'Blocks 3D & upscales'],
     target: {
       name: 'TRaSH 4K Remux HDR/DV',
       kind: 'video',
       resolutions: { '2160p': 'prefer', '1080p': 'prefer', '720p': 'never', '576p': 'never', '480p': 'never' },
-      sources: { remux: 'prefer', bluray: 'prefer', webdl: 'prefer', webrip: 'avoid', hdtv: 'never', dvd: 'never', ...NO_PIRATED_SOURCES },
+      sources: { remux: 'prefer', bluray: 'prefer', webdl: 'prefer', webrip: 'avoid', hdtv: 'never', dvd: 'never', ...NO_LOW_QUALITY_SOURCES },
       hdr: { dv: 'prefer', hdr10plus: 'prefer', hdr10: 'prefer', hdr: 'prefer', sdr: 'avoid' },
       videoCodecs: { h265: 'prefer', av1: 'prefer', xvid: 'never' },
       audio: { atmos: 'prefer', truehd: 'prefer', 'dts-x': 'prefer', 'dts-hd-ma': 'prefer', ddp: 'prefer' },
       languages: { original: 'prefer' },
-      groups: {
-        trusted: ['FraMeSToR', 'EPSiLON', 'BHDStudio', 'CiNEPHiLES', 'DON', 'ZQ', 'NTb', 'FLUX', 'KRaLiMaRKo', 'decibeL', 'PmP'],
-        blocked: BANNED_LQ_GROUPS,
-      },
       sizeMbPerHour: { min: 4000, prefer: 'larger' },
       upgrade: { until: { resolution: '2160p', source: 'remux' }, stopAfterDays: 180 },
       delay: { minutes: 120 },
@@ -81,22 +72,18 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
     tagline: 'Crisp 4K HDR/DV streaming releases without 70 GB remux storage overhead.',
-    description: 'Targets 2160p WEB-DL and Bluray encodes from top streaming services (ATVP, AMZN, DSNP, NF, MAX) with Dolby Digital Plus Atmos / TrueHD while rejecting remuxes, LQ groups, and DV-only releases without HDR10 fallback.',
-    highlights: ['2160p WEB-DL / Bluray', 'ATVP / AMZN / DSNP / NF', 'No 70GB remux bloat', 'Blocks LQ, 3D & DV-only'],
+    description: 'Targets 2160p WEB-DL and Bluray encodes from top streaming services (ATVP, AMZN, DSNP, NF, MAX) with Dolby Digital Plus Atmos / TrueHD while rejecting remuxes and DV-only releases without HDR10 fallback.',
+    highlights: ['2160p WEB-DL / Bluray', 'ATVP / AMZN / DSNP / NF', 'No 70GB remux bloat', 'Blocks 3D & DV-only'],
     target: {
       name: 'TRaSH 4K Streaming (WEB-DL)',
       kind: 'video',
       resolutions: { '2160p': 'prefer', '1080p': 'prefer', '720p': 'never', '576p': 'never', '480p': 'never' },
-      sources: { webdl: 'prefer', bluray: 'prefer', webrip: 'prefer', web: 'prefer', remux: 'never', hdtv: 'never', dvd: 'never', ...NO_PIRATED_SOURCES },
+      sources: { webdl: 'prefer', bluray: 'prefer', webrip: 'prefer', web: 'prefer', remux: 'never', hdtv: 'never', dvd: 'never', ...NO_LOW_QUALITY_SOURCES },
       hdr: { dv: 'prefer', hdr10plus: 'prefer', hdr10: 'prefer', hdr: 'prefer', sdr: 'avoid' },
       videoCodecs: { h265: 'prefer', av1: 'prefer', xvid: 'never' },
       audio: { atmos: 'prefer', ddp: 'prefer', truehd: 'prefer', 'dts-hd-ma': 'prefer', dd: 'prefer' },
       streamingServices: { ATVP: 'prefer', AMZN: 'prefer', DSNP: 'prefer', NF: 'prefer', MAX: 'prefer', HMAX: 'prefer', PCOK: 'prefer' },
       languages: { original: 'prefer' },
-      groups: {
-        trusted: ['FLUX', 'NTb', 'CMRG', 'BYNDR', 'SiC', 'NTG', 'KITSUNE', 'EDITH', 'playWEB', 'DON'],
-        blocked: BANNED_LQ_GROUPS,
-      },
       sizeMbPerHour: { min: 1500, max: 14000 },
       upgrade: { until: { resolution: '2160p', source: 'webdl' }, stopAfterDays: 90 },
       delay: { minutes: 90 },
@@ -113,21 +100,17 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
     tagline: 'Daily-driver 1080p profile for fast Direct Play across every TV and mobile client.',
-    description: 'Balances picture quality and storage with trusted 1080p WEB-DL and Bluray releases, top streaming sources, DDP/DD Direct-Play audio, and strict LQ/cam/BR-DISK blocking.',
-    highlights: ['1080p WEB-DL + Bluray', 'Direct-Play friendly audio', 'Trusted WEB groups', 'Blocks LQ & cams'],
+    description: 'Balances picture quality and storage with trusted 1080p WEB-DL and Bluray releases, top streaming sources, DDP/DD Direct-Play audio, and strict blocking of low-quality sources and raw disc images.',
+    highlights: ['1080p WEB-DL + Bluray', 'Direct-Play friendly audio', 'Top streaming sources', 'Blocks low-quality sources'],
     target: {
       name: 'TRaSH 1080p Streaming & Bluray',
       kind: 'video',
       resolutions: { '1080p': 'prefer', '720p': 'prefer', '2160p': 'never', '576p': 'never', '480p': 'never' },
-      sources: { webdl: 'prefer', bluray: 'prefer', webrip: 'prefer', web: 'prefer', hdtv: 'avoid', dvd: 'never', remux: 'never', ...NO_PIRATED_SOURCES },
+      sources: { webdl: 'prefer', bluray: 'prefer', webrip: 'prefer', web: 'prefer', hdtv: 'avoid', dvd: 'never', remux: 'never', ...NO_LOW_QUALITY_SOURCES },
       videoCodecs: { h264: 'prefer', h265: 'prefer', av1: 'prefer', xvid: 'never' },
       audio: { ddp: 'prefer', atmos: 'prefer', dd: 'prefer', aac: 'prefer', 'dts-hd-ma': 'prefer' },
       streamingServices: { ATVP: 'prefer', AMZN: 'prefer', DSNP: 'prefer', NF: 'prefer', MAX: 'prefer', HMAX: 'prefer', HULU: 'prefer' },
       languages: { original: 'prefer' },
-      groups: {
-        trusted: ['NTb', 'FLUX', 'CMRG', 'NTG', 'SiC', 'BYNDR', 'NOSiViD', 'playWEB', 'SMURF', 'DON', 'EbP', 'D-Z0N3'],
-        blocked: BANNED_LQ_GROUPS,
-      },
       sizeMbPerHour: { min: 450, max: 4500 },
       upgrade: { until: { resolution: '1080p', source: 'webdl' }, stopAfterDays: 30 },
       delay: { minutes: 60 },
@@ -140,20 +123,16 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     name: 'TRaSH Anime Dual-Audio & Fansubs',
     version: BUILTIN_PACKS_VERSION,
     category: 'anime',
-    tagline: 'Bluray/WEB-DL anime with Dual-Audio preference, trusted fansub groups, and hardsub blocking.',
-    description: 'Built for seasonal and completed anime libraries: prioritizes trusted fansub & Blu-ray encode groups (SubsPlease, Erai-raws, EMBER, Judas, MTBB, GJM), prefers Dual-Audio and Uncensored releases, blocks hardsubs, and discourages dub-only releases.',
-    highlights: ['Dual-Audio + Original JP', 'SubsPlease / Erai-raws / EMBER', 'Prefers Uncensored', 'Blocks hardsubs · avoids dub-only'],
+    tagline: 'Bluray/WEB-DL anime with Dual-Audio preference and hardsub blocking.',
+    description: 'Built for seasonal and completed anime libraries: prefers Dual-Audio and Uncensored releases, blocks hardsubs, and discourages dub-only releases.',
+    highlights: ['Dual-Audio + Original JP', 'Prefers Uncensored', 'Blocks hardsubs · avoids dub-only'],
     target: {
       name: 'TRaSH Anime Dual-Audio & Fansubs',
       kind: 'video',
       resolutions: { '1080p': 'prefer', '2160p': 'prefer', '720p': 'prefer', '576p': 'never', '480p': 'never' },
-      sources: { bluray: 'prefer', webdl: 'prefer', webrip: 'prefer', web: 'prefer', hdtv: 'avoid', dvd: 'avoid', ...NO_PIRATED_SOURCES },
+      sources: { bluray: 'prefer', webdl: 'prefer', webrip: 'prefer', web: 'prefer', hdtv: 'avoid', dvd: 'avoid', ...NO_LOW_QUALITY_SOURCES },
       videoCodecs: { h265: 'prefer', h264: 'prefer', av1: 'prefer', xvid: 'never' },
       languages: { dual: 'prefer', original: 'prefer' },
-      groups: {
-        trusted: ['SubsPlease', 'Erai-raws', 'EMBER', 'Judas', 'ASW', 'MTBB', 'GJM', 'Kaleido', 'SCY', 'Beatrice-Raws', 'Vodes', 'SSA', 'ToonsHub'],
-        blocked: ['YTS', 'YIFY', 'PSA', 'MeGusta', 'BONE', 'HorribleSubs'],
-      },
       sizeMbPerHour: { max: 8000 },
       upgrade: { until: { resolution: '1080p', source: 'bluray' }, stopAfterDays: 180 },
       criteriaOrder: ['resolution', 'source', 'releaseGroup', 'customRules', 'language', 'videoCodec', 'audio', 'hdr', 'streamingService', 'edition', 'indexer', 'size'],
@@ -210,6 +189,8 @@ function normalizePack(raw: unknown, fallbackVersion: string): QualityPack | nul
     : [];
   if (!order.length) return null;
   t.criteriaOrder = order;
+  // MUSE ships no named release groups: admins add their own to a target.
+  delete t.groups;
   // Normalize legacy `ac3` audio key to parser's `dd` codec key.
   if (t.audio && typeof t.audio === 'object' && 'ac3' in (t.audio as Record<string, unknown>)) {
     const audio = t.audio as Record<string, unknown>;

@@ -39,7 +39,7 @@ test('NewznabIndexer sends single best ID and falls back to text q when ID searc
       return new Response(EMPTY_RSS, { status: 200, headers: { 'content-type': 'application/xml' } });
     }
     const xml = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
-      <title>Severance.S02E06.1080p.WEB-DL.DDP5.1-NTb</title>
+      <title>Severance.S02E06.1080p.WEB-DL.DDP5.1-ZQb</title>
       <guid>guid-fallback-1</guid>
       <link>https://idx.example/dl/1</link>
       <torznab:attr name="size" value="2200000000"/>
@@ -171,7 +171,7 @@ test('post-score deduplication keeps best copy with alternates and multi-key blo
       // Duplicate pair sharing same infoHash: low-seeder copy comes FIRST, high-seeder copy comes SECOND.
       {
         guid: 'g-low',
-        title: 'Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1-FLUX',
+        title: 'Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1-ZQFA',
         downloadUrl: 'https://idx-a.example/dl/1',
         protocol: 'torrent',
         categories: [2000],
@@ -182,7 +182,7 @@ test('post-score deduplication keeps best copy with alternates and multi-key blo
       },
       {
         guid: 'g-high',
-        title: 'Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1-FLUX',
+        title: 'Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1-ZQFA',
         downloadUrl: 'https://idx-b.example/dl/2',
         protocol: 'torrent',
         categories: [2000],
@@ -243,7 +243,7 @@ test('parallel cursor RSS sync matches by external ID and advances rss_cursor_gu
       <rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
         <channel>
           <item>
-            <title>Obscure.Original.Title.2023.1080p.WEB-DL.DDP5.1-NTb</title>
+            <title>Obscure.Original.Title.2023.1080p.WEB-DL.DDP5.1-ZQb</title>
             <guid>rss-newest-guid</guid>
             <pubDate>Mon, 14 Dec 2026 12:00:00 GMT</pubDate>
             <link>https://rss.example/nzb/1</link>
@@ -294,7 +294,7 @@ test('grab does not burn daily grab quota on client.add failure, and Prowlarr sy
       grab(t.db, movie!.id, [], {
         release: {
           guid: 'g1',
-          title: 'Quota.Test.2024.1080p.WEB-DL-NTb',
+          title: 'Quota.Test.2024.1080p.WEB-DL-ZQb',
           downloadUrl: 'https://idx.example/nzb/1',
           protocol: 'usenet',
           categories: [2000],
@@ -369,9 +369,9 @@ test('Prowlarr sync stores disabledTill and activeIndexers skips the indexer unt
 test('resolveIndexerCategories uses media-kind defaults (2000/5000/3000) when custom categories are blank (MUSE-139)', () => {
   const base = (over: Partial<IntegrationRow> = {}): IntegrationRow => ({
     id: '00000000-0000-0000-0000-000000000001',
-    name: 'NZBgeek',
+    name: 'NZBexample',
     implementation: 'newznab',
-    settings: { url: 'https://api.nzbgeek.info', apiKey: 'k' },
+    settings: { url: 'https://api.nzbexample.info', apiKey: 'k' },
     options: {},
     enabled: true,
     ...over,
@@ -416,8 +416,8 @@ test('POST /api/indexers/test-search sends default media-kind cat=5000 to Newzna
   try {
     await t.db.query(
       `insert into indexer (name, implementation, settings, options, enabled)
-       values ('NZBgeek', 'newznab', $1, '{}', true)`,
-      [JSON.stringify({ url: 'https://api.nzbgeek.info', apiKey: 'k' })],
+       values ('NZBexample', 'newznab', $1, '{}', true)`,
+      [JSON.stringify({ url: 'https://api.nzbexample.info', apiKey: 'k' })],
     );
     const res = await app.inject({
       method: 'POST',

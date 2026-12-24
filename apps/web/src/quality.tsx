@@ -525,16 +525,12 @@ function Editor({
           <legend>Release groups</legend>
           <div className="field-grid">
             <label className="stacked-field">Trusted (comma separated)
-              <input value={c.groups?.trusted?.join(', ') ?? ''} placeholder="FLUX, NTb, Framestor" onChange={(e) => setC({ ...c, groups: { ...c.groups, trusted: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />
+              <input value={c.groups?.trusted?.join(', ') ?? ''} placeholder="GroupA, GroupB" onChange={(e) => setC({ ...c, groups: { ...c.groups, trusted: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />
             </label>
             <label className="stacked-field">Never use (comma separated)
-              <input value={c.groups?.blocked?.join(', ') ?? ''} placeholder="YIFY, RARBG" onChange={(e) => setC({ ...c, groups: { ...c.groups, blocked: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />
+              <input value={c.groups?.blocked?.join(', ') ?? ''} placeholder="GroupC, GroupD" onChange={(e) => setC({ ...c, groups: { ...c.groups, blocked: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />
             </label>
           </div>
-          <GroupLists add={(l) => setC({ ...c, groups: {
-            trusted: [...new Set([...(c.groups?.trusted ?? []), ...(l.trusted ?? [])])],
-            blocked: [...new Set([...(c.groups?.blocked ?? []), ...(l.blocked ?? [])])],
-          } })} />
         </fieldset>
 
         <div className="form-actions">
@@ -556,7 +552,7 @@ function Editor({
             rows={4}
             className="input-mono"
             aria-label="Test release names"
-            placeholder={isMusic ? 'Radiohead - In Rainbows (2007) [FLAC 24bit 96kHz]' : 'Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H.265-FLUX'}
+            placeholder={isMusic ? 'Example Artist - Example Album (2007) [FLAC 24bit 96kHz]' : 'Big.Buck.Bunny.2008.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H.265-GROUP'}
             value={sampleInput}
             onChange={(e) => setSampleInput(e.target.value)}
           />
@@ -576,18 +572,3 @@ function Editor({
   );
 }
 
-type GroupList = { trusted?: string[]; blocked?: string[] };
-const LIST_NAMES: Record<string, string> = { web: 'Good web groups', remux: 'Good remux groups', bluray: 'Good Blu-ray encoders', anime: 'Anime: good groups, and ones to avoid', 'low-quality': 'Low-quality groups to avoid' };
-
-/** Community lists (TRaSH Guides, via MUSE's attribute pack): one click copies them in, to edit like any other entry. */
-function GroupLists({ add }: { add: (l: GroupList) => void }) {
-  const { data } = useApi<Record<string, GroupList>>('/quality/group-lists');
-  const keys = data ? Object.keys(data) : [];
-  if (!keys.length) return null;
-  return (
-    <div className="group-lists">
-      <small className="muted">Add a community list (TRaSH Guides):</small>
-      <div className="chips">{keys.map((k) => <button key={k} type="button" onClick={() => add(data![k]!)}>+ {LIST_NAMES[k] ?? k}</button>)}</div>
-    </div>
-  );
-}
