@@ -2123,6 +2123,9 @@ span.row-poster { display: block; }
   .episodes.episode-cards li { grid-template-columns: 88px minmax(0, 1fr) auto auto; gap: 10px; }
   .ep-still { width: 88px; }
   .ep-overview, .ep-watchers { display: none; }
+  /* On a phone the row keeps what the file is, and an admin's search button sits under the text instead of in the picture's narrow column. */
+  .episodes.episode-cards li .ep-tracks { display: block; }
+  .episodes.episode-cards li > .pill { grid-column: 2 / -1; justify-self: start; }
 }
 
 /* ---------- People ---------- */
