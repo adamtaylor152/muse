@@ -1,0 +1,101 @@
+// Libraries: named groups of root folders of one kind. Per-library options, and later per-user access, hang off library.id.
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { can } from './auth.ts';
+
+export type LibraryKind = 'movie' | 'series' | 'music';
+export type Library = {
+  id: string; name: string; kind: LibraryKind; options: Record<string, unknown>;
+  works: number; createdAt: string; updatedAt: string;
+  /** Admins only: where the library lives on disk. */
+  folders?: { id: string; path: string }[];
+};
+
+const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
+const nameProp = { type: 'string', minLength: 1, maxLength: 120, pattern: '\\S' } as const;
+const optionsProp = { type: 'object' } as const;
+
+const SELECT = `
+  select l.id, l.name, l.kind, l.options, l.created_at as "createdAt", l.updated_at as "updatedAt",
+         (select count(*) from work w join root_folder r on r.id = w.root_folder_id where r.library_id = l.id)::int as works,
+         coalesce((select json_agg(json_build_object('id', r.id, 'path', r.path) order by r.path) from root_folder r where r.library_id = l.id), '[]') as folders
+    from library l`;
+
+const pgCode = (err: unknown) => (err as { code?: string }).code;
+
+export async function listLibraries(db: pg.Pool, opts: { id?: string; withFolders?: boolean } = {}): Promise<Library[]> {
+  const { rows } = await db.query<Library>(
+    `${SELECT} ${opts.id ? 'where l.id = $1' : ''} order by l.kind, l.created_at, l.id`, opts.id ? [opts.id] : [],
+  );
+  return opts.withFolders ? rows : rows.map(({ folders: _folders, ...rest }) => rest);
+}
+
+export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  // Writes are admin-only through the auth guard (anything outside MEMBER_WRITES); reads hide disk paths from members.
+  app.get('/api/libraries', async (req) => listLibraries(db, { withFolders: can(req.user, 'admin') }));
+
+  app.get<{ Params: { id: string } }>('/api/libraries/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    const [library] = await listLibraries(db, { id: req.params.id, withFolders: can(req.user, 'admin') });
+    return library ?? reply.code(404).send({ error: 'Library not found' });
+  });
+
+  app.post<{ Body: { name: string; kind: LibraryKind; options?: Record<string, unknown> } }>('/api/libraries', {
+    schema: { body: { type: 'object', required: ['name', 'kind'], additionalProperties: false, properties: { name: nameProp, kind: { enum: ['movie', 'series', 'music'] }, options: optionsProp } } },
+  }, async (req, reply) => {
+    try {
+      const { rows: [row] } = await db.query<{ id: string }>(
+        `insert into library (name, kind, options) values ($1, $2, $3) returning id`,
+        [req.body.name.trim(), req.body.kind, JSON.stringify(req.body.options ?? {})],
+      );
+      return reply.code(201).send((await listLibraries(db, { id: row!.id, withFolders: true }))[0]);
+    } catch (err) {
+      if (pgCode(err) === '23505') return reply.code(409).send({ error: 'A library with that name already exists' });
+      throw err;
+    }
+  });
+
+  // `options` replaces the stored object; send the whole thing. A library's kind never changes: its folders are scanned as that kind.
+  app.patch<{ Params: { id: string }; Body: { name?: string; options?: Record<string, unknown> } }>('/api/libraries/:id', {
+    schema: { params: uuidParam, body: { type: 'object', additionalProperties: false, properties: { name: nameProp, options: optionsProp } } },
+  }, async (req, reply) => {
+    // Unknown properties (such as `kind`) are stripped by the schema, so an empty change is checked here.
+    if (req.body.name === undefined && req.body.options === undefined) return reply.code(400).send({ error: 'Send a name or options to change' });
+    try {
+      const r = await db.query(
+        `update library set name = coalesce($2, name), options = coalesce($3, options), updated_at = now() where id = $1`,
+        [req.params.id, req.body.name?.trim() ?? null, req.body.options ? JSON.stringify(req.body.options) : null],
+      );
+      if (!r.rowCount) return reply.code(404).send({ error: 'Library not found' });
+      return (await listLibraries(db, { id: req.params.id, withFolders: true }))[0];
+    } catch (err) {
+      if (pgCode(err) === '23505') return reply.code(409).send({ error: 'A library with that name already exists' });
+      throw err;
+    }
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/libraries/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    try {
+      const r = await db.query(`delete from library where id = $1`, [req.params.id]);
+      return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'Library not found' });
+    } catch (err) {
+      if (pgCode(err) === '23503') return reply.code(409).send({ error: 'Move or remove this library’s folders first' });
+      throw err;
+    }
+  });
+
+  /** Move a root folder to another library of the same kind. */
+  app.patch<{ Params: { id: string }; Body: { libraryId: string } }>('/api/root-folders/:id', {
+    schema: { params: uuidParam, body: { type: 'object', required: ['libraryId'], additionalProperties: false, properties: { libraryId: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    try {
+      const { rows: [row] } = await db.query(
+        `update root_folder set library_id = $2 where id = $1 returning id, path, kind, library_id as "libraryId"`,
+        [req.params.id, req.body.libraryId],
+      );
+      return row ?? reply.code(404).send({ error: 'Folder not found' });
+    } catch (err) {
+      if (pgCode(err) === '23503') return reply.code(400).send({ error: 'Pick a library of the same kind as the folder' });
+      throw err;
+    }
+  });
+}

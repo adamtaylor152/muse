@@ -90,7 +90,7 @@ export function coreRoutes(
   app.get('/api/root-folders', async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can view root folders' });
     const { rows } = await db.query<{ id: string; path: string; kind: 'movie' | 'series' | 'music'; works: number }>(
-      `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
+      `select r.id, r.path, r.kind, r.library_id as "libraryId", (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
     );
     const uid = typeof process.getuid === 'function' ? process.getuid() : null;
     const gid = typeof process.getgid === 'function' ? process.getgid() : null;
@@ -118,8 +118,8 @@ export function coreRoutes(
     }));
   });
 
-  app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music' } }>('/api/root-folders', {
-    schema: { body: { type: 'object', required: ['path', 'kind'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1 }, kind: { enum: ['movie', 'series', 'music'] } } } },
+  app.post<{ Body: { path: string; kind: 'movie' | 'series' | 'music'; libraryId?: string } }>('/api/root-folders', {
+    schema: { body: { type: 'object', required: ['path', 'kind'], additionalProperties: false, properties: { path: { type: 'string', minLength: 1 }, kind: { enum: ['movie', 'series', 'music'] }, libraryId: { type: 'string', format: 'uuid' } } } },
   }, async (req, reply) => {
     if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can add root folders' });
     if (!req.body.path.trim()) return reply.code(400).send({ error: process.platform === 'win32' ? 'Use a full path, like D:\\Media\\Movies' : 'Use a full path, like /media/movies' });
@@ -131,7 +131,20 @@ export function coreRoutes(
       const gid = typeof process.getgid === 'function' ? process.getgid() : null;
       return reply.code(400).send({ error: formatPathProbeError(probe, { uid, gid }), probe });
     }
-    const { rows: [row] } = await db.query(`insert into root_folder (path, kind) values ($1, $2) on conflict (path) do update set kind = excluded.kind returning id, path, kind`, [path, req.body.kind]);
+    // No libraryId: a new folder joins the default library of its kind (created on first use by the database trigger),
+    // and a folder that is already known stays in its library unless its kind changes.
+    let row: { id: string; path: string; kind: string; libraryId: string };
+    try {
+      row = (await db.query<{ id: string; path: string; kind: string; libraryId: string }>(
+        `insert into root_folder (path, kind, library_id) values ($1, $2, $3)
+         on conflict (path) do update set kind = excluded.kind${req.body.libraryId ? ', library_id = excluded.library_id' : ''}
+         returning id, path, kind, library_id as "libraryId"`,
+        [path, req.body.kind, req.body.libraryId ?? null],
+      )).rows[0]!;
+    } catch (err) {
+      if ((err as { code?: string }).code === '23503') return reply.code(400).send({ error: 'Pick a library of the same kind as the folder' });
+      throw err;
+    }
     await enqueue(db, 'scan-root', { rootId: row.id }, { dedupeKey: `scan-root:${row.id}` });
     app.watchRoots?.();
     return reply.code(201).send(row);
