@@ -62,12 +62,12 @@ export function cleanPolicy(input: unknown): Record<string, boolean | number | W
   return out;
 }
 
-const SCHEDULE_SHAPE = 'playback.schedule must be up to 14 entries like { "days": [1, 2, 3, 4, 5], "from": "07:00", "to": "20:00" } (days 0 to 6, 0 = Sunday; times up to "24:00"; a "to" before "from" runs past midnight into the next day), or null for any time';
+const SCHEDULE_SHAPE = 'playback.schedule must be up to 14 entries like { "days": [1, 2, 3, 4, 5], "from": "07:00", "to": "20:00" } (days 0 to 6, 0 = Sunday; "to" at most "24:00" and not the same as "from"; a "to" before "from" runs past midnight into the next day), or null for any time';
 const minutes = (t: unknown) => (typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$|^24:00$/.test(t) ? Number(t.slice(0, 2)) * 60 + Number(t.slice(3)) : NaN);
 function isWindow(w: unknown): w is Window {
   if (!w || typeof w !== 'object' || Object.keys(w).some((k) => !['days', 'from', 'to'].includes(k))) return false;
   const { days, from, to } = w as Window;
-  return Array.isArray(days) && days.length > 0 && days.length <= 7 && days.every((d) => Number.isInteger(d) && d >= 0 && d <= 6) && Number.isFinite(minutes(from)) && Number.isFinite(minutes(to)) && minutes(from) !== minutes(to);
+  return Array.isArray(days) && days.length > 0 && days.length <= 7 && days.every((d) => Number.isInteger(d) && d >= 0 && d <= 6) && minutes(from) < 1440 && Number.isFinite(minutes(to)) && minutes(from) !== minutes(to);
 }
 /** Is this moment inside one of the windows? Uses the server's time zone (set TZ where Muse runs). */
 export const inSchedule = (schedule: Window[], now: Date) => {

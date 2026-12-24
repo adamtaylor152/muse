@@ -34,7 +34,7 @@ test('limits and settings are checked before they are stored', () => {
 
   assert.deepEqual(cleanPolicy({ schedule: [{ days: [5, 1, 1], from: '07:00', to: '20:30' }] }), { schedule: [{ days: [1, 5], from: '07:00', to: '20:30' }] });
   assert.deepEqual(cleanPolicy({ schedule: [] }), { schedule: null });
-  for (const bad of [[{ days: [], from: '07:00', to: '20:00' }], [{ days: [7], from: '07:00', to: '20:00' }], [{ days: [1], from: '20:00', to: '20:00' }],
+  for (const bad of [[{ days: [], from: '07:00', to: '20:00' }], [{ days: [7], from: '07:00', to: '20:00' }], [{ days: [1], from: '20:00', to: '20:00' }], [{ days: [1], from: '24:00', to: '07:00' }],
     [{ days: [1], from: '7:00', to: '20:00' }], [{ days: [1], from: '07:00', to: '24:30' }], [{ days: [1], from: '07:00', to: '20:00', extra: 1 }], 'always']) {
     assert.equal(typeof cleanPolicy({ schedule: bad }), 'string', JSON.stringify(bad));
   }
@@ -45,6 +45,11 @@ test('limits and settings are checked before they are stored', () => {
   assert.equal(typeof cleanPolicy({ schedule: late }), 'object');
   const at = (day: number, h: number, m = 0) => inSchedule(late, new Date(2026, 0, 4 + day, h, m)); // 4 January 2026 is a Sunday
   assert.deepEqual([at(1, 20, 59), at(1, 21), at(1, 23, 59), at(2, 0), at(2, 6, 59), at(2, 7), at(1, 6), at(2, 21)], [false, true, true, true, true, false, false, false]);
+  // Saturday night runs into Sunday morning, and an end of 00:00 is midnight.
+  const weekend = [{ days: [6], from: '22:00', to: '02:00' }];
+  assert.deepEqual([inSchedule(weekend, new Date(2026, 0, 4, 1, 59)), inSchedule(weekend, new Date(2026, 0, 4, 2, 0)), inSchedule(weekend, new Date(2026, 0, 5, 1, 0))], [true, false, false]);
+  const tillMidnight = [{ days: [0], from: '21:00', to: '00:00' }];
+  assert.deepEqual([inSchedule(tillMidnight, new Date(2026, 0, 4, 23, 59)), inSchedule(tillMidnight, new Date(2026, 0, 5, 0, 0))], [true, false]);
   assert.equal(inSchedule([{ days: [1], from: '07:00', to: '20:01' }], monday8pm), true);
   assert.equal(inSchedule([{ days: [2], from: '00:00', to: '24:00' }], monday8pm), false);
 
@@ -235,10 +240,11 @@ test('a child profile is held to another country’s ratings, to tags and to set
   const playing = (await call('POST', '/api/playback/sessions', kid, { fileId: family.fileId })).json() as { id: string };
   assert.equal((await call('POST', `/api/playback/sessions/${playing.id}/progress`, kid, { positionMs: 1000 })).statusCode, 200);
   assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { schedule: [{ days: everyDay, ...closed }] })).statusCode, 200);
-  for (const path of ['progress', 'heartbeat']) {
-    const late = await call('POST', `/api/playback/sessions/${playing.id}/${path}`, kid, path === 'progress' ? { positionMs: 2000 } : undefined);
+  for (const path of ['progress', 'heartbeat', 'pause']) {
+    const late = await call('POST', `/api/playback/sessions/${playing.id}/${path}`, kid, path === 'progress' ? { positionMs: 2000 } : path === 'pause' ? {} : undefined);
     assert.deepEqual([late.statusCode, late.json().code], [409, 'session-ended'], late.body);
     assert.match(late.json().error, /at this time of day/);
+    assert.equal(late.json().session.positionMs, 2000, 'where they got to is kept');
   }
   assert.equal((await call('POST', `/api/playback/sessions/${playing.id}/stop`, kid, {})).statusCode, 200, 'stopping is never refused');
   assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { schedule: [{ days: everyDay, ...wide }] })).statusCode, 200);

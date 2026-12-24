@@ -378,6 +378,10 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     segment: (t: Transcode, i: number, alive = () => true) => { touch(t, i); return waitFor(t, () => i, () => (made(t, i) ? filesOf(t, i) : null), alive); },
     init: (t: Transcode, alive = () => true) => { touch(t); return waitFor(t, () => t.want, () => t.init, alive); },
 
+    /** The session a stream was playing for is over: its stream stops now, not when it has sat idle long enough. */
+    async endSession(sessionId: string) {
+      for (const t of [...all.values()]) if (t.sessionId === sessionId) await api.remove(t.id);
+    },
     async remove(id: string) {
       const t = all.get(id);
       if (!t) return false;
