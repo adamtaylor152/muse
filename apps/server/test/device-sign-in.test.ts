@@ -4,7 +4,7 @@ import { after, before, test } from 'node:test';
 import type { FastifyInstance, InjectOptions } from 'fastify';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
-import { hashPassword } from '../src/auth.ts';
+import { createAuthRateLimiter, hashPassword } from '../src/auth.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -162,5 +162,19 @@ test('codes cannot be guessed or flooded', { skip }, async () => {
     assert.equal((await call('POST', '/api/auth/device/start', from, { ...TV, clientDeviceId: 'tv-proxied' })).statusCode, 201, 'the named proxy says who is asking');
     assert.equal((await db.query(`select address from device_sign_in where client_device_id = 'tv-proxied'`)).rows[0].address, '198.51.100.7');
   } finally { delete process.env.MUSE_TRUSTED_PROXIES; }
+  // A limiter remembers a bounded number of keys however many made-up ones arrive, and a key over its limit stays over.
+  const small = createAuthRateLimiter(2, 60_000);
+  small.check('made-up-0', 1000); small.check('made-up-0', 1000);
+  assert.equal(small.check('made-up-0', 1000).allowed, false);
+  for (let i = 1; i < 25_000; i++) small.check(`made-up-${i}`, 1000);
+  assert.deepEqual([small.check('made-up-24999', 1000).allowed, small.check('made-up-24999', 1000).allowed], [true, false]);
+  assert.equal(small.check('made-up-0', 1000).allowed, true, 'the oldest keys were forgotten, not kept for ever');
+  // Setup, once done, answers before any password is hashed; an invite that does not exist says nothing about names.
+  assert.equal((await call('POST', '/api/auth/setup', {}, { username: 'x', password: 'long enough' })).statusCode, 409);
+  assert.equal((await call('POST', '/api/auth/invite/not-a-real-invite', {}, { username: 'bob', password: 'long enough' })).statusCode, 410, 'not 409: bob exists, and that is not said');
+  // Starting a sign-in (Plex, Jellyfin, single sign-on) is limited per address: 30 in ten minutes.
+  let last = 0;
+  for (let i = 0; i < 31; i++) last = (await call('GET', '/api/auth/oidc/start', {})).statusCode;
+  assert.equal(last, 429);
   await a.close();
 });

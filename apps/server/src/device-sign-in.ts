@@ -90,8 +90,10 @@ export function deviceSignInRoutes(app: FastifyInstance, { db, cert }: { db: pg.
   app.post<{ Body: { deviceCode: string } }>('/api/auth/device/poll', {
     schema: { body: { type: 'object', required: ['deviceCode'], additionalProperties: false, properties: { deviceCode: { type: 'string', minLength: 20, maxLength: 120 } } } },
   }, async (req, reply) => {
-    const [one, all] = [polls.check(`device-poll:${hashToken(req.body.deviceCode)}`), pollsFrom.check(`device-poll:${authClientIp(req)}`)];
-    const rate = one.allowed ? all : one;
+    // The address first: the code is whatever the caller sent, so counting by it for an address already over its
+    // limit would let a flood of made-up codes fill the limiter.
+    const all = pollsFrom.check(`device-poll:${authClientIp(req)}`);
+    const rate = all.allowed ? polls.check(`device-poll:${hashToken(req.body.deviceCode)}`) : all;
     if (!rate.allowed) return limited(reply, rate, 'Asking too often. Wait a few minutes and try again.');
     const c = await db.connect();
     try {

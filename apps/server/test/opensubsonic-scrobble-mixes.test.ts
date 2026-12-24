@@ -73,6 +73,10 @@ test('OpenSubsonic API, two-way scrobbling, and Daily Mixes work end-to-end', as
     const badPing = await app.inject({ method: 'GET', url: `/rest/ping.view?u=${username}&p=wrong&f=json` });
     assert.equal(badPing.json()['subsonic-response'].status, 'failed');
 
+    // Wrong passwords are counted per address: after 30 in ten minutes, even the right one waits. Other addresses do not.
+    const elsewhere = { remoteAddress: '203.0.113.50' };
+    for (let i = 0; i < 31; i++) await app.inject({ method: 'GET', url: `/rest/ping.view?u=${username}&p=wrong${i}&f=json`, ...elsewhere });
+    assert.equal((await app.inject({ method: 'GET', url: `/rest/ping.view?${authQs}&f=json`, ...elsewhere })).statusCode, 429);
     const jsonPing = await app.inject({ method: 'GET', url: `/rest/ping.view?${authQs}&f=json` });
     assert.equal(jsonPing.statusCode, 200);
     assert.equal(jsonPing.json()['subsonic-response'].status, 'ok');

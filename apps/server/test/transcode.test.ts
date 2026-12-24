@@ -555,7 +555,8 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
     assert.ok(Array.isArray(await transcoder.segment(back, 0)));
     assert.equal(back.run, runs + 1);
     await transcoder.remove(back.id);
-    // Starts that arrive together cannot both take the last place, and one person's fourth stream ends their oldest.
+    // Starts that arrive together cannot both take the last place. One person never holds every place: with two
+    // places that is one stream each, and each new one of theirs ends the one before.
     const slow = createTranscoder({ root, now: () => clock, maxConcurrent: () => new Promise((r) => setTimeout(() => r(2), 20)) });
     try {
       const made = await Promise.all(Array.from({ length: 5 }, (_, i) => slow.create({ userId: `u${i}`, file, plan, segments: evenSegments(26) })));
@@ -563,7 +564,10 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
       for (const m of made) if (m !== 'busy') await slow.remove(m.id);
       const mine = [];
       for (let i = 0; i < 4; i++) { clock += 1000; mine.push(await slow.create({ userId: 'ana', file, plan: { ...plan, video: 'copy' }, segments: evenSegments(26) })); slow.get((mine[i] as { id: string }).id)!.proc?.kill('SIGKILL'); await new Promise((r) => setTimeout(r, 50)); }
-      assert.deepEqual([slow.count(), slow.get((mine[0] as { id: string }).id)], [3, undefined]);
+      assert.deepEqual([slow.count(), slow.get((mine[0] as { id: string }).id), slow.get((mine[2] as { id: string }).id)], [1, undefined, undefined]);
+      const live = await slow.create({ userId: 'ana', file, plan, segments: evenSegments(26) });
+      assert.notEqual(live, 'busy');
+      assert.notEqual(await slow.create({ userId: 'bea', file, plan, segments: evenSegments(26) }), 'busy', 'someone else can still start one');
     } finally { await slow.close(); }
   } finally {
     await transcoder.close();

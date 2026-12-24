@@ -6,7 +6,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { canAccessWork, canUseMusic } from './access.ts';
 import { playbackRefusal, policyOf } from './playback-policy.ts';
-import { USER_COLS, type User } from './auth.ts';
+import { authClientIp, createAuthRateLimiter, USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { AUDIO_MIME, cleanMusicTrackTitle, COVER, parseMusicTrackFilename, streamableAudioSql } from './music.ts';
 import { streamAudioWithProfile } from './music-audio.ts';
@@ -813,6 +813,8 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
     return reply.header('cache-control', 'no-store').type(out.contentType).send(out.body);
   };
 
+  const wrong = createAuthRateLimiter(30, 10 * 60_000);
+  const wrongFrom = new Map<string, { blockedUntil: number }>(); // ponytail: one entry per blocked address, cleared on restart
   const handleSubsonic = async (req: FastifyRequest<{ Params: { op: string } }>, reply: FastifyReply) => {
     const op = req.params.op.replace(/\.view$/i, '');
     // Repeated query keys arrive as arrays and JSON bodies can hold anything: keep the first string so handlers never see a non-string.
@@ -826,8 +828,12 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
       }
     }
 
+    // Wrong passwords and keys are counted per address: 30 in ten minutes, then every sign-in from there waits.
+    const from = `rest:${authClientIp(req)}`;
+    if ((wrongFrom.get(from)?.blockedUntil ?? 0) > Date.now()) return reply.code(429).header('retry-after', '600').send({ error: 'Too many wrong passwords. Wait ten minutes and try again.' });
     const user = await authenticateSubsonic(params, req);
     if (!user) {
+      if (!wrong.check(from).allowed) wrongFrom.set(from, { blockedUntil: Date.now() + 10 * 60_000 });
       return sendSubsonic(reply, params, { error: { code: 40, message: 'Wrong username or password' } }, 'failed');
     }
     // /rest is outside the /api guard, so the library check for music is made here.
