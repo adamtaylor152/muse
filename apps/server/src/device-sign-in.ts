@@ -1,0 +1,157 @@
+// Signing in a TV or other app without typing a password on it. The device asks for a code and shows it; someone
+// signed in to Muse on a phone or computer types the code (or scans the QR that carries it), sees which device is
+// asking and approves; the device, which has been asking in the meantime, then collects a token of its own.
+//
+//   - The device holds a secret (`deviceCode`) the person never sees. Only it can collect the token, and only once.
+//   - The code on screen (`userCode`) says nothing by itself: it must be approved by a signed-in person, who is
+//     shown the device's name and where it is asking from before they approve.
+//   - Codes last ten minutes, are stored hashed, and guesses are limited per person and per address.
+//   - The token is the same kind an app gets by QR pairing (music-mobile.ts): it acts as the person who approved it,
+//     inside their libraries and limits, shows on the Devices page, and is ended by signing the device out there.
+import { randomBytes } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { authClientIp, authEvents, createAuthRateLimiter, hashToken, recordAuthEvent } from './auth.ts';
+
+const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I: read off a TV across a room
+export const CODE_TTL_MINUTES = 10;
+const POLL_SECONDS = 3;
+const MAX_PENDING = 200;
+// The same lifetimes as an app paired by QR, so one refresh route serves both.
+const ACCESS_DAYS = 15;
+const REFRESH_DAYS = 180;
+export const DEVICE_PLATFORMS = ['tvos', 'androidtv', 'firetv', 'ios', 'ipados', 'android', 'other'] as const;
+
+const newUserCode = () => { const b = randomBytes(8); return Array.from(b, (x) => ALPHABET[x % ALPHABET.length]).join(''); };
+/** As typed: any case, with or without the dash or spaces. */
+const normalize = (raw: string) => raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+const shown = (code: string) => `${code.slice(0, 4)}-${code.slice(4)}`;
+
+const text = (max: number) => ({ type: 'string', minLength: 1, maxLength: max, pattern: '^[^\\u0000-\\u001f\\u007f]+$' }) as const;
+const codeBody = { type: 'object', required: ['userCode'], additionalProperties: false, properties: { userCode: { type: 'string', minLength: 8, maxLength: 16 } } } as const;
+
+type Pending = { id: string; deviceName: string; platform: string; address: string | null; expiresAt: string };
+
+export function deviceSignInRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  const starts = createAuthRateLimiter(10, 10 * 60_000);   // codes one address may ask for
+  const polls = createAuthRateLimiter(600, 10 * 60_000);   // a device asks every few seconds for ten minutes
+  // Wrong codes one person, or one address, may try: 10 in 15 minutes. Right ones are not counted.
+  const wrong = new Map<string, number[]>();
+  const recent = (key: string) => (wrong.get(key) ?? []).filter((t) => t > Date.now() - 15 * 60_000);
+  const missed = (key: string) => {
+    wrong.set(key, [...recent(key), Date.now()]);
+    if (wrong.size > 2000) for (const k of wrong.keys()) if (!recent(k).length) wrong.delete(k);
+  };
+  const limited = (reply: { header: (k: string, v: string) => unknown; code: (n: number) => { send: (b: object) => unknown } }, rate: { retryAfterSec: number }, error: string) => {
+    reply.header('retry-after', String(rate.retryAfterSec));
+    return reply.code(429).send({ error });
+  };
+
+  /** A device asks to be signed in. Public: it has nothing to sign in with yet. */
+  app.post<{ Body: { clientDeviceId: string; deviceName: string; platform: (typeof DEVICE_PLATFORMS)[number]; appVersion?: string } }>('/api/auth/device/start', {
+    schema: { body: { type: 'object', required: ['clientDeviceId', 'deviceName', 'platform'], additionalProperties: false, properties: {
+      clientDeviceId: text(120), deviceName: text(60), platform: { enum: DEVICE_PLATFORMS }, appVersion: text(40),
+    } } },
+  }, async (req, reply) => {
+    const rate = starts.check(`device-start:${authClientIp(req)}`);
+    if (!rate.allowed) return limited(reply, rate, 'Too many sign-in codes asked for. Wait a few minutes and try again.');
+    if (!(await db.query(`select 1 from app_user limit 1`)).rowCount) return reply.code(409).send({ error: 'This server has no accounts yet. Finish setting it up in a browser first.' });
+    await db.query(`delete from device_sign_in where expires_at < now() - interval '1 hour'`);
+    const { rows: [n] } = await db.query<{ n: number }>(`select count(*)::int as n from device_sign_in where expires_at > now() and redeemed_at is null`);
+    if (n!.n >= MAX_PENDING) return reply.code(429).send({ error: 'Too many devices are waiting to sign in. Try again in a few minutes.' });
+    const [userCode, deviceCode] = [newUserCode(), `muse_dc_${randomBytes(32).toString('base64url')}`];
+    const { rows: [row] } = await db.query<{ expiresAt: string }>(
+      `insert into device_sign_in (user_code_hash, device_code_hash, client_device_id, device_name, platform, app_version, address, expires_at)
+       values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(mins => $8)) returning expires_at as "expiresAt"`,
+      [hashToken(userCode), hashToken(deviceCode), req.body.clientDeviceId, req.body.deviceName.trim(), req.body.platform, req.body.appVersion?.trim() || null, authClientIp(req), CODE_TTL_MINUTES]);
+    return reply.code(201).send({
+      userCode: shown(userCode), deviceCode,
+      // Where the person approves it, relative to the address they use for Muse. A QR code of this path on that address saves the typing.
+      approvePath: `/#/settings?s=devices&code=${shown(userCode)}`,
+      expiresAt: new Date(row!.expiresAt).toISOString(), pollSeconds: POLL_SECONDS,
+    });
+  });
+
+  /**
+   * The device asks whether it has been approved. `pending` until someone decides; `approved` once, with the token;
+   * after that, and for a refused, used, expired or unknown code, 410: start again.
+   */
+  app.post<{ Body: { deviceCode: string } }>('/api/auth/device/poll', {
+    schema: { body: { type: 'object', required: ['deviceCode'], additionalProperties: false, properties: { deviceCode: { type: 'string', minLength: 20, maxLength: 120 } } } },
+  }, async (req, reply) => {
+    const rate = polls.check(`device-poll:${authClientIp(req)}`);
+    if (!rate.allowed) return limited(reply, rate, 'Asking too often. Wait a few minutes and try again.');
+    const c = await db.connect();
+    try {
+      await c.query('begin');
+      const { rows: [row] } = await c.query<{ id: string; approvedBy: string | null; decided: boolean; clientDeviceId: string; deviceName: string; platform: string; appVersion: string | null }>(
+        `select id, approved_by as "approvedBy", decided_at is not null as decided, client_device_id as "clientDeviceId", device_name as "deviceName", platform, app_version as "appVersion"
+           from device_sign_in where device_code_hash = $1 and redeemed_at is null and expires_at > now() for update`, [hashToken(req.body.deviceCode)]);
+      const gone = async () => { await c.query('rollback'); return reply.code(410).send({ error: 'This sign-in code has expired, was refused or has been used. Start again.', code: 'device-code-gone' }); };
+      if (!row) return await gone();
+      if (!row.decided) { await c.query('rollback'); return reply.code(202).send({ status: 'pending', pollSeconds: POLL_SECONDS }); }
+      // Refused, or the person who approved has since been removed (the row goes with them) or signed out everywhere.
+      const { rows: [user] } = row.approvedBy
+        ? await c.query<{ id: string; username: string; avatar: string | null }>(`select id, username, avatar from app_user where id = $1`, [row.approvedBy]) : { rows: [] };
+      if (!user) { await c.query(`update device_sign_in set redeemed_at = now() where id = $1`, [row.id]); await c.query('commit'); return reply.code(410).send({ error: 'This sign-in was refused. Start again.', code: 'device-code-gone' }); }
+      // One sign-in per device and person: signing the same device in again replaces its earlier token.
+      const { rows: earlier } = await c.query<{ hash: string }>(
+        `update mobile_device set revoked_at = now() where owner_key = $1 and client_device_id = $2 and revoked_at is null returning access_token_hash as hash`, [user.id, row.clientDeviceId]);
+      const [accessToken, refreshToken] = [`muse_ma_${randomBytes(32).toString('base64url')}`, `muse_mr_${randomBytes(32).toString('base64url')}`];
+      const { rows: [device] } = await c.query<{ id: string; accessExpiresAt: string; refreshExpiresAt: string }>(
+        `insert into mobile_device (user_id, owner_key, client_device_id, device_name, platform, app_version, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at)
+         values ($1::uuid, $1::text, $2, $3, $4, $5, $6, $7, now() + make_interval(days => $8), now() + make_interval(days => $9))
+         returning id, access_expires_at as "accessExpiresAt", refresh_expires_at as "refreshExpiresAt"`,
+        [user.id, row.clientDeviceId, row.deviceName, row.platform, row.appVersion, hashToken(accessToken), hashToken(refreshToken), ACCESS_DAYS, REFRESH_DAYS]);
+      await c.query(`update device_sign_in set redeemed_at = now() where id = $1`, [row.id]);
+      await c.query('commit');
+      for (const e of earlier) authEvents.emit('session-revoked', e.hash);
+      await recordAuthEvent(db, { userId: user.id, kind: 'sign-in', device: row.deviceName, address: authClientIp(req) });
+      return {
+        status: 'approved', deviceId: device!.id,
+        accessToken, accessExpiresAt: new Date(device!.accessExpiresAt).toISOString(),
+        refreshToken, refreshExpiresAt: new Date(device!.refreshExpiresAt).toISOString(),
+        user: { id: user.id, username: user.username, avatar: user.avatar },
+      };
+    } catch (e) {
+      await c.query('rollback').catch(() => undefined);
+      throw e;
+    } finally {
+      c.release();
+    }
+  });
+
+  /** The code as a signed-in person typed it: the device waiting on it, or undefined. Every try counts against them and their address. */
+  const find = async (req: Parameters<typeof authClientIp>[0] & { user?: { id: string } }, reply: Parameters<typeof limited>[0], raw: string): Promise<Pending | undefined> => {
+    const keys = [`u:${req.user!.id}`, `a:${authClientIp(req)}`];
+    if (keys.some((k) => recent(k).length >= 10)) { limited(reply, { retryAfterSec: 900 }, 'Too many wrong codes. Wait 15 minutes and try again.'); return undefined; }
+    const { rows: [row] } = await db.query<Pending>(
+      `select id, device_name as "deviceName", platform, address, expires_at as "expiresAt" from device_sign_in
+        where user_code_hash = $1 and decided_at is null and expires_at > now()`, [hashToken(normalize(raw))]);
+    if (!row) {
+      keys.forEach(missed);
+      reply.code(404).send({ error: 'That code is not waiting to sign in. Check it against the device, or start again there.' });
+      return undefined;
+    }
+    return row;
+  };
+
+  /** Which device a code belongs to, so the person can see what they are about to sign in. Changes nothing. */
+  app.post<{ Body: { userCode: string } }>('/api/devices/sign-in/check', { schema: { body: codeBody } }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    const row = await find(req, reply, req.body.userCode);
+    return row ? { deviceName: row.deviceName, platform: row.platform, address: row.address, expiresAt: new Date(row.expiresAt).toISOString() } : reply;
+  });
+
+  /** Sign that device in as the person approving (the profile they are on), or refuse it. */
+  for (const verdict of ['approve', 'refuse'] as const) {
+    app.post<{ Body: { userCode: string } }>(`/api/devices/sign-in/${verdict}`, { schema: { body: codeBody } }, async (req, reply) => {
+      if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+      const row = await find(req, reply, req.body.userCode);
+      if (!row) return reply;
+      const { rowCount } = await db.query(`update device_sign_in set decided_at = now(), approved_by = $2 where id = $1 and decided_at is null and expires_at > now()`,
+        [row.id, verdict === 'approve' ? req.user.id : null]);
+      return rowCount ? { ok: true, deviceName: row.deviceName } : reply.code(404).send({ error: 'That code is no longer waiting. Start again on the device.' });
+    });
+  }
+}

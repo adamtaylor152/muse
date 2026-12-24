@@ -215,7 +215,7 @@ export function PersonAccess({ u, patch }: { u: Limited; patch: (body: object) =
 type Device = { id: string; kind: 'browser' | 'app'; name: string; platform: string | null; version: string | null; userId: string; username: string; address: string | null; createdAt: string; lastSeenAt: string; current: boolean };
 type SignIn = { id: string; at: string; kind: 'sign-in' | 'sign-in-failed' | 'sign-out' | 'signed-out'; device: string | null; address: string | null; userId: string | null; username: string | null };
 
-const PLATFORM: Record<string, string> = { ios: 'iPhone or iPad app', android: 'Android app', tvos: 'Apple TV app', androidtv: 'Android TV app' };
+const PLATFORM: Record<string, string> = { ios: 'iPhone app', ipados: 'iPad app', android: 'Android app', tvos: 'Apple TV app', androidtv: 'Android TV app', firetv: 'Fire TV app' };
 const SIGN_IN: Record<SignIn['kind'], [string, 'ok' | 'bad' | 'muted' | 'warn']> = {
   'sign-in': ['Signed in', 'ok'], 'sign-in-failed': ['Sign-in failed', 'bad'], 'sign-out': ['Signed out', 'muted'], 'signed-out': ['Signed out from Devices', 'warn'],
 };
@@ -264,6 +264,64 @@ function DeviceRow({ d, owner, reload }: { d: Device; owner?: string; reload: ()
   );
 }
 
+type Asking = { userCode: string; deviceName: string; platform: string; address: string | null };
+
+/** Sign in a TV or other app by the code it shows: type the code, see which device is asking, then allow it or not. */
+function DeviceSignIn({ reload }: { reload: () => void }) {
+  // A QR code on the TV opens this page with the code already in the address.
+  const fromLink = new URLSearchParams(location.hash.split('?')[1] ?? '').get('code') ?? '';
+  const [code, setCode] = useState(fromLink);
+  const [asking, setAsking] = useState<Asking | null>(null);
+  const [busy, setBusy] = useState(false);
+  const send = async <T,>(what: 'check' | 'approve' | 'refuse', userCode: string) => {
+    setBusy(true);
+    try { return await api<T>(`/devices/sign-in/${what}`, { method: 'POST', json: { userCode } }); }
+    catch (e) { toast((e as Error).message); return undefined; }
+    finally { setBusy(false); }
+  };
+  const check = async (e?: FormEvent) => {
+    e?.preventDefault();
+    const found = await send<Omit<Asking, 'userCode'>>('check', code);
+    if (found) setAsking({ ...found, userCode: code });
+  };
+  useEffect(() => { if (fromLink) void check(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const decide = async (what: 'approve' | 'refuse') => {
+    if (!asking) return;
+    const done = await send<{ deviceName: string }>(what, asking.userCode);
+    if (done) toast(what === 'approve' ? `${done.deviceName} is signed in.` : `${done.deviceName} was not signed in.`);
+    setAsking(null);
+    setCode('');
+    if (fromLink) history.replaceState(null, '', '#/settings?s=devices'); // the code is spent: a reload should not look it up again
+    reload();
+  };
+  return (
+    <Panel title="Sign in a TV or app" lede="Open Muse 360 on the device, choose to sign in with a code, then type the code it shows here.">
+      {asking ? (
+        <div className="row device-asking" role="group" aria-label="Device asking to sign in">
+          <div className="row-main">
+            <span className="row-title">{asking.deviceName}</span>
+            <small className="muted">{[PLATFORM[asking.platform] ?? 'App', asking.address && `Asking from ${asking.address}`, 'It will be signed in as you, on the profile you’re using now.'].filter(Boolean).join(' · ')}</small>
+          </div>
+          <div className="row-actions">
+            <button type="button" className="pill pill-white pill-sm" disabled={busy} onClick={() => decide('approve')}>Sign it in</button>
+            <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => decide('refuse')}>Don’t sign in</button>
+          </div>
+        </div>
+      ) : (
+        <form onSubmit={check}>
+          <SettingRow label="Code on the device" hint="Eight letters and numbers. It works for ten minutes."
+            control={(ids) => (
+              <span className="device-code">
+                <input {...ids} value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} placeholder="ABCD-2345" maxLength={16} autoComplete="off" autoCapitalize="characters" spellCheck={false} inputMode="text" />
+                <button className="pill pill-white pill-sm" disabled={busy || code.replace(/[^A-Za-z0-9]/g, '').length < 8}>Find device</button>
+              </span>
+            )} />
+        </form>
+      )}
+    </Panel>
+  );
+}
+
 export function Devices() {
   const me = useMe();
   const admin = !!me && canDo(me, 'admin');
@@ -286,6 +344,7 @@ export function Devices() {
             : data ? <Empty>You’re using a key or an app sign-in that isn’t listed as a device.</Empty> : null}
         {mine.length > 0 && <p className="settings-note">If you don’t recognise one, sign it out and change your password.</p>}
       </Panel>
+      <DeviceSignIn reload={reload} />
       {others.size > 0 && (
         <Panel title={admin ? 'Everyone else' : 'Your profiles'} lede={admin ? 'Devices other people are signed in on.' : 'Devices signed in to the profiles on your account.'}>
           {[...others].map(([userId, list]) => (

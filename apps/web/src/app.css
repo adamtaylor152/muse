@@ -7052,6 +7052,9 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 .profile-proof-row input { flex: 1; min-width: 140px; }
 .profile-pin input { width: 132px; }
 .device-rename input { flex: 1; min-width: 160px; max-width: 320px; }
+.device-code { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.device-code input { width: 13ch; font-family: var(--font-mono, ui-monospace, monospace); letter-spacing: 0.08em; text-transform: uppercase; }
+.device-asking { padding: 12px 0; }
 .device-group + .device-group { margin-top: 22px; }
 .device-group > header { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
 .device-group > header h4 { flex: 1; margin: 0; font-family: var(--font); font-size: 14px; font-weight: 600; letter-spacing: 0; }
