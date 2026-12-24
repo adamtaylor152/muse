@@ -150,6 +150,7 @@ The API hides indexer and client secrets; reading the database or a backup fills
 
 ## Things MUSE serves to other apps
 
+- **Muse's own TV and mobile apps** use the Muse Playback API, version 1 (`/api/v1`): sign-in by a code shown on the device, browsing, a play plan and playback reports. Its contract, with a compatibility promise, is in [API.md](API.md#muse-playback-api-version-1-client-apits-device-sign-ints). It is Muse's own design, not another media server's API; apps written for other servers do not work with it.
 - **API keys** for scripts and apps (`X-Api-Key`), see [API.md](API.md).
 - **iCalendar feed**: `GET /api/calendar.ics?key=…`.
 - **Live events**: `GET /api/events` (Server-Sent Events).

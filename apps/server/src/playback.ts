@@ -208,7 +208,9 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (!file) return reply.code(404).send({ error: 'File not found' });
     if (b.unitId && !file.unitId) return reply.code(400).send({ error: 'That episode or track is not in this file' });
     const duration = file.durationMs && file.durationMs < 2_000_000_000 ? Math.round(file.durationMs) : b.durationMs ?? null;
-    const d = b.device ?? {};
+    // A TV or app signed in as a device (device-sign-in.ts) need not describe itself again: its sign-in says what it is.
+    const d = b.device ?? (req.mobileDeviceId ? (await db.query<NonNullable<StartBody['device']>>(
+      `select id::text, device_name as name, platform, app_version as version from mobile_device where id = $1`, [req.mobileDeviceId])).rows[0] : undefined) ?? {};
     const deviceId = d.id || undefined; // an empty id is no id
     const player = { id: deviceId, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip };
     // Counting, replacing the player's earlier session and adding the new one happen under one lock per household,
