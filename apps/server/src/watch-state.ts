@@ -15,7 +15,15 @@ export type WatchTarget = { workId: string; unitId: string | null };
  */
 export type WatchingConfig = { watchedPercent: number; resumeAfterSeconds: number; continueDays: number };
 export const WATCHING_DEFAULTS: WatchingConfig = { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 60 };
-export const getWatchingConfig = async (db: Db): Promise<WatchingConfig> => ({ ...WATCHING_DEFAULTS, ...(await getSetting<Partial<WatchingConfig>>(db, 'watching')) });
+/** What a saved value may be. At 100% nothing would ever count: players stop reporting just short of the end. */
+const WATCHING_RANGE: Record<keyof WatchingConfig, [number, number]> = { watchedPercent: [50, 99], resumeAfterSeconds: [0, 600], continueDays: [1, 365] };
+const watchingKeys = Object.keys(WATCHING_RANGE) as (keyof WatchingConfig)[];
+/** The saved lines, each falling back to its default when it is missing or not a whole number in range (a restored or hand-edited row). */
+export async function getWatchingConfig(db: Db): Promise<WatchingConfig> {
+  const saved = (await getSetting<Partial<Record<keyof WatchingConfig, unknown>>>(db, 'watching')) ?? {};
+  const ok = (k: keyof WatchingConfig) => Number.isInteger(saved[k]) && (saved[k] as number) >= WATCHING_RANGE[k][0] && (saved[k] as number) <= WATCHING_RANGE[k][1];
+  return Object.fromEntries(watchingKeys.map((k) => [k, ok(k) ? saved[k] : WATCHING_DEFAULTS[k]])) as WatchingConfig;
+}
 
 /**
  * Marks a film, a whole show, one season or one episode watched or not for one person. A whole show means its regular
@@ -222,9 +230,7 @@ export function watchStateRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
   app.get('/api/settings/watching', async (req, reply) => (can(req.user, 'admin') ? getWatchingConfig(db) : reply.code(403).send({ error: 'Only an admin can see these settings' })));
   app.put<{ Body: Partial<WatchingConfig> }>('/api/settings/watching', {
     schema: { body: { type: 'object', additionalProperties: false, properties: {
-      watchedPercent: { type: 'integer', minimum: 50, maximum: 100 },
-      resumeAfterSeconds: { type: 'integer', minimum: 0, maximum: 600 },
-      continueDays: { type: 'integer', minimum: 1, maximum: 365 },
+      ...Object.fromEntries(watchingKeys.map((k) => [k, { type: 'integer', minimum: WATCHING_RANGE[k][0], maximum: WATCHING_RANGE[k][1] }])),
     } } },
   }, async (req) => {
     const next = { ...(await getWatchingConfig(db)), ...req.body };

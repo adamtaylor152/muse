@@ -253,6 +253,14 @@ test('the household sets where watched, resume and Continue watching draw their 
   assert.deepEqual(await mine(spring), [['resume', 120_000]]);
   assert.equal((await set('boss', { continueDays: 7 })).statusCode, 200);
   assert.deepEqual(await mine(spring), []);
+  // A saved value that is not a whole number in range (a restored or hand-edited row) falls back to its default, line by line.
+  assert.equal((await set('boss', { watchedPercent: 100 })).statusCode, 400);
+  assert.equal((await set('boss', { continueDays: 7.5 })).statusCode, 400);
+  assert.deepEqual((await set('boss', { other: 1 })).json(), { watchedPercent: 75, resumeAfterSeconds: 30, continueDays: 7 }, 'a key that is not one of the three is dropped');
+  await db.query(`update setting set value = $1 where key = 'watching'`, [JSON.stringify({ watchedPercent: null, resumeAfterSeconds: 'soon', continueDays: 30 })]);
+  assert.deepEqual((await app.inject({ url: '/api/settings/watching', headers: as('boss') })).json(), { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 30 });
+  const cosmos = await movie('Cosmos Laundromat');
+  assert.equal(await play(cosmos, 60_000), false, 'a broken watched line does not mark everything watched');
   // Back to the usual lines.
   assert.equal((await set('boss', { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 60 })).statusCode, 200);
 });

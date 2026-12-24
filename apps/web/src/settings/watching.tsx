@@ -8,19 +8,26 @@ type Watching = { watchedPercent: number; resumeAfterSeconds: number; continueDa
 export function Watching() {
   const { data, error, reload } = useApi<Watching>('/settings/watching');
   if (!data) return error ? <Panel title="Watched and resume" bare><LoadError what="these settings" error={error} retry={reload} /></Panel> : null;
-  const whole = (v: string | undefined, fallback: number) => (Number.isFinite(Number(v)) && v?.trim() ? Math.round(Number(v)) : fallback);
+  // A box left empty, or a number outside its range, is said out loud and nothing is saved.
+  const whole = (v: string | undefined, what: string, min: number, max: number) => {
+    const n = v?.trim() ? Number(v) : NaN;
+    if (!Number.isInteger(n) || n < min || n > max) throw new Error(`“${what}” needs a whole number from ${min} to ${max}.`);
+    return n;
+  };
   return (
     <Panel title="Watched and resume" bare>
       <Form
         initial={{ watchedPercent: String(data.watchedPercent), resumeAfterSeconds: String(data.resumeAfterSeconds), continueDays: String(data.continueDays) }}
         fields={[
-          { name: 'watchedPercent', label: 'Counts as watched at', type: 'number', unit: '% played', hint: 'A film or episode played this far is marked watched and no longer offers to resume. From 50 to 100; 90 skips most end credits.' },
-          { name: 'resumeAfterSeconds', label: 'Offer to resume after', type: 'number', unit: 'seconds', hint: 'Stopping earlier than this starts from the beginning next time. From 0 to 600.' },
+          { name: 'watchedPercent', label: 'Counts as watched at', type: 'number', unit: '% played', hint: 'A film or episode played this far is marked watched and no longer offers to resume. From 50 to 99; 90 skips most end credits.' },
+          { name: 'resumeAfterSeconds', label: 'Add to Continue watching after', type: 'number', unit: 'seconds', hint: 'Something stopped sooner than this is left out of the Continue watching row. From 0 to 600.' },
           { name: 'continueDays', label: 'Keep in Continue watching for', type: 'number', unit: 'days', hint: 'A title nobody has gone back to for this long leaves the Continue watching row. From 1 to 365.' },
         ]}
         onSubmit={async (v) => {
           await api('/settings/watching', { method: 'PUT', json: {
-            watchedPercent: whole(v.watchedPercent, data.watchedPercent), resumeAfterSeconds: whole(v.resumeAfterSeconds, data.resumeAfterSeconds), continueDays: whole(v.continueDays, data.continueDays),
+            watchedPercent: whole(v.watchedPercent, 'Counts as watched at', 50, 99),
+            resumeAfterSeconds: whole(v.resumeAfterSeconds, 'Add to Continue watching after', 0, 600),
+            continueDays: whole(v.continueDays, 'Keep in Continue watching for', 1, 365),
           } });
           toast('Saved.');
           reload();
