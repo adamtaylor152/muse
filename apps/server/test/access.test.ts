@@ -110,6 +110,8 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await get(`/api/video/play/${open.id}`, none)).statusCode, 404);
   assert.equal((await app.inject({ method: 'PUT', url: '/api/me/play-target', headers: guest, payload: { target: 'plex' } })).statusCode, 200, 'their own setting');
   assert.deepEqual((await get('/api/me/play-target', guest)).json(), { target: 'plex' });
+  assert.equal((await app.inject({ method: 'PATCH', url: '/api/me/playback-preferences', headers: guest, payload: { subtitleMode: 'always' } })).statusCode, 200, 'their own playback choices');
+  assert.equal((await get('/api/me/playback-preferences', guest)).json().account.subtitleMode, 'always');
   assert.equal((await get(`/api/works/${open.id}`, guest)).statusCode, 200);
   assert.equal((await get(`/api/works/${open.id}`, none)).statusCode, 404);
   assert.equal((await app.inject({ method: 'POST', url: '/api/playback/sessions', headers: guest, payload: { fileId: open.fileId } })).statusCode, 201);
