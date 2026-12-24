@@ -105,14 +105,15 @@ test('each person keeps their own choices, a device can override them, and the p
   const decide = async (who: { cookie: string }, extra: object = {}) => {
     const r = await call('POST', '/api/playback/decision', who, { fileId, profile, ...extra });
     assert.equal(r.statusCode, 200, r.body);
-    return r.json() as { decision: string; quality: { maxKbps: number | null; over: boolean }; selected: { audioStreamIndex: number | null; subtitleStreamIndex: number | null }; preferences: { audioLanguage: string | null } };
+    return r.json() as { decision: string; reasons: { code: string }[]; refusal: string | null; convert: { video: string; audio: string }; quality: { maxKbps: number | null; over: boolean }; selected: { audioStreamIndex: number | null; subtitleStreamIndex: number | null }; preferences: { audioLanguage: string | null } };
   };
   const bobs = await decide(bob);
   assert.deepEqual([bobs.decision, bobs.selected, bobs.quality, bobs.preferences.audioLanguage], ['direct play', { audioStreamIndex: 1, subtitleStreamIndex: null }, { maxKbps: null, over: false }, null], 'no choices: the file as it is');
   const anns = await decide(ann);
   assert.deepEqual(anns.selected, { audioStreamIndex: 2, subtitleStreamIndex: 3 }, 'her French audio and full subtitles');
   assert.equal(anns.preferences.audioLanguage, 'fr', 'the choices come back to every client');
-  assert.deepEqual([anns.decision, anns.quality], ['direct play', { maxKbps: 4000, over: true }], 'over the quality she chose for home: said so, and still playable');
+  assert.deepEqual([anns.decision, anns.quality, anns.reasons.map((r: { code: string }) => r.code), anns.refusal, anns.convert.video], ['transcode', { maxKbps: 4000, over: true }, ['quality'], null, 'h264'],
+    'over the quality she chose for home: converted to fit, never refused');
   assert.equal((await decide(ann, { audioStreamIndex: 1 })).selected.audioStreamIndex, 1, 'a track asked for outright wins over the preference');
   assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile: { ...profile, audioTrackSwitching: false } })).json().selected.audioStreamIndex, 1, 'a client that cannot switch tracks is not made to convert for a preference');
   await call('PATCH', `${P}?device=projector`, ann, { homeQualityKbps: 40000 });
@@ -124,9 +125,9 @@ test('each person keeps their own choices, a device can override them, and the p
   await add(4, 'audio', 'dts', 'deu');
   await call('PATCH', `${P}?device=den`, ann, { audioLanguage: 'de', subtitleMode: 'forced' });
   const den = await decide(ann, { deviceId: 'den' });
-  assert.deepEqual([den.decision, den.selected.audioStreamIndex], ['direct play', 1], 'the file’s own audio, played as it is');
+  assert.deepEqual([den.reasons.map((r: { code: string }) => r.code), den.convert.audio, den.selected.audioStreamIndex], [['quality'], 'copy', 1], 'the file’s own audio, as it is (only her quality choice converts the picture)');
   const dts = (await call('POST', '/api/playback/decision', ann, { fileId, deviceId: 'den', profile: { ...profile, audio: [{ codec: 'aac' }, { codec: 'dts' }] } })).json();
-  assert.deepEqual([dts.decision, dts.selected.audioStreamIndex], ['direct play', 4], 'a client that plays DTS gets the German');
+  assert.deepEqual([dts.reasons.map((r: { code: string }) => r.code), dts.selected.audioStreamIndex], [['quality'], 4], 'a client that plays DTS gets the German');
   assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile, audioStreamIndex: 99 })).statusCode, 400, 'an unknown track is still refused');
   assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile, deviceId: 'bad\u0001id' })).statusCode, 400);
 

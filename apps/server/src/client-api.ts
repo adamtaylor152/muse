@@ -9,6 +9,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { scopeFor, withinScope, type Scope } from './access.ts';
+import { playsAsItIs, type DecisionReason } from './playback-decision.ts';
 import { signedStreamUrl, playTarget } from './video.ts';
 import { continueWatching } from './watch-state.ts';
 
@@ -223,10 +224,11 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       payload: { fileId: target.file.id, profile, ...(audioStreamIndex !== undefined ? { audioStreamIndex } : {}), ...(deviceId ? { deviceId } : {}) },
     });
     if (answer.statusCode !== 200) return reply.code(answer.statusCode).send(answer.json());
-    const decision = answer.json() as { decision: string; refusal?: string | null };
+    const decision = answer.json() as { decision: string; reasons: DecisionReason[]; refusal?: string | null };
     const base = { ...what, fileId: target.file.id, durationMs: target.file.durationMs, startPositionMs: target.watched ? 0 : target.positionMs, decision };
-    // Only a file this client can play as it is has an address to play today; converting comes with the transcoder.
-    if (decision.refusal || decision.decision !== 'direct play') {
+    // Only a file this client can play as it is has an address to play today (a file only the person's chosen quality
+    // would convert still plays as it is); converted streams are not offered through this route yet.
+    if (decision.refusal || !playsAsItIs(decision)) {
       return { ...base, playable: false, reason: decision.refusal ? 'refused' : 'needs-converting', message: decision.refusal ?? 'This device cannot play this file as it is, and Muse cannot convert it yet.' };
     }
     const signed = await signedStreamUrl(db, target.file.id, req.user.id);

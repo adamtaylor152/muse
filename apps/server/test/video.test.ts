@@ -10,7 +10,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
-import { decidePlayback, hdrPlayable, type CapabilityProfile } from '../src/playback-decision.ts';
+import { capToQuality, decidePlayback, hdrPlayable, playsAsItIs, type CapabilityProfile } from '../src/playback-decision.ts';
 import type { FileStream } from '../src/streams.ts';
 import { signedStreamUrl, SIGNED_URL_TTL_SEC } from '../src/video.ts';
 import { skip as noDb, testDb, url } from './db.ts';
@@ -41,7 +41,7 @@ test('the decision: direct play, or what stands in the way and what would fix it
   assert.deepEqual(verdict('/m/Film.mp4', [h264, aac]), ['direct play', null, []]);
   assert.deepEqual(verdict('/m/Film.M4V', [h264, aac]), ['direct play', null, []], 'm4v is mp4');
   assert.deepEqual(verdict('/m/Film.mkv', [h264, aac]), ['direct play', null, []]);
-  assert.deepEqual(verdict('/m/Film.avi', [h264, aac]), ['transcode', 'remux', ['container']]);
+  assert.deepEqual(verdict('/m/Film.avi', [h264, aac]), ['remux', 'remux', ['container']]);
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...h264, codec: 'hevc' }, aac]), ['transcode', 'video', ['video-codec']]);
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...h264, width: 7680, height: 4320 }, aac]), ['transcode', 'video', ['video-resolution']]);
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...h264, bitDepth: 10 }, aac]), ['transcode', 'video', ['video-bit-depth']]);
@@ -51,18 +51,48 @@ test('the decision: direct play, or what stands in the way and what would fix it
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['dv'] }, aac]), ['transcode', 'video', ['hdr']], 'Dolby Vision alone needs a Dolby Vision client');
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['hlg'] }, aac]), ['transcode', 'video', ['hdr']]);
   assert.deepEqual([hdrPlayable(['hdr10plus'], ['hdr10']), hdrPlayable(['dv', 'hlg'], ['hdr10']), hdrPlayable(['dv'], ['dv']), hdrPlayable([], undefined), hdrPlayable(['hdr10'], undefined)], [true, false, true, true, false]);
-  assert.deepEqual(verdict('/m/Film.mkv', [h264, { ...aac, codec: 'truehd', channels: 8 }]), ['transcode', 'audio', ['audio-codec']]);
-  assert.deepEqual(verdict('/m/Film.mkv', [h264, { ...aac, channels: 8 }]), ['transcode', 'audio', ['audio-channels']]);
+  assert.deepEqual(verdict('/m/Film.mkv', [h264, { ...aac, codec: 'truehd', channels: 8 }]), ['transcode audio', 'audio', ['audio-codec']]);
+  assert.deepEqual(verdict('/m/Film.mkv', [h264, { ...aac, channels: 8 }]), ['transcode audio', 'audio', ['audio-channels']]);
   assert.deepEqual(verdict('/m/Film.avi', [{ ...h264, codec: 'mpeg4' }, { ...aac, codec: 'dts' }]), ['transcode', 'video', ['container', 'video-codec', 'audio-codec']], 'every reason, and the costliest fix');
   assert.deepEqual(verdict('/m/Film.mkv', []), ['transcode', 'video', ['unreadable']]);
   assert.deepEqual(verdict('/m/Clip.mp4', [h264]), ['direct play', null, []], 'no sound is fine');
+
+  // What converting does: streams the client can play are copied, the rest re-encoded.
+  const convert = (path: string, streams: FileStream[], opts = {}) => decidePlayback({ path }, streams, chrome, opts).convert;
+  assert.deepEqual(convert('/m/Film.avi', [h264, aac]), { video: 'copy', audio: 'copy', height: null, videoKbps: null });
+  assert.deepEqual(convert('/m/Film.mkv', [h264, { ...aac, codec: 'dts' }]), { video: 'copy', audio: 'aac', height: null, videoKbps: null });
+  assert.deepEqual(convert('/m/Film.mkv', [h264, { ...aac, codec: 'opus' }]), { video: 'copy', audio: 'aac', height: null, videoKbps: null }, 'Opus plays here, but is not copied into the converted stream');
+  assert.deepEqual(convert('/m/Film.mkv', [{ ...h264, codec: 'hevc', width: 3840, height: 2160 }, aac]), { video: 'h264', audio: 'copy', height: 1080, videoKbps: 11_808 });
+  assert.deepEqual(convert('/m/Clip.avi', [{ ...h264, height: 480 }]), { video: 'copy', audio: null, height: null, videoKbps: null });
+  assert.equal(convert('/m/Film.mkv', []), null);
+  // No keyframe index to cut a copied picture by: the picture is re-encoded, and the decision says so.
+  const unindexed = decidePlayback({ path: '/m/Film.avi' }, [h264, aac], chrome, { canCopyVideo: false });
+  assert.deepEqual([unindexed.decision, unindexed.needs, unindexed.reasons.map((r) => r.code), unindexed.convert?.video], ['transcode', 'video', ['container', 'video-copy'], 'h264']);
+  // The decision, what it needs and its reasons always agree with what converting does, also for streams this client
+  // plays but the converted stream cannot carry.
+  const webm = { ...chrome, video: [...chrome.video, { codec: 'vp9' }], audio: [...chrome.audio, { codec: 'opus' }] };
+  const kinds = (path: string, streams: FileStream[], opts = {}) => { const d = decidePlayback({ path }, streams, webm, opts); return [d.decision, d.needs, d.reasons.map((r) => r.code)]; };
+  assert.deepEqual(kinds('/m/Film.avi', [{ ...h264, codec: 'vp9' }, aac]), ['transcode', 'video', ['container', 'video-copy']]);
+  assert.deepEqual(kinds('/m/Film.avi', [h264, { ...aac, codec: 'opus' }]), ['transcode audio', 'audio', ['container', 'audio-copy']]);
+  assert.deepEqual(kinds('/m/Film.mkv', [h264, { ...aac, codec: 'dts' }], { canCopyVideo: false }), ['transcode', 'video', ['audio-codec', 'video-copy']]);
+  assert.deepEqual(kinds('/m/Film.mkv', [{ ...h264, codec: 'vp9' }, { ...aac, codec: 'opus' }]), ['direct play', null, []], 'a file that plays as it is has no reasons');
+  assert.ok(playsAsItIs(capToQuality(decidePlayback({ path: '/m/Film.mkv' }, [h264, aac], chrome), 4000, 20_000)), 'only the chosen quality stands in the way');
+  assert.ok(!playsAsItIs(unindexed));
+  // A bitrate to stay under: a file above it is re-encoded to fit, for the reason given; one below it is left alone.
+  const direct = decidePlayback({ path: '/m/Film.mkv' }, [h264, aac], chrome);
+  const capped = capToQuality(direct, 4000, 20_000);
+  assert.deepEqual([capped.decision, capped.needs, capped.reasons.map((r) => r.code), capped.convert], ['transcode', 'video', ['quality'], { video: 'h264', audio: 'copy', height: 720, videoKbps: 3808 }]);
+  assert.match(capped.reasons[0]!.message, /about 20 Mbps, more than the 4\.0 Mbps chosen/);
+  assert.equal(capToQuality(direct, 4000, 3000), direct);
+  const small = capToQuality(decidePlayback({ path: '/m/Film.mkv' }, [{ ...h264, codec: 'vc1' }, aac], chrome), 2000, 1500);
+  assert.deepEqual([small.reasons.map((r) => r.code), small.convert?.videoKbps, small.convert?.height], [['video-codec'], 1808, 480], 'a picture re-encoded anyway stays under it too');
 
   // Two audio tracks: a client that cannot switch plays the first; asking for the second needs help.
   const commentary = stream({ idx: 2, kind: 'audio', codec: 'aac', channels: 2, language: 'eng', title: 'Commentary' });
   const french = stream({ idx: 1, kind: 'audio', codec: 'aac', channels: 2, language: 'fra' });
   const two = [h264, french, { ...commentary, isDefault: true }];
   assert.equal(decidePlayback({ path: '/m/Film.mkv' }, two, chrome).audioStreamIndex, 1, 'the first track is what will play');
-  assert.deepEqual(verdict('/m/Film.mkv', two, chrome, 2), ['transcode', 'remux', ['audio-track']]);
+  assert.deepEqual(verdict('/m/Film.mkv', two, chrome, 2), ['remux', 'remux', ['audio-track']]);
   const switching = { ...chrome, audioTrackSwitching: true };
   assert.equal(decidePlayback({ path: '/m/Film.mkv' }, two, switching).audioStreamIndex, 2, 'the default track when the client can switch');
   assert.deepEqual(verdict('/m/Film.mkv', two, switching, 1), ['direct play', null, []]);

@@ -10,6 +10,7 @@ import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, refreshPlaysSoon } from './
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
 import { streamLimitRefusal } from './playback-policy.ts';
+import type { Transcoder } from './transcode.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
 export type PlaybackSession = {
@@ -24,6 +25,8 @@ export type PlaybackSession = {
 };
 type Report = {
   state?: PlaybackState; positionMs?: number; durationMs?: number; decision?: PlaybackSession['decision'];
+  /** The converted stream being played, when the client moved to one (or to another). */
+  transcodeId?: string; decisionReasons?: string[];
   audioStreamIndex?: number | null; subtitleStreamIndex?: number | null;
 };
 
@@ -41,7 +44,7 @@ export const MAX_OPEN_SESSIONS = 10;
 
 // The same row shape under two names: `s.` columns for a plain read, and bare columns from a CTE of playback_session rows.
 const cols = (t: string) => `${t}id, ${t}user_id as "userId", ${t}file_id as "fileId", ${t}work_id as "workId", ${t}unit_id as "unitId", ${t}state,
-  ${t}position_ms as "positionMs", ${t}duration_ms as "durationMs", ${t}decision,
+  ${t}position_ms as "positionMs", ${t}duration_ms as "durationMs", ${t}decision, ${t}decision_reasons as "decisionReasons",
   ${t}audio_stream_idx as "audioStreamIndex", ${t}subtitle_stream_idx as "subtitleStreamIndex",
   jsonb_strip_nulls(jsonb_build_object('id', ${t}player->'id', 'name', ${t}player->'title', 'platform', ${t}player->'platform', 'app', ${t}player->'product', 'version', ${t}player->'version')) as device,
   ${t}started_at as "startedAt", ${t}updated_at as "updatedAt", ${t}stopped_at as "stoppedAt", ${t}end_message as "endMessage"`;
@@ -79,6 +82,7 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
          position_ms = least(coalesce($4, s.position_ms), coalesce(s.duration_ms, $5, 2147483647)),
          duration_ms = coalesce(s.duration_ms, $5),
          decision = coalesce($6, s.decision),
+         decision_reasons = coalesce($14::text[], s.decision_reasons),
          audio_stream_idx = case when $7 then $8 else s.audio_stream_idx end,
          subtitle_stream_idx = case when $9 then $10 else s.subtitle_stream_idx end,
          updated_at = now(),
@@ -94,7 +98,7 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
      select ${cols('')} from upd`,
     [sessionId, userId, r.state ?? null, r.positionMs ?? null, r.durationMs ?? null, r.decision ?? null,
       r.audioStreamIndex !== undefined, r.audioStreamIndex ?? null, r.subtitleStreamIndex !== undefined, r.subtitleStreamIndex ?? null, EVENT_EVERY_SEC,
-      end?.message ?? null, end?.by ?? null],
+      end?.message ?? null, end?.by ?? null, r.decisionReasons ?? null],
   );
   if (!session) {
     const { rows: [ended] } = await db.query<PlaybackSession>(
@@ -176,6 +180,7 @@ const ms = { type: 'integer', minimum: 0, maximum: 2_000_000_000 } as const;
 const streamIdx = { type: ['integer', 'null'], minimum: 0, maximum: 9999 } as const;
 const short = { type: 'string', maxLength: 120 } as const;
 const reportProps = {
+  transcodeId: { type: 'string', format: 'uuid' },
   positionMs: ms, durationMs: { ...ms, minimum: 1 }, decision: { enum: ['direct play', 'direct stream', 'transcode'] },
   audioStreamIndex: streamIdx, subtitleStreamIndex: streamIdx,
 } as const;
@@ -183,7 +188,20 @@ const reportProps = {
 const reportBody = (extra: Record<string, unknown> = {}, optional = false) =>
   ({ type: optional ? ['object', 'null'] : 'object', additionalProperties: false, properties: { ...reportProps, ...extra } }) as const;
 
-export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: pg.Pool; transcoder?: Transcoder }) {
+  /**
+   * The converted stream a session says it is playing (transcode.ts): the caller's own, of that file. The session then
+   * records how and why it is converted from the stream itself, whatever the client reports, and the stream is tied to
+   * the session so it ends with it. `false` when there is no such stream.
+   */
+  const streamOf = (req: FastifyRequest, transcodeId: string | undefined, fileId?: string) => {
+    if (!transcodeId) return undefined;
+    const t = transcoder?.get(transcodeId);
+    return t && t.userId === (req.user?.id ?? null) && (!fileId || t.file.id === fileId) ? t : false;
+  };
+  const GONE = { error: 'That stream has ended. Start it again.', code: 'transcode-gone' };
+  const recorded = (t: NonNullable<ReturnType<Transcoder['get']>>) => ({ decision: t.decision === 'transcode' ? 'transcode' as const : 'direct stream' as const, decisionReasons: t.reasons });
+
   type StartBody = Report & { fileId: string; unitId?: string; state?: Exclude<PlaybackState, 'stopped'>; device?: PlaybackSession['device'] };
 
   /** Start playing a file. Answers with the session to report against. */
@@ -197,6 +215,8 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const b = req.body;
+    const stream = streamOf(req, b.transcodeId, b.fileId);
+    if (stream === false) return reply.code(404).send(GONE);
     // The file must be one this person may see; a multi-episode file plays as its first episode unless told otherwise.
     const { rows: [file] } = await db.query<{ workId: string; unitId: string | null; durationMs: number | null }>(
       `select f.work_id as "workId", f.duration_ms::float8 as "durationMs",
@@ -233,15 +253,16 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       }
       ({ rows: [s] } = await c.query<PlaybackSession>(
         `with ins as (
-           insert into playback_session (user_id, file_id, work_id, unit_id, state, position_ms, duration_ms, decision, audio_stream_idx, subtitle_stream_idx, player, paused_at)
-           values ($1, $2, $3, $4, $5, least($6::int, coalesce($7::int, 2147483647)), $7, $8, $9, $10, $11, case when $5 = 'paused' then now() end)
+           insert into playback_session (user_id, file_id, work_id, unit_id, state, position_ms, duration_ms, decision, audio_stream_idx, subtitle_stream_idx, player, paused_at, decision_reasons)
+           values ($1, $2, $3, $4, $5, least($6::int, coalesce($7::int, 2147483647)), $7, $8, $9, $10, $11, case when $5 = 'paused' then now() end, $12)
            returning *
          ), ev as (${eventInsert('ins', 'true', 'now()')})
          select ${cols('')} from ins`,
-        [req.user.id, b.fileId, file.workId, file.unitId, b.state ?? 'playing', b.positionMs ?? 0, duration, b.decision ?? 'direct play',
-          b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player)],
+        [req.user.id, b.fileId, file.workId, file.unitId, b.state ?? 'playing', b.positionMs ?? 0, duration, stream ? recorded(stream).decision : b.decision ?? 'direct play',
+          b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player), stream ? stream.reasons : []],
       ));
       await c.query('commit');
+      if (stream && s) await transcoder!.attach(stream, s.id);
     } catch (e) {
       await c.query('rollback').catch(() => undefined);
       throw e;
@@ -276,6 +297,17 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const report = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, r: Report, anyOwner = false, message?: string) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const admin = anyOwner && can(req.user, 'admin');
+    // A report that names a converted stream moves the session to it; one that reports direct play clears the reasons.
+    // A stop never needs its stream, and a session that has ended answers for itself below (409 with why), whatever
+    // became of the stream.
+    let stream = r.state === 'stopped' ? undefined : streamOf(req, r.transcodeId);
+    if (stream !== undefined) {
+      const { rows: [open] } = await db.query<{ fileId: string }>(`select file_id as "fileId" from playback_session where id = $1 and user_id = $2 and stopped_at is null`, [req.params.id, req.user.id]);
+      if (!open) stream = undefined;
+      else if (!stream || stream.file.id !== open.fileId) return reply.code(404).send(GONE);
+      else await transcoder!.attach(stream, req.params.id);
+    }
+    r = { ...r, ...(stream ? recorded(stream) : r.decision === 'direct play' ? { decisionReasons: [] } : {}) };
     // An admin ending someone else's playback can say why; the viewer's player gets it with its next report.
     const s = await reportPlayback(db, req.params.id, admin ? null : req.user.id, r, admin && message ? { message, by: req.user.id } : undefined);
     if (!s) return reply.code(404).send({ error: 'Playback session not found' });

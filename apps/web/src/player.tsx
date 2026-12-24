@@ -17,7 +17,7 @@ type Target = {
   next: { unitId: string; season: number; episode: number; title: string | null } | null;
 };
 type AudioTrack = { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean };
-type Decision = { decision: 'direct play' | 'transcode'; reasons: { code: string; message: string }[]; audioStreamIndex: number | null; audio: AudioTrack[] };
+type Decision = { decision: 'direct play' | 'remux' | 'transcode audio' | 'transcode'; reasons: { code: string; message: string }[]; audioStreamIndex: number | null; audio: AudioTrack[] };
 type Sub = { id: string; source: 'embedded' | 'file'; language: string | null; title: string | null; codec: string | null; isForced: boolean; isHearingImpaired: boolean; isText: boolean; url: string | null };
 type PlayLink = { server: string; kind: string; url: string };
 
@@ -130,7 +130,8 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   if (!target.file || !decision) {
     return <Blocked title={name} heading={`Muse has no file for this ${target.kind === 'movie' ? 'film' : 'episode'}`} lines={['Once it is in your library it can be played here.']} links={links} onClose={close} at={{ workId: target.workId, unitId: target.unit?.id }} />;
   }
-  if (decision.decision !== 'direct play') {
+  // A file only this person's chosen quality would convert plays as it is until the player can play converted streams.
+  if (!decision.reasons.every((r) => r.code === 'quality')) {
     return (
       <Blocked
         title={name}
