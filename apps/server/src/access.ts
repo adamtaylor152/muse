@@ -259,6 +259,7 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     // Muse's own player: what to play and its subtitles apply the scope themselves (playTarget, playableFile); the play
     // links are checked by work id in the guard; the play target is the caller's own setting.
     '/api/video/play/:id', '/api/video/files/:id/subtitles', '/api/video/files/:id/subtitles/:track', '/api/works/:id/play', '/api/me/play-target', '/api/me/playback-preferences',
+    '/api/video/transcodes/:id/:name', // a converted stream: the caller's own, and its file is checked on every request (transcode.ts)
     // The Playback API for TV and mobile apps (client-api.ts): every title in every answer goes through withinScope.
     '/api/playback/home', '/api/playback/continue', '/api/playback/next-up', '/api/playback/libraries', '/api/playback/libraries/:id/titles', '/api/playback/search',
     '/api/playback/titles/:id', '/api/playback/titles/:id/seasons/:season', '/api/playback/episodes/:id',
@@ -266,14 +267,14 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     '/api/collections', '/api/collections/:id', '/api/works/:id/collections', '/api/playlists', '/api/playlists/:id',
   ],
   POST: [
-    '/api/me/password', '/api/me/api-key', '/api/profiles', '/api/profiles/:id/switch', '/api/devices/sign-in/check', '/api/devices/sign-in/approve', '/api/devices/sign-in/refuse', '/api/library/lookup', '/api/playback/decision', '/api/playback/plan', '/api/video/files/:id/stream-url',
+    '/api/me/password', '/api/me/api-key', '/api/profiles', '/api/profiles/:id/switch', '/api/devices/sign-in/check', '/api/devices/sign-in/approve', '/api/devices/sign-in/refuse', '/api/library/lookup', '/api/playback/decision', '/api/playback/plan', '/api/video/files/:id/stream-url', '/api/video/transcodes',
     '/api/playback/sessions', '/api/playback/sessions/:id/progress', '/api/playback/sessions/:id/pause',
     '/api/playback/sessions/:id/stop', '/api/playback/sessions/:id/heartbeat',
     '/api/playlists', '/api/playlists/:id/items', // their own playlists; a title they may not see cannot be added
   ],
   PUT: ['/api/playlists/:id/items', '/api/me/views', '/api/me/play-target', '/api/works/:id/watched', '/api/works/:id/rating'],
   PATCH: ['/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/me/playback-preferences'],
-  DELETE: ['/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/library/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
+  DELETE: ['/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/library/:id', '/api/video/transcodes/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
 };
 const MUSIC_ROUTE = /^\/(api\/music|rest)(\/|$)/;
 const OWN_ACCOUNT = /^\/api\/auth\//; // sign-in, sign-out and the caller's own password and sessions

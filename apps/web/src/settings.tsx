@@ -5,6 +5,7 @@ import { useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { PageActionsContext, SaveContext, slug, type Saver, type ServerCounts } from './settings-primitives.tsx';
 import { Import } from './import.tsx';
+import { MoveFromServer } from './settings/move-in.tsx';
 import { QualityTargets } from './quality.tsx';
 import { SystemHealthPanel } from './system-panel.tsx';
 import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, MediaOptimizerPanel } from './ecosystem-panels.tsx';
@@ -79,7 +80,7 @@ const BODY: Record<SectionId, () => ReactNode> = {
   integrations: () => <><ExternalAppsBridgePanel /><ReleasePushPanel /><AutomationHooksPanel /></>,
   smarthome: () => <><SmartHomePanel /><AlexaSkillCard /></>,
   keys: MetadataKeys,
-  import: Import,
+  import: () => <><MoveFromServer /><Import /></>,
   health: SystemHealthPanel,
   backup: Backup,
   profiles: Profiles,

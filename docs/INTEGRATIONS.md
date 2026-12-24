@@ -143,6 +143,20 @@ Events: `grabbed`, `imported`, `upgraded`, `failed`, `request.created`, `request
 
 The API hides indexer and client secrets; reading the database or a backup fills them in (`secrets.ts`), or the user supplies them (`/api/import/:id/secrets` or directly on the Downloads step of the Setup Wizard). For large libraries (including 300,000+ episode Sonarr installs), the setup wizard and Settings → Move from another app use fast lightweight probes (`/api/import/probe`, `/api/import/tautulli/stage`) that verify credentials, inspect *arr root folders against Muse's container filesystem (auto-suggesting Muse equivalents when path structures differ), and report library counts in ~1 s without fetching per-series or per-artist file lists. Verified services and their `rootFolderMap` remappings persist immediately in PostgreSQL (`/api/import/staged`, credentials encrypted at rest) alongside step-by-step wizard state (`/api/system/onboarding/wizard`) so users can safely edit Docker mounts, restart the container, and resume right where they left off before launching the persistent sequential queue (`import_queue`, `/api/import/queue`). A dedicated sequential background runner (`apps/server/src/import-queue.ts`) streams each service one after another in bounded chunks (`streamSonarr`, `streamRadarr`, `streamLidarr`, plus chunked Seerr and Tautulli passes) with encrypted credentials, `rootFolderMap` prefix rewriting (also preserved for 30-minute side-by-side syncs), batch checkpoints for pause/resume and crash recovery, failure isolation, and live admin SSE `import-queue` progress updates without blocking the main job worker or setup completion. Existing imported root folders can also be remapped atomically at any time via `POST /api/root-folders/:id/remap`. Titles keep the date they were added in the old app, and each file keeps the date the old app got it (`dateAdded`, stored as `file.imported_at`), so the stats growth chart shows the library's real history; a file with no usable date counts from the day of the import.
 
+### From a connected Plex, Jellyfin or Emby server (`apps/server/src/migration.ts`)
+
+Settings → Move from another app checks a connected server first and shows what would change, then brings in the parts the admin ticks. It uses only the reads the media server clients already had: nothing is added, changed or removed on the other server. (A Jellyfin or Emby server connected with a username and password is signed in to once per pass, as for every sync; with an API key every request is a GET.)
+
+| Part | Reads | Becomes in MUSE |
+|---|---|---|
+| Libraries and folders | Plex library sections and their locations; Jellyfin and Emby virtual folders | A library of the same name and kind with the folders MUSE can read. A folder the server sees under another path needs a folder mapping first. |
+| People | Plex: the people the owner's account shares with and Home users. Jellyfin and Emby: the server's users | A MUSE person linked to that account, or a link on the person who is already there (same email for Plex, same username for Jellyfin and Emby) |
+| Watched and resume points | Play history; Jellyfin and Emby played and resume state | Plays in MUSE's history, watched marks and resume points for linked people |
+| Collections | Plex collections per section; Jellyfin and Emby box sets | A MUSE collection holding the titles MUSE has matched. Once brought in it is left as it is. |
+| Playlists | Jellyfin and Emby playlists per person | That person's own MUSE playlist. Plex playlists are not read. |
+
+Not brought in: which libraries each person may see on the other server, ratings and favourites, and Plex playlists.
+
 ## Sign-in providers
 
 - **Plex** and **Jellyfin/Emby** accounts (above).
@@ -192,6 +206,7 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | `MUSE_FFMPEG`, `MUSE_FFPROBE`, `MUSE_FFPLAY`, `MUSE_7Z`, `MUSE_UNRAR` | Explicit single-executable path overrides (take precedence over `MUSE_BIN_DIR` and `PATH`; `MUSE_FFPROBE=off` disables probing, including the per-stream track rows and keyframe index that `ffprobe` fills at scan time and in the background `index-streams` job) |
 | `MUSE_FFMPEG_CHECK` | Docker image only: set to `off` to skip the startup `muse-ffmpeg-check` log lines (bundled ffmpeg encoders and GPU usability; see [FFMPEG.md](FFMPEG.md)) |
 | `MUSE_KEYFRAME_INDEX` | `off` skips the background keyframe index (it reads every video file once, newest first, one file at a time); track rows are still filled |
+| `MUSE_TRANSCODE_DIR` | Folder for video being converted while it plays (HLS segments). Default: `muse-transcode` in the system temp folder. Each server process uses a subfolder named after its process id, removes it when it stops, and at start removes those left by processes that are gone. A stream keeps about two minutes of video ahead of the player and one behind |
 | `PG_BIN`, `MUSE_PG_BIN` | Directory containing the PostgreSQL client tools `pg_dump` and `pg_restore` (takes precedence over bundled PostgreSQL tools and `PATH`) |
 | `MUSE_DESKTOP` | Set to `1` by Muse 360 Desktop to tailor native-host diagnostics and hardlink guidance |
 | `MUSE_WORKER` | `off` serves the UI and API only: no jobs, searches, downloads or folder watching |

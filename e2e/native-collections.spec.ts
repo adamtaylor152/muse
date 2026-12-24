@@ -106,6 +106,29 @@ test('an episode goes onto a new playlist from its row', async ({ page }) => {
   await expect(page.locator('.col-order-row .row-sub')).toContainText('Sapling');
 });
 
+// Moving in from a connected server (Settings → Move from another app). It lives in this file to share its one sign-in,
+// and uses the stand-in Plex that muse.spec.ts connected; that Plex is only ever read.
+test('an admin checks what moving in from Plex would change, then brings in the parts they chose', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/settings?s=import');
+  const panel = page.locator('.move-in');
+  await panel.getByRole('button', { name: 'Check what will change' }).click();
+
+  await expect(panel.getByRole('heading', { name: 'What bringing in Mock Plex will do' })).toBeVisible();
+  await expect(panel.getByRole('region', { name: 'Libraries and folders' })).toContainText('its folder is the whole disk');
+  await expect(panel.getByRole('region', { name: 'Collections' })).toContainText('Mock shelf: none of its 1 title is in Muse 360');
+  await expect(panel.getByRole('region', { name: 'Playlists' })).toContainText('does not read playlists from Plex yet');
+
+  // Leave out the parts that would start work in the background; the run does only what is still ticked.
+  for (const part of ['Libraries and folders', 'People', 'Watched and resume points']) await panel.getByRole('checkbox', { name: part }).uncheck();
+  await expect(panel.getByText('Only collections, playlists.')).toBeVisible();
+  await panel.getByRole('button', { name: 'Bring it in' }).click();
+
+  await expect(panel.getByRole('heading', { name: 'What was brought in from Mock Plex' })).toBeVisible();
+  await expect(panel.getByRole('region')).toHaveCount(2);
+  await expect(panel.getByRole('region', { name: 'Collections' })).toContainText('Nothing changed');
+  await expect(panel).toContainText('Last brought in on');
+
 // Home from the library (Settings → Libraries → Home screen). Here for the shared sign-in, like the test above.
 test('Home is built from library titles once an admin turns that on', async ({ page }) => {
   await signIn(page);

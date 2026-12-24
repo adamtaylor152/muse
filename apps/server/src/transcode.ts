@@ -1,0 +1,449 @@
+// Converting video while it plays. A transcode is one ffmpeg process writing HLS segments (fragmented MP4) into a temp
+// folder, for one person and one file. The whole playlist is known before ffmpeg starts: from the file's keyframe index
+// when the picture is copied, in equal steps when it is re-encoded. A seek to a part that is not made yet restarts
+// ffmpeg there; timestamps stay the file's own, so segments from different runs fit one playlist.
+// In this process for now; everything goes through the object createTranscoder returns, so it can move to a worker.
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type pg from 'pg';
+import { resolveBin } from './bins.ts';
+import { getSetting } from './jobs.ts';
+import { decidePlayback, type CapabilityProfile, type PlaybackDecision } from './playback-decision.ts';
+import { applyPolicy, fileKbps, isRemote, policyOf } from './playback-policy.ts';
+import { keyframesOf, type FileStream } from './streams.ts';
+import { playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
+
+/** Length of a segment in seconds: exact when the picture is re-encoded, the least when it is copied (cuts fall on keyframes). */
+export const SEGMENT_SEC = 6;
+const AUDIO_KBPS = 192;
+/** Codecs that can be copied into fragmented MP4 as they are. */
+const COPY_VIDEO = ['h264', 'hevc', 'av1'];
+const COPY_AUDIO = ['aac', 'ac3', 'eac3'];
+
+export type TranscodePlan = {
+  videoStreamIndex: number;
+  audioStreamIndex: number | null;
+  video: 'copy' | 'h264';
+  /** Null when the file has no sound. */
+  audio: 'copy' | 'aac' | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  /** For a re-encoded picture: its height and the most it may use. */
+  height: number | null;
+  videoKbps: number | null;
+};
+
+/** The picture height that suits a bitrate. */
+export const heightFor = (kbps: number) => (kbps >= 8000 ? 1080 : kbps >= 4000 ? 720 : kbps >= 2000 ? 480 : 360);
+
+/**
+ * The cheapest conversion that makes a file playable: copy what the client can play, re-encode what it cannot.
+ * `maxKbps` (a quality the viewer chose, or a limit on their account) forces the picture to be re-encoded when the
+ * file is above it. `canCopyVideo` is false when the file has no keyframe index to cut a copied picture by.
+ */
+export function planTranscode(decision: PlaybackDecision, streams: FileStream[], profile: CapabilityProfile, opts: { maxKbps?: number | null; fileKbps?: number | null; canCopyVideo?: boolean } = {}): TranscodePlan | undefined {
+  const video = streams.find((s) => s.idx === decision.videoStreamIndex);
+  if (!video) return undefined;
+  const audio = streams.find((s) => s.idx === decision.audioStreamIndex) ?? null;
+  const over = opts.maxKbps != null && (opts.fileKbps == null || opts.fileKbps > opts.maxKbps);
+  const encode = over || opts.canCopyVideo === false || !COPY_VIDEO.includes(video.codec ?? '') || decision.reasons.some((r) => r.needs === 'video');
+  const audioPlays = audio && !decision.reasons.some((r) => r.needs === 'audio') && COPY_AUDIO.includes(audio.codec ?? '') && profile.audio.some((a) => a.codec === audio.codec);
+  // ponytail: a re-encoded picture is H.264 at 1080p or less, sound that cannot be copied becomes stereo AAC. HEVC out and 5.1 AAC when a client asks.
+  const kbps = Math.max(300, (opts.maxKbps ?? 12_000) - AUDIO_KBPS);
+  const height = Math.min(video.height ?? 1080, heightFor(opts.maxKbps ?? 12_000));
+  return {
+    videoStreamIndex: video.idx, audioStreamIndex: audio?.idx ?? null,
+    video: encode ? 'h264' : 'copy', audio: audio ? (audioPlays ? 'copy' : 'aac') : null, videoCodec: video.codec, audioCodec: audio?.codec ?? null,
+    height: encode ? height - (height % 2) : null, videoKbps: encode ? kbps : null,
+  };
+}
+
+/** Where each segment starts (seconds) and which of ffmpeg's numbered files it begins with. */
+export type Segments = { starts: number[]; first: number[]; files: number; durationSec: number };
+
+/** Equal segments, for a picture that is re-encoded with a keyframe forced at each start. One file each. */
+export function evenSegments(durationSec: number): Segments {
+  // A last sliver is left to the segment before it: the picture often ends a little before the file's stated length,
+  // and ffmpeg would never write a segment that starts after the last frame.
+  const n = Math.max(1, Math.ceil((durationSec - 0.5) / SEGMENT_SEC));
+  const first = Array.from({ length: n }, (_, i) => i);
+  return { starts: first.map((i) => i * SEGMENT_SEC), first, files: n, durationSec };
+}
+
+/**
+ * Segments for a copied picture. ffmpeg writes one file per keyframe (per group of pictures); a segment is as many of
+ * those in a row as it takes to reach SEGMENT_SEC, so a file with a keyframe every second does not become thousands of
+ * requests.
+ */
+export function keyframeSegments(keyframesMs: number[], durationSec: number): Segments {
+  const starts: number[] = [];
+  const first: number[] = [];
+  keyframesMs.forEach((ms, i) => {
+    const t = ms / 1000;
+    if (!starts.length || t - starts.at(-1)! >= SEGMENT_SEC) { starts.push(starts.length ? t : 0); first.push(i); }
+  });
+  return { starts, first, files: keyframesMs.length, durationSec: Math.max(durationSec, (keyframesMs.at(-1) ?? 0) / 1000) };
+}
+
+/** True when a file is a run of whole MP4 boxes with a moov among them: an init segment ffmpeg has finished writing. */
+function wholeInit(path: string): boolean {
+  let b: Buffer;
+  try { b = readFileSync(path); } catch { return false; }
+  let at = 0, moov = false;
+  while (at + 8 <= b.length) {
+    const size = b.readUInt32BE(at);
+    if (size < 8) return false;
+    moov ||= b.toString('latin1', at + 4, at + 8) === 'moov';
+    at += size;
+  }
+  return moov && at === b.length;
+}
+
+const segmentEnd = (s: Segments, i: number) => s.starts[i + 1] ?? s.durationSec;
+
+/** The whole playlist, written before any segment exists. */
+export function playlist(s: Segments): string {
+  const longest = Math.max(...s.starts.map((t, i) => segmentEnd(s, i) - t));
+  return [
+    '#EXTM3U', '#EXT-X-VERSION:7', `#EXT-X-TARGETDURATION:${Math.ceil(longest)}`, '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-INDEPENDENT-SEGMENTS', '#EXT-X-MAP:URI="init.mp4"',
+    ...s.starts.flatMap((t, i) => [`#EXTINF:${Math.max(0.001, segmentEnd(s, i) - t).toFixed(6)},`, `${i}.m4s`]),
+    '#EXT-X-ENDLIST', '',
+  ].join('\n');
+}
+
+/**
+ * ffmpeg's arguments for one run that starts at segment `from`. Timestamps are the file's own (-copyts) and fragments
+ * carry them as they are (frag_discont), so a run that starts in the middle makes the same segments a run from the
+ * start would. A copied stream starts at the keyframe exactly: the seek lands on it or before it, and packets before
+ * it are dropped.
+ */
+export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Segments; dir: string }, from: number, run: number): string[] {
+  const { plan, segments } = t;
+  const at = segments.starts[from]!;
+  const copy = plan.video === 'copy';
+  const drop = from > 0 ? `noise=drop='lt(pts*tb,${(at - 0.002).toFixed(3)})'` : null;
+  const video = copy
+    ? ['-c:v', 'copy', ...(plan.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []), ...(drop ? ['-bsf:v', drop] : [])]
+    : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', `${plan.videoKbps}k`, '-bufsize', `${plan.videoKbps! * 2}k`,
+      '-vf', `scale=-2:${plan.height}`, '-pix_fmt', 'yuv420p', '-sc_threshold', '0', '-force_key_frames', `expr:gte(t,n_forced*${SEGMENT_SEC})`]; // t counts from where this run starts
+  // AAC from a transport stream carries its header on every packet; MP4 wants it once.
+  const audioFilters = [...(plan.audioCodec === 'aac' ? ['aac_adtstoasc'] : []), ...(drop ? [drop] : [])];
+  const audio = plan.audio === 'copy' ? ['-c:a', 'copy', ...(audioFilters.length ? ['-bsf:a', audioFilters.join(',')] : [])]
+    : plan.audio === 'aac' ? ['-c:a', 'aac', '-ac', '2', '-b:a', `${AUDIO_KBPS}k`] : [];
+  return [
+    '-nostdin', '-v', 'error',
+    ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-i', t.path,
+    '-map', `0:${plan.videoStreamIndex}`, ...(plan.audioStreamIndex != null ? ['-map', `0:${plan.audioStreamIndex}`] : []),
+    '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
+    ...video, ...audio,
+    '-avoid_negative_ts', 'disabled', '-max_muxing_queue_size', '2048',
+    '-f', 'hls', '-hls_time', copy ? '0.001' : String(SEGMENT_SEC), '-hls_playlist_type', 'vod', '-hls_list_size', '0',
+    '-hls_segment_type', 'fmp4', '-hls_segment_options', 'movflags=+frag_discont', '-hls_flags', 'temp_file',
+    '-hls_fmp4_init_filename', `init.${run}.mp4`, '-hls_segment_filename', join(t.dir, '%d.m4s'), '-start_number', String(segments.first[from]),
+    join(t.dir, `run.${run}.m3u8`),
+  ];
+}
+
+type Transcode = {
+  id: string; userId: string | null; file: PlayableFile; path: string; plan: TranscodePlan; segments: Segments; dir: string;
+  /** What it plays at, for a bitrate limit that starts to apply after it was made (the person went out). */
+  kbps: number | null;
+  proc: ChildProcess | null; stopped: boolean; run: number;
+  /** The segment the current run started at, and the next one it has not finished. */
+  runFrom: number; next: number;
+  /** The init segment of the latest run that has made a segment. */
+  init: string | null;
+  /** The segment the player asked for last, and when anything was last asked for. */
+  want: number; usedAt: number;
+  error: string | null;
+};
+
+export type TranscoderOptions = {
+  /** Folder for segments. Each server process keeps its own subfolder; those of processes that are gone are removed. */
+  root?: string;
+  /** Most ffmpeg processes at once. */
+  maxConcurrent?: () => number | Promise<number>;
+  now?: () => number;
+};
+
+/** Segments made ahead of the player before ffmpeg is paused, and how close the player gets before it goes on. */
+const AHEAD_PAUSE = 20, AHEAD_RESUME = 10;
+/** A segment this far past what the run is making is waited for; further on, the run restarts there. */
+const WAIT_AHEAD = 3;
+/** Segments kept behind the player. */
+const KEEP_BEHIND = 10;
+/** Streams one person may have at once; starting another ends their least recently used. */
+const MAX_PER_PERSON = 3;
+const IDLE_KILL_MS = 45_000, IDLE_REMOVE_MS = 15 * 60_000, SEGMENT_TIMEOUT_MS = 60_000;
+
+export const transcodeRoot = () => process.env.MUSE_TRANSCODE_DIR?.trim() || join(tmpdir(), 'muse-transcode');
+
+let instances = 0;
+const swept = new Set<string>();
+
+export function createTranscoder(opts: TranscoderOptions = {}) {
+  const now = opts.now ?? Date.now;
+  const root = opts.root ?? transcodeRoot();
+  // Folders are named <process id>.<n>. Left behind by a server that crashed: those of processes that no longer exist,
+  // and those under this process's id from before it started. An ffmpeg that outlived such a server fails on its next
+  // write, once its folder is gone, and exits (one that was paused at the time stays until the machine restarts).
+  mkdirSync(root, { recursive: true });
+  if (!swept.has(root)) for (const name of readdirSync(root)) {
+    const pid = Number(name.split('.')[0]);
+    let alive = Number.isInteger(pid) && pid !== process.pid;
+    if (alive) try { process.kill(pid, 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; }
+    if (!alive) rmSync(join(root, name), { recursive: true, force: true });
+  }
+  swept.add(root);
+  const mine = join(root, `${process.pid}.${instances++}`);
+  mkdirSync(mine, { recursive: true });
+
+  const all = new Map<string, Transcode>();
+  const file = (t: Transcode, n: number) => join(t.dir, `${n}.m4s`);
+  /** ffmpeg's files that make up segment `i`. */
+  const filesOf = (t: Transcode, i: number) => {
+    const end = t.segments.first[i + 1] ?? t.segments.files;
+    return Array.from({ length: end - t.segments.first[i]! }, (_, k) => file(t, t.segments.first[i]! + k));
+  };
+  const made = (t: Transcode, i: number) => filesOf(t, i).every((f) => existsSync(f));
+  // ponytail: Windows cannot pause a process, so there ffmpeg runs on to the end of the file; segments behind the player are still cleared.
+  const canPause = process.platform !== 'win32';
+  const signal = (t: Transcode, s: NodeJS.Signals) => { try { t.proc?.kill(s); } catch { /* already gone */ } };
+  const halt = (t: Transcode) => { t.proc?.kill('SIGKILL'); t.proc = null; t.stopped = false; };
+
+  async function start(t: Transcode, from: number): Promise<'started' | 'busy'> {
+    const max = Math.max(1, await (opts.maxConcurrent?.() ?? 3));
+    // From here to the spawn nothing waits, so two starts cannot both take the last place.
+    if (!all.has(t.id)) return 'busy'; // removed while the limit was read
+    halt(t);
+    if ([...all.values()].filter((x) => x.proc).length >= max) return 'busy';
+    // Segments of an earlier run go: what is on disk is then exactly what this run has made, and a re-encoded
+    // picture never mixes runs (their cuts can differ by a frame when the frame rate is not a whole number).
+    for (const name of readdirSync(t.dir)) if (name.endsWith('.m4s') || name.endsWith('.tmp')) rmSync(join(t.dir, name), { force: true });
+    const run = ++t.run;
+    t.runFrom = t.next = from;
+    t.error = null;
+    const proc = spawn(resolveBin('ffmpeg'), ffmpegArgs(t, from, run), { stdio: ['ignore', 'ignore', 'pipe'] });
+    t.proc = proc;
+    let stderr = '';
+    proc.stderr!.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(-2000); });
+    const ended = (why: string | null) => {
+      if (t.proc !== proc) return; // a later run took over
+      t.proc = null;
+      t.stopped = false;
+      if (why) t.error = why;
+    };
+    proc.on('error', (e) => ended(e.message));
+    proc.on('close', (code) => ended(code === 0 ? null : stderr.trim() || `ffmpeg stopped with code ${code}`));
+    return 'started';
+  }
+
+  /** How far the current run has got, and the init segment once a run has made one. Every run's init is the same, so the first is kept. */
+  function advance(t: Transcode) {
+    while (t.next < t.segments.starts.length && made(t, t.next)) t.next++;
+    const init = join(t.dir, `init.${t.run}.mp4`);
+    if (!t.init && t.next > t.runFrom && wholeInit(init)) t.init = init;
+  }
+
+  /**
+   * Waits until `ready` answers, starting ffmpeg at segment `at()` when the current run will not get there soon. A
+   * request starts ffmpeg once at most: if that run ends, or another request moves it elsewhere, this one gives up
+   * (the player asks again), so two requests can never keep restarting each other.
+   */
+  async function waitFor<T>(t: Transcode, at: () => number, ready: () => T | null, alive: () => boolean): Promise<T | 'busy' | 'failed' | 'gone'> {
+    const deadline = now() + SEGMENT_TIMEOUT_MS;
+    let started = false;
+    for (;;) {
+      if (!all.has(t.id)) return 'gone';
+      advance(t);
+      const got = ready();
+      if (got) return got;
+      if (!alive() || now() > deadline) return 'failed';
+      const i = at();
+      // Being made, or about to be. A segment behind the run that is no longer kept needs a new run.
+      const coming = t.proc && i >= t.next && i <= t.next + WAIT_AHEAD;
+      if (!coming) {
+        if (started) return 'failed';
+        if (await start(t, i) === 'busy') return 'busy';
+        started = true;
+      } else if (t.stopped) { signal(t, 'SIGCONT'); t.stopped = false; }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  const touch = (t: Transcode, i?: number) => { t.usedAt = now(); if (i != null) t.want = i; };
+
+  const api = {
+    root: mine,
+    get: (id: string) => all.get(id),
+    count: () => all.size,
+    running: () => [...all.values()].filter((t) => t.proc).length,
+
+    /** Makes a transcode and starts ffmpeg at the segment that holds `startSec`. 'busy' when as many are running as allowed. */
+    async create(input: { userId: string | null; file: PlayableFile; plan: TranscodePlan; segments: Segments; startSec?: number; kbps?: number | null }): Promise<Transcode | 'busy'> {
+      const theirs = [...all.values()].filter((x) => x.userId === input.userId).sort((a, b) => a.usedAt - b.usedAt);
+      for (const old of theirs.slice(0, Math.max(0, theirs.length - MAX_PER_PERSON + 1))) await api.remove(old.id);
+      const id = randomUUID();
+      const t: Transcode = {
+        id, userId: input.userId, file: input.file, path: input.file.path, plan: input.plan, segments: input.segments, dir: join(mine, id),
+        kbps: input.kbps ?? null, proc: null, stopped: false, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
+      };
+      const at = Math.max(0, input.segments.starts.findLastIndex((s) => s <= (input.startSec ?? 0)));
+      t.want = at;
+      mkdirSync(t.dir, { recursive: true });
+      all.set(id, t);
+      if (await start(t, at) === 'busy') { await api.remove(id); return 'busy'; }
+      return t;
+    },
+
+    /** The files of segment `i`, once they are whole. `alive` turns false when the player stops waiting. */
+    segment: (t: Transcode, i: number, alive = () => true) => { touch(t, i); return waitFor(t, () => i, () => (made(t, i) ? filesOf(t, i) : null), alive); },
+    init: (t: Transcode, alive = () => true) => { touch(t); return waitFor(t, () => t.want, () => t.init, alive); },
+
+    async remove(id: string) {
+      const t = all.get(id);
+      if (!t) return false;
+      all.delete(id);
+      halt(t);
+      await rm(t.dir, { recursive: true, force: true }).catch(() => undefined);
+      return true;
+    },
+
+    /** Housekeeping, once a second: stop what nobody is watching, pause ffmpeg when it is far ahead, clear segments behind the player. */
+    async tick() {
+      for (const t of [...all.values()]) {
+        const idle = now() - t.usedAt;
+        if (idle > IDLE_REMOVE_MS) { await api.remove(t.id); continue; }
+        if (!t.proc) continue;
+        if (idle > IDLE_KILL_MS) { halt(t); continue; }
+        advance(t);
+        const ahead = t.next - t.want;
+        if (canPause && !t.stopped && ahead > AHEAD_PAUSE) { signal(t, 'SIGSTOP'); t.stopped = true; }
+        else if (t.stopped && ahead < AHEAD_RESUME) { signal(t, 'SIGCONT'); t.stopped = false; }
+        for (let n = t.segments.first[Math.max(0, t.want - KEEP_BEHIND)]! - 1; n >= 0 && existsSync(file(t, n)); n--) rmSync(file(t, n), { force: true });
+      }
+    },
+
+    async close() {
+      clearInterval(timer);
+      process.off('exit', killAll);
+      killAll();
+      all.clear();
+      await rm(mine, { recursive: true, force: true }).catch(() => undefined);
+    },
+  };
+  const killAll = () => { for (const t of all.values()) t.proc?.kill('SIGKILL'); };
+  process.on('exit', killAll); // no ffmpeg outlives the server
+  const timer = setInterval(() => void api.tick().catch(() => undefined), 1000);
+  timer.unref();
+  return api;
+}
+
+export type Transcoder = ReturnType<typeof createTranscoder>;
+
+const uuid = { type: 'string', format: 'uuid' } as const;
+const BUSY = { error: 'This server is already converting as many streams as it can. Try again in a moment.', code: 'transcode-busy' };
+
+export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  const transcoder = createTranscoder({ maxConcurrent: async () => (await getSetting<{ maxConcurrent?: number }>(db, 'transcoder'))?.maxConcurrent ?? 3 });
+  app.addHook('onClose', () => transcoder.close());
+
+  /**
+   * Start converting a file for this client. The server decides how (playback-decision.ts): streams the client can
+   * play are copied, the rest re-encoded. Answers with the playlist to play.
+   */
+  app.post<{ Body: { fileId: string; profile: CapabilityProfile; audioStreamIndex?: number | null; maxKbps?: number | null; startMs?: number } }>('/api/video/transcodes', {
+    schema: { body: { type: 'object', required: ['fileId', 'profile'], additionalProperties: false, properties: {
+      fileId: uuid, profile: profileSchema, audioStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 },
+      maxKbps: { type: ['integer', 'null'], minimum: 200, maximum: 1_000_000 }, startMs: { type: 'integer', minimum: 0 },
+    } } },
+  }, async (req, reply) => {
+    const found = await streamsFor(db, req.user, req.body.fileId);
+    if (!found) return reply.code(404).send({ error: 'File not found' });
+    const { file, streams } = found;
+    const policy = policyOf(req.user);
+    if (!policy.transcode) return reply.code(403).send({ error: 'This needs converting to play on this device, and converting is turned off for your account.', code: 'playback-policy' });
+    const wanted = req.body.audioStreamIndex;
+    if (wanted != null && !streams.some((x) => x.kind === 'audio' && x.idx === wanted)) return reply.code(400).send({ error: 'This file has no audio track with that index' });
+    if (!file.durationMs) return reply.code(409).send({ error: 'Muse has not been able to read this file yet, so it cannot convert it.' });
+    const kbps = fileKbps(file);
+    const decision = applyPolicy(decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted }), policy, { remote: isRemote(req), kbps });
+    // The lower of what the viewer asked for and what their account allows away from home.
+    const limit = isRemote(req) ? policy.maxRemoteBitrateKbps : null;
+    const maxKbps = [req.body.maxKbps, limit].reduce<number | null>((low, k) => (k != null && (low == null || k < low) ? k : low), null);
+    const video = streams.find((s) => s.idx === decision.videoStreamIndex);
+    if (!video) return reply.code(409).send({ error: 'This file has no picture Muse can read.' });
+    if (!existsSync(file.path)) return reply.code(404).send({ error: 'The file is missing on disk' });
+    // The keyframe index is only read (and, for a file not indexed yet, made) when the picture would be copied.
+    let plan = planTranscode(decision, streams, req.body.profile, { maxKbps, fileKbps: kbps })!;
+    const keyframes = plan.video === 'copy' ? await keyframesOf(db, file) : null;
+    if (plan.video === 'copy' && !(keyframes?.streamIdx === video.idx && keyframes.ptsMs.length)) plan = planTranscode(decision, streams, req.body.profile, { maxKbps, fileKbps: kbps, canCopyVideo: false })!;
+    const durationSec = file.durationMs / 1000;
+    const segments = plan.video === 'copy' ? keyframeSegments(keyframes!.ptsMs, durationSec) : evenSegments(durationSec);
+    const t = await transcoder.create({
+      userId: req.user?.id ?? null, file, plan, segments, startSec: (req.body.startMs ?? 0) / 1000,
+      kbps: plan.videoKbps ? plan.videoKbps + AUDIO_KBPS : kbps,
+    });
+    if (t === 'busy') return reply.code(503).send(BUSY);
+    return reply.code(201).send({
+      id: t.id, playlist: `/api/video/transcodes/${t.id}/index.m3u8`, fileId: file.id, durationMs: file.durationMs,
+      video: plan.video, audio: plan.audio, height: plan.height, videoKbps: plan.videoKbps, audioStreamIndex: plan.audioStreamIndex,
+    });
+  });
+
+  /** A transcode of the caller's, while they may still play its file. */
+  const own = async (req: FastifyRequest, id: string) => {
+    const t = transcoder.get(id);
+    if (!t || t.userId !== (req.user?.id ?? null)) return undefined;
+    const policy = policyOf(req.user);
+    // A stream made at home at the file's own bitrate does not follow the person out past their limit away from home.
+    const over = isRemote(req) && policy.maxRemoteBitrateKbps != null && (t.kbps == null || t.kbps > policy.maxRemoteBitrateKbps);
+    if (policy.transcode && !over && await playableFile(db, req.user, t.file.id)) return t;
+    await transcoder.remove(id); // their access or rules changed while it played
+    return undefined;
+  };
+
+  /** The playlist (index.m3u8), the init segment (init.mp4) and the segments (0.m4s, 1.m4s, …) of a transcode. */
+  app.get<{ Params: { id: string; name: string } }>('/api/video/transcodes/:id/:name', {
+    schema: { params: { type: 'object', properties: { id: uuid, name: { type: 'string', pattern: '^(index\\.m3u8|init\\.mp4|\\d{1,7}\\.m4s)$' } } } },
+  }, async (req, reply) => {
+    const t = await own(req, req.params.id);
+    if (!t) return reply.code(404).send({ error: 'This stream has ended. Start it again.', code: 'transcode-gone' });
+    const { name } = req.params;
+    reply.header('x-content-type-options', 'nosniff');
+    if (name === 'index.m3u8') return reply.header('cache-control', 'private, no-store').type('application/vnd.apple.mpegurl').send(playlist(t.segments));
+    const i = name === 'init.mp4' ? null : Number.parseInt(name, 10);
+    if (i != null && i >= t.segments.starts.length) return reply.code(404).send({ error: 'No such segment' });
+    let open = true;
+    reply.raw.once('close', () => { open = false; });
+    const got = i == null ? await transcoder.init(t, () => open) : await transcoder.segment(t, i, () => open);
+    if (got === 'gone') return reply.code(404).send({ error: 'This stream has ended. Start it again.', code: 'transcode-gone' });
+    if (got === 'busy') return reply.code(503).header('retry-after', '5').send(BUSY);
+    if (got === 'failed') {
+      if (t.error) req.log.warn({ transcode: t.id, file: t.file.id, ffmpeg: t.error }, 'transcode failed');
+      return reply.code(t.error ? 500 : 503).send({ error: 'Muse could not convert this part of the file.', code: 'transcode-failed' });
+    }
+    const files = typeof got === 'string' ? [got] : got;
+    let length = 0;
+    try { for (const f of files) length += statSync(f).size; } catch { return reply.code(404).send({ error: 'This part is no longer kept. Ask for it again.' }); }
+    const body = Readable.from((async function* () { for (const f of files) yield* createReadStream(f); })());
+    return reply.header('cache-control', 'private, max-age=3600').header('content-length', length).type('video/mp4').send(body);
+  });
+
+  /** Stop converting and delete what was made. */
+  app.delete<{ Params: { id: string } }>('/api/video/transcodes/:id', { schema: { params: { type: 'object', properties: { id: uuid } } } }, async (req, reply) => {
+    const t = transcoder.get(req.params.id);
+    if (!t || t.userId !== (req.user?.id ?? null)) return reply.code(404).send({ error: 'Stream not found' });
+    await transcoder.remove(t.id);
+    return reply.code(204).send();
+  });
+
+  return transcoder;
+}

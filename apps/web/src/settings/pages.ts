@@ -50,7 +50,7 @@ export const GROUPS = [
     { id: 'integrations', label: 'Apps and automation', description: 'Let other apps and your own scripts work with Muse 360.', panels: ['Apps that expect Sonarr or Radarr', 'Release push', 'Webhooks and scripts'] },
     { id: 'smarthome', label: 'Smart home', description: 'Home Assistant, MQTT and Alexa.' },
     { id: 'keys', label: 'Metadata keys', description: 'Muse 360 comes with its own TMDB and TheTVDB keys. Add your own to replace them, or to turn on OMDb scores and OpenSubtitles search.' },
-    { id: 'import', label: 'Move from another app', description: 'Bring your library, history and requests over from the apps you use now.' },
+    { id: 'import', label: 'Move from another app', description: 'Bring your library, people, history and requests over from the servers and apps you use now.', panels: ['Move from Plex, Jellyfin or Emby', 'Move from Sonarr, Radarr, Lidarr, Seerr or Tautulli'] },
   ]],
   ['System', [
     { id: 'health', label: 'Health and tasks', description: 'Whether everything Muse 360 depends on is working, and what it is doing in the background.', panels: ['System health', 'Hardlinks and instant moves', 'Recycle bin', 'Background tasks', 'Live logs'] },
