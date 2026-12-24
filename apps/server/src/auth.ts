@@ -313,9 +313,9 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
 }
 
 /** Paths reachable without signing in. */
-const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/(?:mobile\/)?discovery$/, /^\/api\/music\/spotify\/callback$/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/, /^\/api\/music\/alexa\/webhook\/[a-f0-9]{32,64}$/, /^\/api\/music\/alexa\/stream\/[A-Za-z0-9_.-]+$/];
+const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/(?:mobile\/)?discovery$/, /^\/api\/music\/spotify\/callback$/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/, /^\/api\/music\/alexa\/webhook\/[a-f0-9]{32,64}$/, /^\/api\/music\/alexa\/stream\/[A-Za-z0-9_.-]+$/, /^\/api\/video\/signed\/[0-9a-fA-F-]{36}$/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/];
+const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/decision$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
@@ -333,7 +333,7 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
       if (n === 0) return;
       return reply.code(401).send({ error: 'Sign in to continue' });
     }
-    if (req.method !== 'GET' && !req.user.roles.includes('admin')) {
+    if (req.method !== 'GET' && req.method !== 'HEAD' && !req.user.roles.includes('admin')) {
       const memberOk = MEMBER_WRITES.some((p) => p.test(path))
         || (req.method === 'PUT' && /^\/api\/music\/lists\/exclusions\/[^/]+\/[^/]+$/.test(path))
         || (/^\/api\/music\/playlists(\/|$)/.test(path) && path !== '/api/music/playlists/import')

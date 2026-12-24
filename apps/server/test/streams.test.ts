@@ -238,6 +238,9 @@ test('real ffprobe: tracks and keyframes of a generated clip', { skip: skip || (
   const got = await state(clip);
   const { rows } = await db.query(`select kind, codec, language, width, channels from file_stream where file_id = $1 order by idx`, [got.id]);
   assert.deepEqual(rows, [{ kind: 'video', codec: 'mpeg4', language: null, width: 160, channels: null }, { kind: 'audio', codec: 'ac3', language: 'eng', width: null, channels: 1 }]);
-  assert.deepEqual(got.pts, [0, 500, 1000, 1500], 'a keyframe every 12 frames at 24 fps');
+  // Some ffmpeg builds start a Matroska file a few milliseconds in, so the spacing is what is checked.
+  assert.equal(got.pts.length, 4);
+  assert.ok(got.pts[0] < 50);
+  assert.deepEqual(got.pts.map((p: number) => p - got.pts[0]), [0, 500, 1000, 1500], 'a keyframe every 12 frames at 24 fps');
   assert.ok(got.durationMs >= 1900 && got.durationMs <= 2200);
 });
