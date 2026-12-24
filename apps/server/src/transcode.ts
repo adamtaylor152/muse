@@ -188,7 +188,8 @@ type Transcode = {
 
 /**
  * Percent of one processor core each process is using, as `ps` reports it (100 is one whole core).
- * ponytail: `ps` only, so nothing on Windows or in an image without it; the dashboard then shows no figure.
+ * ponytail: `ps` only, so nothing on Windows or in an image without it; the dashboard then shows no figure. Linux's
+ * `ps` averages over the process's life, not the last moment; sample /proc twice if a live figure is needed.
  */
 export const cpuOf = (pids: number[]) => new Promise<Map<number, number>>((done) => {
   if (!pids.length || process.platform === 'win32') return done(new Map());
@@ -620,7 +621,7 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     ]);
     return list.map(({ pid, ...t }) => ({
       ...t, title: titles.find((w) => w.id === t.workId)?.title ?? null, username: people.find((u) => u.id === t.userId)?.username ?? null,
-      hardwareName: t.hardware ? HARDWARE[t.hardware]?.name ?? t.hardware : null, cpuPercent: pid ? cpu.get(pid) ?? null : null,
+      hardwareName: t.hardware ? HARDWARE[t.hardware]?.name ?? t.hardware : null, cpuPercent: pid && t.state === 'converting' ? cpu.get(pid) ?? null : null,
     }));
   });
 

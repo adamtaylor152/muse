@@ -9,7 +9,7 @@ import { Empty, KindTag, LoadError, Panel } from '../settings-primitives.tsx';
 // already serves another page; the page asks again every few seconds while it is open.
 
 type Live = {
-  id: string; serverId: string | null; serverName?: string; serverKind: string; name: string;
+  id: string; serverId: string | null; serverName?: string; serverKind: string; name: string | null;
   mediaType: string; title: string; showTitle: string | null; season: number | null; episode: number | null;
   workId: string | null; state: string; positionMs: number; durationMs: number | null; decision: string | null;
   player: { title?: string; product?: string; platform?: string } | null; stream?: StreamInfo | null;
@@ -21,7 +21,7 @@ type Conversion = {
   hardwareName: string | null; cpuPercent: number | null; state: 'converting' | 'ahead' | 'idle' | 'failed'; madeSec: number; durationSec: number;
 };
 type Scans = { folders: { rootId: string; path: string; state: 'queued' | 'running'; titles: number; done: number | null; total: number | null }[]; matching: number };
-type Status = { disks?: { id: string; lowSpace: boolean }[]; tasks: { kind: string; label: string; lastStatus: string | null; lastFinishedAt: string | null; lastError: string | null; queued: number; running: boolean }[] };
+type Status = { disks?: { id: string; lowSpace: boolean }[]; tasks: { kind: string; label: string; lastStatus: string | null; lastFinishedAt: string | null; lastError: string | null; queued: number; running: number }[] };
 type Storage = { roots: { id: string; path: string; kind: string; totalBytes: number; freeBytes: number; usedPct: number; trackedBytes: number; fileCount: number; accessible: boolean }[] };
 type SignIn = { id: string; at: string; kind: 'sign-in' | 'sign-in-failed' | 'sign-out' | 'signed-out'; device: string | null; address: string | null; username: string | null };
 
@@ -31,6 +31,7 @@ const clock = (ms: number) => {
   const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
   return `${h ? `${h}:${String(m).padStart(2, '0')}` : m}:${String(s % 60).padStart(2, '0')}`;
 };
+const who = (n: Live) => n.name ?? 'Someone';
 const what = (n: Live) => (n.showTitle ? `${n.showTitle}, S${n.season ?? '?'} E${n.episode ?? '?'}: ${n.title}` : n.title);
 const HOW: Record<string, string> = {
   'direct play': 'Plays as it is', 'direct stream': 'Repackaged, not converted', remux: 'Repackaged, not converted',
@@ -49,9 +50,12 @@ const SIGN_IN: Record<SignIn['kind'], string> = { 'sign-in': 'Signed in', 'sign-
 const STATE: Record<Conversion['state'], string> = { converting: 'Converting', ahead: 'Waiting, far enough ahead', idle: 'Finished, kept while it plays', failed: 'Failed' };
 
 /** Asks again every `ms` while the page is open and the tab is in front. */
-function useEvery(ms: number, ...reloads: (() => void)[]) {
+function useEvery(ms: number, ...reloads: (() => Promise<void>)[]) {
   useEffect(() => {
-    const t = setInterval(() => { if (!document.hidden) reloads.forEach((r) => r()); }, ms);
+    // A reload cuts off the one before it, so a tick waits for an answer that is still on its way.
+    const busy = new Set<() => Promise<void>>();
+    const ask = (r: () => Promise<void>) => { if (busy.has(r)) return; busy.add(r); void r().finally(() => busy.delete(r)); };
+    const t = setInterval(() => { if (!document.hidden) reloads.forEach(ask); }, ms);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, reloads);
@@ -81,7 +85,7 @@ export function Dashboard() {
     try {
       if (native) await api(`/playback/sessions/${n.id}/stop`, { json: message.trim() ? { message: message.trim() } : {} });
       else await api(`/now-playing/${n.serverId}/stop`, { json: { session: n.id, reason: message } });
-      toast(`Stopped ${n.name}’s stream of ${what(n)}.`);
+      toast(`Stopped ${who(n)}’s stream of ${what(n)}.`);
       close();
       setTimeout(live.reload, native ? 0 : 1500);
     } catch (e) {
@@ -98,7 +102,7 @@ export function Dashboard() {
   return (
     <>
       <Panel title="Streams" lede="Everything being watched or listened to now, here and on any server connected to Muse 360.">
-        {live.error ? <LoadError what="streams" error={live.error} retry={live.reload} /> : !live.data?.length ? (
+        {live.error && !live.data ? <LoadError what="streams" error={live.error} retry={live.reload} /> : !live.data?.length ? (
           <Empty>Nobody is watching or listening right now.</Empty>
         ) : (
           <div className="dash-scroll"><table className="data dash-table">
@@ -106,7 +110,8 @@ export function Dashboard() {
             <tbody>
               {live.data.map((n) => {
                 const s = sessions.data?.find((x) => x.id === n.id);
-                const c = conversions.data?.find((x) => x.sessionId === n.id);
+                // A stream that has gone back to playing the file as it is may still have its last conversion kept for a while.
+                const c = s?.decision === 'direct play' ? undefined : conversions.data?.find((x) => x.sessionId === n.id);
                 const decision = c?.decision ?? s?.decision ?? n.decision;
                 const reasons = why(c?.reasons.length ? c.reasons : s?.decisionReasons ?? []);
                 const detail = c && c.video !== 'copy' ? ` to ${c.height}p` : '';
@@ -114,7 +119,7 @@ export function Dashboard() {
                 return (
                   <tr key={n.id}>
                     <td data-label="Title">{n.workId ? <Link to="/work/$id" params={{ id: n.workId }}>{what(n)}</Link> : what(n)}</td>
-                    <td data-label="Who and where">{n.name}{where && <small className="dash-sub">{where}</small>}</td>
+                    <td data-label="Who and where">{who(n)}{where && <small className="dash-sub">{where}</small>}</td>
                     <td data-label="How it plays">
                       {decision ? `${HOW[decision] ?? decision}${detail}` : 'Not reported'}
                       {reasons.map((r) => <small key={r} className="dash-sub">{r}</small>)}
@@ -125,7 +130,7 @@ export function Dashboard() {
                       {n.state === 'paused' && <small className="dash-sub">Paused</small>}
                     </td>
                     <td className="dash-act">
-                      <button className="pill pill-glass pill-sm" disabled={busy} aria-label={`Stop ${n.name}’s stream of ${what(n)}`} onClick={(ev) => { opener.current = ev.currentTarget; setStopping(n); }}>Stop</button>
+                      <button className="pill pill-glass pill-sm" disabled={busy} aria-label={`Stop ${who(n)}’s stream of ${what(n)}`} onClick={(ev) => { opener.current = ev.currentTarget; setStopping(n); }}>Stop</button>
                     </td>
                   </tr>
                 );
@@ -136,7 +141,7 @@ export function Dashboard() {
         {stopping && (
           <form className="inline-form dash-stop" onSubmit={(e) => { e.preventDefault(); void stop(stopping); }}>
             <label className="grow">
-              <span>Message {stopping.name} sees when {what(stopping)} stops</span>
+              <span>Message {who(stopping)} sees when {what(stopping)} stops</span>
               <input value={message} maxLength={200} onChange={(e) => setMessage(e.target.value)} autoFocus />
             </label>
             <button className="pill pill-brand" disabled={busy}>{busy ? 'Stopping…' : 'Stop the stream'}</button>
@@ -152,7 +157,7 @@ export function Dashboard() {
           : 'Streams Muse 360 is converting for a device that cannot play the file as it is.'}
         actions={<Link className="link-btn" to="/settings" search={{ s: 'transcoder' }}>Transcoder settings</Link>}
       >
-        {conversions.error ? <LoadError what="conversions" error={conversions.error} retry={conversions.reload} /> : !conversions.data?.length ? (
+        {conversions.error && !conversions.data ? <LoadError what="conversions" error={conversions.error} retry={conversions.reload} /> : !conversions.data?.length ? (
           <Empty>Nothing is being converted. Streams that play as they are cost the server almost nothing.</Empty>
         ) : (
           <div className="dash-scroll"><table className="data dash-table">
@@ -173,7 +178,7 @@ export function Dashboard() {
                   </td>
                   <td data-label="State">
                     <span className={c.state === 'failed' ? 's-problem' : undefined}>{c.state === 'idle' && c.madeSec < c.durationSec - 1 ? 'Waiting for the player' : STATE[c.state]}</span>
-                    <small className="dash-sub">{clock(c.madeSec * 1000)} of {clock(c.durationSec * 1000)} made</small>
+                    <small className="dash-sub">Made up to {clock(c.madeSec * 1000)} of {clock(c.durationSec * 1000)}</small>
                   </td>
                 </tr>
               ))}
@@ -183,7 +188,7 @@ export function Dashboard() {
       </Panel>
 
       <Panel title="Scans and background tasks" actions={<Link className="link-btn" to="/settings" search={{ s: 'health' }}>All tasks</Link>}>
-        {status.error ? <LoadError what="tasks" error={status.error} retry={status.reload} /> : !scans.data?.folders.length && !tasks.length && !scans.data?.matching ? (
+        {(status.error && !status.data) || (scans.error && !scans.data) ? <LoadError what="scans and tasks" error={(status.error ?? scans.error)!} retry={() => { void status.reload(); void scans.reload(); }} /> : !scans.data?.folders.length && !tasks.length && !scans.data?.matching ? (
           <Empty>Nothing is running in the background.</Empty>
         ) : (
           <ul className="rows dash-lines">
@@ -210,13 +215,13 @@ export function Dashboard() {
         {failed.length > 0 && (
           <p className="settings-note s-problem">
             {failed.length === 1 ? `${failed[0]!.label} failed the last time it ran` : `${failed.length} tasks failed the last time they ran`}
-            {failed[0]!.lastError ? `: ${failed[0]!.lastError}` : '.'}
+            {failed.length === 1 && failed[0]!.lastError ? `: ${failed[0]!.lastError}` : '.'}
           </p>
         )}
       </Panel>
 
       <Panel title="Disk space" lede="Each library folder, what Muse 360 keeps in it, and what is left on its disk." actions={<Link className="link-btn" to="/settings" search={{ s: 'cleanup' }}>Storage and clean-up</Link>}>
-        {storage.error ? <LoadError what="disk space" error={storage.error} retry={storage.reload} /> : !storage.data ? null : !storage.data.roots.length ? (
+        {storage.error && !storage.data ? <LoadError what="disk space" error={storage.error} retry={storage.reload} /> : !storage.data ? null : !storage.data.roots.length ? (
           <Empty action={<Link className="pill pill-brand" to="/settings" search={{ s: 'folders' }}>Add a folder</Link>}>No library folders yet.</Empty>
         ) : (
           <div className="dash-scroll"><table className="data dash-table">
@@ -240,7 +245,7 @@ export function Dashboard() {
       </Panel>
 
       <Panel title="Recent sign-ins" actions={<Link className="link-btn" to="/settings" search={{ s: 'devices' }}>Devices and the full log</Link>}>
-        {signIns.error ? <LoadError what="sign-ins" error={signIns.error} retry={signIns.reload} /> : !signIns.data?.length ? (
+        {signIns.error && !signIns.data ? <LoadError what="sign-ins" error={signIns.error} retry={signIns.reload} /> : !signIns.data?.length ? (
           <Empty>No sign-ins recorded yet.</Empty>
         ) : (
           <div className="dash-scroll"><table className="data dash-table">
