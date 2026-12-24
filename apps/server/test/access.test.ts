@@ -163,6 +163,7 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   for (const { path, method } of routes) {
     if (/^\/api\/auth\//.test(path) && method !== 'GET') continue; // would sign the guest out or change their password
     if (/^\/api\/music\//.test(path)) continue; // long-lived streams; covered by the music rule below
+    if (path === '/api/playback/events') continue; // a stream that never ends; what it tells a limited person is in playback-api-downloads-events.test.ts
     for (const id of [secret.id, secret.fileId]) {
       const res = await app.inject({ method: method as 'GET', url: path.replace(/\{[^}]+\}/g, id), headers: guest, ...(method === 'GET' ? {} : { payload: {} }) });
       if (res.statusCode === 403) refused++;

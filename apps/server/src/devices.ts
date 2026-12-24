@@ -4,7 +4,7 @@
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { authEvents, can, describeAgent, PRINTABLE, recordAuthEvent, revokeHousehold, revokeLeftovers } from './auth.ts';
-import { endPlaybackOf } from './playback.ts';
+import { endPlaybackOf, endPlaybackOnDevice } from './playback.ts';
 
 const idParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
@@ -62,6 +62,9 @@ export function deviceRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (!gone) return reply.code(404).send({ error: 'Device not found' });
     authEvents.emit('session-revoked', gone.token);
     await revokeLeftovers(db, [gone.userId]);
+    // What an app or TV was playing ends with its sign-in (its sessions carry its id), and stops counting against a
+    // limit on streams at once. Its downloads end the same way: a grant is only good with its device's sign-in (downloads.ts).
+    await endPlaybackOnDevice(db, gone.userId, req.params.id);
     await recordAuthEvent(db, { userId: gone.userId, kind: 'signed-out', device: gone.name ?? describeAgent(gone.agent), address: null });
     return { ok: true };
   });

@@ -236,21 +236,30 @@ export async function streamsFor(db: pg.Pool, user: Viewer | undefined, fileId: 
   return { file, streams };
 }
 
-export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
-  const send = async (req: Parameters<typeof sendAudioFileWithRange>[0], reply: Parameters<typeof sendAudioFileWithRange>[1], file: PlayableFile) => {
-    const st = await stat(file.path).catch(() => null);
-    if (!st?.isFile()) return reply.code(404).send({ error: 'The file is missing on disk' });
-    const type = VIDEO_MIME[extname(file.path).toLowerCase()] ?? 'application/octet-stream';
-    const headers = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
-    // A HEAD answers with the headers alone: sending the stream would read the whole file off the disk for nothing.
-    if (req.method === 'HEAD') {
-      reply.hijack(); // Fastify would report an empty body as zero bytes long
-      reply.raw.writeHead(200, { ...headers, 'accept-ranges': 'bytes', 'cache-control': 'private, no-store', 'content-type': type, 'content-length': String(st.size) }).end();
-      return reply;
-    }
-    return sendAudioFileWithRange(req, reply, file.path, type, { cacheControl: 'private, no-store', extraHeaders: headers });
-  };
+/** The mime type a video file is sent as, by its extension. */
+export const videoMime = (path: string) => VIDEO_MIME[extname(path).toLowerCase()] ?? 'application/octet-stream';
 
+/**
+ * Sends a video file, with Range. It checks nothing: the caller has already asked playableFile and the person's
+ * playback rules. Every route that sends a film or episode as it is (the stream, signed links, cast links, a download
+ * kept on a device) sends it through here.
+ */
+export async function sendVideoFile(req: FastifyRequest, reply: FastifyReply, file: PlayableFile) {
+  const st = await stat(file.path).catch(() => null);
+  if (!st?.isFile()) return reply.code(404).send({ error: 'The file is missing on disk' });
+  const type = videoMime(file.path);
+  const headers = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
+  // A HEAD answers with the headers alone: sending the stream would read the whole file off the disk for nothing.
+  if (req.method === 'HEAD') {
+    reply.hijack(); // Fastify would report an empty body as zero bytes long
+    reply.raw.writeHead(200, { ...headers, 'accept-ranges': 'bytes', 'cache-control': 'private, no-store', 'content-type': type, 'content-length': String(st.size) }).end();
+    return reply;
+  }
+  return sendAudioFileWithRange(req, reply, file.path, type, { cacheControl: 'private, no-store', extraHeaders: headers });
+}
+
+export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  const send = sendVideoFile;
   /** Answers 403 with the reason when this person's playback rules (playback-policy.ts) do not let them play this file from here. */
   const policyRefused = (req: FastifyRequest, reply: FastifyReply, user: Parameters<typeof playbackRefusal>[1], file: PlayableFile) => {
     const why = playbackRefusal(req, user, { file });

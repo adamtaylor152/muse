@@ -11,6 +11,7 @@ import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
 import { HOURS_OVER, streamLimitRefusal, withinHours } from './playback-policy.ts';
 import type { Transcoder } from './transcode.ts';
+import { tellClients, type SessionEndReason } from './client-events.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
 export type PlaybackSession = {
@@ -32,7 +33,11 @@ type Report = {
 
 /** Ends everything an account and its managed profiles are playing (they were signed out everywhere). */
 export const endPlaybackOf = (db: pg.Pool, accountId: string) =>
-  endSessions(db, `s.user_id in (select id from app_user where id = $1 or parent_id = $1)`, [accountId], 'now()');
+  endSessions(db, `s.user_id in (select id from app_user where id = $1 or parent_id = $1)`, [accountId], 'now()', undefined, 'signed-out');
+
+/** Ends what a person was playing on one app or TV that has just been signed out (devices.ts): its sessions name it as their player. */
+export const endPlaybackOnDevice = (db: pg.Pool, userId: string, deviceId: string) =>
+  endSessions(db, `s.user_id = $1 and s.player->>'id' = $2`, [userId, deviceId], 'now()', 'This device was signed out.', 'device-removed');
 
 /** A session with no report for this long is taken to have ended (the player crashed or lost its connection). */
 export const STALE_AFTER_SEC = 180;
@@ -113,20 +118,27 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
       await enqueue(db, 'push-watched', { userId: uid, workId, unitId, since: Date.now() }, { dedupeKey: `push-watched:${uid}:${unitId ?? workId}` });
     }
   }
-  if (session.state === 'stopped') await refreshPlaysSoon(db);
+  if (session.state === 'stopped') {
+    tellClients({ type: 'session.ended', userId: session.userId, sessionId: session.id, reason: session.endMessage ? 'ended-by-admin' : 'stopped', message: session.endMessage });
+    await refreshPlaysSoon(db);
+  }
   return session;
 }
 
-/** Ends the open sessions matching `where` (over `s`), each with its stopped event as of `at`. `reason`: why, when Muse chose to. */
-async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unknown[], at: 'now()' | 's.updated_at', reason?: string): Promise<number> {
-  const { rowCount } = await db.query(
+/**
+ * Ends the open sessions matching `where` (over `s`), each with its stopped event as of `at`. `reason`: why, in words
+ * for the viewer, when Muse chose to; `code`: the same for the person's apps (client-events.ts).
+ */
+async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unknown[], at: 'now()' | 's.updated_at', reason: string | undefined, code: SessionEndReason): Promise<number> {
+  const { rowCount, rows } = await db.query<{ id: string; userId: string }>(
     `with upd as (
        update playback_session s set state = 'stopped', stopped_at = ${at}, event_at = now(), end_message = $${args.length + 1}
         where s.stopped_at is null and ${where} returning s.*
      ), ev as (${eventInsert('upd', 'true', at === 'now()' ? 'now()' : 's.stopped_at')})
-     select 1 from upd`,
+     select id, user_id as "userId" from upd`,
     [...args, reason ?? null],
   );
+  for (const s of rows) tellClients({ type: 'session.ended', userId: s.userId, sessionId: s.id, reason: code, message: reason ?? null });
   if (rowCount) await refreshPlaysSoon(db as pg.Pool); // only queries; inside a transaction it is queued with it
   return rowCount ?? 0;
 }
@@ -137,7 +149,7 @@ async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unk
  */
 export async function reapStalePlayback(db: pg.Pool | pg.PoolClient): Promise<number> {
   await db.query(`delete from playback_session where stopped_at < now() - interval '30 days'`);
-  return endSessions(db, `s.updated_at < now() - make_interval(secs => $1)`, [STALE_AFTER_SEC], 's.updated_at');
+  return endSessions(db, `s.updated_at < now() - make_interval(secs => $1)`, [STALE_AFTER_SEC], 's.updated_at', undefined, 'timed-out');
 }
 
 /**
@@ -167,7 +179,7 @@ export async function enforcePlaybackPolicy(db: pg.Pool): Promise<number> {
         [r.id, policy.autoStopPausedMinutes]);
       if (rowCount) await logActivity(db, { kind: 'playback-policy', workId: r.workId, message: `[Dry run] Would stop ${r.who}’s stream of ${r.title} (${trigger})`, data: { trigger, dryRun: true, sessionId: r.id } });
     // Still paused that long when it is ended: one that started playing again in between is left alone.
-    } else if (await endSessions(db, `s.id = $1 and s.state = 'paused' and s.paused_at < now() - make_interval(mins => $2)`, [r.id, policy.autoStopPausedMinutes], 'now()', policy.pausedMessage)) {
+    } else if (await endSessions(db, `s.id = $1 and s.state = 'paused' and s.paused_at < now() - make_interval(mins => $2)`, [r.id, policy.autoStopPausedMinutes], 'now()', policy.pausedMessage, 'paused-too-long')) {
       stopped++;
       await logActivity(db, { kind: 'playback-policy', workId: r.workId, message: `Auto-stopped ${r.who}’s stream of ${r.title} (${trigger})`, data: { trigger, sessionId: r.id } });
     }
@@ -244,7 +256,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
       // The person's limit (playback-policy.ts), checked before anything is ended: a refused start changes nothing.
       const limit = await streamLimitRefusal(c, req.user, deviceId);
       // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
-      if (!limit && deviceId) await endSessions(c, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, deviceId], 'now()');
+      if (!limit && deviceId) await endSessions(c, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, deviceId], 'now()', undefined, 'replaced');
       const { rows: [open] } = await c.query<{ n: number }>(`select count(*)::int as n from playback_session where user_id = $1 and stopped_at is null`, [req.user.id]);
       const refusal = limit ? { error: limit, code: 'stream-limit' } : open!.n >= MAX_OPEN_SESSIONS ? { error: 'Too many playback sessions are open. Stop one first.' } : undefined;
       if (refusal) {
@@ -262,6 +274,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
           b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player), stream ? stream.reasons : []],
       ));
       await c.query('commit');
+      if (s) tellClients({ type: 'session.started', userId: s.userId, sessionId: s.id });
       if (stream && s) await transcoder!.attach(stream, s.id);
     } catch (e) {
       await c.query('rollback').catch(() => undefined);
@@ -317,7 +330,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     // ends when they do. The report is taken first, so where they got to is kept; then the session and its converted
     // stream end, and the player hears why with this answer (409, session-ended) and stops.
     if (!s.ended && r.state !== 'stopped' && !withinHours(req.user)) {
-      await endSessions(db, `s.id = $1 and s.user_id = $2`, [req.params.id, req.user.id], 'now()', HOURS_OVER);
+      await endSessions(db, `s.id = $1 and s.user_id = $2`, [req.params.id, req.user.id], 'now()', HOURS_OVER, 'hours-over');
       await transcoder?.endSession(req.params.id);
       s = (await reportPlayback(db, req.params.id, req.user.id, {})) ?? s;
     }
