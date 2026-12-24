@@ -30,6 +30,20 @@ import {
   useMusicMiniPlayer,
   type MusicPipTrackSnapshot,
 } from './music-pip.tsx';
+import {
+  computeSleepFadeMultiplier,
+  formatSleepRemaining,
+  formatTrackContext,
+  normalizePlaybackRate,
+  PLAYBACK_RATES,
+  pushPlayHistory,
+  resolveAbLoopSeek,
+  splitArtistCredits,
+  type AbLoopState,
+  type PlaybackRate,
+  type SleepTimerMode,
+  type SleepTimerState,
+} from './music-player-helpers.ts';
 import { Icon, Shelf } from './ui.tsx';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
 
@@ -46,6 +60,9 @@ export type PlayableTrack = {
   albumMbid?: string | null;
   artistMbid?: string | null;
   year?: number | null;
+  trackNumber?: number | null;
+  discNumber?: number | null;
+  trackCount?: number | null;
   durationMs?: number | null;
   audioFormat?: string | null;
   bitDepth?: number | null;
@@ -88,6 +105,9 @@ export type AudioMetaRes = {
   artistName?: string | null;
   albumTitle?: string | null;
   year?: number | null;
+  trackNumber?: number | null;
+  discNumber?: number | null;
+  trackCount?: number | null;
   analysis: AudioAnalysis | null;
 };
 
@@ -102,6 +122,8 @@ export type PlayerPrefs = {
   volume: number;
   muted: boolean;
   autoPip: boolean;
+  playbackRate: PlaybackRate;
+  visualizerEnabled: boolean;
 };
 
 export type EqPresetName = 'flat' | 'bass' | 'vocal' | 'acoustic' | 'latenight' | 'custom';
@@ -187,6 +209,11 @@ let audioCtx: AudioContext | null = null;
 let eqFilters: BiquadFilterNode[] = [];
 let eqReplayGain: GainNode | null = null;
 let eqLimiter: DynamicsCompressorNode | null = null;
+let eqAnalyser: AnalyserNode | null = null;
+
+export function getPlayerAnalyser(): AnalyserNode | null {
+  return eqAnalyser;
+}
 const connectedDecks = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>();
 
 function disconnectAudioDeck(el: HTMLAudioElement | null | undefined) {
@@ -267,7 +294,7 @@ function applyEqNodes() {
 }
 
 function connectAudioEq(el: HTMLAudioElement) {
-  if (typeof window === 'undefined' || !isEqActive(eqConfig)) return;
+  if (typeof window === 'undefined' || (!isEqActive(eqConfig) && !playerPrefs.visualizerEnabled)) return;
   if (connectedDecks.has(el)) {
     if (audioCtx?.state === 'suspended') void audioCtx.resume().catch(() => undefined);
     applyEqNodes();
@@ -293,10 +320,14 @@ function connectAudioEq(el: HTMLAudioElement) {
       eqLimiter.ratio.value = 20;
       eqLimiter.attack.value = 0.002;
       eqLimiter.release.value = 0.1;
+      eqAnalyser = audioCtx.createAnalyser();
+      eqAnalyser.fftSize = 128;
+      eqAnalyser.smoothingTimeConstant = 0.8;
       for (let i = 0; i < eqFilters.length - 1; i++) eqFilters[i]!.connect(eqFilters[i + 1]!);
       eqFilters[eqFilters.length - 1]!.connect(eqReplayGain);
       eqReplayGain.connect(eqLimiter);
-      eqLimiter.connect(audioCtx.destination);
+      eqLimiter.connect(eqAnalyser);
+      eqAnalyser.connect(audioCtx.destination);
     }
     const src = audioCtx.createMediaElementSource(el);
     src.connect(eqFilters[0]!);
@@ -354,7 +385,7 @@ export async function startMusicRadio(opts: { artistMbid?: string | null; artist
 
 const PREFS_KEY = 'muse.music.prefs';
 function loadPrefs(): PlayerPrefs {
-  const def: PlayerPrefs = { crossfadeSec: 0, streamProfile: 'original', repeat: 'off', shuffle: false, volume: 1, muted: false, autoPip: true };
+  const def: PlayerPrefs = { crossfadeSec: 0, streamProfile: 'original', repeat: 'off', shuffle: false, volume: 1, muted: false, autoPip: true, playbackRate: 1, visualizerEnabled: false };
   if (typeof window === 'undefined') return def;
   try {
     const raw = JSON.parse(window.localStorage.getItem(PREFS_KEY) || '{}') as Partial<PlayerPrefs>;
@@ -369,19 +400,37 @@ function loadPrefs(): PlayerPrefs {
     const rep = raw.repeat === 'all' || raw.repeat === 'one' ? raw.repeat : 'off';
     const vol = typeof raw.volume === 'number' && Number.isFinite(raw.volume) ? Math.max(0, Math.min(1, raw.volume)) : 1;
     const autoPip = typeof raw.autoPip === 'boolean' ? raw.autoPip : true;
-    return { crossfadeSec: cf, streamProfile: sp, repeat: rep, shuffle: Boolean(raw.shuffle), volume: vol, muted: Boolean(raw.muted), autoPip };
+    const playbackRate = normalizePlaybackRate(raw.playbackRate);
+    const visualizerEnabled = Boolean(raw.visualizerEnabled);
+    return { crossfadeSec: cf, streamProfile: sp, repeat: rep, shuffle: Boolean(raw.shuffle), volume: vol, muted: Boolean(raw.muted), autoPip, playbackRate, visualizerEnabled };
   } catch {
     return def;
   }
 }
 
 let playerPrefs: PlayerPrefs = loadPrefs();
+function syncDeckPlaybackRates() {
+  const r = playerPrefs.playbackRate;
+  if (audioEl) audioEl.playbackRate = r;
+  if (rawAudioEl) rawAudioEl.playbackRate = r;
+}
 function savePrefs(patch: Partial<PlayerPrefs>) {
   playerPrefs = { ...playerPrefs, ...patch };
   try { window.localStorage.setItem(PREFS_KEY, JSON.stringify(playerPrefs)); } catch { /* quota */ }
   syncDeckVolumes();
+  syncDeckPlaybackRates();
   if (previewState) setPreview({ ...previewState, ...playerPrefs });
 }
+
+export const setPlayerPlaybackRate = (rate: PlaybackRate) => {
+  const next = normalizePlaybackRate(rate);
+  savePrefs({ playbackRate: next });
+};
+export const togglePlayerVisualizer = () => {
+  const next = !playerPrefs.visualizerEnabled;
+  savePrefs({ visualizerEnabled: next });
+  if (next && audioEl) connectAudioEq(audioEl);
+};
 
 export const setPlayerCrossfade = (crossfadeSec: CrossfadeMode) => savePrefs({ crossfadeSec });
 export const setPlayerStreamProfile = (streamProfile: StreamProfile) => {
@@ -447,6 +496,9 @@ export function fetchTrackAudioMeta(fileId: string, opts: { analyze?: boolean } 
         const nextMbid = previewState.mbid ?? meta.recordingMbid ?? null;
         const nextAlbum = previewState.album ?? meta.albumTitle ?? null;
         const nextYear = previewState.year ?? meta.year ?? null;
+        const nextTrackNumber = previewState.trackNumber ?? meta.trackNumber ?? null;
+        const nextDiscNumber = previewState.discNumber ?? meta.discNumber ?? null;
+        const nextTrackCount = previewState.trackCount ?? meta.trackCount ?? null;
         const nextQueue = previewState.queue.map((qt) => (
           qt.fileId === fileId
             ? {
@@ -456,6 +508,9 @@ export function fetchTrackAudioMeta(fileId: string, opts: { analyze?: boolean } 
                 mbid: qt.mbid ?? meta.recordingMbid ?? null,
                 album: qt.album ?? meta.albumTitle ?? null,
                 year: qt.year ?? meta.year ?? null,
+                trackNumber: qt.trackNumber ?? meta.trackNumber ?? null,
+                discNumber: qt.discNumber ?? meta.discNumber ?? null,
+                trackCount: qt.trackCount ?? meta.trackCount ?? null,
               }
             : qt
         ));
@@ -471,6 +526,9 @@ export function fetchTrackAudioMeta(fileId: string, opts: { analyze?: boolean } 
           mbid: nextMbid,
           album: nextAlbum,
           year: nextYear,
+          trackNumber: nextTrackNumber,
+          discNumber: nextDiscNumber,
+          trackCount: nextTrackCount,
           queue: nextQueue,
         });
         applyEqNodes();
@@ -497,6 +555,9 @@ type PlayerState = {
   albumMbid?: string | null;
   artistMbid?: string | null;
   year?: number | null;
+  trackNumber?: number | null;
+  discNumber?: number | null;
+  trackCount?: number | null;
   durationMs?: number | null;
   audioFormat?: string | null;
   bitDepth?: number | null;
@@ -530,7 +591,160 @@ type PlayerState = {
   volume: number;
   muted: boolean;
   autoPip: boolean;
+  playbackRate: PlaybackRate;
+  visualizerEnabled: boolean;
 };
+
+// ---------- Sleep Timer, A-B Loop & Recently Played History Stores ----------
+let sleepTimerState: SleepTimerState = { mode: 'off', endsAtMs: null, remainingSec: 0 };
+let sleepTimerInterval: ReturnType<typeof setInterval> | null = null;
+const sleepSubs = new Set<() => void>();
+const emitSleep = () => sleepSubs.forEach((l) => l());
+
+export function useSleepTimer(): SleepTimerState {
+  return useSyncExternalStore((l) => (sleepSubs.add(l), () => sleepSubs.delete(l)), () => sleepTimerState);
+}
+
+function clearSleepInterval() {
+  if (sleepTimerInterval) {
+    clearInterval(sleepTimerInterval);
+    sleepTimerInterval = null;
+  }
+}
+
+export function cancelSleepTimer(silent = false) {
+  clearSleepInterval();
+  sleepTimerState = { mode: 'off', endsAtMs: null, remainingSec: 0 };
+  syncDeckVolumes();
+  emitSleep();
+  if (!silent) toast('Sleep timer canceled.');
+}
+
+export function setSleepTimer(mode: SleepTimerMode, minutes?: number) {
+  clearSleepInterval();
+  if (mode === 'off') {
+    cancelSleepTimer();
+    return;
+  }
+  if (mode === 'countdown' && minutes && minutes > 0) {
+    const endsAtMs = Date.now() + Math.round(minutes * 60_000);
+    sleepTimerState = { mode: 'countdown', endsAtMs, remainingSec: minutes * 60 };
+    emitSleep();
+    toast(`Sleep timer set for ${minutes} min.`);
+    sleepTimerInterval = setInterval(() => {
+      if (sleepTimerState.mode !== 'countdown' || sleepTimerState.endsAtMs == null) {
+        clearSleepInterval();
+        return;
+      }
+      const remSec = Math.max(0, (sleepTimerState.endsAtMs - Date.now()) / 1000);
+      if (remSec <= 0) {
+        clearSleepInterval();
+        sleepTimerState = { mode: 'off', endsAtMs: null, remainingSec: 0 };
+        pauseMusicPlayback();
+        syncDeckVolumes();
+        emitSleep();
+        toast('Sleep timer finished — playback paused.');
+        return;
+      }
+      sleepTimerState = { ...sleepTimerState, remainingSec: remSec };
+      syncDeckVolumes();
+      emitSleep();
+    }, 500);
+    return;
+  }
+  sleepTimerState = { mode, endsAtMs: null, remainingSec: 0 };
+  syncDeckVolumes();
+  emitSleep();
+  toast(mode === 'end_of_track' ? 'Sleep timer: pausing at end of current track.' : 'Sleep timer: pausing at end of queue.');
+}
+
+let abLoopState: AbLoopState = { aSec: null, bSec: null };
+const abLoopSubs = new Set<() => void>();
+const emitAbLoop = () => abLoopSubs.forEach((l) => l());
+
+export function useAbLoop(): AbLoopState {
+  return useSyncExternalStore((l) => (abLoopSubs.add(l), () => abLoopSubs.delete(l)), () => abLoopState);
+}
+
+export function setAbLoopPointA(sec?: number) {
+  const t = typeof sec === 'number' ? sec : (previewState?.currentTimeSec ?? 0);
+  const nextB = abLoopState.bSec != null && abLoopState.bSec > t + 0.5 ? abLoopState.bSec : null;
+  abLoopState = { aSec: Math.max(0, t), bSec: nextB };
+  emitAbLoop();
+}
+
+export function setAbLoopPointB(sec?: number) {
+  const t = typeof sec === 'number' ? sec : (previewState?.currentTimeSec ?? 0);
+  if (abLoopState.aSec == null) {
+    abLoopState = { aSec: 0, bSec: Math.max(0.5, t) };
+  } else if (t <= abLoopState.aSec + 0.25) {
+    toast('Loop point B must be after point A.');
+    return;
+  } else {
+    abLoopState = { aSec: abLoopState.aSec, bSec: t };
+  }
+  emitAbLoop();
+}
+
+export function clearAbLoop() {
+  if (abLoopState.aSec == null && abLoopState.bSec == null) return;
+  abLoopState = { aSec: null, bSec: null };
+  emitAbLoop();
+}
+
+const HISTORY_KEY = 'muse.music.history';
+export type PlayHistoryEntry = PlayableTrack & { playedAt: number };
+function loadPlayHistory(): PlayHistoryEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(HISTORY_KEY) || '[]');
+    return Array.isArray(raw) ? (raw as PlayHistoryEntry[]).slice(0, 50) : [];
+  } catch {
+    return [];
+  }
+}
+let playHistory: PlayHistoryEntry[] = loadPlayHistory();
+const historySubs = new Set<() => void>();
+const emitHistory = () => historySubs.forEach((l) => l());
+
+function recordPlayHistory(track: PlayableTrack) {
+  const entry: PlayHistoryEntry = {
+    key: track.key,
+    title: track.title,
+    artist: track.artist,
+    album: track.album ?? null,
+    coverUrl: track.coverUrl ?? null,
+    fileId: track.fileId ?? null,
+    workId: track.workId ?? null,
+    mbid: track.mbid ?? null,
+    albumMbid: track.albumMbid ?? null,
+    artistMbid: track.artistMbid ?? null,
+    year: track.year ?? null,
+    trackNumber: track.trackNumber ?? null,
+    discNumber: track.discNumber ?? null,
+    trackCount: track.trackCount ?? null,
+    durationMs: track.durationMs ?? null,
+    audioFormat: track.audioFormat ?? null,
+    bitDepth: track.bitDepth ?? null,
+    sampleRateKhz: track.sampleRateKhz ?? null,
+    bitrateKbps: track.bitrateKbps ?? null,
+    isLiveRadio: track.isLiveRadio,
+    playedAt: Date.now(),
+  };
+  playHistory = pushPlayHistory(playHistory, entry, 50);
+  try { window.localStorage.setItem(HISTORY_KEY, JSON.stringify(playHistory)); } catch { /* quota */ }
+  emitHistory();
+}
+
+export function usePlayHistory(): PlayHistoryEntry[] {
+  return useSyncExternalStore((l) => (historySubs.add(l), () => historySubs.delete(l)), () => playHistory);
+}
+
+export function clearPlayHistory() {
+  playHistory = [];
+  try { window.localStorage.removeItem(HISTORY_KEY); } catch { /* ignore */ }
+  emitHistory();
+}
 
 export type LrcWord = { timeSec: number; endSec?: number; text: string };
 export type LrcLine = { timeSec: number; endSec?: number; text: string; words?: LrcWord[] };
@@ -773,8 +987,10 @@ const emitPreview = () => previewSubs.forEach((s) => s());
 
 function effectivePlayerVolume(): number {
   const base = playerPrefs.muted ? 0 : playerPrefs.volume;
-  if (activeAnnounceCount <= 0 || base <= 0) return base;
-  return Math.min(base, Math.max(0.05, base * 0.2));
+  const sleepMult = computeSleepFadeMultiplier(sleepTimerState);
+  const scaled = base * sleepMult;
+  if (activeAnnounceCount <= 0 || scaled <= 0) return scaled;
+  return Math.min(scaled, Math.max(0.05, scaled * 0.2));
 }
 
 function syncDeckVolumes() {
@@ -1084,6 +1300,11 @@ function attachAudioListeners(el: HTMLAudioElement) {
     if (!previewState || activeDeckEl !== el) return;
     const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : previewState.durationSec;
     const cur = el.currentTime;
+    const loopBack = resolveAbLoopSeek(abLoopState, cur);
+    if (loopBack != null) {
+      el.currentTime = loopBack;
+      return;
+    }
     maybeScrobbleCurrent(cur, dur, false);
     const remaining = dur > 0 ? dur - cur : Infinity;
     const preloadWindow = playerPrefs.crossfadeSec === 'sweet'
@@ -1123,6 +1344,12 @@ function attachAudioListeners(el: HTMLAudioElement) {
     if (!previewState || activeDeckEl !== el) return;
     const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : previewState.durationSec;
     maybeScrobbleCurrent(el.currentTime ?? dur, dur, true);
+    if (sleepTimerState.mode === 'end_of_track') {
+      cancelSleepTimer(true);
+      setPreview({ ...previewState, playing: false, progress: 1 });
+      toast('Sleep timer finished — paused at end of track.');
+      return;
+    }
     if (playerPrefs.repeat === 'one') {
       el.currentTime = 0;
       void el.play().catch(() => undefined);
@@ -1135,6 +1362,10 @@ function attachAudioListeners(el: HTMLAudioElement) {
         lyricsOpen: previewState.lyricsOpen,
         queueOpen: previewState.queueOpen,
       });
+    } else if (sleepTimerState.mode === 'end_of_queue') {
+      cancelSleepTimer(true);
+      setPreview({ ...previewState, playing: false, progress: 1 });
+      toast('Sleep timer finished — paused at end of queue.');
     } else if (isAutoplayEnabled() && previewState.fileId && !previewState.isLiveRadio) {
       const finishedState = previewState;
       const finishedSeq = previewSeq;
@@ -1254,6 +1485,9 @@ async function crossfadeToIndex(
   crossfadingFromEl = outgoing;
   const estDur = track.durationMs ? track.durationMs / 1000 : 0;
   const cachedMeta = audioMetaCache.get(track.fileId) ?? null;
+  clearAbLoop();
+  recordPlayHistory(track);
+  incoming.playbackRate = playerPrefs.playbackRate;
   setPreview({
     ...track,
     artistMbid: track.artistMbid ?? cachedMeta?.artistMbid ?? null,
@@ -1261,6 +1495,9 @@ async function crossfadeToIndex(
     mbid: track.mbid ?? cachedMeta?.recordingMbid ?? null,
     album: track.album ?? cachedMeta?.albumTitle ?? null,
     year: track.year ?? cachedMeta?.year ?? null,
+    trackNumber: track.trackNumber ?? cachedMeta?.trackNumber ?? null,
+    discNumber: track.discNumber ?? cachedMeta?.discNumber ?? null,
+    trackCount: track.trackCount ?? cachedMeta?.trackCount ?? null,
     ...playerPrefs,
     eq: eqConfig,
     audioMeta: cachedMeta,
@@ -1318,6 +1555,9 @@ async function startQueueIndex(
   const eqOpen = Boolean(previewState?.eqOpen);
   const connectOpen = Boolean(previewState?.connectOpen);
   const cachedMeta = track.fileId ? (audioMetaCache.get(track.fileId) ?? null) : null;
+  clearAbLoop();
+  recordPlayHistory(track);
+  syncDeckPlaybackRates();
   setPreview({
     ...track,
     artistMbid: track.artistMbid ?? cachedMeta?.artistMbid ?? null,
@@ -1325,6 +1565,9 @@ async function startQueueIndex(
     mbid: track.mbid ?? cachedMeta?.recordingMbid ?? null,
     album: track.album ?? cachedMeta?.albumTitle ?? null,
     year: track.year ?? cachedMeta?.year ?? null,
+    trackNumber: track.trackNumber ?? cachedMeta?.trackNumber ?? null,
+    discNumber: track.discNumber ?? cachedMeta?.discNumber ?? null,
+    trackCount: track.trackCount ?? cachedMeta?.trackCount ?? null,
     ...playerPrefs,
     eq: eqConfig,
     audioMeta: cachedMeta,
@@ -1654,6 +1897,9 @@ export async function toggleTrackLike(track: {
   albumMbid?: string | null;
   artistMbid?: string | null;
   year?: number | null;
+  trackNumber?: number | null;
+  discNumber?: number | null;
+  trackCount?: number | null;
   durationMs?: number | null;
 }) {
   const targetId = trackLikeTargetId(track);
@@ -1976,6 +2222,9 @@ export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId
   albumMbid?: string | null;
   artistMbid?: string | null;
   year?: number | null;
+  trackNumber?: number | null;
+  discNumber?: number | null;
+  trackCount?: number | null;
   durationMs?: number | null;
   queue?: PlayableTrack[];
   label?: string;
@@ -2287,7 +2536,11 @@ function useAutoplayEnabled(): boolean {
 
 export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { queue: PlayableTrack[]; currentIndex: number; inline?: boolean }) {
   const autoplay = useAutoplayEnabled();
+  const history = usePlayHistory();
   const goTo = useTrackNavigator();
+  const [view, setView] = useState<'upnext' | 'history'>('upnext');
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
   const upNextCount = Math.max(0, queue.length - currentIndex - 1);
   const [savingPl, setSavingPl] = useState(false);
   const playlistableTracks = queue.filter((t) => !t.isLiveRadio && (Boolean(t.fileId) || !t.streamUrl));
@@ -2330,99 +2583,204 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
   return (
     <div className={inline ? 'studio-inline-panel' : 'lyrics-drawer queue-drawer'} role="region" aria-label="Play queue">
       <div className="lyrics-drawer-head">
-        <div>
-          <strong>Up next</strong>
-          <small className="muted"> · {queue.length} {queue.length === 1 ? 'track' : 'tracks'}</small>
+        <div className="toolbar" style={{ gap: 8 }}>
+          <div className="studio-seg" role="tablist" aria-label="Queue view">
+            <button type="button" role="tab" aria-selected={view === 'upnext'} onClick={() => setView('upnext')}>
+              Up Next ({queue.length})
+            </button>
+            <button type="button" role="tab" aria-selected={view === 'history'} onClick={() => setView('history')}>
+              History{history.length > 0 ? ` (${history.length})` : ''}
+            </button>
+          </div>
         </div>
         <div className="toolbar" style={{ gap: 10 }}>
-          <button
-            type="button"
-            className="link-btn"
-            aria-pressed={autoplay}
-            title="Automatically queue sonically similar tracks when this queue finishes"
-            onClick={() => {
-              setAutoplayEnabled(!autoplay);
-              toast(!autoplay ? 'Infinite Autoplay enabled' : 'Infinite Autoplay paused');
-            }}
-          >
-            {autoplay ? '∞ Autoplay: On' : '∞ Autoplay: Off'}
-          </button>
-          {queue.length > 0 && (
-            <button
-              type="button"
-              className="link-btn"
-              disabled={savingPl || playlistableTracks.length === 0}
-              title={playlistableTracks.length === 0 ? 'Live radio stations are saved under Live Radio, not playlists' : undefined}
-              onClick={() => void saveQueueAsPlaylist()}
-            >
-              {savingPl ? 'Saving…' : 'Save as playlist'}
-            </button>
-          )}
-          {upNextCount > 0 && (
-            <button type="button" className="link-btn" onClick={clearUpNextQueue}>Clear up next</button>
+          {view === 'upnext' ? (
+            <>
+              <button
+                type="button"
+                className="link-btn"
+                aria-pressed={autoplay}
+                title="Automatically queue sonically similar tracks when this queue finishes"
+                onClick={() => {
+                  setAutoplayEnabled(!autoplay);
+                  toast(!autoplay ? 'Infinite Autoplay enabled' : 'Infinite Autoplay paused');
+                }}
+              >
+                {autoplay ? '∞ Autoplay: On' : '∞ Autoplay: Off'}
+              </button>
+              {queue.length > 0 && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  disabled={savingPl || playlistableTracks.length === 0}
+                  title={playlistableTracks.length === 0 ? 'Live radio stations are saved under Live Radio, not playlists' : undefined}
+                  onClick={() => void saveQueueAsPlaylist()}
+                >
+                  {savingPl ? 'Saving…' : 'Save as playlist'}
+                </button>
+              )}
+              {upNextCount > 0 && (
+                <button type="button" className="link-btn" onClick={clearUpNextQueue}>Clear up next</button>
+              )}
+            </>
+          ) : (
+            history.length > 0 && (
+              <button type="button" className="link-btn" onClick={clearPlayHistory}>Clear history</button>
+            )
           )}
           {!inline && <button type="button" className="link-btn" onClick={togglePlayerQueue}>Hide</button>}
         </div>
       </div>
-      <ol className="queue-list">
-        {queue.map((t, i) => {
-          const active = i === currentIndex;
-          return (
-            <li key={`${t.key}-${i}`} className={`queue-item${active ? ' active' : ''}`}>
+      {view === 'upnext' ? (
+        <ol className="queue-list">
+          {queue.map((t, i) => {
+            const active = i === currentIndex;
+            const isDragging = dragIdx === i;
+            const isDragOver = dragOverIdx === i && dragIdx !== null && dragIdx !== i;
+            return (
+              <li
+                key={`${t.key}-${i}`}
+                className={`queue-item${active ? ' active' : ''}${isDragging ? ' is-dragging' : ''}${isDragOver ? ' is-drag-over' : ''}`}
+                draggable={queue.length > 1}
+                onDragStart={(e) => {
+                  setDragIdx(i);
+                  e.dataTransfer.effectAllowed = 'move';
+                  try { e.dataTransfer.setData('text/plain', String(i)); } catch { /* ignore */ }
+                }}
+                onDragOver={(e) => {
+                  if (dragIdx === null) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverIdx !== i) setDragOverIdx(i);
+                }}
+                onDragLeave={() => {
+                  if (dragOverIdx === i) setDragOverIdx(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const from = dragIdx;
+                  setDragIdx(null);
+                  setDragOverIdx(null);
+                  if (from !== null && from !== i) moveInMusicQueue(from, i);
+                }}
+                onDragEnd={() => {
+                  setDragIdx(null);
+                  setDragOverIdx(null);
+                }}
+              >
+                {queue.length > 1 && (
+                  <span className="queue-drag-handle" aria-hidden="true" title="Drag to reorder">⋮⋮</span>
+                )}
+                <button
+                  type="button"
+                  className="queue-item-play"
+                  onClick={() => jumpToMusicQueueIndex(i)}
+                  title={active ? 'Now playing' : `Play ${t.title}`}
+                  aria-label={active ? `Now playing ${t.title}` : `Play ${t.title}`}
+                >
+                  <span className="queue-idx">{active ? '▶' : i + 1}</span>
+                  {t.coverUrl ? (
+                    <img className="queue-thumb" src={img(t.coverUrl, { w: 80 })} alt="" loading="lazy" />
+                  ) : (
+                    <span className="queue-thumb preview-art-ph" aria-hidden="true">{t.isLiveRadio ? '📻' : '♪'}</span>
+                  )}
+                </button>
+                <span className="queue-text">
+                  <button
+                    type="button"
+                    className="queue-title-btn"
+                    onClick={() => jumpToMusicQueueIndex(i)}
+                    title={active ? 'Now playing' : `Play ${t.title}`}
+                  >
+                    <strong>{t.title}</strong>
+                  </button>
+                  <small className="muted queue-sub">
+                    {t.isLiveRadio ? (
+                      t.artist
+                    ) : (
+                      <>
+                        <ArtistCreditsLinks track={t} />
+                        {t.album && (
+                          <>
+                            {' · '}
+                            <button type="button" className="player-meta-link" onClick={() => void goTo(t, 'album')}>
+                              {t.album}
+                            </button>
+                          </>
+                        )}
+                        {t.fileId ? '' : ' · 30s'}
+                      </>
+                    )}
+                  </small>
+                </span>
+                <span className="queue-item-actions">
+                  <PlayerTrackMenu track={t} placement="up" compact showQueueActions />
+                  <button type="button" className="queue-icon-btn" aria-label={`Move ${t.title} up`} disabled={i === 0} onClick={() => moveInMusicQueue(i, i - 1)}>↑</button>
+                  <button type="button" className="queue-icon-btn" aria-label={`Move ${t.title} down`} disabled={i === queue.length - 1} onClick={() => moveInMusicQueue(i, i + 1)}>↓</button>
+                  <button type="button" className="queue-icon-btn" aria-label={`Remove ${t.title} from queue`} onClick={() => removeFromMusicQueue(i)}>×</button>
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+      ) : history.length === 0 ? (
+        <p className="muted" style={{ padding: '16px 8px', fontSize: 13 }}>
+          No recently played tracks yet. Tracks you play appear here so you can jump back or re-queue them anytime.
+        </p>
+      ) : (
+        <ol className="queue-list">
+          {history.map((h, i) => (
+            <li key={`${h.key}-${h.playedAt}-${i}`} className="queue-item">
               <button
                 type="button"
                 className="queue-item-play"
-                onClick={() => jumpToMusicQueueIndex(i)}
-                title={active ? 'Now playing' : `Play ${t.title}`}
-                aria-label={active ? `Now playing ${t.title}` : `Play ${t.title}`}
+                onClick={() => void playMusicQueue([h], 0)}
+                title={`Play ${h.title}`}
+                aria-label={`Play ${h.title}`}
               >
-                <span className="queue-idx">{active ? '▶' : i + 1}</span>
-                {t.coverUrl ? (
-                  <img className="queue-thumb" src={img(t.coverUrl, { w: 80 })} alt="" loading="lazy" />
+                {h.coverUrl ? (
+                  <img className="queue-thumb" src={img(h.coverUrl, { w: 80 })} alt="" loading="lazy" />
                 ) : (
-                  <span className="queue-thumb preview-art-ph" aria-hidden="true">{t.isLiveRadio ? '📻' : '♪'}</span>
+                  <span className="queue-thumb preview-art-ph" aria-hidden="true">{h.isLiveRadio ? '📻' : '♪'}</span>
                 )}
               </button>
               <span className="queue-text">
                 <button
                   type="button"
                   className="queue-title-btn"
-                  onClick={() => jumpToMusicQueueIndex(i)}
-                  title={active ? 'Now playing' : `Play ${t.title}`}
+                  onClick={() => void playMusicQueue([h], 0)}
+                  title={`Play ${h.title}`}
                 >
-                  <strong>{t.title}</strong>
+                  <strong>{h.title}</strong>
                 </button>
                 <small className="muted queue-sub">
-                  {t.isLiveRadio ? (
-                    t.artist
+                  {h.isLiveRadio ? (
+                    h.artist
                   ) : (
                     <>
-                      <button type="button" className="player-meta-link" onClick={() => void goTo(t, 'artist')}>
-                        {t.artist}
-                      </button>
-                      {t.album && (
+                      <ArtistCreditsLinks track={h} />
+                      {h.album && (
                         <>
                           {' · '}
-                          <button type="button" className="player-meta-link" onClick={() => void goTo(t, 'album')}>
-                            {t.album}
+                          <button type="button" className="player-meta-link" onClick={() => void goTo(h, 'album')}>
+                            {h.album}
                           </button>
                         </>
                       )}
-                      {t.fileId ? '' : ' · 30s'}
                     </>
                   )}
                 </small>
               </span>
               <span className="queue-item-actions">
-                <PlayerTrackMenu track={t} placement="up" compact showQueueActions />
-                <button type="button" className="queue-icon-btn" aria-label={`Move ${t.title} up`} disabled={i === 0} onClick={() => moveInMusicQueue(i, i - 1)}>↑</button>
-                <button type="button" className="queue-icon-btn" aria-label={`Move ${t.title} down`} disabled={i === queue.length - 1} onClick={() => moveInMusicQueue(i, i + 1)}>↓</button>
-                <button type="button" className="queue-icon-btn" aria-label={`Remove ${t.title} from queue`} onClick={() => removeFromMusicQueue(i)}>×</button>
+                <button type="button" className="queue-icon-btn" title="Play next" aria-label={`Play ${h.title} next`} onClick={() => playNextInQueue(h)}>
+                  +1
+                </button>
+                <PlayerTrackMenu track={h} placement="up" compact showQueueActions />
               </span>
             </li>
-          );
-        })}
-      </ol>
+          ))}
+        </ol>
+      )}
     </div>
   );
 }
@@ -2632,6 +2990,7 @@ export function WaveformScrubber({
 }
 
 function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: PlayerState; inline?: boolean }) {
+  const abLoop = useAbLoop();
   const rg = resolveAppliedReplayGain(cur, eq);
   const lufs = cur.audioMeta?.analysis?.trackLufs;
   const desktop = desktopBridge();
@@ -2760,6 +3119,50 @@ function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: Player
           <p className="muted" style={{ fontSize: 11.5, margin: '4px 0 0', lineHeight: 1.4 }}>
             {autoPipStatus.hint}
           </p>
+        )}
+        {!cur.isLiveRadio && (
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+            <label className="eq-inline-select">
+              <span className="muted">Speed</span>
+              <select
+                aria-label="Playback speed"
+                className="player-xfade-select"
+                value={String(cur.playbackRate)}
+                onChange={(e) => setPlayerPlaybackRate(normalizePlaybackRate(e.target.value))}
+              >
+                {PLAYBACK_RATES.map((r) => (
+                  <option key={r} value={String(r)}>{r}×</option>
+                ))}
+              </select>
+            </label>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => seekMusicPlayer(cur.currentTimeSec - 15)}>
+              −15s
+            </button>
+            <button type="button" className="pill pill-glass pill-sm" onClick={() => seekMusicPlayer(cur.currentTimeSec + 15)}>
+              +15s
+            </button>
+            <button
+              type="button"
+              className={`pill ${abLoop.aSec != null ? 'pill-white' : 'pill-glass'} pill-sm`}
+              title="Set A-B loop start point"
+              onClick={() => setAbLoopPointA()}
+            >
+              {abLoop.aSec != null ? `A ${fmtClock(abLoop.aSec)}` : 'Set A'}
+            </button>
+            <button
+              type="button"
+              className={`pill ${abLoop.bSec != null ? 'pill-white' : 'pill-glass'} pill-sm`}
+              title="Set A-B loop end point"
+              onClick={() => setAbLoopPointB()}
+            >
+              {abLoop.bSec != null ? `B ${fmtClock(abLoop.bSec)}` : 'Set B'}
+            </button>
+            {(abLoop.aSec != null || abLoop.bSec != null) && (
+              <button type="button" className="link-btn" style={{ fontSize: 12 }} onClick={clearAbLoop}>
+                Clear loop
+              </button>
+            )}
+          </div>
         )}
       </div>
       <div className="eq-bands eq-bands-10">
@@ -3336,6 +3739,261 @@ export function PlayerTrackInfoPanel({
   );
 }
 
+export function ArtistCreditsLinks({
+  track,
+  onAfterNavigate,
+}: {
+  track: Pick<PlayableTrack, 'key' | 'title' | 'artist' | 'album' | 'mbid' | 'albumMbid' | 'artistMbid' | 'isLiveRadio'>;
+  onAfterNavigate?: () => void;
+}) {
+  const goTo = useTrackNavigator(onAfterNavigate);
+  const segments = useMemo(() => splitArtistCredits(track.artist), [track.artist]);
+  if (track.isLiveRadio || segments.length === 0) return <>{track.artist}</>;
+  return (
+    <>
+      {segments.map((seg, idx) => (
+        <span key={`${seg.name}-${idx}`}>
+          {seg.prefix}
+          <button
+            type="button"
+            className="player-meta-link"
+            title={`Go to artist: ${seg.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              void goTo(
+                {
+                  ...track,
+                  artist: seg.name,
+                  artistMbid: seg.isPrimary ? track.artistMbid : null,
+                },
+                'artist',
+              );
+            }}
+          >
+            {seg.name}
+          </button>
+        </span>
+      ))}
+    </>
+  );
+}
+
+export function PlayerSleepTimerMenu({
+  placement = 'up',
+  variant = 'chip',
+}: {
+  placement?: 'up' | 'down';
+  variant?: 'chip' | 'pill';
+}) {
+  const sleep = useSleepTimer();
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const active = sleep.mode !== 'off';
+  const label = active ? `☾ ${formatSleepRemaining(sleep)}` : '☾ Sleep';
+  const btnClass = variant === 'pill'
+    ? `pill ${active ? 'pill-white' : 'pill-glass'} pill-sm`
+    : `player-chip${active ? ' is-on' : ''}`;
+
+  return (
+    <span ref={wrapRef} className={`player-menu-wrap${placement === 'down' ? ' is-down' : ''}`}>
+      <button
+        type="button"
+        className={btnClass}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-pressed={active}
+        title={active ? `Sleep timer active (${formatSleepRemaining(sleep)})` : 'Sleep timer with 10s fade-out'}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+      >
+        {label}
+      </button>
+      {open && (
+        <div
+          className={`player-menu-pop${placement === 'down' ? ' is-down' : ''}`}
+          role="menu"
+          aria-label="Sleep timer options"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {([15, 30, 45, 60] as const).map((mins) => (
+            <button
+              key={mins}
+              type="button"
+              role="menuitem"
+              onClick={() => { setOpen(false); setSleepTimer('countdown', mins); }}
+            >
+              {mins} minutes
+            </button>
+          ))}
+          <div className="player-menu-sep" role="separator" />
+          <button type="button" role="menuitem" onClick={() => { setOpen(false); setSleepTimer('end_of_track'); }}>
+            End of current track
+          </button>
+          <button type="button" role="menuitem" onClick={() => { setOpen(false); setSleepTimer('end_of_queue'); }}>
+            End of queue
+          </button>
+          {active && (
+            <>
+              <div className="player-menu-sep" role="separator" />
+              <button type="button" role="menuitem" onClick={() => { setOpen(false); cancelSleepTimer(); }}>
+                Cancel sleep timer
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </span>
+  );
+}
+
+function StageVisualizerCanvas({
+  playing,
+  accentRgb,
+  onEnergy,
+}: {
+  playing: boolean;
+  accentRgb: string;
+  onEnergy?: (level: number) => void;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    let raf = 0;
+    let phase = 0;
+    const barCount = 32;
+    const bins = new Uint8Array(64);
+
+    const draw = () => {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = canvas.clientWidth || 320;
+      const h = canvas.clientHeight || 48;
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const analyser = getPlayerAnalyser();
+      let hasLive = false;
+      if (analyser && playing) {
+        analyser.getByteFrequencyData(bins);
+        for (let i = 0; i < barCount; i++) {
+          if (bins[i]! > 0) { hasLive = true; break; }
+        }
+      }
+
+      phase += playing ? 0.08 : 0.015;
+      const gap = 3;
+      const barW = Math.max(2, (w - gap * (barCount - 1)) / barCount);
+      let bassSum = 0;
+
+      for (let i = 0; i < barCount; i++) {
+        let amp: number;
+        if (hasLive) {
+          amp = bins[i]! / 255;
+        } else if (playing) {
+          const wave = 0.5 + 0.5 * Math.sin(phase + i * 0.42) * Math.cos(phase * 0.6 - i * 0.21);
+          amp = 0.14 + wave * 0.52 * (1 - Math.abs(i / barCount - 0.35));
+        } else {
+          amp = 0.06;
+        }
+        if (i < 6) bassSum += amp;
+        const barH = Math.max(3, amp * (h - 4));
+        const x = i * (barW + gap);
+        const y = h - barH;
+        const alpha = 0.35 + amp * 0.65;
+        ctx.fillStyle = `rgb(${accentRgb} / ${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.roundRect(x, y, barW, barH, Math.min(3, barW / 2));
+        ctx.fill();
+      }
+      onEnergy?.(playing ? Math.min(1, bassSum / 6) : 0);
+      raf = requestAnimationFrame(draw);
+    };
+
+    raf = requestAnimationFrame(draw);
+    return () => {
+      cancelAnimationFrame(raf);
+      onEnergy?.(0);
+    };
+  }, [playing, accentRgb, onEnergy]);
+
+  return <canvas ref={canvasRef} className="stage-viz-canvas" aria-hidden="true" />;
+}
+
+const PLAYER_SHORTCUTS: [string, string][] = [
+  ['Space', 'Play / Pause'],
+  ['← / →', 'Seek −10s / +10s'],
+  ['Shift + ← / →', 'Previous / Next track'],
+  ['B / N', 'Previous / Next track'],
+  ['↑ / ↓', 'Volume +5% / −5%'],
+  ['M', 'Mute / Unmute'],
+  ['L', 'Like / Unlike current track'],
+  ['Q', 'Toggle Queue drawer'],
+  ['S', 'Toggle Shuffle'],
+  ['R', 'Cycle Repeat (Off / All / One)'],
+  ['F', 'Toggle Full-Screen Stage'],
+  ['P', 'Toggle Mini Player / PiP'],
+  ['G then A', 'Go to current Album'],
+  ['G then R', 'Go to current Artist'],
+  ['?', 'Show / hide this cheat sheet'],
+];
+
+function PlayerShortcutsModal({ onClose }: { onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  return (
+    <div className="shortcuts-backdrop" role="dialog" aria-modal="true" aria-label="Music player keyboard shortcuts" onClick={onClose}>
+      <div className="shortcuts-card" onClick={(e) => e.stopPropagation()}>
+        <div className="lyrics-drawer-head" style={{ marginBottom: 12 }}>
+          <strong>Player Keyboard Shortcuts</strong>
+          <button type="button" className="queue-icon-btn" aria-label="Close shortcuts" onClick={onClose}>×</button>
+        </div>
+        <dl className="shortcuts-grid">
+          {PLAYER_SHORTCUTS.map(([keys, desc]) => (
+            <div key={keys} className="shortcut-row">
+              <dt><kbd>{keys}</kbd></dt>
+              <dd>{desc}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </div>
+  );
+}
+
 function MusicFullScreenStage({
   cur,
   accentRgb,
@@ -3355,6 +4013,8 @@ function MusicFullScreenStage({
   const goTo = useTrackNavigator();
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const exitBtnRef = useRef<HTMLButtonElement | null>(null);
+  const artWrapRef = useRef<HTMLDivElement | null>(null);
+  const trackContext = formatTrackContext(cur);
   useEffect(() => {
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     exitBtnRef.current?.focus();
@@ -3432,7 +4092,31 @@ function MusicFullScreenStage({
           {analysis?.bpm != null && <span className="tag">{Math.round(analysis.bpm)} BPM</span>}
           {analysis?.musicalKey && <span className="tag">{analysis.musicalKey}</span>}
         </div>
-        <div className="toolbar" style={{ gap: 8 }}>
+        <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`pill ${cur.visualizerEnabled ? 'pill-white' : 'pill-glass'} pill-sm`}
+            aria-pressed={cur.visualizerEnabled}
+            title="Toggle real-time audio spectrum visualizer"
+            onClick={togglePlayerVisualizer}
+          >
+            Visualizer
+          </button>
+          <PlayerSleepTimerMenu placement="down" variant="pill" />
+          {!cur.isLiveRadio && (
+            <button
+              type="button"
+              className={`pill ${cur.playbackRate !== 1 ? 'pill-white' : 'pill-glass'} pill-sm`}
+              title="Cycle playback speed"
+              onClick={() => {
+                const idx = PLAYBACK_RATES.indexOf(cur.playbackRate);
+                const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length]!;
+                setPlayerPlaybackRate(next);
+              }}
+            >
+              {cur.playbackRate}×
+            </button>
+          )}
           {miniPlayerSupported && onToggleMiniPlayer && (
             <button
               type="button"
@@ -3465,7 +4149,7 @@ function MusicFullScreenStage({
       </div>
       <div className="music-stage-body">
         <div className="music-stage-left">
-          <div className="music-stage-art-wrap">
+          <div ref={artWrapRef} className={`music-stage-art-wrap${cur.visualizerEnabled ? ' has-viz-glow' : ''}`}>
             {cur.isLiveRadio ? (
               stageArtSrc && !stageArtFailed ? (
                 <img className="music-stage-art" src={stageArtSrc} alt="" onError={onStageArtError} />
@@ -3515,9 +4199,7 @@ function MusicFullScreenStage({
                 cur.artist
               ) : (
                 <>
-                  <button type="button" className="player-meta-link" title={`Go to artist: ${cur.artist}`} onClick={() => void goTo(cur, 'artist')}>
-                    {cur.artist}
-                  </button>
+                  <ArtistCreditsLinks track={cur} />
                   {cur.album && (
                     <>
                       {' · '}
@@ -3529,7 +4211,19 @@ function MusicFullScreenStage({
                 </>
               )}
             </p>
+            {trackContext && !cur.isLiveRadio && (
+              <p className="muted" style={{ marginTop: 2, fontSize: 12 }}>{trackContext}</p>
+            )}
           </div>
+          {cur.visualizerEnabled && (
+            <StageVisualizerCanvas
+              playing={cur.playing}
+              accentRgb={accentRgb}
+              onEnergy={(lvl) => {
+                artWrapRef.current?.style.setProperty('--viz-energy', lvl.toFixed(3));
+              }}
+            />
+          )}
           <div className="music-stage-scrub">
             <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
             <WaveformScrubber
@@ -3788,9 +4482,7 @@ function MobilePlayerSheet({
                   cur.artist
                 ) : (
                   <>
-                    <button type="button" className="player-meta-link" onClick={() => void goTo(cur, 'artist')}>
-                      {cur.artist}
-                    </button>
+                    <ArtistCreditsLinks track={cur} />
                     {cur.album && (
                       <>
                         {' · '}
@@ -3806,6 +4498,7 @@ function MobilePlayerSheet({
                 <button type="button" className={`tag ${cur.isFullTrack ? 'tag-res' : ''} player-quality-tag`} onClick={() => setTab('audio')}>
                   {formatQualityLabel(cur)}
                 </button>
+                <PlayerSleepTimerMenu placement="down" variant="pill" />
                 {cur.fileId && cur.albumMbid && !cur.isLiveRadio ? (
                   <button
                     type="button"
@@ -3927,6 +4620,8 @@ export function MusicPreviewBar() {
   const [idleConnectOpen, setIdleConnectOpen] = useState(false);
   const [connectInitialTab, setConnectInitialTab] = useState<'devices' | 'jam' | undefined>(undefined);
   const [carModeOpen, setCarModeOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const chordRef = useRef<{ key: string; at: number } | null>(null);
   const barArtSrc = cur?.coverUrl ? img(cur.coverUrl, { w: 120 }) : null;
   const [barArtFailed, onBarArtError] = useImageFailed(barArtSrc);
 
@@ -4156,29 +4851,83 @@ export function MusicPreviewBar() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target.tagName) || target.getAttribute('role') === 'slider')) return;
-      if (e.code === 'Space') {
+
+      const lower = e.key.toLowerCase();
+      const now = Date.now();
+      if (chordRef.current && chordRef.current.key === 'g' && now - chordRef.current.at < 900) {
+        chordRef.current = null;
+        if (lower === 'a' && previewState) {
+          e.preventDefault();
+          void navigateTrack(previewState, 'album');
+          return;
+        }
+        if (lower === 'r' && previewState) {
+          e.preventDefault();
+          void navigateTrack(previewState, 'artist');
+          return;
+        }
+      }
+      if (lower === 'g' && !e.shiftKey) {
+        chordRef.current = { key: 'g', at: now };
+        return;
+      }
+
+      if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      } else if (e.code === 'Space') {
         e.preventDefault();
         void toggleCurrentPlayback();
+      } else if (e.key === 'ArrowLeft' && e.shiftKey) {
+        e.preventDefault();
+        prevMusicTrack();
+      } else if (e.key === 'ArrowRight' && e.shiftKey) {
+        e.preventDefault();
+        nextMusicTrack();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         if (previewState) seekMusicPlayer(previewState.currentTimeSec - 10);
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         if (previewState) seekMusicPlayer(previewState.currentTimeSec + 10);
-      } else if (e.key === 'm' || e.key === 'M') {
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (previewState) setPlayerVolume(previewState.volume + 0.05);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (previewState) setPlayerVolume(previewState.volume - 0.05);
+      } else if (lower === 'n') {
+        e.preventDefault();
+        nextMusicTrack();
+      } else if (lower === 'b') {
+        e.preventDefault();
+        prevMusicTrack();
+      } else if (lower === 'l') {
+        e.preventDefault();
+        if (previewState) void toggleTrackLike(previewState);
+      } else if (lower === 'q') {
+        e.preventDefault();
+        togglePlayerQueue();
+      } else if (lower === 's') {
+        e.preventDefault();
+        togglePlayerShuffle();
+      } else if (lower === 'r') {
+        e.preventDefault();
+        cyclePlayerRepeat();
+      } else if (lower === 'm') {
         e.preventDefault();
         togglePlayerMute();
-      } else if (e.key === 'f' || e.key === 'F') {
+      } else if (lower === 'f') {
         e.preventDefault();
         togglePlayerStage();
-      } else if ((e.key === 'p' || e.key === 'P') && miniPlayer.supported) {
+      } else if (lower === 'p' && miniPlayer.supported) {
         e.preventDefault();
         void miniPlayer.toggleMiniPlayer();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, miniPlayer.supported, miniPlayer.toggleMiniPlayer]);
+  }, [isOpen, miniPlayer.supported, miniPlayer.toggleMiniPlayer, navigateTrack]);
 
   // Allow `#/music?jam=CODE` invite drawer to render even when no local track is playing yet.
   if (!cur) {
@@ -4201,6 +4950,7 @@ export function MusicPreviewBar() {
   return (
     <>
       {miniPlayer.portal}
+      {shortcutsOpen && <PlayerShortcutsModal onClose={() => setShortcutsOpen(false)} />}
       {carModeOpen && (
         <MusicCarModeOverlay
           track={{
@@ -4386,14 +5136,7 @@ export function MusicPreviewBar() {
                   `${cur.artist}${hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}`
                 ) : (
                   <>
-                    <button
-                      type="button"
-                      className="player-meta-link"
-                      title={`Go to artist: ${cur.artist}`}
-                      onClick={() => void navigateTrack(cur, 'artist')}
-                    >
-                      {cur.artist}
-                    </button>
+                    <ArtistCreditsLinks track={cur} />
                     {cur.album && (
                       <>
                         {' · '}
@@ -4560,9 +5303,10 @@ export function MusicPreviewBar() {
             <button type="button" className="player-chip" aria-pressed={cur.lyricsOpen} onClick={togglePlayerLyrics}>
               Lyrics
             </button>
-            <button type="button" className={`player-chip${isEqActive(cur.eq ?? eqConfig) ? ' is-on' : ''}`} aria-pressed={Boolean(cur.eqOpen)} onClick={togglePlayerEq}>
-              EQ
+            <button type="button" className={`player-chip${isEqActive(cur.eq ?? eqConfig) || cur.playbackRate !== 1 ? ' is-on' : ''}`} aria-pressed={Boolean(cur.eqOpen)} onClick={togglePlayerEq}>
+              EQ{cur.playbackRate !== 1 ? ` · ${cur.playbackRate}×` : ''}
             </button>
+            <PlayerSleepTimerMenu placement="up" variant="chip" />
             <button type="button" className="player-chip" aria-pressed={Boolean(cur.connectOpen)} title="Multi-room speakers, Muse Connect & Jam" onClick={() => togglePlayerConnect()}>
               Devices
             </button>
@@ -4574,6 +5318,15 @@ export function MusicPreviewBar() {
               onClick={() => setCarModeOpen(true)}
             >
               Car
+            </button>
+            <button
+              type="button"
+              className="player-chip"
+              aria-pressed={shortcutsOpen}
+              title="Keyboard shortcuts (?)"
+              onClick={() => setShortcutsOpen(true)}
+            >
+              ?
             </button>
           </div>
         </div>

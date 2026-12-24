@@ -179,6 +179,9 @@ test('Audio analysis worker, album loudness rollup, audio-meta API, adaptive tra
     assert.equal(navMeta.artistName, 'Muse Synth');
     assert.equal(navMeta.albumTitle, 'Signal Test');
     assert.equal(navMeta.year, 2026);
+    assert.equal(navMeta.trackNumber, 1);
+    assert.equal(navMeta.discNumber, 1);
+    assert.equal(navMeta.trackCount, 2);
 
     // 2. Run analysis (or direct analyzeAudioFile) when ffmpeg is available
     if (hasFfmpeg) {

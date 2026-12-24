@@ -673,6 +673,9 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       artist_name: string | null;
       album_title: string | null;
       year: number | null;
+      track_number: number | null;
+      disc_number: number | null;
+      track_count: number | null;
     }>(
       `select f.id, f.path, f.facts,
               coalesce(u.metadata->>'recordingMbid', te.value) as recording_mbid,
@@ -680,7 +683,10 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
               coalesce(case when w.kind = 'artist' then aae.value end, pae.value, nullif(w.metadata->>'artistMbid', '')) as artist_mbid,
               case when w.kind = 'artist' then w.title else coalesce(nullif(w.metadata->>'artistName', ''), paw.title) end as artist_name,
               case when w.kind = 'album' then w.title when w.kind = 'track' then nullif(w.metadata->>'albumTitle', '') end as album_title,
-              w.year
+              w.year,
+              case when jsonb_typeof(u.numbering->'track') = 'number' then (u.numbering->>'track')::int when (u.numbering->>'track') ~ '^\\d+$' then (u.numbering->>'track')::int end as track_number,
+              case when jsonb_typeof(u.numbering->'disc') = 'number' then (u.numbering->>'disc')::int when (u.numbering->>'disc') ~ '^\\d+$' then (u.numbering->>'disc')::int end as disc_number,
+              case when w.kind = 'album' then (select count(*)::int from unit cu where cu.work_id = w.id and cu.kind = 'track') end as track_count
          from file f
          join work w on w.id = f.work_id
          left join unit u on u.id = f.unit_ids[1]
@@ -717,6 +723,9 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       artistName: fRow.artist_name ?? null,
       albumTitle: fRow.album_title ?? null,
       year: fRow.year ?? null,
+      trackNumber: fRow.track_number ?? null,
+      discNumber: fRow.disc_number ?? null,
+      trackCount: fRow.track_count ?? null,
       analysis,
     };
   });
