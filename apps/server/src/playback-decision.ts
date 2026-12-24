@@ -7,6 +7,7 @@ import type { FileStream } from './streams.ts';
 export type CapabilityProfile = {
   /** Containers the client can open, by file extension: mp4, mkv, webm, mov, … */
   containers: string[];
+  /** `hdr`: the HDR formats it can show, as Muse names them: hdr10, hdr10plus, hlg, dv. No `maxBitDepth` means 8-bit. */
   video: { codec: string; maxWidth?: number; maxHeight?: number; maxBitDepth?: number; hdr?: string[] }[];
   audio: { codec: string; maxChannels?: number }[];
   /** True when the client can switch between a file's audio tracks itself. Without it only the first track plays. */
@@ -45,7 +46,20 @@ const NAMES: Record<string, string> = {
   mkv: 'MKV', mp4: 'MP4', webm: 'WebM', mov: 'QuickTime', avi: 'AVI', ts: 'MPEG-TS',
 };
 const name = (c: string | null) => (c ? NAMES[c] ?? c.toUpperCase() : 'an unknown format');
-const HDR_NAMES: Record<string, string> = { hdr10: 'HDR10', 'hdr10+': 'HDR10+', hlg: 'HLG', dv: 'Dolby Vision' };
+const HDR_NAMES: Record<string, string> = { hdr10: 'HDR10', hdr10plus: 'HDR10+', hlg: 'HLG', dv: 'Dolby Vision' };
+
+/**
+ * Can a client that shows these HDR formats show this stream? HDR10+ plays as HDR10 on a client without it. Dolby
+ * Vision without a Dolby Vision client plays through its base layer when it has one (HDR10 or HLG next to it); a
+ * stream that is Dolby Vision only (profile 5) does not.
+ */
+export function hdrPlayable(streamHdr: string[], clientHdr: string[] = []): boolean {
+  const has = (h: string) => clientHdr.includes(h);
+  const base = streamHdr.filter((h) => h !== 'dv');
+  const baseOk = base.every((h) => has(h) || (h === 'hdr10plus' && has('hdr10')));
+  if (!streamHdr.includes('dv') || has('dv')) return baseOk;
+  return base.length > 0 && baseOk;
+}
 
 /** The same container under its other extensions. */
 export function containerOf(path: string): string {
@@ -84,7 +98,7 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
       const fits = (v: CapabilityProfile['video'][number]) =>
         !(v.maxWidth && video.width && video.width > v.maxWidth) && !(v.maxHeight && video.height && video.height > v.maxHeight);
       const deep = (v: CapabilityProfile['video'][number]) => !(video.bitDepth && video.bitDepth > (v.maxBitDepth ?? 8));
-      const hdrOk = (v: CapabilityProfile['video'][number]) => video.hdr.every((h) => v.hdr?.includes(h));
+      const hdrOk = (v: CapabilityProfile['video'][number]) => hdrPlayable(video.hdr, v.hdr);
       const reason = (code: DecisionReason['code'], message: string) => reasons.push({ code, needs: 'video', streamIndex: video.idx, message });
       if (!can.length) reason('video-codec', `The picture is ${name(video.codec)}, which this browser cannot play.`);
       else if (!can.some(fits)) reason('video-resolution', `The picture is ${video.width}×${video.height}, more than this browser can play in ${name(video.codec)}.`);

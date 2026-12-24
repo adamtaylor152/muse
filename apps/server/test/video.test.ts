@@ -10,7 +10,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
-import { decidePlayback, type CapabilityProfile } from '../src/playback-decision.ts';
+import { decidePlayback, hdrPlayable, type CapabilityProfile } from '../src/playback-decision.ts';
 import type { FileStream } from '../src/streams.ts';
 import { signedStreamUrl, SIGNED_URL_TTL_SEC } from '../src/video.ts';
 import { skip, testDb, url } from './db.ts';
@@ -43,7 +43,10 @@ test('the decision: direct play, or what stands in the way and what would fix it
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...h264, bitDepth: 10 }, aac]), ['transcode', 'video', ['video-bit-depth']]);
   const av1 = { ...h264, codec: 'av1', bitDepth: 10 };
   assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['hdr10'] }, aac]), ['direct play', null, []]);
-  assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['dv', 'hdr10'] }, aac]), ['transcode', 'video', ['hdr']]);
+  assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['dv', 'hdr10'] }, aac]), ['direct play', null, []], 'Dolby Vision over an HDR10 base layer plays as HDR10');
+  assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['dv'] }, aac]), ['transcode', 'video', ['hdr']], 'Dolby Vision alone needs a Dolby Vision client');
+  assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['hlg'] }, aac]), ['transcode', 'video', ['hdr']]);
+  assert.deepEqual([hdrPlayable(['hdr10plus'], ['hdr10']), hdrPlayable(['dv', 'hlg'], ['hdr10']), hdrPlayable(['dv'], ['dv']), hdrPlayable([], undefined), hdrPlayable(['hdr10'], undefined)], [true, false, true, true, false]);
   assert.deepEqual(verdict('/m/Film.mkv', [h264, { ...aac, codec: 'truehd', channels: 8 }]), ['transcode', 'audio', ['audio-codec']]);
   assert.deepEqual(verdict('/m/Film.mkv', [h264, { ...aac, channels: 8 }]), ['transcode', 'audio', ['audio-channels']]);
   assert.deepEqual(verdict('/m/Film.avi', [{ ...h264, codec: 'mpeg4' }, { ...aac, codec: 'dts' }]), ['transcode', 'video', ['container', 'video-codec', 'audio-codec']], 'every reason, and the costliest fix');
@@ -119,6 +122,11 @@ test('the stream: whole file, ranges for seeking, the right type, only for peopl
   const tail = await get(`/api/video/files/${film}/stream`, 'ana', { range: 'bytes=900-' });
   assert.deepEqual([tail.statusCode, tail.headers['content-range'], tail.rawPayload.length], [206, 'bytes 900-999/1000', 100]);
   assert.equal((await get(`/api/video/files/${film}/stream`, 'ana', { range: 'bytes=5000-' })).statusCode, 416);
+  const last = await get(`/api/video/files/${film}/stream`, 'ana', { range: 'bytes=-10' });
+  assert.deepEqual([last.statusCode, last.headers['content-range']], [206, 'bytes 990-999/1000']);
+  // HEAD: the headers a player probes for, without the file being read, for members too.
+  const head = await app.inject({ method: 'HEAD', url: `/api/video/files/${film}/stream`, headers: users.ana!.headers });
+  assert.deepEqual([head.statusCode, head.headers['content-length'], head.headers['accept-ranges'], head.headers['content-type'], head.rawPayload.length], [200, '1000', 'bytes', 'video/x-matroska', 0]);
   assert.equal((await get(`/api/video/files/${adult}/stream`, 'ana')).headers['content-type'], 'video/mp4');
 
   assert.equal((await get(`/api/video/files/${film}/stream`)).statusCode, 401, 'signed out');
@@ -144,7 +152,9 @@ test('signed URLs play without a cookie, until they expire, for that file and pe
   assert.equal((await get(signed.replace(/e=\d+/, `e=${Math.floor(Date.now() / 1000) + 999_999}`))).statusCode, 403, 'a longer life than was signed');
   assert.equal((await get(signed.replace(users.ana!.id, users.kid!.id))).statusCode, 403, 'another person');
   const old = await signedStreamUrl(db, film, users.ana!.id, Math.floor(Date.now() / 1000) - SIGNED_URL_TTL_SEC - 5);
-  assert.equal((await get(old.url)).statusCode, 403, 'expired');
+  assert.equal((await get(old!.url)).statusCode, 403, 'expired');
+  assert.equal((await app.inject({ method: 'HEAD', url: signed })).statusCode, 200);
+  assert.equal(await signedStreamUrl(db, film, crypto.randomUUID()), undefined, 'nobody to sign for');
 
   // The person's rights are checked when the link is used, not only when it was made.
   const forKid = (await app.inject({ method: 'POST', url: `/api/video/files/${film}/stream-url`, headers: users.kid!.headers })).json().url as string;
@@ -153,6 +163,10 @@ test('signed URLs play without a cookie, until they expire, for that file and pe
   assert.equal((await get(forKid)).statusCode, 403);
   await db.query(`update work set metadata = '{"certification":"G"}' where id = (select work_id from file where id = $1)`, [film]);
   assert.equal((await app.inject({ method: 'POST', url: `/api/video/files/${adult}/stream-url`, headers: users.kid!.headers })).statusCode, 404);
+  // Changing a password ends that person's links.
+  await db.query(`update app_user set password_hash = $2 where id = $1`, [users.kid!.id, await hashPassword('another password')]);
+  assert.equal((await get(forKid)).statusCode, 403);
+  assert.equal((await get(signed)).statusCode, 200, 'other people’s links are untouched');
   assert.equal((await app.inject({ method: 'POST', url: `/api/video/files/${film}/stream-url` })).statusCode, 401);
 });
 
@@ -166,5 +180,6 @@ test('the decision endpoint reads a file it has not seen, and answers for this c
   const unread = (await decide(film, chrome)).json();
   assert.deepEqual([unread.decision, unread.reasons[0].code], ['transcode', 'unreadable'], 'not a real video file');
   assert.equal((await decide(adult, chrome, 'kid')).statusCode, 404);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/playback/decision', headers: users.ana!.headers, payload: { fileId: clip, profile: chrome, audioStreamIndex: 7 } })).statusCode, 400);
   assert.equal((await app.inject({ method: 'POST', url: '/api/playback/decision', headers: users.ana!.headers, payload: { fileId: clip } })).statusCode, 400);
 });

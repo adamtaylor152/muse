@@ -333,7 +333,7 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
       if (n === 0) return;
       return reply.code(401).send({ error: 'Sign in to continue' });
     }
-    if (req.method !== 'GET' && !req.user.roles.includes('admin')) {
+    if (req.method !== 'GET' && req.method !== 'HEAD' && !req.user.roles.includes('admin')) {
       const memberOk = MEMBER_WRITES.some((p) => p.test(path))
         || (req.method === 'PUT' && /^\/api\/music\/lists\/exclusions\/[^/]+\/[^/]+$/.test(path))
         || (/^\/api\/music\/playlists(\/|$)/.test(path) && path !== '/api/music/playlists/import')

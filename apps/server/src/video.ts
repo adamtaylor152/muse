@@ -5,7 +5,7 @@ import { stat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { getSetting, setSetting } from './jobs.ts';
+import { getSetting } from './jobs.ts';
 import { withinAllowed } from './library.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
 import { decidePlayback, type CapabilityProfile } from './playback-decision.ts';
@@ -40,21 +40,36 @@ export async function playableFile(db: pg.Pool, user: { ratingCap: string | null
 let secret: Promise<string> | undefined;
 /** The key signed URLs are made with: random, made on first use, kept sealed in settings. */
 const signingSecret = (db: pg.Pool) => (secret ??= (async () => {
-  const saved = await getSetting<string>(db, 'video.streamSecret');
-  if (saved && isSealed(saved)) return unseal(saved);
-  const made = randomBytes(32).toString('hex');
-  await setSetting(db, 'video.streamSecret', seal(made));
-  // Two servers starting together: whoever wrote last wins, and both read that one.
-  return unseal((await getSetting<string>(db, 'video.streamSecret'))!);
+  const read = async () => {
+    const saved = await getSetting<string>(db, 'video.streamSecret');
+    try { return saved && isSealed(saved) ? unseal(saved) : undefined; } catch { return undefined; } // sealed with a key this server no longer has
+  };
+  const have = await read();
+  if (have) return have;
+  // First use (or an unreadable one): insert-if-absent, so servers starting together all end up reading the same key.
+  // Only the exact unreadable value goes, so a key another server has just made is never removed.
+  await db.query(`delete from setting where key = 'video.streamSecret' and value = $1::jsonb`, [JSON.stringify(await getSetting(db, 'video.streamSecret') ?? null)]);
+  await db.query(`insert into setting (key, value) values ('video.streamSecret', $1) on conflict (key) do nothing`, [JSON.stringify(seal(randomBytes(32).toString('hex')))]);
+  const made = await read();
+  if (!made) throw new Error('Could not create the key for signed video links');
+  return made;
 })().catch((err) => { secret = undefined; throw err; }));
 
-const sign = (key: string, fileId: string, userId: string, exp: number) =>
-  createHmac('sha256', key).update(`${fileId}:${userId}:${exp}`).digest('base64url');
+/** What a link is tied to besides the file and time: the person, and their password as it was (changing it ends their links). */
+const userStamp = async (db: pg.Pool, userId: string) => {
+  const { rows: [u] } = await db.query<{ ratingCap: string | null; hash: string | null }>(`select rating_cap as "ratingCap", password_hash as hash from app_user where id = $1`, [userId]);
+  return u && { ratingCap: u.ratingCap, stamp: createHmac('sha256', 'muse-video-link').update(u.hash ?? '').digest('base64url') };
+};
 
-/** A URL that plays this file for this person until it expires, with no cookie or key. */
+const sign = (key: string, fileId: string, userId: string, stamp: string, exp: number) =>
+  createHmac('sha256', key).update(`${fileId}:${userId}:${stamp}:${exp}`).digest('base64url');
+
+/** A URL that plays this file for this person until it expires, with no cookie or key. Undefined when the person is gone. */
 export async function signedStreamUrl(db: pg.Pool, fileId: string, userId: string, nowSec = Math.floor(Date.now() / 1000)) {
+  const user = await userStamp(db, userId);
+  if (!user) return undefined;
   const exp = nowSec + SIGNED_URL_TTL_SEC;
-  const q = new URLSearchParams({ u: userId, e: String(exp), s: sign(await signingSecret(db), fileId, userId, exp) });
+  const q = new URLSearchParams({ u: userId, e: String(exp), s: sign(await signingSecret(db), fileId, userId, user.stamp, exp) });
   return { url: `/api/video/signed/${fileId}?${q}`, expiresAt: new Date(exp * 1000).toISOString() };
 }
 
@@ -78,7 +93,15 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const send = async (req: Parameters<typeof sendAudioFileWithRange>[0], reply: Parameters<typeof sendAudioFileWithRange>[1], file: PlayableFile) => {
     const st = await stat(file.path).catch(() => null);
     if (!st?.isFile()) return reply.code(404).send({ error: 'The file is missing on disk' });
-    return sendAudioFileWithRange(req, reply, file.path, VIDEO_MIME[extname(file.path).toLowerCase()] ?? 'application/octet-stream', { cacheControl: 'private, no-store' });
+    const type = VIDEO_MIME[extname(file.path).toLowerCase()] ?? 'application/octet-stream';
+    const headers = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
+    // A HEAD answers with the headers alone: sending the stream would read the whole file off the disk for nothing.
+    if (req.method === 'HEAD') {
+      reply.hijack(); // Fastify would report an empty body as zero bytes long
+      reply.raw.writeHead(200, { ...headers, 'accept-ranges': 'bytes', 'cache-control': 'private, no-store', 'content-type': type, 'content-length': String(st.size) }).end();
+      return reply;
+    }
+    return sendAudioFileWithRange(req, reply, file.path, type, { cacheControl: 'private, no-store', extraHeaders: headers });
   };
 
   /** The file as it is, with Range, for a signed-in person (cookie, API key or Bearer). */
@@ -91,7 +114,7 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   app.post<{ Params: { id: string } }>('/api/video/files/:id/stream-url', { schema: { params: idParam } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const file = await playableFile(db, req.user, req.params.id);
-    return file ? signedStreamUrl(db, file.id, req.user.id) : reply.code(404).send({ error: 'File not found' });
+    return (file && await signedStreamUrl(db, file.id, req.user.id)) ?? reply.code(404).send({ error: 'File not found' });
   });
 
   /** The stream by signed URL: no sign-in, but only until it expires, and only while that person may still play the file. */
@@ -100,11 +123,12 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   }, async (req, reply) => {
     const refused = () => reply.code(403).send({ error: 'This link is not valid or has expired' });
     const { u, e, s } = req.query;
+    const user = await userStamp(db, u);
+    if (!user) return refused();
     const given = Buffer.from(s);
-    const expected = Buffer.from(sign(await signingSecret(db), req.params.id, u, e));
+    const expected = Buffer.from(sign(await signingSecret(db), req.params.id, u, user.stamp, e));
     if (given.length !== expected.length || !timingSafeEqual(given, expected) || e < Date.now() / 1000) return refused();
-    const { rows: [user] } = await db.query<{ ratingCap: string | null }>(`select rating_cap as "ratingCap" from app_user where id = $1`, [u]);
-    const file = user && await playableFile(db, user, req.params.id);
+    const file = await playableFile(db, user, req.params.id);
     return file ? send(req, reply, file) : refused();
   });
 
@@ -125,6 +149,8 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       await probeFileStreams(db, file).catch(() => null);
       streams = await read();
     }
+    const wanted = req.body.audioStreamIndex;
+    if (wanted != null && !streams.some((x) => x.kind === 'audio' && x.idx === wanted)) return reply.code(400).send({ error: 'This file has no audio track with that index' });
     return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...decidePlayback(file, streams, req.body.profile, { audioStreamIndex: req.body.audioStreamIndex }) };
   });
 }
