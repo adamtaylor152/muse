@@ -26,6 +26,12 @@ export async function mergeWorks(db: pg.Pool, fromId: string, intoId: string, re
       const { rows } = await client.query<{ id: string }>(`update ${table} set work_id = $2 where work_id = $1 returning ${key} as id`, [fromId, intoId]);
       moved[table] = rows.map((r) => r.id);
     }
+    // Collections and playlists follow the title too; a collection that already holds the survivor keeps the one entry.
+    await client.query(
+      `update collection_item ci set work_id = $2 where ci.work_id = $1
+         and not exists (select 1 from collection_item o where o.collection_id = ci.collection_id and o.work_id = $2)`, [fromId, intoId]);
+    await client.query(`delete from collection_item where work_id = $1`, [fromId]);
+    await client.query(`update video_playlist_item set work_id = $2 where work_id = $1`, [fromId, intoId]);
     // People's watched state follows the title: episodes with their units, a film unless they already have one for the survivor.
     await client.query(
       `update watch_state ws set work_id = $2 where ws.work_id = $1
