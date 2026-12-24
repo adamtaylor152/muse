@@ -202,7 +202,7 @@
   .pl-row { position: relative; padding-top: 1.35rem; }
   .pl-time { position: absolute; left: 0.4rem; top: 0; margin: 0; font-size: 0.8rem; }
   .pl:not([data-hidden]) .pl-cues { bottom: calc(116px + 2%); }
-  .pl-menu { left: 0; right: 0; bottom: 0; width: auto; max-height: 72%; border-width: 1px 0 0; border-radius: 0; padding-bottom: env(safe-area-inset-bottom); z-index: 1; }
+  .pl-menu { left: 0; right: 0; bottom: 0; width: auto; max-height: 72%; border-width: 1px 0 0; border-radius: 0; padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); z-index: 1; }
   .pl-notice { left: max(0.6rem, env(safe-area-inset-left)); right: max(0.6rem, env(safe-area-inset-right)); bottom: 184px; max-width: none; }
   .pl-skip, .pl-upnext { right: max(0.6rem, env(safe-area-inset-right)); bottom: 128px; }
   .pl-info { left: max(0.6rem, env(safe-area-inset-left)); right: max(0.6rem, env(safe-area-inset-right)); }

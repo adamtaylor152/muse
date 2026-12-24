@@ -74,7 +74,11 @@ const setPref = (key: string, value: string) => { try { localStorage.setItem(`mu
 /** A track's language as the server keeps a choice by it, or undefined where the track does not say. */
 const choiceCode = (l: string | null | undefined) => (l && /^[a-z]{2,3}$/.test(l) && l !== 'und' ? l : undefined);
 /** Whether two codes name one language: "en", "eng" and "en-GB" do, as the browser's own table has it. */
-const tongue = (l: string | null | undefined) => { try { return l ? new Intl.Locale(l).maximize().language : undefined; } catch { return undefined; } };
+// (A track that does not say its language is nobody's; Bokmål and Nynorsk both answer to "Norwegian".)
+const tongue = (l: string | null | undefined) => {
+  if (!l || l === 'und') return undefined;
+  try { const t = new Intl.Locale(l).maximize().language; return t === 'nb' || t === 'nn' ? 'no' : t; } catch { return undefined; }
+};
 const sameLanguage = (a: string | null | undefined, b: string | null | undefined) => Boolean(a && b && (a === b || (tongue(a) !== undefined && tongue(a) === tongue(b))));
 /** A file with no chapters of its own is offered in this many equal parts, when it is long enough to want them. */
 const PARTS = 8, PARTS_FROM_SEC = 20 * 60;
@@ -229,7 +233,7 @@ function shot(previews: Previews, sec: number, scale = 1) {
   const i = Math.max(0, Math.min(previews.count - 1, Math.floor(sec / previews.intervalSec)));
   const [col, row] = [(i % per) % previews.cols, Math.floor((i % per) / previews.cols)];
   return {
-    width: previews.width * scale, height: previews.height * scale, // Without its first slash: Muse may be served under a path (https://host/muse/), as the `api` helper allows for.
+    width: Math.round(previews.width * scale), height: Math.floor(previews.height * scale), // Without its first slash: Muse may be served under a path (https://host/muse/), as the `api` helper allows for.
     backgroundImage: `url(${previews.sheetUrl.slice(1).replace('{n}', String(Math.floor(i / per)))})`,
     backgroundPosition: `-${col * previews.width * scale}px -${row * previews.height * scale}px`,
     backgroundSize: `${previews.cols * previews.width * scale}px auto`,

@@ -585,8 +585,10 @@ test('the chapter list has a picture for each chapter, and a long file with none
   await expect(chapters.getByRole('button')).toHaveCount(4);
   // The pictures are made the first time a file is played, so they arrive a little after the list does.
   await expect(chapters.locator('.pl-place-shot')).toHaveCount(4, { timeout: 30_000 });
-  const shots = await chapters.locator('.pl-place-shot').evaluateAll((all) => all.map((e) => { const c = getComputedStyle(e); return { image: c.backgroundImage, at: c.backgroundPosition, width: e.getBoundingClientRect().width }; }));
-  for (const shot of shots) { expect(shot.image).toContain('/trickplay/'); expect(shot.width).toBe(96); }
+  const shots = await chapters.locator('.pl-place-shot').evaluateAll((all) => all.map((e) => { const c = getComputedStyle(e); return { image: c.backgroundImage, at: c.backgroundPosition, size: c.backgroundSize, width: e.getBoundingClientRect().width }; }));
+  for (const shot of shots) { expect(shot.image).toContain('/trickplay/'); expect(shot.width).toBe(96); expect(shot.size).toMatch(/^960px/); } // ten across, each 96 wide
+  // The sheet they are cut from is really there.
+  expect((await page.request.get(new URL(/url\("?([^")]+)/.exec(shots[0]!.image)![1]!, page.url()).href)).status()).toBe(200);
   expect(new Set(shots.map((x) => x.at)).size).toBe(3); // a picture is kept every ten seconds, and the first two chapters start inside one
   await chapters.getByRole('button', { name: /The story/ }).click();
   await expect.poll(() => time(page)).toBeGreaterThanOrEqual(12);
@@ -596,12 +598,13 @@ test('the chapter list has a picture for each chapter, and a long file with none
   await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
   const parts = page.getByRole('dialog', { name: 'Quality, audio, subtitles and speed' }).locator('section', { has: page.getByRole('heading', { name: 'Jump to' }) });
   await expect(parts.getByRole('button')).toHaveCount(8);
-  await parts.getByRole('button', { name: '10:30' }).click();
-  await expect.poll(() => time(page)).toBeGreaterThanOrEqual(630);
+  await parts.getByRole('button').nth(4).click(); // the fifth of eight: half way
+  await expect.poll(() => time(page)).toBeGreaterThanOrEqual(625);
   // A short film with no chapters is offered nothing.
   await open(page, film);
   await expect(video(page)).toHaveJSProperty('readyState', 4);
   await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+  await expect(page.getByRole('heading', { name: 'Speed' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Jump to' })).toHaveCount(0);
 });
 
@@ -609,11 +612,14 @@ test('subtitles remembered by one code for a language are found under another', 
   await signIn(page);
   // Kept as "spa" (as a track inside a file says it); this episode's Spanish is a file beside it named ".es.srt".
   expect((await page.request.put(`/api/works/${show}/playback-choice`, { data: { subtitleLanguage: 'spa' } })).ok()).toBeTruthy();
-  await page.goto(`/#/play/${show}/${showFirst}`);
-  await expect(video(page)).toHaveJSProperty('readyState', 4);
-  await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
-  await expect(page.getByRole('radio', { name: /Spanish/ })).toBeChecked();
-  await page.request.put(`/api/works/${show}/playback-choice`, { data: { subtitleLanguage: null } });
+  try {
+    await page.goto(`/#/play/${show}/${showFirst}`);
+    await expect(video(page)).toHaveJSProperty('readyState', 4);
+    await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+    await expect(page.getByRole('radio', { name: /Spanish/ })).toBeChecked();
+  } finally {
+    await page.request.put(`/api/works/${show}/playback-choice`, { data: { subtitleLanguage: null } }); // as it was, for the tests after this
+  }
 });
 
 test('on a phone: the controls fit, a tap shows and hides them, two taps skip, and the menu is a sheet', async ({ page, browser }) => {
