@@ -6555,3 +6555,245 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 }
 .dl-picker-opt:hover, .dl-picker-opt[aria-selected='true'] { background: rgb(255 255 255 / 0.10); }
 .dl-picker-opt:focus-visible { background: rgb(255 255 255 / 0.10); outline: 2px solid var(--brand-indigo); outline-offset: -2px; }
+
+/* ---------- Player Navigation Links, Context Menu, Stage Tabs & Queue Polish ---------- */
+.player-meta-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  display: inline;
+  max-width: 100%;
+  transition: color 120ms ease;
+}
+.player-meta-link:hover {
+  text-decoration: underline;
+  color: #fff;
+}
+.player-meta-link:focus-visible {
+  outline: 2px solid var(--brand-indigo);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.preview-title.player-meta-link {
+  display: block;
+  font-weight: 700;
+  text-align: left;
+}
+.player-quality-tag {
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, transform 120ms ease;
+}
+.player-quality-tag:hover {
+  filter: brightness(1.12);
+}
+
+.player-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.player-menu-pop {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  min-width: 215px;
+  max-width: 270px;
+  padding: 6px;
+  border-radius: 12px;
+  background: rgb(18 18 26 / 0.96);
+  border: 1px solid rgb(255 255 255 / 0.14);
+  box-shadow: 0 18px 44px rgb(0 0 0 / 0.55);
+  backdrop-filter: blur(18px);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.player-menu-pop.is-down {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
+.player-menu-pop button {
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.player-menu-pop button:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.10);
+}
+.player-menu-pop button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.player-menu-sep {
+  height: 1px;
+  background: rgb(255 255 255 / 0.10);
+  margin: 4px 6px;
+}
+.player-menu-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 10px;
+  max-height: 180px;
+  overflow-y: auto;
+  border-left: 1px solid rgb(255 255 255 / 0.10);
+  margin: 2px 0 4px 8px;
+}
+
+.music-stage-art-btn {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+  border-radius: inherit;
+  cursor: pointer;
+  transition: transform 160ms ease, filter 160ms ease;
+}
+.music-stage-art-btn:hover {
+  transform: scale(1.015);
+  filter: brightness(1.04);
+}
+.music-stage-volume {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.music-stage-right {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.music-stage-right-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-bottom: 12px;
+  flex: 0 0 auto;
+}
+.music-stage-right-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.player-info-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.player-info-links {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.player-info-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgb(255 255 255 / 0.10);
+  background: rgb(255 255 255 / 0.05);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.player-info-card:hover {
+  background: rgb(255 255 255 / 0.10);
+  border-color: rgb(255 255 255 / 0.18);
+}
+.player-info-thumb {
+  width: 38px;
+  height: 38px;
+  border-radius: 7px;
+  object-fit: cover;
+  flex: 0 0 38px;
+  display: grid;
+  place-items: center;
+  font-size: 16px;
+}
+.player-info-card-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.player-info-card-text strong,
+.player-info-card-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.player-info-card-text strong { font-size: 13.5px; }
+.player-info-card-text small { font-size: 11px; }
+.player-info-section {
+  padding-top: 8px;
+  border-top: 1px solid rgb(255 255 255 / 0.08);
+}
+.player-info-heading {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.queue-item-play {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.queue-thumb {
+  width: 28px;
+  height: 28px;
+  border-radius: 5px;
+  object-fit: cover;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  flex: 0 0 28px;
+}
+.queue-title-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.queue-title-btn:hover { text-decoration: underline; }
+.queue-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

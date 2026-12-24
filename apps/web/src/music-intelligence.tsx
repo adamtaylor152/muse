@@ -57,6 +57,8 @@ function toPlayable(t: IntelligenceTrackDto): PlayableTrack {
     workId: t.workId || null,
     mbid: t.mbid ?? null,
     albumMbid: t.albumMbid ?? null,
+    artistMbid: t.artistMbid ?? null,
+    year: t.year ?? null,
     durationMs: t.durationMs ?? null,
     audioFormat: t.audioFormat ?? null,
     bitDepth: t.bitDepth ?? null,

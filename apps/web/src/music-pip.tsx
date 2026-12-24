@@ -55,6 +55,8 @@ export type MusicPipActions = {
   onToggleMute: () => void;
   onStop: () => void;
   onToggleAutoPip: () => void;
+  onNavigateEntity?: (kind: 'album' | 'artist' | 'song') => void;
+  onNavigatePath?: (path: string) => void;
 };
 
 // Shared transport icons for the player dock and the Picture-in-Picture window (inline SVG, so they
@@ -75,6 +77,7 @@ const GLYPHS = {
   expand: { fill: false, d: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7' },
   close: { fill: false, d: 'M6 6l12 12M18 6 6 18' },
   pip: { fill: false, d: 'M21 10V6a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h6M14 14h7v5h-7z' },
+  more: { fill: true, d: 'M5 12a1.75 1.75 0 1 1 3.5 0A1.75 1.75 0 0 1 5 12zm5.25 0a1.75 1.75 0 1 1 3.5 0 1.75 1.75 0 0 1-3.5 0zm5.25 0a1.75 1.75 0 1 1 3.5 0 1.75 1.75 0 0 1-3.5 0z' },
 } as const;
 
 export function PlayerGlyph({ name, size = 16 }: { name: keyof typeof GLYPHS; size?: number }) {
@@ -231,19 +234,71 @@ function MusicPipPortalView({
         <button
           type="button"
           className="pip-art-btn"
-          title="Return to Muse Music tab"
-          aria-label="Return to Muse Music tab"
-          onClick={onReturnToTab}
+          title={snap.isLiveRadio ? 'Return to Muse Music tab' : snap.album ? `Open album: ${snap.album}` : 'Open album in Muse'}
+          aria-label={snap.isLiveRadio ? 'Return to Muse Music tab' : snap.album ? `Open album ${snap.album}` : 'Open album in Muse'}
+          onClick={() => {
+            onReturnToTab();
+            if (!snap.isLiveRadio) actions.onNavigateEntity?.('album');
+          }}
         >
           {showCover ? <img src={coverHref!} alt="" onError={onCoverError} /> : <span aria-hidden="true">{snap.isLiveRadio ? '📻' : '♪'}</span>}
         </button>
         <div className="pip-meta">
           <div className="pip-title-row">
-            <span className="pip-title" title={snap.title}>{snap.title}</span>
+            {snap.isLiveRadio ? (
+              <span className="pip-title" title={snap.title}>{snap.title}</span>
+            ) : (
+              <button
+                type="button"
+                className="pip-title pip-link"
+                title={`Open song: ${snap.title}`}
+                onClick={() => {
+                  onReturnToTab();
+                  actions.onNavigateEntity?.('song');
+                }}
+              >
+                {snap.title}
+              </button>
+            )}
             {snap.qualityLabel && <span className="pip-badge">{snap.qualityLabel}</span>}
           </div>
-          <span className="pip-sub" title={snap.artist}>
-            {snap.error ?? `${snap.artist}${snap.queueLength > 1 ? ` · ${snap.queueIndex + 1}/${snap.queueLength}` : ''}`}
+          <span className="pip-sub" title={snap.album ? `${snap.artist} · ${snap.album}` : snap.artist}>
+            {snap.error ? (
+              snap.error
+            ) : snap.isLiveRadio ? (
+              `${snap.artist}${snap.queueLength > 1 ? ` · ${snap.queueIndex + 1}/${snap.queueLength}` : ''}`
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="pip-link"
+                  title={`Open artist: ${snap.artist}`}
+                  onClick={() => {
+                    onReturnToTab();
+                    actions.onNavigateEntity?.('artist');
+                  }}
+                >
+                  {snap.artist}
+                </button>
+                {snap.album && (
+                  <>
+                    {' · '}
+                    <button
+                      type="button"
+                      className="pip-link"
+                      title={`Open album: ${snap.album}`}
+                      onClick={() => {
+                        onReturnToTab();
+                        actions.onNavigateEntity?.('album');
+                      }}
+                    >
+                      {snap.album}
+                    </button>
+                  </>
+                )}
+                {snap.queueLength > 1 ? ` · ${snap.queueIndex + 1}/${snap.queueLength}` : ''}
+              </>
+            )}
           </span>
         </div>
         <div className="pip-top-actions">
@@ -888,6 +943,7 @@ export function useMusicMiniPlayer(
       else if (cmd.action === 'setVolume' && typeof cmd.volume === 'number') a.onSetVolume(cmd.volume);
       else if (cmd.action === 'toggleMute') a.onToggleMute();
       else if (cmd.action === 'stop') a.onStop();
+      else if (cmd.action === 'navigate' && typeof cmd.path === 'string') a.onNavigatePath?.(cmd.path);
     });
     const unsubVis = desktop.onMiniPlayerVisibility?.((open) => {
       setDesktopMiniOpen(Boolean(open));

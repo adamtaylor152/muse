@@ -667,9 +667,28 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       id: string;
       path: string;
       facts: Record<string, unknown> | null;
+      recording_mbid: string | null;
+      album_mbid: string | null;
+      artist_mbid: string | null;
+      artist_name: string | null;
+      album_title: string | null;
+      year: number | null;
     }>(
-      `select f.id, f.path, f.facts
-         from file f join work w on w.id = f.work_id
+      `select f.id, f.path, f.facts,
+              coalesce(u.metadata->>'recordingMbid', te.value) as recording_mbid,
+              case when w.kind = 'album' then ae.value else nullif(w.metadata->>'albumMbid', '') end as album_mbid,
+              coalesce(case when w.kind = 'artist' then aae.value end, pae.value, nullif(w.metadata->>'artistMbid', '')) as artist_mbid,
+              case when w.kind = 'artist' then w.title else coalesce(nullif(w.metadata->>'artistName', ''), paw.title) end as artist_name,
+              case when w.kind = 'album' then w.title when w.kind = 'track' then nullif(w.metadata->>'albumTitle', '') end as album_title,
+              w.year
+         from file f
+         join work w on w.id = f.work_id
+         left join unit u on u.id = f.unit_ids[1]
+         left join work paw on paw.id = (case when (w.metadata->>'parentWorkId') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (w.metadata->>'parentWorkId')::uuid end)
+         left join external_id ae on ae.work_id = w.id and w.kind = 'album' and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
+         left join external_id te on te.work_id = w.id and w.kind = 'track' and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
+         left join external_id aae on aae.work_id = w.id and w.kind = 'artist' and aae.provider = 'musicbrainz' and aae.namespace = 'artist' and aae.status = 'current'
+         left join external_id pae on pae.work_id = paw.id and pae.provider = 'musicbrainz' and pae.namespace = 'artist' and pae.status = 'current'
         where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [req.params.fileId],
     );
@@ -692,6 +711,12 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       bitDepth: typeof mi.audioBitDepth === 'number' ? mi.audioBitDepth : null,
       sampleRateKhz: typeof mi.audioSampleRateKhz === 'number' ? mi.audioSampleRateKhz : null,
       bitrateKbps: typeof mi.bitrateKbps === 'number' ? mi.bitrateKbps : null,
+      artistMbid: fRow.artist_mbid ?? null,
+      albumMbid: fRow.album_mbid ?? null,
+      recordingMbid: fRow.recording_mbid ?? null,
+      artistName: fRow.artist_name ?? null,
+      albumTitle: fRow.album_title ?? null,
+      year: fRow.year ?? null,
       analysis,
     };
   });

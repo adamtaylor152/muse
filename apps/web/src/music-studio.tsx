@@ -14,9 +14,12 @@ import {
   isTrackLiked,
   PlayerLyricsDrawer,
   PlayerQueueDrawer,
+  PlayerSignalPathPanel,
+  PlayerTrackInfoPanel,
+  PlayerTrackMenu,
   playMusicQueue,
   playNextInQueue,
-  resolveAppliedReplayGain,
+  startMusicRadio,
   STREAM_PROFILE_LABELS,
   togglePlayerEq,
   togglePlayerStage,
@@ -24,6 +27,7 @@ import {
   useArtAccent,
   useMusicLikes,
   useMusicPreview,
+  useTrackNavigator,
   type PlayableTrack,
 } from './music-extras.tsx';
 import {
@@ -221,6 +225,8 @@ const studioTrackToPlayable = (t: StudioTrack): PlayableTrack => ({
   workId: t.workId,
   mbid: t.mbid,
   albumMbid: t.albumMbid,
+  artistMbid: t.artistMbid,
+  year: t.year,
   durationMs: t.durationMs,
   audioFormat: t.audioFormat,
   bitDepth: t.bitDepth,
@@ -1410,7 +1416,8 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
 function StudioRightPanel({ onClose }: { onClose: () => void }) {
   const cur = useMusicPreview();
   const likes = useMusicLikes();
-  const [tab, setTab] = useState<'lyrics' | 'queue' | 'signal'>('lyrics');
+  const goTo = useTrackNavigator();
+  const [tab, setTab] = useState<'lyrics' | 'queue' | 'info' | 'signal'>('lyrics');
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
   const nowArtSrc = cur?.coverUrl ? img(cur.coverUrl, { w: 640 }) : null;
   const [nowArtFailed, onNowArtError] = useImageFailed(nowArtSrc);
@@ -1438,6 +1445,7 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
           <button type="button" role="tab" aria-selected={tab === 'queue'} onClick={() => setTab('queue')}>
             Queue{cur && cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
           </button>
+          <button type="button" role="tab" aria-selected={tab === 'info'} onClick={() => setTab('info')}>Info</button>
           <button type="button" role="tab" aria-selected={tab === 'signal'} onClick={() => setTab('signal')}>Signal</button>
         </div>
         <button type="button" className="queue-icon-btn" aria-label="Collapse right panel" title="Collapse panel" onClick={onClose}>×</button>
@@ -1457,7 +1465,13 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
       ) : (
         <div className="studio-context-body">
           <div className={`studio-now-card${tab === 'lyrics' ? ' is-large' : ''}`}>
-            <button type="button" className="studio-now-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
+            <button
+              type="button"
+              className="studio-now-art-btn"
+              onClick={() => (cur.isLiveRadio ? togglePlayerStage(true) : void goTo(cur, 'album'))}
+              title={cur.isLiveRadio ? 'Open Full-Screen Stage (F)' : cur.album ? `Go to album: ${cur.album}` : 'Go to album'}
+              aria-label={cur.isLiveRadio ? 'Open Full-Screen Stage' : cur.album ? `Go to album ${cur.album}` : `Go to album for ${cur.title}`}
+            >
               {nowArtSrc && !nowArtFailed ? (
                 <img key={nowArtSrc} className="studio-now-art" src={nowArtSrc} alt="" onError={onNowArtError} />
               ) : (
@@ -1466,20 +1480,61 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
             </button>
             <div className="studio-now-meta">
               <div className="studio-now-title-row">
-                <strong>{cur.title}</strong>
-                <button
-                  type="button"
-                  className={`studio-heart-btn${isTrackLiked(likes, cur) ? ' is-liked' : ''}`}
-                  aria-pressed={isTrackLiked(likes, cur)}
-                  onClick={() => void toggleTrackLike(cur)}
-                >
-                  {isTrackLiked(likes, cur) ? '♥' : '♡'}
-                </button>
+                {cur.isLiveRadio ? (
+                  <strong>{cur.title}</strong>
+                ) : (
+                  <strong>
+                    <button type="button" className="player-meta-link" title={`Go to song: ${cur.title}`} onClick={() => void goTo(cur, 'song')}>
+                      {cur.title}
+                    </button>
+                  </strong>
+                )}
+                <span className="toolbar" style={{ gap: 2 }}>
+                  <button
+                    type="button"
+                    className={`studio-heart-btn${isTrackLiked(likes, cur) ? ' is-liked' : ''}`}
+                    aria-pressed={isTrackLiked(likes, cur)}
+                    onClick={() => void toggleTrackLike(cur)}
+                  >
+                    {isTrackLiked(likes, cur) ? '♥' : '♡'}
+                  </button>
+                  <PlayerTrackMenu track={cur} placement="down" compact />
+                </span>
               </div>
-              <small className="muted">{cur.artist}{cur.album ? ` · ${cur.album}` : ''}</small>
-              <div className="toolbar" style={{ gap: 6, marginTop: 6 }}>
-                <QualityPill track={{ ...cur, lossless: Boolean(cur.audioFormat && /flac|alac|wav/i.test(cur.audioFormat)), hiRes: Boolean((cur.bitDepth ?? 0) >= 24 || (cur.sampleRateKhz ?? 0) > 48) }} />
+              <small className="muted">
+                {cur.isLiveRadio ? (
+                  cur.artist
+                ) : (
+                  <>
+                    <button type="button" className="player-meta-link" title={`Go to artist: ${cur.artist}`} onClick={() => void goTo(cur, 'artist')}>
+                      {cur.artist}
+                    </button>
+                    {cur.album && (
+                      <>
+                        {' · '}
+                        <button type="button" className="player-meta-link" title={`Go to album: ${cur.album}`} onClick={() => void goTo(cur, 'album')}>
+                          {cur.album}
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+              </small>
+              <div className="toolbar" style={{ gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                <button type="button" className="player-quality-tag" style={{ padding: 0, border: 0, background: 'none' }} title="Open Audio Engine & EQ" onClick={togglePlayerEq}>
+                  <QualityPill track={{ ...cur, lossless: Boolean(cur.audioFormat && /flac|alac|wav/i.test(cur.audioFormat)), hiRes: Boolean((cur.bitDepth ?? 0) >= 24 || (cur.sampleRateKhz ?? 0) > 48) }} />
+                </button>
                 <button type="button" className="link-btn" style={{ fontSize: 11 }} onClick={() => togglePlayerStage(true)}>Stage ⤢</button>
+                {!cur.isLiveRadio && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    style={{ fontSize: 11 }}
+                    onClick={() => void startMusicRadio({ artistMbid: cur.artistMbid, artist: cur.artist, title: cur.title })}
+                  >
+                    Radio
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -1496,109 +1551,17 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
             </div>
           )}
 
-          {tab === 'signal' && (() => {
-            const analysis = cur.audioMeta?.analysis;
-            const rg = resolveAppliedReplayGain(cur, cur.eq);
-            const activeProfile = cur.url?.includes('profile=low')
-              ? 'low'
-              : cur.url?.includes('profile=medium')
-                ? 'medium'
-                : cur.url?.includes('profile=high')
-                  ? 'high'
-                  : 'original';
-            const fmtCue = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
-            const eqActive = Boolean(cur.eq && cur.eq.gains.some((g) => Math.abs(g) > 0.05));
-            return (
-              <div className="studio-context-scroll">
-                <div className="studio-signal-path">
-                  <div className="studio-signal-step">
-                    <span className="studio-signal-dot is-cyan" />
-                    <div>
-                      <strong>Source &amp; Transport</strong>
-                      <small className="muted">
-                        {formatQualityLabel(cur)}
-                        {cur.bitrateKbps ? ` · ${cur.bitrateKbps.toLocaleString()} kbps` : ''}
-                        {cur.isFullTrack
-                          ? ` · ${activeProfile === 'original' ? 'Direct Play (Bit-exact)' : `Transcode (${STREAM_PROFILE_LABELS[activeProfile]})`}`
-                          : ' · Remote 30s Preview'}
-                      </small>
-                    </div>
-                  </div>
-                  <div className="studio-signal-step">
-                    <span className="studio-signal-dot is-green" />
-                    <div>
-                      <strong>EBU R128 Loudness</strong>
-                      <small className="muted">
-                        {analysis?.trackLufs != null
-                          ? `${analysis.trackLufs.toFixed(1)} LUFS${analysis.albumLufs != null ? ` · Album ${analysis.albumLufs.toFixed(1)} LUFS` : ''}${analysis.loudnessRange != null ? ` · LRA ${analysis.loudnessRange.toFixed(1)} LU` : ''}`
-                          : cur.isFullTrack
-                            ? 'Analyzing track loudness…'
-                            : 'Preview stream'}
-                      </small>
-                      <small className="muted">
-                        {rg.source === 'album'
-                          ? `Applied Album Gain: ${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB + True-Peak Limiter (-1 dBFS)`
-                          : rg.source === 'track'
-                            ? `Applied Track Gain: ${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB + True-Peak Limiter (-1 dBFS)`
-                            : rg.source === 'compressor'
-                              ? 'Active · Dynamic leveling (pending EBU R128 scan)'
-                              : 'Bypassed (Bit-faithful gain)'}
-                      </small>
-                    </div>
-                  </div>
-                  <div className="studio-signal-step">
-                    <span className="studio-signal-dot is-violet" />
-                    <div>
-                      <strong>10-Band Web Audio EQ</strong>
-                      <small className="muted">
-                        {eqActive ? `Active (${cur.eq!.preset}) · 32 Hz – 16 kHz` : 'Flat · Transparent'}
-                      </small>
-                    </div>
-                  </div>
-                  <div className="studio-signal-step">
-                    <span className="studio-signal-dot is-indigo" />
-                    <div>
-                      <strong>Transitions &amp; Track DNA</strong>
-                      <small className="muted">
-                        {cur.crossfadeSec === 'sweet'
-                          ? 'Sweet Fades (Adaptive intro/outro overlap)'
-                          : cur.crossfadeSec > 0
-                            ? `Smooth Crossfade (${cur.crossfadeSec}s)`
-                            : 'Gapless Preload'}
-                      </small>
-                      {analysis && (
-                        <small className="muted">
-                          {[
-                            analysis.bpm != null ? `${Math.round(analysis.bpm)} BPM` : null,
-                            analysis.musicalKey ? `Key ${analysis.musicalKey}` : null,
-                            analysis.outroStartSec != null ? `Outro cue ${fmtCue(analysis.outroStartSec)}` : null,
-                            analysis.waveformPeaks.length > 0 ? `${analysis.waveformPeaks.length}-bar waveform` : null,
-                          ].filter(Boolean).join(' · ') || 'Waveform ready'}
-                        </small>
-                      )}
-                    </div>
-                  </div>
-                  <div className="studio-signal-step">
-                    <span className="studio-signal-dot is-white" />
-                    <div>
-                      <strong>Output Endpoint</strong>
-                      <small className="muted">
-                        {eqActive || rg.source !== 'bypass'
-                          ? 'Muse Web Audio DSP · This Browser'
-                          : 'Direct Browser Audio Output'}
-                      </small>
-                    </div>
-                  </div>
-                </div>
-                <div className="toolbar" style={{ gap: 8, marginTop: '0.85rem' }}>
-                  <button type="button" className="pill pill-glass pill-sm" onClick={togglePlayerEq}>Audio Engine &amp; EQ</button>
-                  {cur.albumMbid && (
-                    <Link to="/music/album/$mbid" params={{ mbid: cur.albumMbid }} className="pill pill-glass pill-sm">Open Album</Link>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
+          {tab === 'info' && (
+            <div className="studio-context-scroll">
+              <PlayerTrackInfoPanel cur={cur} />
+            </div>
+          )}
+
+          {tab === 'signal' && (
+            <div className="studio-context-scroll">
+              <PlayerSignalPathPanel cur={cur} />
+            </div>
+          )}
         </div>
       )}
     </aside>

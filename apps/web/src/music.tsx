@@ -1507,7 +1507,7 @@ export function MusicArtistPage() {
               {data.topTracks.map((t, idx) => (
                 <li key={t.mbid} className="track-row">
                   <span className="track-num">{String(idx + 1).padStart(2, '0')}</span>
-                  <PreviewButton trackKey={`top-${t.mbid}`} title={t.title} artist={data.name} coverUrl={t.coverUrl} />
+                  <PreviewButton trackKey={`top-${t.mbid}`} title={t.title} artist={data.name} album={t.albumTitle} coverUrl={t.coverUrl} mbid={t.mbid} albumMbid={t.albumMbid} artistMbid={data.mbid} durationMs={t.lengthMs} />
                   <span className="track-title">
                     <Link to="/music/song/$mbid" params={{ mbid: t.mbid }}>{t.title}</Link>
                     {t.albumTitle && <span className="muted" style={{ fontWeight: 400 }}> · {t.albumTitle}</span>}
@@ -1518,7 +1518,7 @@ export function MusicArtistPage() {
                     className="queue-mini-btn"
                     title={`Add “${t.title}” to queue`}
                     aria-label={`Add ${t.title} to queue`}
-                    onClick={() => addToMusicQueue({ key: `top-${t.mbid}`, title: t.title, artist: data.name, album: t.albumTitle, coverUrl: t.coverUrl, durationMs: t.lengthMs })}
+                    onClick={() => addToMusicQueue({ key: `top-${t.mbid}`, title: t.title, artist: data.name, album: t.albumTitle, coverUrl: t.coverUrl, mbid: t.mbid, albumMbid: t.albumMbid, artistMbid: data.mbid, durationMs: t.lengthMs })}
                   >
                     + Queue
                   </button>
@@ -1813,6 +1813,10 @@ export function MusicAlbumPage() {
       album: data.title,
       coverUrl: data.coverUrl,
       fileId: t.fileId,
+      mbid: t.recordingMbid ?? null,
+      albumMbid: data.mbid,
+      artistMbid: data.artistMbid,
+      year: data.year,
       durationMs: t.lengthMs,
     }));
   const totalLen = fmtTotalDuration(data.tracks.map((t) => t.lengthMs));
@@ -1979,6 +1983,10 @@ export function MusicAlbumPage() {
                         album={data.title}
                         coverUrl={data.coverUrl}
                         fileId={t.fileId}
+                        mbid={t.recordingMbid ?? null}
+                        albumMbid={data.mbid}
+                        artistMbid={data.artistMbid}
+                        year={data.year}
                         durationMs={t.lengthMs}
                         queue={t.fileId && albumPlayQueue.length > 1 ? albumPlayQueue : undefined}
                       />
@@ -1998,6 +2006,10 @@ export function MusicAlbumPage() {
                           album: data.title,
                           coverUrl: data.coverUrl,
                           fileId: t.fileId,
+                          mbid: t.recordingMbid ?? null,
+                          albumMbid: data.mbid,
+                          artistMbid: data.artistMbid,
+                          year: data.year,
                           durationMs: t.lengthMs,
                         })}
                       >
@@ -2303,6 +2315,10 @@ export function MusicSongPage() {
               album={data.albumTitle}
               coverUrl={data.coverUrl}
               fileId={data.streamFileId}
+              mbid={data.mbid}
+              albumMbid={data.albumMbid}
+              artistMbid={data.artistMbid}
+              year={data.year}
               durationMs={data.lengthMs}
               label={data.streamFileId ? 'Play track' : 'Preview 30s'}
             />
@@ -2316,6 +2332,10 @@ export function MusicSongPage() {
                 album: data.albumTitle,
                 coverUrl: data.coverUrl,
                 fileId: data.streamFileId,
+                mbid: data.mbid,
+                albumMbid: data.albumMbid,
+                artistMbid: data.artistMbid,
+                year: data.year,
                 durationMs: data.lengthMs,
               })}
             >

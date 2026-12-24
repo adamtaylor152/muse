@@ -132,11 +132,16 @@ test('Audio analysis worker, album loudness rollup, audio-meta API, adaptive tra
 
     const { rows: [album] } = await db.query<{ id: string }>(
       `insert into work (kind, title, year, metadata, added_at, status)
-       values ('album', 'Signal Test', 2026, '{"artistName":"Muse Synth"}', now(), 'active')
+       values ('album', 'Signal Test', 2026, '{"artistName":"Muse Synth","artistMbid":"11111111-1111-1111-1111-111111111111"}', now(), 'active')
        returning id`,
     );
+    await db.query(
+      `insert into external_id (work_id, provider, namespace, value, status)
+       values ($1, 'musicbrainz', 'release_group', '22222222-2222-2222-2222-222222222222', 'current')`,
+      [album!.id],
+    );
     const { rows: [u1] } = await db.query<{ id: string }>(
-      `insert into unit (work_id, kind, numbering, title, metadata) values ($1, 'track', '{"disc":1,"track":1}', 'Track One', '{"lengthMs":6000}') returning id`,
+      `insert into unit (work_id, kind, numbering, title, metadata) values ($1, 'track', '{"disc":1,"track":1}', 'Track One', '{"lengthMs":6000,"recordingMbid":"33333333-3333-3333-3333-333333333333"}') returning id`,
       [album!.id],
     );
     const { rows: [u2] } = await db.query<{ id: string }>(
@@ -165,6 +170,15 @@ test('Audio analysis worker, album loudness rollup, audio-meta API, adaptive tra
     // Non-admin cannot trigger scan
     const bobScan = await app.inject({ method: 'POST', url: '/api/music/audio-analysis/scan', headers: bobHeaders });
     assert.equal(bobScan.statusCode, 403);
+
+    // 1b. audio-meta returns entity navigation IDs (artistMbid, albumMbid, recordingMbid, albumTitle, artistName, year)
+    const navMeta = (await app.inject({ method: 'GET', url: `/api/music/tracks/${f1!.id}/audio-meta`, headers: adminHeaders })).json();
+    assert.equal(navMeta.artistMbid, '11111111-1111-1111-1111-111111111111');
+    assert.equal(navMeta.albumMbid, '22222222-2222-2222-2222-222222222222');
+    assert.equal(navMeta.recordingMbid, '33333333-3333-3333-3333-333333333333');
+    assert.equal(navMeta.artistName, 'Muse Synth');
+    assert.equal(navMeta.albumTitle, 'Signal Test');
+    assert.equal(navMeta.year, 2026);
 
     // 2. Run analysis (or direct analyzeAudioFile) when ffmpeg is available
     if (hasFfmpeg) {

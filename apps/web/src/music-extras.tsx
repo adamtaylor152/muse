@@ -1,7 +1,7 @@
 // Music Power Suite UI components: Full-Track / 30s Audio Player with Synced Karaoke Lyrics,
 // Smart Music Auto-Mixes, Release Radar, Complete-the-Album Folding, Playlist Import,
 // Music Health Audit, Song Lyrics & Credits, and Music Stats.
-import { Link } from '@tanstack/react-router';
+import { Link, useNavigate } from '@tanstack/react-router';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
@@ -18,7 +18,7 @@ import {
   type JamSessionDto,
   type MuseJamController,
 } from './music-connect.tsx';
-import { generatePlayId, getOfflineStreamUrl, isBrowserOnline, isTrackOfflineCached, queueOfflineScrobble, useMusicOffline } from './music-offline.ts';
+import { generatePlayId, getOfflineStreamUrl, isBrowserOnline, isBundlePinned, isTrackOfflineCached, pinOfflineBundle, queueOfflineScrobble, unpinOfflineBundle, useMusicOffline } from './music-offline.ts';
 import { desktopBridge } from './desktop.ts';
 import { MusicCarModeOverlay } from './music-car-mode.tsx';
 import {
@@ -44,6 +44,8 @@ export type PlayableTrack = {
   workId?: string | null;
   mbid?: string | null;
   albumMbid?: string | null;
+  artistMbid?: string | null;
+  year?: number | null;
   durationMs?: number | null;
   audioFormat?: string | null;
   bitDepth?: number | null;
@@ -80,6 +82,12 @@ export type AudioMetaRes = {
   bitDepth: number | null;
   sampleRateKhz: number | null;
   bitrateKbps: number | null;
+  artistMbid?: string | null;
+  albumMbid?: string | null;
+  recordingMbid?: string | null;
+  artistName?: string | null;
+  albumTitle?: string | null;
+  year?: number | null;
   analysis: AudioAnalysis | null;
 };
 
@@ -434,6 +442,23 @@ export function fetchTrackAudioMeta(fileId: string, opts: { analyze?: boolean } 
     .then((meta) => {
       cacheAudioMeta(meta);
       if (previewState?.fileId === fileId) {
+        const nextArtistMbid = previewState.artistMbid ?? meta.artistMbid ?? null;
+        const nextAlbumMbid = previewState.albumMbid ?? meta.albumMbid ?? null;
+        const nextMbid = previewState.mbid ?? meta.recordingMbid ?? null;
+        const nextAlbum = previewState.album ?? meta.albumTitle ?? null;
+        const nextYear = previewState.year ?? meta.year ?? null;
+        const nextQueue = previewState.queue.map((qt) => (
+          qt.fileId === fileId
+            ? {
+                ...qt,
+                artistMbid: qt.artistMbid ?? meta.artistMbid ?? null,
+                albumMbid: qt.albumMbid ?? meta.albumMbid ?? null,
+                mbid: qt.mbid ?? meta.recordingMbid ?? null,
+                album: qt.album ?? meta.albumTitle ?? null,
+                year: qt.year ?? meta.year ?? null,
+              }
+            : qt
+        ));
         setPreview({
           ...previewState,
           audioMeta: meta,
@@ -441,6 +466,12 @@ export function fetchTrackAudioMeta(fileId: string, opts: { analyze?: boolean } 
           bitDepth: previewState.bitDepth ?? meta.bitDepth,
           sampleRateKhz: previewState.sampleRateKhz ?? meta.sampleRateKhz,
           bitrateKbps: previewState.bitrateKbps ?? meta.bitrateKbps,
+          artistMbid: nextArtistMbid,
+          albumMbid: nextAlbumMbid,
+          mbid: nextMbid,
+          album: nextAlbum,
+          year: nextYear,
+          queue: nextQueue,
         });
         applyEqNodes();
       }
@@ -464,6 +495,8 @@ type PlayerState = {
   workId?: string | null;
   mbid?: string | null;
   albumMbid?: string | null;
+  artistMbid?: string | null;
+  year?: number | null;
   durationMs?: number | null;
   audioFormat?: string | null;
   bitDepth?: number | null;
@@ -1223,6 +1256,11 @@ async function crossfadeToIndex(
   const cachedMeta = audioMetaCache.get(track.fileId) ?? null;
   setPreview({
     ...track,
+    artistMbid: track.artistMbid ?? cachedMeta?.artistMbid ?? null,
+    albumMbid: track.albumMbid ?? cachedMeta?.albumMbid ?? null,
+    mbid: track.mbid ?? cachedMeta?.recordingMbid ?? null,
+    album: track.album ?? cachedMeta?.albumTitle ?? null,
+    year: track.year ?? cachedMeta?.year ?? null,
     ...playerPrefs,
     eq: eqConfig,
     audioMeta: cachedMeta,
@@ -1282,6 +1320,11 @@ async function startQueueIndex(
   const cachedMeta = track.fileId ? (audioMetaCache.get(track.fileId) ?? null) : null;
   setPreview({
     ...track,
+    artistMbid: track.artistMbid ?? cachedMeta?.artistMbid ?? null,
+    albumMbid: track.albumMbid ?? cachedMeta?.albumMbid ?? null,
+    mbid: track.mbid ?? cachedMeta?.recordingMbid ?? null,
+    album: track.album ?? cachedMeta?.albumTitle ?? null,
+    year: track.year ?? cachedMeta?.year ?? null,
     ...playerPrefs,
     eq: eqConfig,
     audioMeta: cachedMeta,
@@ -1609,6 +1652,8 @@ export async function toggleTrackLike(track: {
   workId?: string | null;
   mbid?: string | null;
   albumMbid?: string | null;
+  artistMbid?: string | null;
+  year?: number | null;
   durationMs?: number | null;
 }) {
   const targetId = trackLikeTargetId(track);
@@ -1920,13 +1965,17 @@ export function useMusicPreview() {
   return useSyncExternalStore((l) => (previewSubs.add(l), () => previewSubs.delete(l)), () => previewState);
 }
 
-export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId, durationMs, queue, label }: {
+export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId, mbid, albumMbid, artistMbid, year, durationMs, queue, label }: {
   trackKey: string;
   title: string;
   artist: string;
   album?: string | null;
   coverUrl?: string | null;
   fileId?: string | null;
+  mbid?: string | null;
+  albumMbid?: string | null;
+  artistMbid?: string | null;
+  year?: number | null;
   durationMs?: number | null;
   queue?: PlayableTrack[];
   label?: string;
@@ -1945,7 +1994,7 @@ export function PreviewButton({ trackKey, title, artist, album, coverUrl, fileId
       disabled={loading}
       onClick={(e) => {
         e.stopPropagation();
-        void toggleMusicPreview({ key: trackKey, title, artist, album, coverUrl, fileId, durationMs }, queue);
+        void toggleMusicPreview({ key: trackKey, title, artist, album, coverUrl, fileId, mbid, albumMbid, artistMbid, year, durationMs }, queue);
       }}
       title={playing ? 'Pause' : isFull ? 'Play full track' : 'Play 30s preview'}
     >
@@ -2238,6 +2287,7 @@ function useAutoplayEnabled(): boolean {
 
 export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { queue: PlayableTrack[]; currentIndex: number; inline?: boolean }) {
   const autoplay = useAutoplayEnabled();
+  const goTo = useTrackNavigator();
   const upNextCount = Math.max(0, queue.length - currentIndex - 1);
   const [savingPl, setSavingPl] = useState(false);
   const playlistableTracks = queue.filter((t) => !t.isLiveRadio && (Boolean(t.fileId) || !t.streamUrl));
@@ -2321,17 +2371,50 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
             <li key={`${t.key}-${i}`} className={`queue-item${active ? ' active' : ''}`}>
               <button
                 type="button"
-                className="queue-item-main"
+                className="queue-item-play"
                 onClick={() => jumpToMusicQueueIndex(i)}
                 title={active ? 'Now playing' : `Play ${t.title}`}
+                aria-label={active ? `Now playing ${t.title}` : `Play ${t.title}`}
               >
                 <span className="queue-idx">{active ? '▶' : i + 1}</span>
-                <span className="queue-text">
-                  <strong>{t.title}</strong>
-                  <small className="muted">{t.artist}{t.fileId ? '' : ' · 30s'}</small>
-                </span>
+                {t.coverUrl ? (
+                  <img className="queue-thumb" src={img(t.coverUrl, { w: 80 })} alt="" loading="lazy" />
+                ) : (
+                  <span className="queue-thumb preview-art-ph" aria-hidden="true">{t.isLiveRadio ? '📻' : '♪'}</span>
+                )}
               </button>
+              <span className="queue-text">
+                <button
+                  type="button"
+                  className="queue-title-btn"
+                  onClick={() => jumpToMusicQueueIndex(i)}
+                  title={active ? 'Now playing' : `Play ${t.title}`}
+                >
+                  <strong>{t.title}</strong>
+                </button>
+                <small className="muted queue-sub">
+                  {t.isLiveRadio ? (
+                    t.artist
+                  ) : (
+                    <>
+                      <button type="button" className="player-meta-link" onClick={() => void goTo(t, 'artist')}>
+                        {t.artist}
+                      </button>
+                      {t.album && (
+                        <>
+                          {' · '}
+                          <button type="button" className="player-meta-link" onClick={() => void goTo(t, 'album')}>
+                            {t.album}
+                          </button>
+                        </>
+                      )}
+                      {t.fileId ? '' : ' · 30s'}
+                    </>
+                  )}
+                </small>
+              </span>
               <span className="queue-item-actions">
+                <PlayerTrackMenu track={t} placement="up" compact showQueueActions />
                 <button type="button" className="queue-icon-btn" aria-label={`Move ${t.title} up`} disabled={i === 0} onClick={() => moveInMusicQueue(i, i - 1)}>↑</button>
                 <button type="button" className="queue-icon-btn" aria-label={`Move ${t.title} down`} disabled={i === queue.length - 1} onClick={() => moveInMusicQueue(i, i + 1)}>↓</button>
                 <button type="button" className="queue-icon-btn" aria-label={`Remove ${t.title} from queue`} onClick={() => removeFromMusicQueue(i)}>×</button>
@@ -2700,7 +2783,576 @@ function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: Player
   );
 }
 
-function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; accentRgb: string; liked: boolean }) {
+// ---------- Shared Track Navigation, Context Menu, Signal Path & Track Info ----------
+export type TrackNavKind = 'album' | 'artist' | 'song';
+
+const resolvedMbidCache = new Map<string, string | null>();
+
+export async function resolveTrackNavPath(
+  track: Pick<PlayableTrack, 'key' | 'title' | 'artist' | 'album' | 'mbid' | 'albumMbid' | 'artistMbid' | 'isLiveRadio'>,
+  kind: TrackNavKind,
+): Promise<{ to: '/music/album/$mbid' | '/music/artist/$mbid' | '/music/song/$mbid'; params: { mbid: string } } | null> {
+  if (track.isLiveRadio) return null;
+
+  if (kind === 'album' && track.albumMbid) {
+    return { to: '/music/album/$mbid', params: { mbid: track.albumMbid } };
+  }
+  if (kind === 'artist' && track.artistMbid) {
+    return { to: '/music/artist/$mbid', params: { mbid: track.artistMbid } };
+  }
+  if (kind === 'song' && track.mbid) {
+    return { to: '/music/song/$mbid', params: { mbid: track.mbid } };
+  }
+
+  const query = kind === 'artist'
+    ? track.artist?.trim()
+    : kind === 'album'
+      ? [track.album?.trim(), track.artist?.trim()].filter(Boolean).join(' ')
+      : [track.title?.trim(), track.artist?.trim()].filter(Boolean).join(' ');
+
+  if (!query) {
+    if (kind === 'song' && track.albumMbid) {
+      return { to: '/music/album/$mbid', params: { mbid: track.albumMbid } };
+    }
+    return null;
+  }
+
+  const cacheKey = `${kind}:${query.toLowerCase()}`;
+  let resolved = resolvedMbidCache.get(cacheKey);
+  if (resolved === undefined) {
+    try {
+      const searchType = kind === 'song' ? 'track' : kind;
+      const hits = await api<{ mbid?: string; artistMbid?: string | null; albumMbid?: string | null }[]>(
+        `/music/search?type=${searchType}&q=${encodeURIComponent(query)}`,
+      );
+      const first = hits?.[0];
+      resolved = first?.mbid ?? null;
+      resolvedMbidCache.set(cacheKey, resolved);
+      if (resolved && previewState && previewState.key === track.key) {
+        setPreview({
+          ...previewState,
+          ...(kind === 'artist' && !previewState.artistMbid ? { artistMbid: resolved } : {}),
+          ...(kind === 'album' && !previewState.albumMbid ? { albumMbid: resolved } : {}),
+          ...(kind === 'song' && !previewState.mbid ? { mbid: resolved } : {}),
+        });
+      }
+    } catch {
+      resolved = null;
+    }
+  }
+
+  if (resolved) {
+    const to = kind === 'artist'
+      ? '/music/artist/$mbid' as const
+      : kind === 'album'
+        ? '/music/album/$mbid' as const
+        : '/music/song/$mbid' as const;
+    return { to, params: { mbid: resolved } };
+  }
+
+  if (kind === 'song' && track.albumMbid) {
+    return { to: '/music/album/$mbid', params: { mbid: track.albumMbid } };
+  }
+  return null;
+}
+
+export function useTrackNavigator(onAfterNavigate?: () => void) {
+  const navigate = useNavigate();
+  return async (
+    track: Pick<PlayableTrack, 'key' | 'title' | 'artist' | 'album' | 'mbid' | 'albumMbid' | 'artistMbid' | 'isLiveRadio'>,
+    kind: TrackNavKind,
+  ) => {
+    const target = await resolveTrackNavPath(track, kind);
+    if (!target) {
+      toast(
+        kind === 'album'
+          ? `Couldn't find an album page for “${track.album || track.title}”.`
+          : kind === 'artist'
+            ? `Couldn't find an artist page for “${track.artist}”.`
+            : `Couldn't find a song page for “${track.title}”.`,
+      );
+      return;
+    }
+    togglePlayerStage(false);
+    togglePlayerSheet(false);
+    onAfterNavigate?.();
+    void navigate(target);
+  };
+}
+
+type EditablePlaylistSummary = { id: string; title: string; trackCount: number; canEdit: boolean };
+
+export function PlayerTrackMenu({
+  track,
+  placement = 'up',
+  compact = false,
+  showQueueActions = false,
+  onAfterNavigate,
+}: {
+  track: PlayableTrack;
+  placement?: 'up' | 'down';
+  compact?: boolean;
+  showQueueActions?: boolean;
+  onAfterNavigate?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [plOpen, setPlOpen] = useState(false);
+  const [playlists, setPlaylists] = useState<EditablePlaylistSummary[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement | null>(null);
+  const goTo = useTrackNavigator(onAfterNavigate);
+  const offline = useMusicOffline();
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setPlOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        setPlOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const togglePlaylists = async () => {
+    if (plOpen) { setPlOpen(false); return; }
+    setPlOpen(true);
+    if (playlists !== null) return;
+    try {
+      const res = await api<{ playlists: EditablePlaylistSummary[] }>('/music/playlists');
+      setPlaylists(res.playlists.filter((p) => p.canEdit));
+    } catch {
+      setPlaylists([]);
+    }
+  };
+
+  const trackPayload = {
+    workId: track.workId ?? null,
+    fileId: track.fileId ?? null,
+    mbid: track.mbid ?? null,
+    albumMbid: track.albumMbid ?? null,
+    title: track.title,
+    artistName: track.artist,
+    albumTitle: track.album ?? null,
+    coverUrl: track.coverUrl ?? null,
+    durationMs: track.durationMs ?? null,
+  };
+
+  const addToPl = async (pl: EditablePlaylistSummary) => {
+    setBusy(true);
+    try {
+      await api(`/music/playlists/${pl.id}/tracks`, { json: trackPayload });
+      toast(`Added “${track.title}” to ${pl.title}.`);
+      setOpen(false);
+      setPlOpen(false);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const createNewPl = async () => {
+    const title = window.prompt('New playlist name:', `${track.artist} Mix`);
+    if (!title?.trim()) return;
+    setBusy(true);
+    try {
+      await api('/music/playlists', {
+        json: { title: title.trim(), collaborative: true, isShared: true, tracks: [trackPayload] },
+      });
+      toast(`Created “${title.trim()}” with “${track.title}”.`);
+      setOpen(false);
+      setPlOpen(false);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const albumBundleKey = track.albumMbid ? `album:${track.albumMbid}` : null;
+  const albumPinned = Boolean(albumBundleKey && (offline.bundles[albumBundleKey] || isBundlePinned(albumBundleKey)));
+
+  const toggleOfflineAlbum = async () => {
+    if (!track.albumMbid || !albumBundleKey) return;
+    setOpen(false);
+    if (albumPinned) {
+      await unpinOfflineBundle(albumBundleKey);
+    } else {
+      await pinOfflineBundle({ kind: 'album', mbid: track.albumMbid });
+    }
+  };
+
+  return (
+    <span ref={wrapRef} className={`player-menu-wrap${placement === 'down' ? ' is-down' : ''}`}>
+      <button
+        type="button"
+        className={compact ? 'queue-icon-btn' : 'player-btn'}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`More actions for ${track.title}`}
+        title="Track actions & navigation"
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+          setPlOpen(false);
+        }}
+      >
+        <PlayerGlyph name="more" size={compact ? 14 : 16} />
+      </button>
+      {open && (
+        <div
+          className={`player-menu-pop${placement === 'down' ? ' is-down' : ''}`}
+          role="menu"
+          aria-label={`Actions for ${track.title}`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {!track.isLiveRadio && (track.albumMbid || track.album) && (
+            <button type="button" role="menuitem" onClick={() => { setOpen(false); void goTo(track, 'album'); }}>
+              Go to Album
+            </button>
+          )}
+          {!track.isLiveRadio && track.artist && (
+            <button type="button" role="menuitem" onClick={() => { setOpen(false); void goTo(track, 'artist'); }}>
+              Go to Artist
+            </button>
+          )}
+          {!track.isLiveRadio && (
+            <button type="button" role="menuitem" onClick={() => { setOpen(false); void goTo(track, 'song'); }}>
+              Go to Song &amp; Credits
+            </button>
+          )}
+          {!track.isLiveRadio && <div className="player-menu-sep" role="separator" />}
+          {showQueueActions && (
+            <button type="button" role="menuitem" onClick={() => { setOpen(false); playNextInQueue(track); }}>
+              Play Next
+            </button>
+          )}
+          {!track.isLiveRadio && (
+            <>
+              <button type="button" role="menuitem" aria-expanded={plOpen} onClick={() => void togglePlaylists()}>
+                {plOpen ? '▾ Add to Playlist' : '▸ Add to Playlist'}
+              </button>
+              {plOpen && (
+                <div className="player-menu-sub">
+                  {playlists === null ? (
+                    <span className="muted" style={{ padding: '4px 10px', fontSize: 12 }}>Loading…</span>
+                  ) : (
+                    playlists.map((pl) => (
+                      <button key={pl.id} type="button" role="menuitem" disabled={busy} onClick={() => void addToPl(pl)}>
+                        {pl.title}
+                      </button>
+                    ))
+                  )}
+                  <button type="button" role="menuitem" disabled={busy} onClick={() => void createNewPl()}>
+                    + New Playlist…
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  void startMusicRadio({ artistMbid: track.artistMbid, artist: track.artist, title: track.title });
+                }}
+              >
+                Start Artist Radio
+              </button>
+            </>
+          )}
+          {track.fileId && track.albumMbid && !track.isLiveRadio && (
+            <button type="button" role="menuitem" onClick={() => void toggleOfflineAlbum()}>
+              {albumPinned ? 'Remove Album Offline' : 'Download Album Offline'}
+            </button>
+          )}
+          {!showQueueActions && (
+            <>
+              <div className="player-menu-sep" role="separator" />
+              <button type="button" role="menuitem" onClick={() => { setOpen(false); togglePlayerEq(); }}>
+                Audio Engine &amp; EQ
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </span>
+  );
+}
+
+export function PlayerSignalPathPanel({
+  cur,
+  onAfterNavigate,
+}: {
+  cur: PlayerState;
+  onAfterNavigate?: () => void;
+}) {
+  const goTo = useTrackNavigator(onAfterNavigate);
+  const analysis = cur.audioMeta?.analysis;
+  const rg = resolveAppliedReplayGain(cur, cur.eq);
+  const activeProfile = cur.url?.includes('profile=low')
+    ? 'low'
+    : cur.url?.includes('profile=medium')
+      ? 'medium'
+      : cur.url?.includes('profile=high')
+        ? 'high'
+        : 'original';
+  const fmtCue = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+  const eqActive = Boolean(cur.eq && cur.eq.gains.some((g) => Math.abs(g) > 0.05));
+  return (
+    <div>
+      <div className="studio-signal-path">
+        <div className="studio-signal-step">
+          <span className="studio-signal-dot is-cyan" />
+          <div>
+            <strong>Source &amp; Transport</strong>
+            <small className="muted">
+              {formatQualityLabel(cur)}
+              {cur.bitrateKbps ? ` · ${cur.bitrateKbps.toLocaleString()} kbps` : ''}
+              {cur.isFullTrack
+                ? ` · ${activeProfile === 'original' ? 'Direct Play (Bit-exact)' : `Transcode (${STREAM_PROFILE_LABELS[activeProfile]})`}`
+                : ' · Remote 30s Preview'}
+            </small>
+          </div>
+        </div>
+        <div className="studio-signal-step">
+          <span className="studio-signal-dot is-green" />
+          <div>
+            <strong>EBU R128 Loudness</strong>
+            <small className="muted">
+              {analysis?.trackLufs != null
+                ? `${analysis.trackLufs.toFixed(1)} LUFS${analysis.albumLufs != null ? ` · Album ${analysis.albumLufs.toFixed(1)} LUFS` : ''}${analysis.loudnessRange != null ? ` · LRA ${analysis.loudnessRange.toFixed(1)} LU` : ''}`
+                : cur.isFullTrack
+                  ? 'Analyzing track loudness…'
+                  : 'Preview stream'}
+            </small>
+            <small className="muted">
+              {rg.source === 'album'
+                ? `Applied Album Gain: ${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB + True-Peak Limiter (-1 dBFS)`
+                : rg.source === 'track'
+                  ? `Applied Track Gain: ${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB + True-Peak Limiter (-1 dBFS)`
+                  : rg.source === 'compressor'
+                    ? 'Active · Dynamic leveling (pending EBU R128 scan)'
+                    : 'Bypassed (Bit-faithful gain)'}
+            </small>
+          </div>
+        </div>
+        <div className="studio-signal-step">
+          <span className="studio-signal-dot is-violet" />
+          <div>
+            <strong>10-Band Web Audio EQ</strong>
+            <small className="muted">
+              {eqActive ? `Active (${cur.eq!.preset}) · 32 Hz – 16 kHz` : 'Flat · Transparent'}
+            </small>
+          </div>
+        </div>
+        <div className="studio-signal-step">
+          <span className="studio-signal-dot is-indigo" />
+          <div>
+            <strong>Transitions &amp; Track DNA</strong>
+            <small className="muted">
+              {cur.crossfadeSec === 'sweet'
+                ? 'Sweet Fades (Adaptive intro/outro overlap)'
+                : cur.crossfadeSec > 0
+                  ? `Smooth Crossfade (${cur.crossfadeSec}s)`
+                  : 'Gapless Preload'}
+            </small>
+            {analysis && (
+              <small className="muted">
+                {[
+                  analysis.bpm != null ? `${Math.round(analysis.bpm)} BPM` : null,
+                  analysis.musicalKey ? `Key ${analysis.musicalKey}` : null,
+                  analysis.outroStartSec != null ? `Outro cue ${fmtCue(analysis.outroStartSec)}` : null,
+                  analysis.waveformPeaks.length > 0 ? `${analysis.waveformPeaks.length}-bar waveform` : null,
+                ].filter(Boolean).join(' · ') || 'Waveform ready'}
+              </small>
+            )}
+          </div>
+        </div>
+        <div className="studio-signal-step">
+          <span className="studio-signal-dot is-white" />
+          <div>
+            <strong>Output Endpoint</strong>
+            <small className="muted">
+              {eqActive || rg.source !== 'bypass'
+                ? 'Muse Web Audio DSP · This Browser'
+                : 'Direct Browser Audio Output'}
+            </small>
+          </div>
+        </div>
+      </div>
+      <div className="toolbar" style={{ gap: 8, marginTop: '0.85rem', flexWrap: 'wrap' }}>
+        <button type="button" className="pill pill-glass pill-sm" onClick={togglePlayerEq}>Audio Engine &amp; EQ</button>
+        {!cur.isLiveRadio && (cur.albumMbid || cur.album) && (
+          <button type="button" className="pill pill-glass pill-sm" onClick={() => void goTo(cur, 'album')}>Open Album</button>
+        )}
+        {!cur.isLiveRadio && cur.artist && (
+          <button type="button" className="pill pill-glass pill-sm" onClick={() => void goTo(cur, 'artist')}>Open Artist</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+type TrackInfoDetail = {
+  mbid: string;
+  title: string;
+  artistName: string;
+  artistMbid: string | null;
+  albumTitle: string | null;
+  albumMbid: string | null;
+  year: number | null;
+  credits?: SongCredit[];
+};
+
+export function PlayerTrackInfoPanel({
+  cur,
+  onAfterNavigate,
+}: {
+  cur: PlayerState;
+  onAfterNavigate?: () => void;
+}) {
+  const goTo = useTrackNavigator(onAfterNavigate);
+  const { data: songDetail } = useApi<TrackInfoDetail>(
+    !cur.isLiveRadio && cur.mbid ? `/music/track/${cur.mbid}` : null,
+  );
+  const artistMbid = cur.artistMbid ?? songDetail?.artistMbid ?? null;
+  const year = cur.year ?? songDetail?.year ?? null;
+  const analysis = cur.audioMeta?.analysis;
+  const credits = songDetail?.credits ?? [];
+  const groupedCredits = useMemo(() => {
+    const map = new Map<string, SongCredit[]>();
+    for (const c of credits) {
+      const list = map.get(c.role) ?? [];
+      list.push(c);
+      map.set(c.role, list);
+    }
+    return [...map.entries()];
+  }, [credits]);
+
+  return (
+    <div className="player-info-panel">
+      <div className="player-info-links">
+        {!cur.isLiveRadio && (cur.albumMbid || cur.album) && (
+          <button type="button" className="player-info-card" onClick={() => void goTo(cur, 'album')}>
+            {cur.coverUrl ? (
+              <img className="player-info-thumb" src={img(cur.coverUrl, { w: 120 })} alt="" />
+            ) : (
+              <span className="player-info-thumb preview-art-ph" aria-hidden="true">♪</span>
+            )}
+            <span className="player-info-card-text">
+              <small className="muted">Album{year ? ` · ${year}` : ''}</small>
+              <strong>{cur.album || 'Open Album'}</strong>
+            </span>
+            <span className="muted" aria-hidden="true">›</span>
+          </button>
+        )}
+        {!cur.isLiveRadio && cur.artist && (
+          <button type="button" className="player-info-card" onClick={() => void goTo(cur, 'artist')}>
+            <span className="player-info-thumb preview-art-ph" aria-hidden="true">♫</span>
+            <span className="player-info-card-text">
+              <small className="muted">Artist</small>
+              <strong>{cur.artist}</strong>
+            </span>
+            <span className="muted" aria-hidden="true">›</span>
+          </button>
+        )}
+        {!cur.isLiveRadio && (
+          <button type="button" className="player-info-card" onClick={() => void goTo(cur, 'song')}>
+            <span className="player-info-thumb preview-art-ph" aria-hidden="true">ⓘ</span>
+            <span className="player-info-card-text">
+              <small className="muted">Song &amp; Liner Notes</small>
+              <strong>{cur.title}</strong>
+            </span>
+            <span className="muted" aria-hidden="true">›</span>
+          </button>
+        )}
+      </div>
+
+      {!cur.isLiveRadio && (
+        <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="pill pill-glass pill-sm"
+            onClick={() => void startMusicRadio({ artistMbid, artist: cur.artist, title: cur.title })}
+          >
+            Start Artist Radio
+          </button>
+          <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`}>{formatQualityLabel(cur)}</span>
+          {analysis?.bpm != null && <span className="tag">{Math.round(analysis.bpm)} BPM</span>}
+          {analysis?.musicalKey && <span className="tag">{analysis.musicalKey}</span>}
+          {analysis?.trackLufs != null && <span className="tag">{analysis.trackLufs.toFixed(1)} LUFS</span>}
+        </div>
+      )}
+
+      {groupedCredits.length > 0 && (
+        <div className="player-info-section">
+          <strong className="player-info-heading">Credits &amp; Personnel</strong>
+          <dl className="credits-list" style={{ marginTop: 8 }}>
+            {groupedCredits.map(([role, people]) => (
+              <div key={role} className="credit-row">
+                <dt>{role}</dt>
+                <dd>
+                  {people.map((p, idx) => (
+                    <span key={`${p.artistMbid}-${idx}`}>
+                      {idx > 0 ? ', ' : ''}
+                      <Link
+                        to="/music/artist/$mbid"
+                        params={{ mbid: p.artistMbid }}
+                        onClick={() => {
+                          togglePlayerStage(false);
+                          togglePlayerSheet(false);
+                          onAfterNavigate?.();
+                        }}
+                      >
+                        {p.artistName}
+                      </Link>
+                    </span>
+                  ))}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
+
+      {artistMbid && !cur.isLiveRadio && (
+        <div className="player-info-section" onClick={() => { togglePlayerStage(false); togglePlayerSheet(false); onAfterNavigate?.(); }}>
+          <ArtistConcertsBand mbid={artistMbid} artistName={cur.artist} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MusicFullScreenStage({
+  cur,
+  accentRgb,
+  liked,
+  miniPlayerSupported,
+  miniPlayerOpen,
+  onToggleMiniPlayer,
+}: {
+  cur: PlayerState;
+  accentRgb: string;
+  liked: boolean;
+  miniPlayerSupported?: boolean;
+  miniPlayerOpen?: boolean;
+  onToggleMiniPlayer?: () => void;
+}) {
+  const [stageTab, setStageTab] = useState<'lyrics' | 'queue' | 'info' | 'signal'>('lyrics');
+  const goTo = useTrackNavigator();
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const exitBtnRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
@@ -2759,36 +3411,94 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
       <div className="music-stage-scrim" aria-hidden="true" />
       <div className="music-stage-top">
         <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
-          <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`}>{formatQualityLabel(cur)}</span>
+          <button
+            type="button"
+            className={`tag ${cur.isFullTrack ? 'tag-res' : ''} player-quality-tag`}
+            title="Inspect audio signal path"
+            onClick={() => setStageTab('signal')}
+          >
+            {formatQualityLabel(cur)}
+          </button>
           {rg.source !== 'bypass' && (
-            <span className="tag">
+            <button type="button" className="tag player-quality-tag" title="Inspect EBU R128 loudness" onClick={() => setStageTab('signal')}>
               {rg.source === 'album' || rg.source === 'track'
                 ? `EBU R128 ${rg.gainDb >= 0 ? '+' : ''}${rg.gainDb.toFixed(1)} dB`
                 : 'Normalized'}
-            </span>
+            </button>
           )}
           {cur.crossfadeSec === 'sweet'
-            ? <span className="tag">Sweet Fades</span>
-            : cur.crossfadeSec > 0 && <span className="tag">Crossfade {cur.crossfadeSec}s</span>}
+            ? <button type="button" className="tag player-quality-tag" onClick={() => setStageTab('signal')}>Sweet Fades</button>
+            : cur.crossfadeSec > 0 && <button type="button" className="tag player-quality-tag" onClick={() => setStageTab('signal')}>Crossfade {cur.crossfadeSec}s</button>}
           {analysis?.bpm != null && <span className="tag">{Math.round(analysis.bpm)} BPM</span>}
           {analysis?.musicalKey && <span className="tag">{analysis.musicalKey}</span>}
         </div>
-        <button ref={exitBtnRef} type="button" className="pill pill-glass pill-sm" onClick={() => togglePlayerStage(false)}>
-          Exit Stage (Esc)
-        </button>
+        <div className="toolbar" style={{ gap: 8 }}>
+          {miniPlayerSupported && onToggleMiniPlayer && (
+            <button
+              type="button"
+              className="pill pill-glass pill-sm"
+              aria-pressed={Boolean(miniPlayerOpen)}
+              title="Picture-in-Picture Mini Player (P)"
+              onClick={onToggleMiniPlayer}
+            >
+              Mini Player
+            </button>
+          )}
+          <button
+            type="button"
+            className="pill pill-glass pill-sm"
+            onClick={() => { togglePlayerStage(false); togglePlayerEq(); }}
+          >
+            EQ
+          </button>
+          <button
+            type="button"
+            className="pill pill-glass pill-sm"
+            onClick={() => { togglePlayerStage(false); togglePlayerConnect(true); }}
+          >
+            Devices
+          </button>
+          <button ref={exitBtnRef} type="button" className="pill pill-glass pill-sm" onClick={() => togglePlayerStage(false)}>
+            Exit Stage (Esc)
+          </button>
+        </div>
       </div>
       <div className="music-stage-body">
         <div className="music-stage-left">
           <div className="music-stage-art-wrap">
-            {stageArtSrc && !stageArtFailed ? (
-              <img className="music-stage-art" src={stageArtSrc} alt="" onError={onStageArtError} />
+            {cur.isLiveRadio ? (
+              stageArtSrc && !stageArtFailed ? (
+                <img className="music-stage-art" src={stageArtSrc} alt="" onError={onStageArtError} />
+              ) : (
+                <div className="music-stage-art music-stage-art-ph" aria-hidden="true">{fallbackGlyph}</div>
+              )
             ) : (
-              <div className="music-stage-art music-stage-art-ph" aria-hidden="true">{fallbackGlyph}</div>
+              <button
+                type="button"
+                className="music-stage-art-btn"
+                title={cur.album ? `Go to album: ${cur.album}` : 'Go to album'}
+                aria-label={cur.album ? `Go to album ${cur.album}` : `Go to album for ${cur.title}`}
+                onClick={() => void goTo(cur, 'album')}
+              >
+                {stageArtSrc && !stageArtFailed ? (
+                  <img className="music-stage-art" src={stageArtSrc} alt="" onError={onStageArtError} />
+                ) : (
+                  <div className="music-stage-art music-stage-art-ph" aria-hidden="true">{fallbackGlyph}</div>
+                )}
+              </button>
             )}
           </div>
           <div className="music-stage-meta">
             <div className="toolbar" style={{ justifyContent: 'center', gap: 10 }}>
-              <h2 className="music-stage-title">{cur.title}</h2>
+              {cur.isLiveRadio ? (
+                <h2 className="music-stage-title">{cur.title}</h2>
+              ) : (
+                <h2 className="music-stage-title">
+                  <button type="button" className="player-meta-link" title={`Go to song: ${cur.title}`} onClick={() => void goTo(cur, 'song')}>
+                    {cur.title}
+                  </button>
+                </h2>
+              )}
               <button
                 type="button"
                 className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
@@ -2798,8 +3508,27 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
               >
                 {liked ? '♥' : '♡'}
               </button>
+              <PlayerTrackMenu track={cur} placement="down" />
             </div>
-            <p className="muted" style={{ marginTop: 4 }}>{cur.artist}{cur.album ? ` · ${cur.album}` : ''}</p>
+            <p className="muted" style={{ marginTop: 4 }}>
+              {cur.isLiveRadio ? (
+                cur.artist
+              ) : (
+                <>
+                  <button type="button" className="player-meta-link" title={`Go to artist: ${cur.artist}`} onClick={() => void goTo(cur, 'artist')}>
+                    {cur.artist}
+                  </button>
+                  {cur.album && (
+                    <>
+                      {' · '}
+                      <button type="button" className="player-meta-link" title={`Go to album: ${cur.album}`} onClick={() => void goTo(cur, 'album')}>
+                        {cur.album}
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
+            </p>
           </div>
           <div className="music-stage-scrub">
             <span className="preview-time">{fmtClock(cur.currentTimeSec)}</span>
@@ -2835,9 +3564,53 @@ function MusicFullScreenStage({ cur, accentRgb, liked }: { cur: PlayerState; acc
               {cur.repeat === 'one' ? '↻1' : '↻'}
             </button>
           </div>
+          <div className="music-stage-volume">
+            <button
+              type="button"
+              className="player-btn"
+              aria-label={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
+              title={cur.muted ? 'Unmute (M)' : 'Mute (M)'}
+              onClick={togglePlayerMute}
+            >
+              <PlayerGlyph name={cur.muted || cur.volume === 0 ? 'volumeMuted' : cur.volume < 0.5 ? 'volumeLow' : 'volume'} />
+            </button>
+            <input
+              type="range"
+              aria-label="Stage volume"
+              className="player-volume-range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={cur.muted ? 0 : cur.volume}
+              onChange={(e) => setPlayerVolume(Number(e.target.value))}
+            />
+          </div>
         </div>
         <div className="music-stage-right">
-          <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} inline />
+          <div className="music-stage-right-head">
+            <div className="studio-seg" role="tablist" aria-label="Full-screen stage view">
+              <button type="button" role="tab" aria-selected={stageTab === 'lyrics'} onClick={() => setStageTab('lyrics')}>Lyrics</button>
+              <button type="button" role="tab" aria-selected={stageTab === 'queue'} onClick={() => setStageTab('queue')}>
+                Up Next{cur.queue.length > 1 ? ` (${cur.queue.length})` : ''}
+              </button>
+              <button type="button" role="tab" aria-selected={stageTab === 'info'} onClick={() => setStageTab('info')}>Track Info</button>
+              <button type="button" role="tab" aria-selected={stageTab === 'signal'} onClick={() => setStageTab('signal')}>Signal</button>
+            </div>
+          </div>
+          <div className="music-stage-right-body">
+            {stageTab === 'lyrics' && (
+              <PlayerLyricsDrawer track={cur} currentTimeSec={cur.currentTimeSec} isFullTrack={cur.isFullTrack} inline hideTrack />
+            )}
+            {stageTab === 'queue' && (
+              <PlayerQueueDrawer queue={cur.queue} currentIndex={cur.queueIndex} inline />
+            )}
+            {stageTab === 'info' && (
+              <PlayerTrackInfoPanel cur={cur} />
+            )}
+            {stageTab === 'signal' && (
+              <PlayerSignalPathPanel cur={cur} />
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -2862,6 +3635,8 @@ function MobilePlayerSheet({
   onOpenCarMode: () => void;
 }) {
   const [tab, setTab] = useState<'playing' | 'lyrics' | 'queue' | 'audio' | 'connect'>('playing');
+  const goTo = useTrackNavigator();
+  const offline = useMusicOffline();
   const [dragY, setDragY] = useState(0);
   const dragStartRef = useRef<{ y: number; active: boolean } | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
@@ -2957,15 +3732,18 @@ function MobilePlayerSheet({
             <button type="button" role="tab" aria-selected={tab === 'audio'} onClick={() => setTab('audio')}>Audio</button>
             <button type="button" role="tab" aria-selected={tab === 'connect'} onClick={() => setTab('connect')}>Cast</button>
           </div>
-          <button
-            type="button"
-            className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
-            aria-pressed={liked}
-            aria-label={liked ? `Unlike ${cur.title}` : `Like ${cur.title}`}
-            onClick={() => void toggleTrackLike(cur)}
-          >
-            {liked ? '♥' : '♡'}
-          </button>
+          <div className="toolbar" style={{ gap: 4 }}>
+            <button
+              type="button"
+              className={`studio-heart-btn${liked ? ' is-liked' : ''}`}
+              aria-pressed={liked}
+              aria-label={liked ? `Unlike ${cur.title}` : `Like ${cur.title}`}
+              onClick={() => void toggleTrackLike(cur)}
+            >
+              {liked ? '♥' : '♡'}
+            </button>
+            <PlayerTrackMenu track={cur} placement="down" compact />
+          </div>
         </div>
       </div>
 
@@ -2973,18 +3751,80 @@ function MobilePlayerSheet({
         {tab === 'playing' && (
           <div className="mobile-sheet-playing">
             <div className="mobile-sheet-art-wrap">
-              {sheetArtSrc && !sheetArtFailed ? (
-                <img className="mobile-sheet-art" src={sheetArtSrc} alt="" onError={onSheetArtError} />
+              {cur.isLiveRadio ? (
+                sheetArtSrc && !sheetArtFailed ? (
+                  <img className="mobile-sheet-art" src={sheetArtSrc} alt="" onError={onSheetArtError} />
+                ) : (
+                  <div className="mobile-sheet-art music-stage-art-ph" aria-hidden="true">{fallbackGlyph}</div>
+                )
               ) : (
-                <div className="mobile-sheet-art music-stage-art-ph" aria-hidden="true">{fallbackGlyph}</div>
+                <button
+                  type="button"
+                  className="music-stage-art-btn"
+                  title={cur.album ? `Go to album: ${cur.album}` : 'Go to album'}
+                  aria-label={cur.album ? `Go to album ${cur.album}` : `Go to album for ${cur.title}`}
+                  onClick={() => void goTo(cur, 'album')}
+                >
+                  {sheetArtSrc && !sheetArtFailed ? (
+                    <img className="mobile-sheet-art" src={sheetArtSrc} alt="" onError={onSheetArtError} />
+                  ) : (
+                    <div className="mobile-sheet-art music-stage-art-ph" aria-hidden="true">{fallbackGlyph}</div>
+                  )}
+                </button>
               )}
             </div>
             <div className="mobile-sheet-meta">
-              <h2>{cur.title}</h2>
-              <p className="muted">{cur.artist}{cur.album ? ` · ${cur.album}` : ''}</p>
+              <h2>
+                {cur.isLiveRadio ? (
+                  cur.title
+                ) : (
+                  <button type="button" className="player-meta-link" onClick={() => void goTo(cur, 'song')}>
+                    {cur.title}
+                  </button>
+                )}
+              </h2>
+              <p className="muted">
+                {cur.isLiveRadio ? (
+                  cur.artist
+                ) : (
+                  <>
+                    <button type="button" className="player-meta-link" onClick={() => void goTo(cur, 'artist')}>
+                      {cur.artist}
+                    </button>
+                    {cur.album && (
+                      <>
+                        {' · '}
+                        <button type="button" className="player-meta-link" onClick={() => void goTo(cur, 'album')}>
+                          {cur.album}
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+              </p>
               <div className="toolbar" style={{ gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
-                <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`}>{formatQualityLabel(cur)}</span>
-                {offlineCached && <span className="tag">↓ Offline</span>}
+                <button type="button" className={`tag ${cur.isFullTrack ? 'tag-res' : ''} player-quality-tag`} onClick={() => setTab('audio')}>
+                  {formatQualityLabel(cur)}
+                </button>
+                {cur.fileId && cur.albumMbid && !cur.isLiveRadio ? (
+                  <button
+                    type="button"
+                    className="pill pill-glass pill-sm"
+                    style={{ padding: '2px 10px', fontSize: 11 }}
+                    onClick={() => {
+                      const key = `album:${cur.albumMbid}`;
+                      if (offline.bundles[key] || isBundlePinned(key)) {
+                        void unpinOfflineBundle(key);
+                      } else if (cur.albumMbid) {
+                        void pinOfflineBundle({ kind: 'album', mbid: cur.albumMbid });
+                      }
+                    }}
+                  >
+                    {offlineCached || offline.bundles[`album:${cur.albumMbid}`] ? '↓ Offline' : '↓ Save Album'}
+                  </button>
+                ) : (
+                  offlineCached && <span className="tag">↓ Offline</span>
+                )}
                 {cur.crossfadeSec === 'sweet' && <span className="tag">Sweet Fades</span>}
                 <button type="button" className="pill pill-glass pill-sm" onClick={onOpenCarMode} style={{ padding: '2px 10px', fontSize: 11 }}>
                   Car Mode
@@ -3080,6 +3920,8 @@ export function MusicPreviewBar() {
   const cur = useMusicPreview();
   const likes = useMusicLikes();
   const offline = useMusicOffline();
+  const navigateTrack = useTrackNavigator();
+  const navigate = useNavigate();
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
   const miniTouchRef = useRef<{ x: number; y: number } | null>(null);
   const [idleConnectOpen, setIdleConnectOpen] = useState(false);
@@ -3277,6 +4119,9 @@ export function MusicPreviewBar() {
         queueIndex: cur.queueIndex,
         isLiveRadio: cur.isLiveRadio,
         accentRgb,
+        artistMbid: cur.artistMbid ?? null,
+        albumMbid: cur.albumMbid ?? null,
+        mbid: cur.mbid ?? null,
       }
     : null;
 
@@ -3292,6 +4137,16 @@ export function MusicPreviewBar() {
     onToggleMute: () => togglePlayerMute(),
     onStop: () => stopMusicPreview(),
     onToggleAutoPip: () => togglePlayerAutoPip(),
+    onNavigateEntity: (kind) => {
+      if (previewState) void navigateTrack(previewState, kind);
+    },
+    onNavigatePath: (path) => {
+      if (path.startsWith('/')) {
+        togglePlayerStage(false);
+        togglePlayerSheet(false);
+        void navigate({ to: path as never });
+      }
+    },
   });
 
   const isOpen = Boolean(cur);
@@ -3378,7 +4233,16 @@ export function MusicPreviewBar() {
           onClose={() => setCarModeOpen(false)}
         />
       )}
-      {cur.stageOpen && <MusicFullScreenStage cur={cur} accentRgb={accentRgb} liked={liked} />}
+      {cur.stageOpen && (
+        <MusicFullScreenStage
+          cur={cur}
+          accentRgb={accentRgb}
+          liked={liked}
+          miniPlayerSupported={miniPlayer.supported}
+          miniPlayerOpen={miniPlayer.isOpen}
+          onToggleMiniPlayer={() => void miniPlayer.toggleMiniPlayer()}
+        />
+      )}
       {cur.sheetOpen && (
         <MobilePlayerSheet
           cur={cur}
@@ -3471,21 +4335,81 @@ export function MusicPreviewBar() {
         <div className="preview-bar" role="region" aria-label="Music player">
           <div className="player-head">
             {barArtSrc && !barArtFailed ? (
-              <button type="button" className="preview-art-btn" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">
+              <button
+                type="button"
+                className="preview-art-btn"
+                onClick={() => (cur.isLiveRadio ? togglePlayerStage(true) : void navigateTrack(cur, 'album'))}
+                title={cur.isLiveRadio ? 'Open Full-Screen Stage (F)' : cur.album ? `Go to album: ${cur.album}` : 'Go to album'}
+                aria-label={cur.isLiveRadio ? 'Open Full-Screen Stage' : cur.album ? `Go to album ${cur.album}` : `Go to album for ${cur.title}`}
+              >
                 <img className="preview-art" src={barArtSrc} alt="" onError={onBarArtError} />
               </button>
             ) : (
-              <button type="button" className="preview-art-btn preview-art preview-art-ph" onClick={() => togglePlayerStage(true)} title="Open Full-Screen Stage (F)">{cur.isLiveRadio ? '📻' : '♪'}</button>
+              <button
+                type="button"
+                className="preview-art-btn preview-art preview-art-ph"
+                onClick={() => (cur.isLiveRadio ? togglePlayerStage(true) : void navigateTrack(cur, 'album'))}
+                title={cur.isLiveRadio ? 'Open Full-Screen Stage (F)' : 'Go to album'}
+                aria-label={cur.isLiveRadio ? 'Open Full-Screen Stage' : `Go to album for ${cur.title}`}
+              >
+                {cur.isLiveRadio ? '📻' : '♪'}
+              </button>
             )}
             <div className="preview-meta">
               <div className="preview-title-row">
-                <strong className="preview-title">{cur.title}</strong>
-                <span className={`tag ${cur.isFullTrack ? 'tag-res' : ''}`} style={{ fontSize: 10 }}>
+                {cur.isLiveRadio ? (
+                  <strong className="preview-title">{cur.title}</strong>
+                ) : (
+                  <button
+                    type="button"
+                    className="preview-title player-meta-link"
+                    title={`Go to song: ${cur.title}`}
+                    onClick={() => void navigateTrack(cur, 'song')}
+                  >
+                    {cur.title}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`tag ${cur.isFullTrack ? 'tag-res' : ''} player-quality-tag`}
+                  style={{ fontSize: 10 }}
+                  title="Open Audio Engine & EQ"
+                  onClick={togglePlayerEq}
+                >
                   {formatQualityLabel(cur)}
-                </span>
+                </button>
               </div>
               <small className={`preview-sub ${cur.error ? 's-problem' : 'muted'}`}>
-                {cur.error ?? `${cur.artist}${hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}`}
+                {cur.error ? (
+                  cur.error
+                ) : cur.isLiveRadio ? (
+                  `${cur.artist}${hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}`
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="player-meta-link"
+                      title={`Go to artist: ${cur.artist}`}
+                      onClick={() => void navigateTrack(cur, 'artist')}
+                    >
+                      {cur.artist}
+                    </button>
+                    {cur.album && (
+                      <>
+                        {' · '}
+                        <button
+                          type="button"
+                          className="player-meta-link"
+                          title={`Go to album: ${cur.album}`}
+                          onClick={() => void navigateTrack(cur, 'album')}
+                        >
+                          {cur.album}
+                        </button>
+                      </>
+                    )}
+                    {hasQueue ? ` · ${cur.queueIndex + 1}/${cur.queue.length}` : ''}
+                  </>
+                )}
               </small>
             </div>
             <div className="player-head-actions">
@@ -3499,6 +4423,7 @@ export function MusicPreviewBar() {
               >
                 <PlayerGlyph name={liked ? 'heartFilled' : 'heart'} />
               </button>
+              <PlayerTrackMenu track={cur} placement="up" />
               {miniPlayer.supported && (
                 <button
                   type="button"
