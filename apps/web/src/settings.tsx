@@ -187,8 +187,12 @@ export function Settings() {
     const list = nav.current;
     const item = list?.querySelector<HTMLElement>('[aria-current]');
     if (!list || !item) return;
-    const top = item.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
-    if (top < list.scrollTop || top + item.offsetHeight > list.scrollTop + list.clientHeight - 32) list.scrollTop = top - list.clientHeight / 2;
+    const box = list.getBoundingClientRect();
+    const row = item.getBoundingClientRect();
+    // The list can reach below the window before it sticks, and its last 32px fade out.
+    const over = row.bottom - (Math.min(box.bottom, window.innerHeight) - 32);
+    if (row.top < box.top) list.scrollTop -= box.top - row.top + 4;
+    else if (over > 0) list.scrollTop += over;
   }, [section]);
   useEffect(() => {
     const on = () => setPicked(fromHash());

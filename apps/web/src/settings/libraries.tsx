@@ -95,12 +95,13 @@ export function Libraries() {
       )}
       {!data ? (error ? <LoadError what="your libraries" error={error} retry={reload} /> : null) : KINDS.map(([kind, label]) => {
         const libs = data.filter((l) => l.kind === kind);
+        // Kind headings are all there or all gone: they group nothing when every kind has at most its one library of that name.
+        const headings = KINDS.some(([k, name]) => data.some((l) => l.kind === k && l.name !== name));
         return (
           <div key={kind} className="settings-stack">
-            {/* A heading only where it groups something: not above a lone library that already has that name. */}
-            {(libs.length > 1 || (libs.length === 1 && libs[0]!.name !== label)) && <h4 className="settings-subhead">{label}</h4>}
+            {headings && <h4 className="settings-subhead">{label}</h4>}
             {libs.length === 0 ? <Empty>No {NOUN[kind]} library yet. One is made when you add a folder of this kind.</Empty> : (
-              <ul className="rows">
+              <ul className="rows" aria-label={`${label} libraries`}>
                 {libs.map((l) => {
                   const folders = l.folders ?? [];
                   const others = libs.filter((o) => o.id !== l.id);
