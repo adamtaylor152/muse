@@ -55,11 +55,15 @@ export async function setWatched(db: Db, userId: string, workId: string, sel: { 
 
 /**
  * Where someone is in a film or episode they are playing through Muse. Past the household's watched line (90% unless
- * changed) it becomes watched and the resume point clears. Music and files with no episode are left alone. Returns true when this report is what made it watched.
+ * changed), or into the file's credits where Muse knows where they start, it becomes watched and the resume point
+ * clears. Music and files with no episode are left alone. Returns true when this report is what made it watched.
  */
-export async function recordProgress(db: Db, p: { userId: string; workId: string | null; unitId: string | null; positionMs: number; durationMs: number | null }): Promise<boolean> {
+export async function recordProgress(db: Db, p: { userId: string; workId: string | null; unitId: string | null; fileId?: string | null; positionMs: number; durationMs: number | null }): Promise<boolean> {
   if (!p.workId) return false;
-  const done = p.durationMs !== null && p.durationMs > 0 && p.positionMs >= ((await getWatchingConfig(db)).watchedPercent / 100) * p.durationMs;
+  const length = p.durationMs !== null && p.durationMs > 0 ? p.durationMs : null;
+  const done = length !== null && (p.positionMs >= ((await getWatchingConfig(db)).watchedPercent / 100) * length
+    // Credits that start in the second half: a marker anywhere else is not where the story ends.
+    || (p.fileId != null && Boolean((await db.query(`select 1 from file_marker where file_id = $1 and kind = 'credits' and start_ms <= $2 and start_ms >= $3`, [p.fileId, p.positionMs, length / 2])).rowCount)));
   const { rows: [row] } = await db.query<{ was: boolean | null }>(
     `insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, duration_ms, updated_at)
      select $1, w.id, u.id, $6, case when $6 then now() end, case when $6 then 0 else $4::int end, $5::int, now()

@@ -18,6 +18,7 @@ const LANGUAGES: [string, string][] = [['en', 'English'], ['fr', 'French'], ['de
 // The same steps as the player's own quality menu (player.tsx LADDER).
 const QUALITY: [number, string][] = [[12000, '12 Mbps (1080p)'], [8000, '8 Mbps (1080p)'], [4000, '4 Mbps (720p)'], [2000, '2 Mbps (480p)'], [1000, '1 Mbps (360p)']];
 const SECONDS = [5, 10, 15, 30, 60, 90];
+const SKIP = [['off', 'Play them'], ['ask', 'Offer a button to skip'], ['auto', 'Skip them']] as const;
 
 export function AudioSubtitleSettings() {
   const { data, error, reload } = useApi<{ preferences: Preferences }>('/me/playback-preferences');
@@ -61,6 +62,10 @@ export function AudioSubtitleSettings() {
         <SettingSwitch label="Play the next episode automatically" checked={p.autoPlayNext} onChange={(on) => void save({ autoPlayNext: on })} />
         {pick('skipBackSeconds', 'Skip back', seconds)}
         {pick('skipForwardSeconds', 'Skip forward', seconds)}
+        {pick('skipIntro', 'Intros', SKIP, 'Where Muse knows a show’s title sequence: from a chapter in the file, or by hearing the same music in other episodes of the season.')}
+        {pick('skipCredits', 'Credits', SKIP, 'Skipping credits that run to the end moves on to the next episode.')}
+        {pick('skipRecap', 'Recaps', SKIP)}
+        {pick('skipPreview', 'Previews of the next episode', SKIP, 'Recaps and previews are only known where the file has a chapter named for them.')}
       </Panel>
     </>
   );

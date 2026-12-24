@@ -7,6 +7,7 @@ import { useNavigate, useParams } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api, ApiError } from './api.ts';
+import { canDo, useMe } from './auth.tsx';
 import { currentQueue, placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue, useQueueEndsWithPlayer } from './play-queue.tsx';
 import { browserProfile } from './player-profile.ts';
 import { playHls, type StreamError } from './player-stream.ts';
@@ -20,7 +21,21 @@ type Target = {
 };
 type AudioTrack = { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean };
 /** The person's playback choices (Settings → Audio and subtitles), as the decision returns them for this device. */
-type Preferences = { autoPlayNext: boolean; skipBackSeconds: number; skipForwardSeconds: number; subtitleSize: string; subtitleColor: string; subtitleBackground: string };
+type SkipChoice = 'off' | 'ask' | 'auto';
+type Preferences = {
+  autoPlayNext: boolean; skipBackSeconds: number; skipForwardSeconds: number; subtitleSize: string; subtitleColor: string; subtitleBackground: string;
+  skipIntro: SkipChoice; skipCredits: SkipChoice; skipRecap: SkipChoice; skipPreview: SkipChoice;
+};
+/** A file's chapters, and the parts a viewer may want to skip; `fixed` is the kinds an admin set or cleared by hand. */
+type SegmentKind = 'intro' | 'credits' | 'recap' | 'preview';
+type Segment = { kind: SegmentKind; startMs: number; endMs: number; source: 'file' | 'detected' | 'manual' };
+type Chapter = { startMs: number; endMs: number; title: string | null };
+type Markers = { chapters: Chapter[]; segments: Segment[]; fixed: SegmentKind[] };
+const SEGMENT: Record<SegmentKind, { name: string; choice: 'skipIntro' | 'skipCredits' | 'skipRecap' | 'skipPreview' }> = {
+  intro: { name: 'intro', choice: 'skipIntro' }, credits: { name: 'credits', choice: 'skipCredits' },
+  recap: { name: 'recap', choice: 'skipRecap' }, preview: { name: 'preview', choice: 'skipPreview' },
+};
+const SOURCE = { file: 'from the chapter’s name', detected: 'found by its sound', manual: 'set by hand' };
 type Decision = {
   decision: 'direct play' | 'remux' | 'transcode audio' | 'transcode'; reasons: { code: string; message: string }[]; refusal: string | null;
   convert: object | null; mayConvert: boolean; canEncode: boolean; bitrateKbps: number | null; videoHeight: number | null; audioStreamIndex: number | null; audio: AudioTrack[];
@@ -190,7 +205,7 @@ function Blocked({ title, heading, lines, note, links, onClose, at }: { title?: 
 // ---------- The seek bar ----------
 type Previews = { ready: boolean; pending?: boolean; intervalSec: number; width: number; height: number; cols: number; rows: number; sheets: number; count: number; sheetUrl: string };
 
-function Seek({ fileId, time, duration, buffered, onSeek }: { fileId: string; time: number; duration: number; buffered: number; onSeek: (sec: number) => void }) {
+function Seek({ fileId, time, duration, buffered, chapters, onSeek }: { fileId: string; time: number; duration: number; buffered: number; chapters: Chapter[]; onSeek: (sec: number) => void }) {
   const bar = useRef<HTMLDivElement>(null);
   // Small pictures of the film, shown over the bar where the pointer is. A file that has none yet gets them made by
   // asking, so ask again now and then while it plays.
@@ -230,6 +245,7 @@ function Seek({ fileId, time, duration, buffered, onSeek }: { fileId: string; ti
   };
   const shown = drag ?? time;
   const pct = (x: number) => `${duration > 0 ? Math.min(100, (x / duration) * 100) : 0}%`;
+  const chapterAt = (sec: number) => chapters.find((c) => sec * 1000 >= c.startMs && sec * 1000 < c.endMs)?.title;
   return (
     <div
       ref={bar} className="pl-seek" role="slider" tabIndex={0} aria-label="Seek"
@@ -243,10 +259,12 @@ function Seek({ fileId, time, duration, buffered, onSeek }: { fileId: string; ti
       <div className="pl-seek-track">
         <div className="pl-seek-buffered" style={{ width: pct(buffered) }} />
         <div className="pl-seek-played" style={{ width: pct(shown) }} />
+        {/* Where each chapter starts: a gap in the bar. */}
+        {chapters.filter((c) => c.startMs > 0 && c.startMs < duration * 1000).map((c) => <i key={c.startMs} className="pl-seek-mark" style={{ left: pct(c.startMs / 1000) }} />)}
       </div>
       <div className="pl-seek-head" style={{ left: pct(shown) }} />
       {hover !== null && previews && <div className="pl-seek-preview" style={{ left: `clamp(${previews.width / 2}px, ${pct(hover)}, calc(100% - ${previews.width / 2}px))`, ...preview(hover) }} />}
-      {hover !== null && <output className="pl-seek-tip" style={{ left: pct(hover) }}>{clock(hover)}</output>}
+      {hover !== null && <output className="pl-seek-tip" style={{ left: pct(hover) }}>{chapterAt(hover) && <b>{chapterAt(hover)}</b>}{clock(hover)}</output>}
     </div>
   );
 }
@@ -259,7 +277,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const root = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const cueBox = useRef<HTMLDivElement>(null);
-  const [s, setS] = useState({ paused: true, time: 0, duration: (target.file.durationMs ?? 0) / 1000, buffered: 0, volume: 1, muted: false, rate: 1, waiting: true, started: false, ended: false });
+  const [s, setS] = useState({ paused: true, time: 0, duration: (target.file.durationMs ?? 0) / 1000, buffered: 0, volume: 1, muted: false, rate: 1, waiting: true, started: false, ended: false, loaded: false });
   const [failed, setFailed] = useState<{ heading: string; line: string; note?: string }>();
   const [idle, setIdle] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -270,6 +288,13 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const [watched, setWatched] = useState(target.watched);
   const prefs = decision.preferences;
   const [autoNext, setAutoNext] = useState(prefs.autoPlayNext);
+  const admin = canDo(useMe(), 'admin');
+  const [markers, setMarkers] = useState<Markers>({ chapters: [], segments: [], fixed: [] });
+  useEffect(() => {
+    let live = true;
+    api<Markers>(`/video/files/${target.file.id}/markers`).then((m) => { if (live) setMarkers(m); }, () => undefined); // none: it plays without them
+    return () => { live = false; };
+  }, [target.file.id]);
   const [audioIdx, setAudioIdx] = useState(decision.audioStreamIndex);
   const textSubs = subs.filter((t) => t.isText && t.url);
   // A subtitle choice made in the player lasts while this tab keeps watching (so it carries to the next episode);
@@ -328,7 +353,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= v.currentTime + 0.5 && v.buffered.end(i) > buffered) buffered = v.buffered.end(i);
     setS((p) => ({
       paused: v.paused, time: v.currentTime, duration: Number.isFinite(v.duration) && v.duration > 0 ? v.duration : p.duration, buffered,
-      volume: v.volume, muted: v.muted, rate: v.playbackRate, waiting: v.seeking || (v.readyState < 3 && !v.ended), started: p.started || !v.paused, ended: v.ended,
+      volume: v.volume, muted: v.muted, rate: v.playbackRate, waiting: v.seeking || (v.readyState < 3 && !v.ended), started: p.started || !v.paused, ended: v.ended, loaded: v.readyState > 0,
     }));
   }, []);
 
@@ -532,6 +557,47 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     if (place >= 0) jumpTo(place + 1);
     else if (target.next) void navigate({ to: '/play/$id/$unit', params: { id: target.workId, unit: target.next.unitId }, replace: true });
   }, [navigate, jumpTo, place, target.next, target.workId]);
+  // ----- Intro, credits, recap and preview: a button to skip one, or skipped at once, as this person chose in Settings -----
+  const skippedFrom = useRef(0);
+  const autoSkipped = useRef(new Set<SegmentKind>());
+  const creditsCountdown = useRef(false);
+  // (Not between two sources, when the element is empty and says 0:00.)
+  const segment = s.started && s.loaded && !s.ended ? markers.segments.find((g) => prefs[SEGMENT[g.kind].choice] !== 'off' && s.time * 1000 >= g.startMs && s.time * 1000 < g.endMs - 1000) : undefined;
+  // Credits that run to the end, with something to play after them: skipping them is moving on.
+  const leadsOn = (g: Segment) => g.kind === 'credits' && Boolean(next) && g.endMs >= s.duration * 1000 - 1500;
+  const skipSegment = (g: Segment) => { if (leadsOn(g)) goNext(); else seekTo(g.endMs / 1000); };
+  useEffect(() => {
+    // Gone back out of the credits: the countdown they started is off.
+    if (creditsCountdown.current && !s.ended && !(segment && leadsOn(segment))) { creditsCountdown.current = false; setCountdown(null); }
+    if (!segment || menu || prefs[SEGMENT[segment.kind].choice] !== 'auto' || autoSkipped.current.has(segment.kind)) return;
+    autoSkipped.current.add(segment.kind); // once: going back to watch it does not skip it again
+    if (leadsOn(segment)) { if (autoNext) { creditsCountdown.current = true; setCountdown(UP_NEXT_SEC); } return; }
+    if (!resumeChecked.current && target.positionMs > segment.startMs) return; // resumed inside it: they left off here, and the button is there
+    skippedFrom.current = segment.startMs / 1000;
+    seekTo(segment.endMs / 1000);
+    setNotice(`Skipped the ${SEGMENT[segment.kind].name}`);
+  }, [segment, menu]); // eslint-disable-line react-hooks/exhaustive-deps -- acts when playback enters a segment, not when anything else changes
+  const resumeChecked = useRef(false);
+  useEffect(() => { if (s.started && s.loaded && !segment) resumeChecked.current = true; }, [s.started, s.loaded, segment]);
+  const offerSkip = segment && countdown === null && !menu && (prefs[SEGMENT[segment.kind].choice] === 'ask' || autoSkipped.current.has(segment.kind));
+  /** An admin puts a segment's start or end at this moment, clears it, or hands it back to Muse. */
+  const editMarker = async (kind: SegmentKind, change: 'start' | 'end' | 'clear' | 'auto') => {
+    const path = `/video/files/${target.file.id}/markers/${kind}`;
+    const now = Math.floor((video.current?.currentTime ?? 0) * 1000), // down: the moment it was set at is inside it
+      total = Math.round(target.file.durationMs ?? s.duration * 1000);
+    const cur = markers.segments.find((g) => g.kind === kind);
+    autoSkipped.current.add(kind); // the admin is placing it, not watching: nothing jumps
+    try {
+      if (change === 'clear' || change === 'auto') return setMarkers(await api<Markers>(`${path}${change === 'auto' ? '?auto=true' : ''}`, { method: 'DELETE' }));
+      // The other end stays where it is when that still makes a segment; otherwise credits run to the end, an intro from the start, and anything else half a minute.
+      const range = change === 'start'
+        ? { startMs: now, endMs: cur && cur.endMs > now ? cur.endMs : kind === 'credits' ? total : Math.min(total, now + 30_000) }
+        : { startMs: cur && cur.startMs < now ? cur.startMs : kind === 'intro' ? 0 : Math.max(0, now - 30_000), endMs: Math.min(now, total) };
+      if (range.endMs <= range.startMs) return setNotice(`Move to where the ${SEGMENT[kind].name} ends first`);
+      setMarkers(await api<Markers>(path, { method: 'PUT', json: range }));
+    } catch (e) { setNotice((e as Error).message); }
+  };
+
   const chooseSub = (id: string | null) => {
     setSubId(id);
     try { sessionStorage.setItem('muse.player.sub', id ? subs.find((t) => t.id === id)?.language ?? '' : 'off'); } catch { /* private mode: it lasts for this play */ }
@@ -628,6 +694,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
       ' ': toggle, k: toggle, ArrowLeft: () => skip(-prefs.skipBackSeconds), j: () => skip(-prefs.skipBackSeconds), ArrowRight: () => skip(prefs.skipForwardSeconds), l: () => skip(prefs.skipForwardSeconds),
       ArrowUp: () => setVolume(v.volume + 0.05), ArrowDown: () => setVolume(v.volume - 0.05), m: mute, f: fullscreen, p: pip,
       c: () => chooseSub(subId ? null : textSubs.find((t) => t.language === pref('subLast'))?.id ?? textSubs[0]?.id ?? null),
+      s: () => { if (offerSkip) skipSegment(segment); },
       n: goNext, Escape: () => { if (menu) setMenu(false); else if (countdown !== null) setCountdown(null); },
       '<': () => setRate(SPEEDS[Math.max(0, SPEEDS.indexOf(v.playbackRate) - 1)] ?? 1), '>': () => setRate(SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(v.playbackRate) + 1)] ?? 1),
     };
@@ -692,7 +759,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           sync();
           // Playing again after a pause says so at once, so a session Muse ended meanwhile is heard of now, not mid-scene.
           if (session.current) report('progress'); else begin();
-          setCountdown(null);
+          if (!creditsCountdown.current) setCountdown(null);
           retries.current = 0;
         }}
         onPause={() => { sync(); if (!video.current?.ended) report('pause'); }}
@@ -719,6 +786,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
         <p className="pl-notice" role="status">
           {notice}
           {notice.startsWith('Resumed') && <button type="button" onClick={() => { seekTo(0); setNotice(undefined); }}>Start from the beginning</button>}
+          {notice.startsWith('Skipped') && <button type="button" onClick={() => { seekTo(skippedFrom.current); setNotice(undefined); }}>Watch it</button>}
         </p>
       )}
 
@@ -732,6 +800,11 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           </div>
         </div>
       )}
+
+      {/* Always there, so a screen reader says so when the button arrives. */}
+      <p className="pl-skip" role="status">
+        {offerSkip && <button type="button" className="pl-btn" onClick={() => skipSegment(segment)} title={`Skip ${SEGMENT[segment.kind].name} (S)`}>Skip {SEGMENT[segment.kind].name}</button>}
+      </p>
 
       {countdown !== null && next && (
         <aside className="pl-upnext" aria-live="polite">
@@ -793,6 +866,37 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
               {SPEEDS.map((r) => <button key={r} type="button" role="radio" aria-checked={s.rate === r} onClick={() => setRate(r)}>{r}×</button>)}
             </div>
           </section>
+          {markers.chapters.length > 1 && <section aria-labelledby="pl-menu-chapters">
+            <h2 id="pl-menu-chapters">Chapters</h2>
+            {markers.chapters.map((c, i) => {
+              const here = s.time * 1000 >= c.startMs && s.time * 1000 < c.endMs;
+              return (
+                <button key={c.startMs} type="button" aria-current={here || undefined} onClick={() => seekTo(c.startMs / 1000)}>
+                  <i>{here && I.check}</i><span>{c.title ?? `Chapter ${i + 1}`}</span><small>{clock(c.startMs / 1000)}</small>
+                </button>
+              );
+            })}
+          </section>}
+          {admin && <section aria-labelledby="pl-menu-markers">
+            <h2 id="pl-menu-markers">Intro and credits</h2>
+            {(['intro', 'credits'] as const).map((kind) => {
+              const g = markers.segments.find((x) => x.kind === kind);
+              const fixed = markers.fixed.includes(kind);
+              const label = kind === 'intro' ? 'Intro' : 'Credits';
+              return (
+                <div key={kind} className="pl-marker" role="group" aria-label={label}>
+                  <p><span>{label}</span><small>{g ? `${clock(g.startMs / 1000)} to ${clock(g.endMs / 1000)}, ${SOURCE[g.source]}` : fixed ? 'None, cleared by hand' : 'None found'}</small></p>
+                  <div className="pl-marker-acts">
+                    <button type="button" onClick={() => void editMarker(kind, 'start')}>Starts here</button>
+                    <button type="button" onClick={() => void editMarker(kind, 'end')}>Ends here</button>
+                    <button type="button" disabled={!g} onClick={() => void editMarker(kind, 'clear')}>Clear</button>
+                    <button type="button" disabled={!fixed} onClick={() => void editMarker(kind, 'auto')} title="Let Muse find it again">Automatic</button>
+                  </div>
+                </div>
+              );
+            })}
+            <p className="pl-menu-note">Only admins see this. Move to the moment in the video, then say what starts or ends there. It changes this file for everyone.</p>
+          </section>}
           <QueueSection place={place} onJump={jumpTo} />
           <section>
             {next && (
@@ -803,12 +907,12 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
             )}
             <button type="button" onClick={() => void toggleWatched()}><i>{watched && I.check}</i><span>{watched ? 'Watched' : 'Mark as watched'}</span></button>
           </section>
-          <p className="pl-keys"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> skip · <kbd>↑</kbd><kbd>↓</kbd> volume · <kbd>M</kbd> mute · <kbd>C</kbd> subtitles · <kbd>F</kbd> full screen · <kbd>P</kbd> picture-in-picture · <kbd>N</kbd> next · <kbd>0</kbd>–<kbd>9</kbd> jump</p>
+          <p className="pl-keys"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> skip · <kbd>↑</kbd><kbd>↓</kbd> volume · <kbd>M</kbd> mute · <kbd>C</kbd> subtitles · <kbd>F</kbd> full screen · <kbd>P</kbd> picture-in-picture · <kbd>S</kbd> skip intro or credits · <kbd>N</kbd> next · <kbd>0</kbd>–<kbd>9</kbd> jump</p>
         </div>
       )}
 
       <footer className="pl-bar">
-        <Seek fileId={target.file.id} time={s.time} duration={s.duration} buffered={s.buffered} onSeek={seekTo} />
+        <Seek fileId={target.file.id} time={s.time} duration={s.duration} buffered={s.buffered} chapters={markers.chapters} onSeek={seekTo} />
         <div className="pl-row">
           <button type="button" className="pl-icon" onClick={toggle} aria-label={s.paused ? 'Play' : 'Pause'} title={s.paused ? 'Play (Space)' : 'Pause (Space)'}>{s.paused ? I.play : I.pause}</button>
           <button type="button" className="pl-icon" onClick={() => skip(-prefs.skipBackSeconds)} aria-label={`Back ${prefs.skipBackSeconds} seconds`} title={`Back ${prefs.skipBackSeconds} seconds (←)`}>{I.back(prefs.skipBackSeconds)}</button>
