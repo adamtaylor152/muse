@@ -26,6 +26,7 @@ export const GROUPS = [
   ]],
   ['Playback', [
     { id: 'player', label: 'Player', description: 'How Muse 360 plays films and shows for you.', member: true },
+    { id: 'watching', label: 'Watched and resume', description: 'When a film or episode Muse 360 plays counts as watched, when it offers to resume, and how long it stays in Continue watching.' },
     { id: 'streams', label: 'Stream rules', description: 'Limits and alerts for what people play on your media servers.' },
     { id: 'directplay', label: 'Direct play', description: 'Find files that force your media server to transcode, and fix them.' },
   ]],

@@ -5,7 +5,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { refreshPlays } from '../src/plays.ts';
-import { unmarkPeerGone } from '../src/watch-state.ts';
+import { recordProgress, unmarkPeerGone } from '../src/watch-state.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -214,4 +214,45 @@ test('a finished play that arrives late, or whose title is only matched later, s
   assert.equal((await state('lee', film2.id)).watched, true);
   await refreshPlays(db);
   assert.equal((await db.query(`select count(*)::int as n from watch_state_refold`)).rows[0].n, 0, 'read twice, then done');
+});
+
+test('the household sets where watched, resume and Continue watching draw their lines', { skip }, async () => {
+  const { rows: [boss] } = await db.query<{ id: string }>(`insert into app_user (username, password_hash, roles) values ('boss', $1, '{admin}') returning id`, [await hashPassword('a password')]);
+  const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'boss', password: 'a password' } });
+  users.boss = { id: boss!.id, headers: { cookie: String(login.headers['set-cookie']).split(';')[0]! } };
+  const set = (who: string, payload: object) => app.inject({ method: 'PUT', url: '/api/settings/watching', headers: as(who), payload });
+  const mine = async (workId: string) => (await resume('boss')).filter((r) => r[0] === workId).map((r) => [r[1], r[4]]);
+  const play = (workId: string, positionMs: number) => recordProgress(db, { userId: boss!.id, workId, unitId: null, positionMs, durationMs: 600_000 });
+  const movie = async (title: string) => (await db.query<{ id: string }>(`insert into work (kind, title) values ('movie', $1) returning id`, [title])).rows[0]!.id;
+
+  // As it always was until someone changes it; only an admin sees or changes it, and only within sensible limits.
+  assert.deepEqual((await app.inject({ url: '/api/settings/watching', headers: as('boss') })).json(), { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 60 });
+  assert.equal((await app.inject({ url: '/api/settings/watching', headers: as('ana') })).statusCode, 403);
+  assert.equal((await set('ana', { continueDays: 7 })).statusCode, 403);
+  assert.equal((await set('boss', { watchedPercent: 20 })).statusCode, 400);
+  assert.equal((await set('boss', { continueDays: 0 })).statusCode, 400);
+
+  // Resume: 45 seconds in is not worth resuming at the usual minute, and is at half a minute.
+  const sintel = await movie('Sintel');
+  assert.equal(await play(sintel, 45_000), false);
+  assert.deepEqual(await mine(sintel), []);
+  assert.deepEqual((await set('boss', { resumeAfterSeconds: 30 })).json(), { watchedPercent: 90, resumeAfterSeconds: 30, continueDays: 60 });
+  assert.deepEqual(await mine(sintel), [['resume', 45_000]]);
+
+  // Watched: 80% through is not watched at the usual 90%, and is at 75%.
+  assert.equal(await play(sintel, 480_000), false);
+  assert.equal((await state('boss', sintel)).watched, false);
+  assert.equal((await set('boss', { watchedPercent: 75 })).statusCode, 200);
+  assert.equal(await play(sintel, 480_000), true);
+  assert.equal((await state('boss', sintel)).watched, true);
+
+  // Continue watching: something stopped ten days ago is there with the usual 60 days, and gone with a week.
+  const spring = await movie('Spring');
+  await play(spring, 120_000);
+  await db.query(`update watch_state set updated_at = now() - interval '10 days' where user_id = $1 and work_id = $2`, [boss!.id, spring]);
+  assert.deepEqual(await mine(spring), [['resume', 120_000]]);
+  assert.equal((await set('boss', { continueDays: 7 })).statusCode, 200);
+  assert.deepEqual(await mine(spring), []);
+  // Back to the usual lines.
+  assert.equal((await set('boss', { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 60 })).statusCode, 200);
 });

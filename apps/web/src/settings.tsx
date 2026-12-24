@@ -25,6 +25,7 @@ import { Files } from './settings/files.tsx';
 import { Folders } from './settings/folders.tsx';
 import { Indexers } from './settings/indexers.tsx';
 import { HomeScreen, Libraries } from './settings/libraries.tsx';
+import { Watching } from './settings/watching.tsx';
 import { ListSettings } from './settings/lists.tsx';
 import { MetadataKeys } from './settings/keys.tsx';
 import { Notifications } from './settings/notifications.tsx';
@@ -64,6 +65,7 @@ const BODY: Record<SectionId, () => ReactNode> = {
   subtitles: SubtitlesPanel,
   cleanup: Cleanup,
   player: PlayerSettings,
+  watching: Watching,
   streams: PlaybackPolicies,
   directplay: MediaOptimizerPanel,
   quality: () => <><QualityTargets /><QualityPacksAndDebuggerPanel /><Companion4kPanel /></>,
