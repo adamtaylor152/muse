@@ -19,7 +19,7 @@ before(async () => { if (url) { ({ db, drop } = await testDb('outside_hardening'
 after(async () => { if (url) { await app.close(); await drop(); } });
 
 type Headers = Record<string, string>;
-const call = (method: 'GET' | 'POST' | 'DELETE', u: string, headers: Headers = {}, payload?: object, remoteAddress?: string) =>
+const call = (method: 'GET' | 'POST' | 'PATCH' | 'DELETE', u: string, headers: Headers = {}, payload?: object, remoteAddress?: string) =>
   app.inject({ method, url: u, headers, ...(payload ? { payload } : {}), ...(remoteAddress ? { remoteAddress } : {}) } as InjectOptions);
 
 test('names a home network uses for the server, and names it does not', () => {
@@ -38,6 +38,7 @@ test('first-run setup answers only to a name of the server on this network', { s
   const refused = await call('GET', '/api/library', evil);
   assert.deepEqual([refused.statusCode, refused.json().code], [403, 'setup-host']);
   assert.equal((await call('POST', '/api/auth/setup', evil, { username: 'intruder', password: 'a long password' })).statusCode, 403, 'a page elsewhere cannot make itself the owner');
+  assert.equal((await call('POST', '/api/auth/setup', { host: 'muse:4000', 'x-forwarded-host': 'rebind.example.net' }, { username: 'intruder', password: 'a long password' })).statusCode, 403, 'the name the browser used, behind a proxy');
   assert.equal((await db.query(`select 1 from app_user`)).rowCount, 0);
   assert.equal((await call('GET', '/api/library', lan)).statusCode, 200, 'setup is open on the network');
   const made = await call('POST', '/api/auth/setup', lan, { username: 'owner', password: 'a long password' });
@@ -57,6 +58,9 @@ test('a password is not taken over plain HTTP from the internet', { skip }, asyn
   for (const path of ['/api/auth/mobile/login', '/api/auth/setup', '/api/auth/jellyfin', '/api/auth/invite/abc', '/api/me/password', '/api/profiles/00000000-0000-0000-0000-000000000000/switch'])
     assert.equal((await call('POST', path, {}, body, '203.0.113.9')).json().code, 'needs-https', path);
   assert.notEqual((await call('GET', '/api/auth/status', {}, undefined, '203.0.113.9')).statusCode, 403, 'reading is not refused');
+  for (const [method, path] of [['POST', '/api/users'], ['PATCH', '/api/users/00000000-0000-0000-0000-000000000000'], ['POST', '/api/profiles'], ['POST', '/api/auth/mobile/refresh'], ['POST', '/api/auth/mobile/pair/redeem']] as const)
+    assert.equal((await call(method, path, {}, body, '203.0.113.9')).json().code, 'needs-https', path);
+  assert.equal((await login('100.101.102.103')).statusCode, 200, 'Tailscale is somewhere else, but encrypted');
   // A reverse proxy the owner named: believed about the scheme and about who asked.
   process.env.MUSE_TRUSTED_PROXIES = '10.0.0.2';
   try {

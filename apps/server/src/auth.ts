@@ -483,8 +483,9 @@ const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, 
 const MEMBER_WRITES = [/^\/api\/video\/transcodes(\/[\w-]+)?$/, /^\/api\/video\/cast$/, /^\/api\/playlists(\/|$)/, /^\/api\/profiles(\/|$)/, /^\/api\/devices\/[^/]+$/, /^\/api\/devices\/sign-in\/(check|approve|refuse)$/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating|playback-choice)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/(decision|plan)$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
 
 /** Routes whose body is a password or PIN: not accepted over plain HTTP from the internet, where anyone on the way reads it. */
-const SECRET_IN_BODY = new Set(['/api/auth/setup', '/api/auth/login', '/api/auth/mobile/login', '/api/auth/invite/:token', '/api/auth/jellyfin',
-  '/api/me/password', '/api/me/jellyfin', '/api/profiles/:id/switch']);
+const SECRET_IN_BODY = new Set(['/api/auth/setup', '/api/auth/login', '/api/auth/mobile/login', '/api/auth/mobile/refresh', '/api/auth/mobile/pair/redeem',
+  '/api/auth/invite/:token', '/api/auth/jellyfin', '/api/auth/jellyfin/quick-connect/check', '/api/me/password', '/api/me/jellyfin', '/api/me/plex-home/:id',
+  '/api/users', '/api/users/:id', '/api/users/:id/jellyfin-provision', '/api/profiles', '/api/profiles/:id', '/api/profiles/:id/switch']);
 
 /**
  * Is `host` (a Host header) a name only this network would use for the server: an address, `localhost`, a bare
@@ -504,9 +505,8 @@ export function isLocalHostName(host: string | undefined): boolean {
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
-  // Once an account exists there is always one (the last admin cannot be removed), so the answer is kept.
-  let setUp = false;
-  const inSetup = async () => !setUp && !(setUp = (await userCount(db)) > 0);
+  // Asked each time: a restore can put back a database with no account in it while the server runs.
+  const inSetup = async () => (await userCount(db)) === 0;
   app.addHook('onRequest', async (req, reply) => {
     // The router percent-decodes the path before matching, so decide on the decoded path and the matched route:
     // a raw-prefix test would let /%61pi/users through unauthenticated.
@@ -519,7 +519,8 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
     // (or a sibling of this one) is not the person's own doing, whatever cookie came with it. Apps and scripts send
     // no such header, and a request that carries its own key or token is not riding on a cookie.
     const site = req.headers['sec-fetch-site'];
-    if (changes && (site === 'cross-site' || site === 'same-site') && !req.headers.authorization && !req.headers['x-api-key']) {
+    const ownCredential = /^bearer\s+\S/i.test(req.headers.authorization ?? '') || !!String(req.headers['x-api-key'] ?? '').trim();
+    if (changes && (site === 'cross-site' || site === 'same-site') && !ownCredential) {
       return reply.code(403).send({ error: 'This request came from another site and was not accepted.', code: 'cross-site' });
     }
     if (changes && SECRET_IN_BODY.has(req.routeOptions.url ?? '') && process.env.MUSE_PLAIN_HTTP_SIGN_IN !== 'allow' && plainFromOutside(req)) {
@@ -528,7 +529,9 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
     req.user = await userFor(db, req);
     // First-run setup: the API is open, so it answers only to a name this network would use for the server.
     if (!req.user && path !== '/api/health' && await inSetup()) {
-      if (!isLocalHostName(req.headers.host)) {
+      // A proxy in front may put its own name in Host; the name the browser used is then in X-Forwarded-Host.
+      const forwarded = String(req.headers['x-forwarded-host'] ?? '').split(',')[0]!.trim();
+      if (!isLocalHostName(req.headers.host) || (forwarded && !isLocalHostName(forwarded))) {
         return reply.code(403).send({ error: 'Set Muse up from its address on your network (for example http://192.168.1.20:4000), or set MUSE_PUBLIC_URL to the address you are using.', code: 'setup-host' });
       }
       if (!PUBLIC.some((p) => p.test(path))) return;

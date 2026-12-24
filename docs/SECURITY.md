@@ -101,9 +101,11 @@ exactly as an id that does not exist.
 - No route allows other sites to call the API from a browser (no CORS), except one that only answers "ok".
 - A request that changes something and that the browser says came from a page on another site (`Sec-Fetch-Site` of
   `cross-site` or `same-site`) is refused, unless it carries its own API key or token: a cookie alone is not enough.
-- A password or PIN is not accepted over plain HTTP from the internet (sign-in, first-run setup, accepting an
-  invitation, changing a password, switching to a profile): 403 `needs-https`. `MUSE_PLAIN_HTTP_SIGN_IN=allow` turns
-  the rule off for a server whose proxy ends TLS without saying so.
+- A password, PIN, refresh token or pairing code is not accepted over plain HTTP from the internet (sign-in,
+  first-run setup, accepting an invitation, changing a password, an admin adding or changing a person, adding or
+  changing a profile, switching to a profile, an app refreshing its token or redeeming a pairing code): 403
+  `needs-https`. A private network such as Tailscale is not the internet for this rule. `MUSE_PLAIN_HTTP_SIGN_IN=allow`
+  turns the rule off for a server whose proxy ends TLS without saying so.
 - Until the first account exists the API is open, so it answers only to a name the home network would use for the
   server: an address, `localhost`, a name with no dot, a name ending `.local`, `.lan`, `.home`, `.internal`,
   `.home.arpa`, `.localhost`, `.test` or `.ts.net`, or the host of `MUSE_PUBLIC_URL` or `MUSE_LAN_URL`. Any other
@@ -118,9 +120,9 @@ exactly as an id that does not exist.
 - Sign-in, TV codes, pairing, sign-in starts with other services, and wrong passwords on `/rest` are rate limited, and
   the sign-in limiter itself holds a bounded number of keys. Limits are kept in memory and start again with the server.
 - Request bodies are limited to 1 MiB unless a route says otherwise. Each person may hold 20 live event streams.
-- A request must arrive in full within ten minutes, and the server holds at most 2000 connections
+- A request must arrive in full within an hour, and the server holds at most 2000 connections
   (`MUSE_MAX_CONNECTIONS`). A slow reader of a response is not timed out, since a film can take hours to send.
-- The image cache is cut back to its limit once a day, least recently read first (`MUSE_IMAGE_CACHE_MAX_MB`,
+- The image cache is cut back to its limit once a day, least recently used first (`MUSE_IMAGE_CACHE_MAX_MB`,
   5000 by default, 0 for no limit).
 
 ## Knowingly left open
@@ -156,8 +158,13 @@ exactly as an id that does not exist.
   `http`. On the home network, and behind a proxy that sends no `X-Forwarded-Proto`, plain HTTP is accepted. Session
   cookies, API keys and stream addresses still travel over plain HTTP from outside when someone uses it: only the
   password and PIN routes are refused.
-- **Requests from an old browser.** The cross-site rule reads the `Sec-Fetch-Site` header, which every current
-  browser sends. A browser that does not send it is covered by `SameSite=Lax` cookies alone.
+- **Cross-site requests over plain HTTP.** The cross-site rule reads the `Sec-Fetch-Site` header, which browsers send
+  only to `https://` addresses and to `localhost`. On a plain `http://` address, the usual one at home, changes sent
+  by another site's page are held back by `SameSite=Lax` cookies alone.
+- **OpenSubsonic over plain HTTP.** `/rest` accepts its app password (or a token made from it) over plain HTTP from
+  anywhere, as music apps expect. The app password is not the account password and opens only music.
+- **A home computer on a public IPv6 address** looks like the internet to the plain-HTTP rule, so its password
+  sign-in over `http://` is refused; use `https://`.
 - **Rebinding after setup.** The Host check applies until the first account exists. After that a page using DNS
   rebinding reaches only the public routes, without the person's cookie.
 - **Shared temporary folder on a multi-user machine:** set `MUSE_TRANSCODE_DIR` and the backup folder to folders of

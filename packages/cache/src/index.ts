@@ -1,6 +1,6 @@
 // Ask each provider once: TMDB responses are kept in Postgres, images on disk.
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -270,7 +270,11 @@ export async function cachedImage(dir: string, url: string, fetchImpl: typeof fe
       const hit = await readFile(file).catch(() => null);
       if (hit) {
         // Valid artwork is kept forever; a 0-byte 404 marker is re-checked after 24 hours so newly uploaded covers appear.
-        if (hit.length > 0) return serve(hit);
+        if (hit.length > 0) {
+          // Marks it as used, for the size limit (pruneImageCache): many disks do not keep the time a file was last read.
+          void utimes(file, new Date(), new Date()).catch(() => undefined);
+          return serve(hit);
+        }
         const st = await stat(file).catch(() => null);
         if (st && Date.now() - st.mtimeMs < DAY) return serve(hit);
       }
@@ -318,13 +322,11 @@ export async function cachedImage(dir: string, url: string, fetchImpl: typeof fe
  */
 export async function pruneImageCache(dir: string, maxBytes: number): Promise<{ files: number; bytes: number }> {
   const all: { path: string; size: number; used: number }[] = [];
-  for (const sub of await readdir(dir).catch(() => [] as string[])) {
-    for (const name of await readdir(join(dir, sub)).catch(() => [] as string[])) {
-      const path = join(dir, sub, name);
-      const st = await stat(path).catch(() => null);
-      // atime where the disk keeps it, else when it was written; a `.part` still being written is left alone.
-      if (st?.isFile() && !name.endsWith('.part')) all.push({ path, size: st.size, used: Math.max(st.atimeMs, st.mtimeMs) });
-    }
+  for (const name of await readdir(dir, { recursive: true }).catch(() => [] as string[])) {
+    const path = join(dir, name);
+    const st = await stat(path).catch(() => null);
+    // A hit marks the file (above); a `.part` still being written is left alone.
+    if (st?.isFile() && !name.endsWith('.part')) all.push({ path, size: st.size, used: Math.max(st.atimeMs, st.mtimeMs) });
   }
   let total = all.reduce((n, f) => n + f.size, 0);
   const gone = { files: 0, bytes: 0 };

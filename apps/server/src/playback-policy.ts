@@ -113,6 +113,7 @@ HOME.addSubnet('fe80::', 10, 'ipv6');
 // Tailscale's IPv6 range sits inside the private one, and like its IPv4 range it is somewhere else, not home.
 const OVERLAY = new BlockList();
 OVERLAY.addSubnet('fd7a:115c:a1e0::', 48, 'ipv6');
+OVERLAY.addSubnet('100.64.0.0', 10);
 const inList = (list: BlockList, ip: string) => {
   const a = ip.trim().replace(/^::ffff:/i, '');
   const family = isIP(a);
@@ -174,9 +175,11 @@ export function plainFromOutside(req: FastifyRequest): boolean {
   const peer = req.ip ?? '';
   const trusted = trustedProxies();
   if (trusted && inList(trusted, peer)) {
-    return String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]!.trim().toLowerCase() === 'http' && isRemote(req);
+    // The last value is the one the named proxy wrote; earlier ones came with the request.
+    return String(req.headers['x-forwarded-proto'] ?? '').split(',').at(-1)!.trim().toLowerCase() === 'http' && isRemote(req);
   }
-  return !inList(HOME, peer);
+  // A private network such as Tailscale is somewhere else, but what crosses it is encrypted.
+  return !inList(HOME, peer) && !inList(OVERLAY, peer);
 }
 
 /**
