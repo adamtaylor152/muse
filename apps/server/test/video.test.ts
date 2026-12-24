@@ -13,7 +13,11 @@ import { resolveBin } from '../src/bins.ts';
 import { decidePlayback, hdrPlayable, type CapabilityProfile } from '../src/playback-decision.ts';
 import type { FileStream } from '../src/streams.ts';
 import { signedStreamUrl, SIGNED_URL_TTL_SEC } from '../src/video.ts';
-import { skip, testDb, url } from './db.ts';
+import { skip as noDb, testDb, url } from './db.ts';
+
+// The stream and decision tests read a real clip made here.
+const hasFfmpeg = await promisify(execFile)(resolveBin('ffmpeg'), ['-version']).then(() => true, () => false);
+const skip = noDb || (!hasFfmpeg && 'ffmpeg not installed');
 
 const stream = (s: Partial<FileStream> & Pick<FileStream, 'idx' | 'kind'>): FileStream => ({
   codec: null, profile: null, level: null, language: null, title: null, isDefault: false, isForced: false, bitRate: null,
@@ -81,7 +85,7 @@ const bytes = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 251));
 const users: Record<string, { id: string; headers: { cookie: string } }> = {};
 
 before(async () => {
-  if (!url) return;
+  if (skip) return;
   ({ db, drop } = await testDb('video'));
   app = buildApp({ db });
   dir = await mkdtemp(join(tmpdir(), 'muse-video-'));
@@ -105,7 +109,7 @@ before(async () => {
   clip = await file('movie', 'Test pattern', 'clip.mp4');
 });
 after(async () => {
-  if (!url) return;
+  if (skip) return;
   await app.close();
   await drop();
   await rm(dir, { recursive: true, force: true });
