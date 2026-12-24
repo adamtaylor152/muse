@@ -180,12 +180,12 @@ export function ListsPage() {
               ? 'Rule-based collections with optional seasonal windows that sync automatically to Plex Collections and Jellyfin/Emby BoxSets.'
               : tab === 'music'
                 ? 'ListenBrainz charts, fresh album drops, MusicBrainz Series, and your personal ListenBrainz playlists.'
-                : 'Charts Muse 360 updates every few hours, curated Trakt, TMDB & MusicBrainz lists, and ListenBrainz charts.'}
+                : 'Charts Muse 360 updates every few hours, curated Trakt, TMDB and MusicBrainz lists, and ListenBrainz charts.'}
           </p>
         </div>
         <div className="lists-head-controls">
           <div className="chips chips-scroll" role="tablist" aria-label="Collections view">
-            <button role="tab" aria-selected={tab === 'lists'} onClick={() => setTab('lists')}>Movies &amp; TV</button>
+            <button role="tab" aria-selected={tab === 'lists'} onClick={() => setTab('lists')}>Movies and TV</button>
             <button role="tab" aria-selected={tab === 'music'} onClick={() => setTab('music')}>Music</button>
             <button role="tab" aria-selected={tab === 'smart'} onClick={() => setTab('smart')}>Smart collections</button>
           </div>
@@ -223,13 +223,13 @@ export function ListsPage() {
               )}
               {musicCharts.length > 0 && (
                 <section className="list-section" aria-label="ListenBrainz charts">
-                  <div className="list-section-head"><h2>Charts &amp; fresh releases</h2><span className="muted">{musicCharts.length} lists</span></div>
+                  <div className="list-section-head"><h2>Charts and fresh releases</h2><span className="muted">{musicCharts.length} lists</span></div>
                   <div className="grid list-grid list-grid-featured">{musicCharts.map((l) => <MusicListCard key={l.id} list={l} featured />)}</div>
                 </section>
               )}
               {musicSeries.length > 0 && (
                 <section className="list-section" aria-label="MusicBrainz series">
-                  <div className="list-section-head"><h2>Essential collections &amp; awards</h2><span className="muted">{musicSeries.length} lists</span></div>
+                  <div className="list-section-head"><h2>Essential collections and awards</h2><span className="muted">{musicSeries.length} lists</span></div>
                   <div className="grid list-grid">{musicSeries.map((l) => <MusicListCard key={l.id} list={l} />)}</div>
                 </section>
               )}
@@ -279,7 +279,7 @@ export function ListsPage() {
             <ListSection title="Popular on Trakt" lists={others} />
             {musicCharts.length > 0 && (
               <section className="list-section" aria-label="Music charts">
-                <div className="list-section-head"><h2>Music charts &amp; releases</h2><button className="link-btn" onClick={() => setTab('music')}>All music lists</button></div>
+                <div className="list-section-head"><h2>Music charts and releases</h2><button className="link-btn" onClick={() => setTab('music')}>All music lists</button></div>
                 <div className="grid list-grid">{musicCharts.slice(0, 4).map((l) => <MusicListCard key={l.id} list={l} />)}</div>
               </section>
             )}

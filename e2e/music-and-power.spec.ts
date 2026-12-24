@@ -64,7 +64,7 @@ test('Music Studio, OpenSubsonic API, Daily Mixes & Multi-Room Players work end-
   await page.goto('/#/music');
   await expect(page.getByRole('navigation', { name: 'Music sections' })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole('complementary', { name: 'Now playing studio panel' })).toBeVisible();
-  await page.getByRole('button', { name: 'Health & Mobile' }).click();
+  await page.getByRole('button', { name: 'Health and Mobile' }).click();
   await expect(page.getByText(/Mobile Music Apps/i)).toBeVisible({ timeout: 10_000 });
   expect(pageErrors).toEqual([]);
 });

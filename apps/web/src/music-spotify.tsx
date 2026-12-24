@@ -155,7 +155,7 @@ const STAGE_LABELS: Record<string, string> = {
   queued: 'Queued…',
   fetching: 'Fetching library from Spotify…',
   matching_local: 'Matching against your local library…',
-  enriching_mb: 'Resolving MusicBrainz & ISRC metadata…',
+  enriching_mb: 'Resolving MusicBrainz and ISRC metadata…',
   materializing: 'Saving playlists and Liked Songs…',
   acquiring: 'Applying wantlist / acquisition policy…',
   done: 'Complete',
@@ -615,7 +615,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
             <div>
               <h2 style={{ margin: 0, fontSize: 16 }}>Spotify Account Connection</h2>
               <p className="muted" style={{ margin: '3px 0 0', fontSize: 12.5 }}>
-                Uses OAuth 2.0 + PKCE (read-only library &amp; playlist scopes; tokens stay encrypted on your server).
+                Uses OAuth 2.0 + PKCE (read-only library and playlist scopes; tokens stay encrypted on your server).
                 {status?.app.source === 'aggregator' && ' Ready for one-click sign-in via Muse Cloud.'}
               </p>
             </div>
@@ -745,7 +745,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
             </div>
           )}
 
-          {loadingPreview && <p className="muted" style={{ marginTop: '0.9rem' }}>Reading your Spotify library &amp; playlists…</p>}
+          {loadingPreview && <p className="muted" style={{ marginTop: '0.9rem' }}>Reading your Spotify library and playlists…</p>}
 
           {oauthPreview && (
             <div style={{ marginTop: '1rem' }}>
@@ -944,7 +944,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
           {mode === 'oauth' && (
             <label><input type="checkbox" checked={skipUnchanged} onChange={(e) => setSkipUnchanged(e.target.checked)} /> Skip unchanged playlists</label>
           )}
-          <label><input type="checkbox" checked={resolveMb} onChange={(e) => setResolveMb(e.target.checked)} /> Resolve MusicBrainz &amp; ISRC IDs</label>
+          <label><input type="checkbox" checked={resolveMb} onChange={(e) => setResolveMb(e.target.checked)} /> Resolve MusicBrainz and ISRC IDs</label>
         </div>
 
         <div className="spotify-policy-grid" role="radiogroup" aria-label="Missing track policy">
@@ -968,8 +968,8 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
               <strong>Match + acquire missing</strong>
               <small className="muted">
                 {isAdmin
-                  ? 'Queues missing tracks & albums for download (respects your Quality Target and folds multi-track albums).'
-                  : 'Submits missing tracks & albums through your household’s request & approval policy.'}
+                  ? 'Queues missing tracks and albums for download (respects your Quality Target and folds multi-track albums).'
+                  : 'Submits missing tracks and albums through your household’s request and approval policy.'}
               </small>
             </span>
           </label>

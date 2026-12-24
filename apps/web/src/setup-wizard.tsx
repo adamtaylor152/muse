@@ -465,7 +465,7 @@ const STEP_LABELS: Record<StepId, string> = {
   start: 'Start',
   import: 'Import',
   server: 'Media server',
-  library: 'Folders & quality',
+  library: 'Folders and quality',
   downloads: 'Downloads',
   ready: 'Ready',
 };
@@ -474,8 +474,8 @@ const PRESET_DESC: Record<string, string> = {
   best4kHdr: 'Prioritizes 4K Dolby Vision / HDR10 with Atmos or TrueHD, falling back cleanly to 1080p.',
   balanced1080p: 'Crisp 1080p WEB-DL and Blu-ray releases with sensible file sizes. Great for most setups.',
   smallFast: 'Compact H.265/AV1 encodes that save storage and direct-play easily over any connection.',
-  archiveRemux: 'Untouched 4K & 1080p Blu-ray Remux discs with lossless audio for dedicated home theaters.',
-  anime: 'Dual-audio & original Japanese releases from Blu-ray and WEB-DL sources.',
+  archiveRemux: 'Untouched 4K and 1080p Blu-ray Remux discs with lossless audio for dedicated home theaters.',
+  anime: 'Dual-audio and original Japanese releases from Blu-ray and WEB-DL sources.',
   losslessMusic: 'Requires FLAC (24-bit or 16-bit), ALAC, or WAV and skips lossy transcodes.',
   portableMusic: 'Compact MP3 320 / V0, AAC, or Opus files tuned for phones and modest storage.',
 };
@@ -491,9 +491,9 @@ const DOWNLOAD_CLIENTS: { id: string; name: string; auth: 'user' | 'key' | 'pass
 ];
 
 const MEDIA_OPTIONS: { id: WizardMedia; label: string; hint: string }[] = [
-  { id: 'movie', label: 'Movies', hint: 'Films, 4K HDR & franchises' },
-  { id: 'tv', label: 'TV Shows', hint: 'Series, seasons & calendars' },
-  { id: 'music', label: 'Music', hint: 'Artists, albums & lossless audio' },
+  { id: 'movie', label: 'Movies', hint: 'Films, 4K HDR and franchises' },
+  { id: 'tv', label: 'TV Shows', hint: 'Series, seasons and calendars' },
+  { id: 'music', label: 'Music', hint: 'Artists, albums and lossless audio' },
 ];
 
 function stepsFor(path: WizardPath | null, hasImports = false): StepId[] {
@@ -1010,10 +1010,10 @@ export function SetupWizard() {
             </small>
             <div className="toolbar">
               <button type="button" className="pill pill-brand pill-sm" disabled={finishing || desktopSaving} onClick={() => void runTerminalExit('skipped', 'apply')}>
-                Apply &amp; restart
+                Apply and restart
               </button>
               <button type="button" className="pill pill-glass pill-sm" disabled={finishing || desktopSaving} onClick={() => void runTerminalExit('skipped', 'discard')}>
-                Discard change &amp; skip
+                Discard change and skip
               </button>
               <button type="button" className="pill pill-glass pill-sm" disabled={finishing || desktopSaving} onClick={() => setLanExitPrompt(false)}>
                 Stay in setup
@@ -1513,9 +1513,9 @@ function CrossAppVerifierCard({
               onClick={() => void applyAll(true)}
             >
               {applying
-                ? 'Applying & starting…'
+                ? 'Applying and starting…'
                 : canApply
-                  ? `Apply mappings & start ${report.summary.stagedImportsWaiting} staged import${report.summary.stagedImportsWaiting === 1 ? '' : 's'} →`
+                  ? `Apply mappings and start ${report.summary.stagedImportsWaiting} staged import${report.summary.stagedImportsWaiting === 1 ? '' : 's'} →`
                   : `Start ${report.summary.stagedImportsWaiting} verified import${report.summary.stagedImportsWaiting === 1 ? '' : 's'} →`}
             </button>
           )}
@@ -2133,7 +2133,7 @@ function ImportStep({
             {launchingNext
               ? 'Queuing imports…'
               : staged.length > 0
-                ? `Start ${staged.length} queued import${staged.length === 1 ? '' : 's'} & continue →`
+                ? `Start ${staged.length} queued import${staged.length === 1 ? '' : 's'} and continue →`
                 : hasLiveWork
                   ? 'Continue while importing →'
                   : hasAnyQueued
@@ -2324,7 +2324,7 @@ function MediaServerStep({
     setBusy('import-people');
     try {
       const r = await api<{ added: number; linked: number }>('/users/import-plex', { method: 'POST' });
-      const msg = r.added || r.linked ? `Added ${r.added}, linked ${r.linked} Plex accounts.` : 'All Plex friends & Home members are already added.';
+      const msg = r.added || r.linked ? `Added ${r.added}, linked ${r.linked} Plex accounts.` : 'All Plex friends and Home members are already added.';
       setPeopleDone(msg);
       toast(msg);
       onChanged();
@@ -2395,7 +2395,7 @@ function MediaServerStep({
             {connectedPlex && (
               <>
                 <button type="button" className="pill pill-glass pill-sm" disabled={busy === 'import-people'} onClick={() => void importPlexPeople()}>
-                  {busy === 'import-people' ? 'Importing…' : 'Import Plex friends & Home'}
+                  {busy === 'import-people' ? 'Importing…' : 'Import Plex friends and Home'}
                 </button>
                 <button type="button" className="pill pill-glass pill-sm" disabled={busy === 'import-history'} onClick={() => void importPlexHistory(connectedPlex.id, connectedPlex.name)}>
                   {busy === 'import-history' ? 'Starting…' : 'Import past watch history'}
@@ -2483,7 +2483,7 @@ function MediaServerStep({
                 {plexDiscoveryError ? (
                   <p className="form-error" role="alert">{plexDiscoveryError}</p>
                 ) : (
-                  <p className="muted">Sign in with Plex once and Muse 360 automatically discovers your local &amp; remote server addresses.</p>
+                  <p className="muted">Sign in with Plex once and Muse 360 automatically discovers your local and remote server addresses.</p>
                 )}
                 <div className="toolbar">
                   {hasPlexToken && plexDiscoveryError && (
@@ -2580,7 +2580,7 @@ function MediaServerStep({
               </label>
             </div>
             <div className="form-actions">
-              <button className="pill pill-white" disabled={busy !== null}>{busy === 'jf' ? 'Testing…' : 'Test & connect'}</button>
+              <button className="pill pill-white" disabled={busy !== null}>{busy === 'jf' ? 'Testing…' : 'Test and connect'}</button>
             </div>
           </form>
         )}
@@ -2618,7 +2618,7 @@ function MediaServerStep({
               </label>
             </div>
             <div className="form-actions">
-              <button className="pill pill-white" disabled={busy !== null}>{busy === 'nav' ? 'Testing…' : 'Test & connect'}</button>
+              <button className="pill pill-white" disabled={busy !== null}>{busy === 'nav' ? 'Testing…' : 'Test and connect'}</button>
             </div>
           </form>
         )}
@@ -2915,7 +2915,7 @@ function LibraryAndQualityStep({
   return (
     <section className="wizard-step" aria-labelledby="wiz-lib-title">
       <div className="wizard-head">
-        <h1 id="wiz-lib-title">Library folders &amp; quality</h1>
+        <h1 id="wiz-lib-title">Library folders and quality</h1>
         <p className="muted">
           Point Muse 360 at your media folders and choose a plain-language quality goal.
         </p>
@@ -3062,7 +3062,7 @@ function LibraryAndQualityStep({
                         Browse…
                       </button>
                       <button className="pill pill-brand pill-sm" disabled={!remapPath.trim() || busy !== null}>
-                        {busy === `remap:${f.id}` ? 'Remapping…' : 'Save & remap'}
+                        {busy === `remap:${f.id}` ? 'Remapping…' : 'Save and remap'}
                       </button>
                     </form>
                   )}
@@ -4165,7 +4165,7 @@ function DownloadsStep({
                 </label>
               </div>
               <div className="form-actions">
-                <button className="pill pill-brand" disabled={busy === 'prowlarr'}>{busy === 'prowlarr' ? 'Connecting…' : 'Connect & sync indexers'}</button>
+                <button className="pill pill-brand" disabled={busy === 'prowlarr'}>{busy === 'prowlarr' ? 'Connecting…' : 'Connect and sync indexers'}</button>
                 <button type="button" className="pill pill-glass" onClick={() => setIdxMode(null)}>Cancel</button>
               </div>
             </form>
@@ -4188,7 +4188,7 @@ function DownloadsStep({
                 </label>
               </div>
               <div className="form-actions">
-                <button type="submit" className="pill pill-brand" disabled={busy !== null}>{busy === 'jackett' ? 'Connecting…' : 'Connect & sync trackers'}</button>
+                <button type="submit" className="pill pill-brand" disabled={busy !== null}>{busy === 'jackett' ? 'Connecting…' : 'Connect and sync trackers'}</button>
                 <button type="button" className="pill pill-glass" onClick={() => setIdxMode(null)}>Cancel</button>
               </div>
             </form>
@@ -4233,7 +4233,7 @@ function DownloadsStep({
                 </label>
               </div>
               <div className="form-actions">
-                <button className="pill pill-brand" disabled={busy === 'indexer'}>{busy === 'indexer' ? 'Testing…' : 'Test & add'}</button>
+                <button className="pill pill-brand" disabled={busy === 'indexer'}>{busy === 'indexer' ? 'Testing…' : 'Test and add'}</button>
                 <button type="button" className="pill pill-glass" onClick={() => setIdxMode(null)}>Cancel</button>
               </div>
             </form>
@@ -4268,7 +4268,7 @@ function DownloadsStep({
                         disabled={busy !== null}
                         onClick={() => openEditClient(c)}
                       >
-                        {!c.enabled ? 'Unlock & configure' : 'Edit & categories'}
+                        {!c.enabled ? 'Unlock and configure' : 'Edit and categories'}
                       </button>
                     </div>
                   </div>
@@ -4280,7 +4280,7 @@ function DownloadsStep({
           {editingClient && editClientMeta && (
             <form className="wizard-subpanel form" onSubmit={saveEditClient}>
               <div className="subcard-head">
-                <strong>{editingClient.enabled ? `Configure ${editingClient.name}` : `Unlock & configure ${editingClient.name}`}</strong>
+                <strong>{editingClient.enabled ? `Configure ${editingClient.name}` : `Unlock and configure ${editingClient.name}`}</strong>
                 <StatusPill tone="info">{editingClient.implementation}</StatusPill>
               </div>
               {!editingClient.enabled && (
@@ -4408,7 +4408,7 @@ function DownloadsStep({
               />
 
               <div className="form-actions">
-                <button className="pill pill-brand" disabled={busy === 'client'}>{busy === 'client' ? 'Testing API…' : 'Test API & connect'}</button>
+                <button className="pill pill-brand" disabled={busy === 'client'}>{busy === 'client' ? 'Testing API…' : 'Test API and connect'}</button>
                 <button type="button" className="pill pill-glass" onClick={() => setClientImpl(null)}>Cancel</button>
               </div>
             </form>
@@ -4454,7 +4454,7 @@ function DownloadsStep({
             <p className="muted">Verifying media files across apps, querying download client APIs, and checking Read/Write permissions…</p>
           ) : auditError ? (
             <div className="callout callout-warn">
-              <strong>Couldn’t verify paths &amp; download clients</strong>
+              <strong>Couldn’t verify paths and download clients</strong>
               <small>{auditError}</small>
               <div className="toolbar">
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => void refreshAudit()}>Check again</button>
@@ -4703,7 +4703,7 @@ function DownloadsStep({
                           onClick={() => void applyVerifiedMediaMappings(true)}
                         >
                           {busy === 'apply-stack'
-                            ? 'Applying & starting…'
+                            ? 'Applying and starting…'
                             : `Start ${stackReport.summary.stagedImportsWaiting} staged import${stackReport.summary.stagedImportsWaiting === 1 ? '' : 's'} →`}
                         </button>
                       )}
@@ -5016,7 +5016,7 @@ function DownloadsStep({
               {optionalOptimizations.length > 0 && (
                 <details className="wizard-optional-details">
                   <summary>
-                    <span>Optional optimizations &amp; notes ({optionalOptimizations.length})</span>
+                    <span>Optional optimizations and notes ({optionalOptimizations.length})</span>
                     <small className="muted">Non-blocking — your setup works as-is</small>
                   </summary>
                   <div className="wizard-optional-body">
@@ -5211,7 +5211,7 @@ function ReadyStep({
     },
     { label: 'Quality defaults', tone: 'ok', badge: 'Ready', value: qualitySummary || '1080p Balanced', jump: 'library' },
     {
-      label: 'Automation & storage',
+      label: 'Automation and storage',
       tone: storageIssues > 0 ? 'bad' : storageWarnings > 0 ? 'warn' : (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0 ? 'ok' : 'muted',
       badge: storageIssues > 0 ? `${storageIssues} fix${storageIssues === 1 ? '' : 'es'} needed` : storageWarnings > 0 ? `${storageWarnings} warning${storageWarnings === 1 ? '' : 's'}` : (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0 ? 'Verified' : 'Later',
       value: storageIssues > 0
@@ -5222,7 +5222,7 @@ function ReadyStep({
       jump: badRoots > 0 && (counts?.clients ?? 0) === 0 ? 'library' : 'downloads',
     },
     {
-      label: 'Artwork & details',
+      label: 'Artwork and details',
       tone: metadataLive ? 'ok' : 'warn',
       badge: metadataLive ? 'Ready' : 'Needs a key',
       value: metadataLive ? 'TMDB, TheTVDB and MusicBrainz' : 'Sample titles until you add a TMDB key',
@@ -5267,7 +5267,7 @@ function ReadyStep({
             Muse 360 only uses <code>/var/run/docker.sock</code> during first-time auto-setup. Now that your apps and volume mappings are configured, delete that single volume line and recreate the container so Muse 360 runs with zero Docker socket access.
           </small>
           <CopyBox
-            label="Remove docker.sock & restart"
+            label="Remove docker.sock and restart"
             value={`# In compose.yaml, delete the line:\n#   - /var/run/docker.sock:/var/run/docker.sock:ro\n# Then recreate Muse 360:\ndocker compose --profile app up -d`}
           />
           <small className="muted">
@@ -5341,7 +5341,7 @@ function ReadyStep({
             </label>
             <label className="setting-row is-switch switch">
               <span className="setting-row-main">
-                <span className="setting-row-title">Allow phones &amp; tablets on Wi-Fi (Mobile PWA)</span>
+                <span className="setting-row-title">Allow phones and tablets on Wi-Fi (Mobile PWA)</span>
                 <small className="muted">Reach Muse 360 from iOS, Android, or other computers on your home network.</small>
               </span>
               <input
@@ -5395,11 +5395,11 @@ function ReadyStep({
               : finishing
                 ? 'Finishing…'
                 : openInteractiveImport && desktopRestartNeeded
-                  ? 'Apply & review library →'
+                  ? 'Apply and review library →'
                   : openInteractiveImport
-                    ? 'Review & match library →'
+                    ? 'Review and match library →'
                     : desktopRestartNeeded
-                      ? 'Apply & open Muse 360 →'
+                      ? 'Apply and open Muse 360 →'
                       : 'Open Muse 360 →'}
           </button>
         </div>

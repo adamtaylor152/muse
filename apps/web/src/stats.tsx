@@ -340,7 +340,7 @@ export function StatsPage() {
           </Card>
 
           {s.music && (s.music.topAlbums.length > 0 || s.music.topArtists.length > 0) && (
-            <Card title="Music & Plexamp" lede={`${fmtHours(s.totals.musicMs ?? 0)} hr across ${(s.totals.trackPlays ?? 0).toLocaleString()} track plays`} wide>
+            <Card title="Music and Plexamp" lede={`${fmtHours(s.totals.musicMs ?? 0)} hr across ${(s.totals.trackPlays ?? 0).toLocaleString()} track plays`} wide>
               <div className="music-stats-grid">
                 {s.music.topAlbums.length > 0 && (
                   <div>

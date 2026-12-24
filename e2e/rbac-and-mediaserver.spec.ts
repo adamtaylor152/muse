@@ -167,7 +167,7 @@ test('Multi-user RBAC & non-admin flows: Settings, Music, Queue redaction, Calen
   await expect(page.getByRole('navigation', { name: 'Music sections' })).toBeVisible({ timeout: 15_000 });
   const mobileDevicesDone = page.waitForResponse((r) => r.url().includes('/api/music/mobile/devices'));
   const subsonicCredsDone = page.waitForResponse((r) => r.url().includes('/api/me/subsonic-credentials'));
-  await page.getByRole('button', { name: 'Health & Mobile' }).click();
+  await page.getByRole('button', { name: 'Health and Mobile' }).click();
   await Promise.all([mobileDevicesDone, subsonicCredsDone]);
   await expect(page.getByText(/Mobile Music Apps/i)).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText(/Remote Access \(WAN \/ Cellular\)/i)).toHaveCount(0);
@@ -448,7 +448,7 @@ test('Media Server Phases 1–4: Jellyfin Quick Connect, Favorites sync UI, Plex
   forbiddenResponses.length = 0;
   await freshGotoAndDismissOnboarding(page, '/#/settings?s=account');
   await expect(page.getByText('jf_quick_user')).toBeVisible({ timeout: 15_000 });
-  const favToggle = page.getByLabel(/Bring my ratings & favorites from Jellyfin\/Emby into Muse 360/i);
+  const favToggle = page.getByLabel(/Bring my ratings and favorites from Jellyfin\/Emby into Muse 360/i);
   await expect(favToggle).toBeVisible({ timeout: 15_000 });
   await expect(favToggle).not.toBeChecked();
   const putDone = page.waitForResponse((r) => r.url().endsWith('/api/me/plex-ratings') && r.request().method() === 'PUT');
@@ -457,7 +457,7 @@ test('Media Server Phases 1–4: Jellyfin Quick Connect, Favorites sync UI, Plex
   await expect(favToggle).toBeChecked({ timeout: 10_000 });
 
   await page.reload();
-  await expect(page.getByLabel(/Bring my ratings & favorites from Jellyfin\/Emby into Muse 360/i)).toBeChecked({ timeout: 15_000 });
+  await expect(page.getByLabel(/Bring my ratings and favorites from Jellyfin\/Emby into Muse 360/i)).toBeChecked({ timeout: 15_000 });
   const ratingsPref = (await (await page.request.get('/api/me/plex-ratings')).json()) as { in: boolean; jellyfin?: boolean };
   expect(ratingsPref.in).toBe(true);
   expect(ratingsPref.jellyfin).toBe(true);
