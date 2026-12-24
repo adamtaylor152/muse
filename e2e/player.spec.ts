@@ -109,6 +109,16 @@ test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ p
   await expect.poll(() => time(page)).toBeGreaterThan(23);
   expect(await time(page)).toBeLessThan(28);
   await expect(bar).toHaveAttribute('aria-valuetext', /of 0:30/);
+  // With the pointer on the bar, a small picture of that moment shows over it, once Muse has made them (it starts when
+  // the film is first opened). Four fifths of the way through thirty seconds is the third picture on the sheet.
+  const preview = page.locator('.pl-seek-preview');
+  await expect.poll(async () => {
+    const at = (await bar.boundingBox())!;
+    await page.mouse.move(at.x + at.width * 0.8 + Math.random(), at.y + at.height / 2);
+    return preview.count();
+  }, { timeout: 30_000 }).toBe(1);
+  await expect(preview).toHaveCSS('background-position', '-480px 0px');
+  await expect(preview).toHaveCSS('background-image', /\/trickplay\/0\.jpg/);
 
   await page.keyboard.press(' ');
   await expect(video(page)).toHaveJSProperty('paused', true);
