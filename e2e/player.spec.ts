@@ -86,13 +86,11 @@ test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ p
   expect(await time(page)).toBeLessThan(20);
 
   const bar = page.getByRole('slider', { name: 'Seek' });
-  // The controls slide away while nothing is touched. The pointer brings them back; the bar is measured once it has
-  // stopped moving, or the click lands where it was on its way up.
+  // A click on the bar a fifth of the way along. The locator's own click waits for the bar to be still and to be the
+  // thing under the pointer (the controls slide away while nothing is touched, and the pointer brings them back).
   await page.mouse.move(200, 200, { steps: 4 });
-  await expect(page.locator('.pl')).not.toHaveAttribute('data-hidden', 'true');
-  let box = (await bar.boundingBox())!;
-  await expect.poll(async () => { const now = (await bar.boundingBox())!; const still = now.y === box.y; box = now; return still; }).toBe(true);
-  await page.mouse.click(box.x + box.width * 0.2, box.y + box.height / 2);
+  const box = (await bar.boundingBox())!;
+  await bar.click({ position: { x: box.width * 0.2, y: box.height / 2 } });
   await expect.poll(() => time(page)).toBeLessThan(9);
   expect(await time(page)).toBeGreaterThan(5);
   await expect(bar).toHaveAttribute('aria-valuetext', /of 0:30/);
