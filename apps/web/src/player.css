@@ -140,6 +140,8 @@
   width: 100%; display: grid; grid-template-columns: 22px 1fr auto; align-items: center; gap: 0.5rem; min-height: 36px; padding: 0.2rem 0.9rem;
   background: none; border: 0; color: var(--text); font: inherit; font-size: 0.9rem; text-align: left; cursor: pointer;
 }
+.pl-menu section > button.pl-place { grid-template-columns: 22px 96px 1fr auto; padding-top: 0.3rem; padding-bottom: 0.3rem; }
+.pl-place-shot { display: block; background-repeat: no-repeat; background-color: #000; border-radius: 2px; }
 .pl-menu section > button:hover:not(:disabled) { background: rgb(255 255 255 / 0.07); }
 .pl-menu section > button:disabled { color: var(--muted); cursor: default; }
 .pl-menu i { display: grid; place-items: center; color: var(--accent); }
@@ -201,8 +203,14 @@
   .pl-time { position: absolute; left: 0.4rem; top: 0; margin: 0; font-size: 0.8rem; }
   .pl:not([data-hidden]) .pl-cues { bottom: calc(116px + 2%); }
   .pl-menu { left: 0; right: 0; bottom: 0; width: auto; max-height: 72%; border-width: 1px 0 0; border-radius: 0; padding-bottom: env(safe-area-inset-bottom); z-index: 1; }
-  .pl-notice { left: 0.6rem; right: 0.6rem; bottom: 184px; max-width: none; }
-  .pl-skip, .pl-upnext { right: 0.6rem; bottom: 128px; }
-  .pl-info { left: 0.6rem; right: 0.6rem; }
+  .pl-notice { left: max(0.6rem, env(safe-area-inset-left)); right: max(0.6rem, env(safe-area-inset-right)); bottom: 184px; max-width: none; }
+  .pl-skip, .pl-upnext { right: max(0.6rem, env(safe-area-inset-right)); bottom: 128px; }
+  .pl-info { left: max(0.6rem, env(safe-area-inset-left)); right: max(0.6rem, env(safe-area-inset-right)); }
   .pl-menu small { white-space: normal; text-align: right; }
+}
+/* A phone on its side: what sits at an edge keeps clear of the notch. */
+@media (min-width: 641px) {
+  .pl-menu { right: max(0.6rem, env(safe-area-inset-right)); }
+  .pl-notice, .pl-info { left: max(1rem, env(safe-area-inset-left)); }
+  .pl-skip, .pl-upnext { right: max(1rem, env(safe-area-inset-right)); }
 }
