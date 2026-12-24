@@ -213,7 +213,7 @@ test('subtitle tracks switch and can be moved in time, and the choice carries to
   for (let i = 0; i < 12; i++) await timing.getByRole('button', { name: 'Later' }).click();
   await expect(timing).toContainText('5 s later');
   await menu.getByRole('radio', { name: /English.*In the video/ }).click();
-  const starts = () => video(page).evaluate((v: HTMLVideoElement) => [...([...v.textTracks].find((t) => t.mode === 'hidden')?.cues ?? [])].map((c) => c.startTime));
+  const starts = () => video(page).evaluate((v: HTMLVideoElement) => [...([...v.textTracks].find((t) => t.mode === 'hidden')?.cues ?? [])].map((c) => Math.round(c.startTime))); // whole seconds: ffmpeg builds differ by milliseconds on where an embedded track starts
   await expect.poll(starts).toEqual([6, 10, 14, 18, 22, 26, 30]);
   await menu.getByRole('radio', { name: /Spanish/ }).click();
   await menu.getByRole('group', { name: 'Subtitle timing' }).getByRole('button', { name: 'Reset' }).click();
