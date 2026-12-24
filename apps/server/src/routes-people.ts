@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -1362,11 +1362,17 @@ async function runPg(name: 'pg_dump' | 'pg_restore', args: string[], out?: NodeJ
 }
 
 export async function dumpToFile(path: string) {
-  // The whole database, accounts included: the owner's eyes only. The mode counts only when the file is made, so one
-  // already there (today's backup, written before this was private) is removed first.
-  await rm(path, { force: true });
-  const out = createWriteStream(path, { mode: 0o600 });
-  await runPg('pg_dump', ['--format=custom', '--no-owner'], out);
+  // The whole database, accounts included: the owner's eyes only. Written to a new private file beside it (`wx`: it
+  // must not exist, so nobody else's file is written into and the mode is ours) and moved into place when the dump
+  // is whole, so a dump that fails leaves the backup that was there.
+  const part = `${path}.${randomUUID()}.part`;
+  try {
+    await runPg('pg_dump', ['--format=custom', '--no-owner'], createWriteStream(part, { mode: 0o600, flags: 'wx' }));
+    await rename(part, path);
+  } catch (e) {
+    await rm(part, { force: true });
+    throw e;
+  }
 }
 
 /** Daily: a backup into the chosen folder, keeping the newest N. */
