@@ -181,8 +181,19 @@ export function Settings() {
   const heading = useRef<HTMLHeadingElement>(null);
   const nav = useRef<HTMLElement>(null);
   const [pageActions, setPageActions] = useState<HTMLElement | null>(null);
-  // The page you are on is always in view in the list, however far down it is.
-  useEffect(() => { nav.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' }); }, [section]);
+  // The page you are on is always in view in the list, however far down it is. Only the list moves: scrollIntoView
+  // would scroll the window too, and leave the page title under the top bar.
+  useEffect(() => {
+    const list = nav.current;
+    const item = list?.querySelector<HTMLElement>('[aria-current]');
+    if (!list || !item) return;
+    const box = list.getBoundingClientRect();
+    const row = item.getBoundingClientRect();
+    // The list can reach below the window before it sticks, and its last 32px fade out.
+    const over = row.bottom - (Math.min(box.bottom, window.innerHeight) - 32);
+    if (row.top < box.top) list.scrollTop -= box.top - row.top + 4;
+    else if (over > 0) list.scrollTop += over;
+  }, [section]);
   useEffect(() => {
     const on = () => setPicked(fromHash());
     window.addEventListener('hashchange', on);
