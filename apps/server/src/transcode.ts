@@ -186,6 +186,18 @@ type Transcode = {
   error: string | null;
 };
 
+/**
+ * Percent of one processor core each process is using, as `ps` reports it (100 is one whole core).
+ * ponytail: `ps` only, so nothing on Windows or in an image without it; the dashboard then shows no figure. Linux's
+ * `ps` averages over the process's life, not the last moment; sample /proc twice if a live figure is needed.
+ */
+export const cpuOf = (pids: number[]) => new Promise<Map<number, number>>((done) => {
+  if (!pids.length || process.platform === 'win32') return done(new Map());
+  execFile('ps', ['-o', 'pid=,%cpu=', '-p', pids.join(',')], { timeout: 2000 }, (_err, out) => done(new Map(
+    String(out ?? '').split('\n').map((l) => l.trim().split(/\s+/).map(Number)).filter((p) => p.length === 2 && p.every(Number.isFinite)) as [number, number][],
+  )));
+});
+
 export type TranscoderOptions = {
   /** Folder for segments. Each server process keeps its own subfolder; those of processes that are gone are removed. */
   root?: string;
@@ -345,6 +357,15 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     },
     count: () => all.size,
     running: () => [...all.values()].filter((t) => t.proc).length,
+    /** What is being converted now, for the admin's dashboard. `pid` is for reading how much processor it uses. */
+    list: () => [...all.values()].map((t) => (advance(t), {
+      id: t.id, userId: t.userId, fileId: t.file.id, workId: t.file.workId, sessionId: t.sessionId, decision: t.decision, reasons: t.reasons,
+      video: t.plan.video, audio: t.plan.audio, height: t.plan.height, kbps: t.kbps, tonemap: t.plan.video !== 'copy' && t.plan.tonemap,
+      hardware: t.hardware ?? null,
+      // 'ahead' is ffmpeg paused because it is far enough in front of the viewer; 'idle' has no ffmpeg (it finished, or nobody is watching).
+      state: t.error ? 'failed' as const : !t.proc ? 'idle' as const : t.stopped ? 'ahead' as const : 'converting' as const,
+      madeSec: t.segments.starts[t.next] ?? t.segments.durationSec, durationSec: t.segments.durationSec, pid: t.proc?.pid ?? null,
+    })),
 
     /** Makes a transcode and starts ffmpeg at the segment that holds `startSec`. 'busy' when as many are running as allowed. */
     async create(input: { userId: string | null; file: PlayableFile; plan: TranscodePlan; segments: Segments; startSec?: number; kbps?: number | null; decision?: PlaybackDecision['decision']; reasons?: string[] }): Promise<Transcode | 'busy'> {
@@ -599,6 +620,22 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
   });
 
   /** Stop converting and delete what was made. */
+  /** Admin: every stream being converted now, with who and what, how, and how much processor its ffmpeg is using. */
+  app.get('/api/video/transcodes', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can see what is being converted' });
+    const list = transcoder.list();
+    if (!list.length) return [];
+    const [{ rows: titles }, { rows: people }, cpu] = await Promise.all([
+      db.query<{ id: string; title: string }>(`select id, title from work where id = any($1::uuid[])`, [list.map((t) => t.workId)]),
+      db.query<{ id: string; username: string }>(`select id, username from app_user where id = any($1::uuid[])`, [list.map((t) => t.userId).filter(Boolean)]),
+      cpuOf(list.flatMap((t) => (t.pid ? [t.pid] : []))),
+    ]);
+    return list.map(({ pid, ...t }) => ({
+      ...t, title: titles.find((w) => w.id === t.workId)?.title ?? null, username: people.find((u) => u.id === t.userId)?.username ?? null,
+      hardwareName: t.hardware ? HARDWARE[t.hardware]?.name ?? t.hardware : null, cpuPercent: pid && t.state === 'converting' ? cpu.get(pid) ?? null : null,
+    }));
+  });
+
   app.delete<{ Params: { id: string } }>('/api/video/transcodes/:id', { schema: { params: { type: 'object', properties: { id: uuid } } } }, async (req, reply) => {
     const t = transcoder.get(req.params.id);
     if (!t || t.userId !== (req.user?.id ?? null)) return reply.code(404).send({ error: 'Stream not found' });

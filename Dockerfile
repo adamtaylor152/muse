@@ -48,7 +48,7 @@ LABEL org.opencontainers.image.title="Muse 360" \
 # runtime injects the driver libraries.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      postgresql-client-17 espeak-ng tzdata 7zip \
+      postgresql-client-17 espeak-ng tzdata 7zip procps \
       libass9 libfontconfig1 libfreetype6 libfribidi0 libharfbuzz0b fonts-dejavu-core \
       libgnutls30t64 zlib1g libbz2-1.0 libva2 libva-drm2 libdrm2 \
  && if [ "$(dpkg --print-architecture)" = amd64 ]; then \

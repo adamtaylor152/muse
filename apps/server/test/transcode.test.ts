@@ -282,6 +282,13 @@ test('who may convert: the person it was started for, while their rules and acce
   assert.equal((await call('GET', t.playlist, 'ben')).statusCode, 404, 'someone else’s stream');
   assert.equal((await call('DELETE', `/api/video/transcodes/${t.id}`, 'ben')).statusCode, 404);
   assert.equal((await call('GET', t.playlist)).statusCode, 401);
+  // What is converting now is the admin's to see: whose it is, what it is, and how it is made.
+  assert.equal((await call('GET', '/api/video/transcodes', 'ben')).statusCode, 403);
+  await db.query(`update app_user set roles = '{admin}' where username = 'ben'`);
+  const listed = (await call('GET', '/api/video/transcodes', 'ben')).json() as { id: string; username: string; title: string; video: string; audio: string; state: string; durationSec: number }[];
+  assert.deepEqual(listed.map((c) => [c.id, c.username, c.title, c.video, c.audio]), [[t.id, 'ana', 'Test pattern', 'copy', 'aac']]);
+  assert.ok(['converting', 'ahead', 'idle'].includes(listed[0]!.state) && listed[0]!.durationSec > 19);
+  await db.query(`update app_user set roles = '{request}' where username = 'ben'`);
   // A title above the person's rating limit is not there for them, as everywhere else.
   await db.query(`update app_user set rating_cap = 'PG' where id = $1`, [users.ben!.id]);
   await db.query(`update work set metadata = '{"certification":"R"}' where id = (select work_id from file where id = $1)`, [encoded]);
