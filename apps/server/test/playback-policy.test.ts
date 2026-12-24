@@ -1,0 +1,227 @@
+// Playback rules per person: play, away from home, converting, downloads, streams at once, bitrate away from home;
+// invitations that carry libraries and rules; the `delete` role.
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import type { FastifyInstance, InjectOptions } from 'fastify';
+import type pg from 'pg';
+import { buildApp } from '../src/app.ts';
+import { hashPassword } from '../src/auth.ts';
+import { applyPolicy, policyOf } from '../src/playback-policy.ts';
+import type { PlaybackDecision } from '../src/playback-decision.ts';
+import { skip, testDb, url } from './db.ts';
+
+let db: pg.Pool;
+let drop: () => Promise<void>;
+let app: FastifyInstance;
+let dir: string;
+let pw: string;
+let fileId: string;
+let workId: string;
+before(async () => {
+  if (!url) return;
+  ({ db, drop } = await testDb('playback_policy'));
+  app = buildApp({ db });
+  pw = await hashPassword('a password');
+  dir = await mkdtemp(join(tmpdir(), 'muse-policy-'));
+  await writeFile(join(dir, 'Film.mp4'), Buffer.alloc(1000));
+  workId = (await db.query(`insert into work (kind, title, added_at) values ('movie', 'Film', now()) returning id`)).rows[0].id;
+  // 10 MB over 10 seconds: about 8 Mbps.
+  fileId = (await db.query(`insert into file (work_id, path, size, duration_ms) values ($1, $2, 10000000, 10000) returning id`, [workId, join(dir, 'Film.mp4')])).rows[0].id;
+  await db.query(
+    `insert into file_stream (file_id, idx, kind, codec, width, height, bit_depth, channels, is_default)
+     values ($1, 0, 'video', 'h264', 1920, 1080, 8, null, true), ($1, 1, 'audio', 'aac', null, null, null, 2, true)`, [fileId]);
+});
+after(async () => { if (url) { await app.close(); await drop(); await rm(dir, { recursive: true, force: true }); } });
+
+type Headers = Record<string, string>;
+const AWAY = '203.0.113.9';
+const call = (method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'HEAD', u: string, headers: Headers, payload?: object, remoteAddress?: string) =>
+  app.inject({ method, url: u, headers, ...(payload ? { payload } : {}), ...(remoteAddress ? { remoteAddress } : {}) } as InjectOptions);
+const cookieOf = (res: { headers: Record<string, unknown> }): Headers => ({ cookie: [res.headers['set-cookie']].flat().map(String).find((c) => c.startsWith('muse_session='))!.split(';')[0]! });
+const login = async (who: string) => cookieOf(await call('POST', '/api/auth/login', {}, { username: who, password: 'a password' }));
+const person = async (name: string, roles = '{request}') =>
+  (await db.query<{ id: string }>(`insert into app_user (username, password_hash, roles) values ($1, $2, $3) returning id`, [name, pw, roles])).rows[0]!.id;
+const chrome = { containers: ['mp4'], video: [{ codec: 'h264', maxWidth: 4096, maxHeight: 2304 }], audio: [{ codec: 'aac' }] };
+const start = (h: Headers, device: string) => call('POST', '/api/playback/sessions', h, { fileId, device: { id: device } });
+
+test('the rules, merged: a managed profile gets the stricter of its own and its account’s; admins have none', () => {
+  const open = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null };
+  assert.deepEqual(policyOf(undefined), open);
+  assert.deepEqual(policyOf({ roles: ['request'] }), open, 'nothing stored: everything allowed, as before');
+  assert.deepEqual(policyOf({ roles: ['admin'], playback: { play: false, maxStreams: 1 } }), open);
+  assert.deepEqual(policyOf({ roles: [], playback: { remote: false, maxStreams: 3 }, accountPlayback: { download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000 } }),
+    { play: true, remote: false, transcode: true, download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000 });
+
+  const direct = { decision: 'direct play', reasons: [], needs: null } as unknown as PlaybackDecision;
+  const capped = { ...open, maxRemoteBitrateKbps: 4000 };
+  assert.equal(applyPolicy(direct, capped, { remote: false, kbps: 8000 }).decision, 'direct play', 'the limit is for away from home');
+  assert.equal(applyPolicy(direct, capped, { remote: true, kbps: 3000 }).decision, 'direct play');
+  const over = applyPolicy(direct, capped, { remote: true, kbps: 8000 });
+  assert.deepEqual([over.decision, over.needs, over.reasons.map((r) => r.code), over.refusal], ['transcode', 'video', ['bitrate-limit'], null]);
+  assert.match(applyPolicy(direct, { ...capped, transcode: false }, { remote: true, kbps: 8000 }).refusal!, /converting is turned off/);
+  assert.equal(applyPolicy(direct, { ...open, transcode: false }, { remote: true, kbps: 8000 }).refusal, null, 'direct play needs no converting');
+});
+
+test('each rule is enforced on every play route, with a reason the viewer can read', { skip }, async () => {
+  const annId = await person('ann');
+  await person('root', '{admin}');
+  const ann = await login('ann');
+  const root = await login('root');
+  const set = (id: string, playback: object) => call('PATCH', `/api/users/${id}`, root, { playback });
+  const playRoutes = (h: Headers, from?: string) => Promise.all([
+    call('GET', `/api/video/files/${fileId}/stream`, h, undefined, from),
+    call('HEAD', `/api/video/files/${fileId}/stream`, h, undefined, from),
+    call('POST', `/api/video/files/${fileId}/stream-url`, h, undefined, from),
+    call('GET', `/api/video/files/${fileId}/subtitles`, h, undefined, from),
+    call('POST', '/api/playback/decision', h, { fileId, profile: chrome }, from),
+    call('POST', '/api/playback/sessions', h, { fileId, device: { id: 'sweep' } }, from),
+  ]).then((rs) => rs.map((r) => r.statusCode));
+
+  // Nothing set: as before.
+  assert.deepEqual(await playRoutes(ann), [200, 200, 200, 200, 200, 201]);
+  assert.deepEqual(await playRoutes(ann, AWAY), [200, 200, 200, 200, 200, 201]);
+  const me = (await call('GET', '/api/me', ann)).json();
+  assert.deepEqual(me.playback, { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null });
+  const signed = (await call('POST', `/api/video/files/${fileId}/stream-url`, ann)).json().url as string;
+
+  // Only an admin sets them, and only with known keys and sane values.
+  assert.equal((await call('PATCH', `/api/users/${annId}`, ann, { playback: { play: true } })).statusCode, 403);
+  assert.equal((await set(annId, { maxStreams: 0 })).statusCode, 400);
+
+  // Playback off: every play route, and a link made earlier.
+  assert.equal((await set(annId, { play: false })).statusCode, 200);
+  assert.deepEqual(await playRoutes(ann), [403, 403, 403, 403, 403, 403]);
+  const off = await call('GET', `/api/video/files/${fileId}/stream`, ann);
+  assert.deepEqual([off.json().code, /turned off for your account/.test(off.json().error)], ['playback-policy', true]);
+  assert.equal((await call('GET', signed, {})).statusCode, 403, 'a signed link follows the rules as they are now');
+  assert.equal((await call('GET', '/api/library', ann)).statusCode, 200, 'browsing is not playback');
+  // The same for a signed-in app and for an API key, not only a browser.
+  await db.query(
+    `insert into mobile_device (user_id, client_device_id, device_name, platform, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at)
+     values ($1, 'tv-1', 'TV', 'ios', encode(sha256('app-token'), 'hex'), encode(sha256('app-refresh'), 'hex'), now() + interval '1 hour', now() + interval '30 days')`, [annId]);
+  const key = (await call('POST', '/api/me/api-key', ann)).json().apiKey as string;
+  assert.deepEqual(await playRoutes({ authorization: 'Bearer app-token' }), [403, 403, 403, 403, 403, 403]);
+  assert.deepEqual(await playRoutes({ 'x-api-key': key }), [403, 403, 403, 403, 403, 403]);
+  assert.deepEqual(await playRoutes(root), [200, 200, 200, 200, 200, 201], 'admins are not limited');
+
+  // At home only.
+  await set(annId, { play: true, remote: false });
+  assert.deepEqual(await playRoutes(ann), [200, 200, 200, 200, 200, 201]);
+  assert.deepEqual(await playRoutes(ann, AWAY), [403, 403, 403, 403, 403, 403]);
+  assert.match((await call('GET', `/api/video/files/${fileId}/stream`, ann, undefined, AWAY)).json().error, /only play at home/);
+  assert.equal((await call('GET', signed, {}, undefined, AWAY)).statusCode, 403);
+  assert.equal((await call('GET', signed, {})).statusCode, 200);
+  // A forwarded address counts when it comes from a proxy on the home network, and cannot be used to look like home from outside.
+  assert.equal((await call('GET', `/api/video/files/${fileId}/stream`, { ...ann, 'x-forwarded-for': AWAY })).statusCode, 403);
+  assert.equal((await call('GET', `/api/video/files/${fileId}/stream`, { ...ann, 'x-forwarded-for': '192.168.1.20' }, undefined, AWAY)).statusCode, 403);
+
+  // A bitrate limit away from home: the file is about 8 Mbps.
+  await set(annId, { remote: true, maxRemoteBitrateKbps: 4000 });
+  assert.equal((await call('GET', `/api/video/files/${fileId}/stream`, ann)).statusCode, 200, 'no limit at home');
+  const tooFast = await call('GET', `/api/video/files/${fileId}/stream`, ann, undefined, AWAY);
+  assert.equal(tooFast.statusCode, 403);
+  assert.match(tooFast.json().error, /about 8\.0 Mbps, over the 4\.0 Mbps limit/);
+  assert.equal((await call('GET', signed, {}, undefined, AWAY)).statusCode, 403);
+  const decided = (await call('POST', '/api/playback/decision', ann, { fileId, profile: chrome }, AWAY)).json();
+  assert.deepEqual([decided.decision, decided.needs, decided.reasons.map((r: { code: string }) => r.code), decided.refusal], ['transcode', 'video', ['bitrate-limit'], null]);
+  assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile: chrome })).json().decision, 'direct play');
+  await set(annId, { maxRemoteBitrateKbps: 20000 });
+  assert.equal((await call('GET', `/api/video/files/${fileId}/stream`, ann, undefined, AWAY)).statusCode, 200);
+
+  // Converting off: the decision says so when the file cannot play as it is.
+  await set(annId, { maxRemoteBitrateKbps: null, transcode: false });
+  assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile: chrome })).json().refusal, null);
+  const needsWork = (await call('POST', '/api/playback/decision', ann, { fileId, profile: { ...chrome, containers: ['webm'] } })).json();
+  assert.deepEqual([needsWork.decision, /converting is turned off/.test(needsWork.refusal)], ['transcode', true]);
+  assert.deepEqual((await db.query(`select playback from app_user where id = $1`, [annId])).rows[0].playback, { play: true, remote: true, transcode: false }, 'a null limit is removed, not stored');
+});
+
+test('streams at once: a person’s own limit, and an account’s limit across its profiles', { skip }, async () => {
+  const benId = await person('ben');
+  await person('boss', '{admin}');
+  const boss = await login('boss');
+  let ben = await login('ben');
+  await call('PATCH', `/api/users/${benId}`, boss, { playback: { maxStreams: 2 } });
+  assert.equal((await start(ben, 'tv')).statusCode, 201);
+  assert.equal((await start(ben, 'tv')).statusCode, 201, 'the same player starting again replaces its own session');
+  const second = await start(ben, 'phone');
+  assert.equal(second.statusCode, 201);
+  const third = await start(ben, 'tablet');
+  assert.deepEqual([third.statusCode, third.json().code], [429, 'stream-limit']);
+  assert.match(third.json().error, /2 streams are already playing on this account/);
+  assert.equal((await call('POST', `/api/playback/sessions/${second.json().id}/stop`, ben)).statusCode, 200);
+  assert.equal((await start(ben, 'tablet')).statusCode, 201, 'stopping one frees a place');
+
+  // A managed profile's streams count against the account, and the profile can have a lower limit of its own.
+  const kidId = (await call('POST', '/api/profiles', ben, { name: 'Kid' })).json().id as string;
+  await call('PATCH', `/api/users/${kidId}`, boss, { playback: { maxStreams: 1 } });
+  const kid = cookieOf(await call('POST', `/api/profiles/${kidId}/switch`, ben));
+  assert.equal((await start(kid, 'kid-tv')).statusCode, 429, 'the account is already at its two');
+  await db.query(`update playback_session set stopped_at = now() where user_id = $1`, [benId]);
+  assert.equal((await start(kid, 'kid-tv')).statusCode, 201);
+  const more = await start(kid, 'kid-phone');
+  assert.equal(more.statusCode, 429);
+  assert.match(more.json().error, /the most this profile allows/);
+  ben = await login('ben');
+  assert.equal((await start(ben, 'tv')).statusCode, 201, 'one of two left for the account');
+  assert.equal((await start(ben, 'phone')).statusCode, 429);
+  // The account's rules bind its profiles too.
+  await call('PATCH', `/api/users/${benId}`, boss, { playback: { play: false } });
+  assert.equal((await call('POST', '/api/playback/decision', kid, { fileId, profile: chrome })).statusCode, 403);
+  assert.equal((await call('GET', '/api/me', kid)).json().playback.play, false);
+});
+
+test('an invitation carries libraries and playback rules to the account it makes, once', { skip }, async () => {
+  await person('host', '{admin}');
+  const host = await login('host');
+  const lib = async (name: string) => (await db.query(`insert into library (name, kind) values ($1, 'movie') returning id`, [name])).rows[0].id as string;
+  const [films, other] = [await lib('Films'), await lib('Other')];
+
+  assert.equal((await call('POST', '/api/invites', host, { libraryIds: ['7b1f4b0e-0000-4000-8000-000000000000'] })).statusCode, 400, 'only libraries that exist');
+  assert.equal((await call('POST', '/api/invites', host, { libraryIds: [films], roles: ['admin'] })).statusCode, 400);
+  assert.equal((await call('POST', '/api/invites', host, { playback: { maxStreams: 99 } })).statusCode, 400);
+  const inv = (await call('POST', '/api/invites', host, { libraryIds: [films, other], playback: { maxStreams: 1, download: false } })).json();
+  const listed = (await call('GET', '/api/invites', host)).json()[0];
+  assert.deepEqual([listed.libraryIds.sort(), listed.playback], [[films, other].sort(), { maxStreams: 1, download: false }]);
+  await db.query(`delete from library where id = $1`, [other]); // gone before the invitation is used: fewer libraries, never more
+
+  const accepted = await call('POST', `/api/auth/invite/${inv.token}`, {}, { username: 'guest', password: 'a long password' });
+  assert.equal(accepted.statusCode, 201);
+  const guest = (await call('GET', '/api/me', cookieOf(accepted))).json();
+  assert.deepEqual([guest.libraryIds, guest.playback.maxStreams, guest.playback.download], [[films], 1, false]);
+  assert.equal((await call('POST', `/api/auth/invite/${inv.token}`, {}, { username: 'guest2', password: 'a long password' })).statusCode, 410, 'single use');
+  assert.equal((await call('GET', `/api/works/${workId}`, cookieOf(accepted))).statusCode, 404, 'a title outside the invited libraries');
+
+  // An invitation with no libraries named gives every library, as before; a revoked or expired one gives nothing.
+  const plain = (await call('POST', '/api/invites', host, {})).json();
+  const p = await call('POST', `/api/auth/invite/${plain.token}`, {}, { username: 'plain', password: 'a long password' });
+  assert.deepEqual([(await call('GET', '/api/me', cookieOf(p))).json().libraryIds, (await call('GET', '/api/me', cookieOf(p))).json().playback.maxStreams], [null, null]);
+  const none = (await call('POST', '/api/invites', host, { libraryIds: [] })).json();
+  const n = await call('POST', `/api/auth/invite/${none.token}`, {}, { username: 'nolibs', password: 'a long password' });
+  assert.deepEqual((await call('GET', '/api/me', cookieOf(n))).json().libraryIds, [], 'an empty list means no libraries, not all');
+  const revoked = (await call('POST', '/api/invites', host, { libraryIds: [films] })).json();
+  assert.equal((await call('DELETE', `/api/invites/${revoked.id}`, host)).statusCode, 204);
+  assert.equal((await call('POST', `/api/auth/invite/${revoked.token}`, {}, { username: 'late', password: 'a long password' })).statusCode, 410);
+  const stale = (await call('POST', '/api/invites', host, { libraryIds: [films] })).json();
+  await db.query(`update invite set expires_at = now() - interval '1 minute' where id = $1`, [stale.id]);
+  assert.equal((await call('POST', `/api/auth/invite/${stale.token}`, {}, { username: 'later', password: 'a long password' })).statusCode, 410);
+  assert.equal((await call('POST', '/api/invites', cookieOf(accepted), {})).statusCode, 403, 'only an admin invites');
+});
+
+test('removing a title: admins, and members given the delete role, for titles they may see', { skip }, async () => {
+  const calId = await person('cal');
+  await person('chief', '{admin}');
+  const cal = await login('cal');
+  const chief = await login('chief');
+  const film = async (cert: string) => (await db.query(`insert into work (kind, title, added_at, metadata) values ('movie', 'To go', now(), $1) returning id`, [{ certification: cert }])).rows[0].id as string;
+  const [g, r] = [await film('G'), await film('R')];
+  assert.equal((await call('DELETE', `/api/library/${g}`, cal)).statusCode, 403);
+  await call('PATCH', `/api/users/${calId}`, chief, { roles: ['request', 'delete'], ratingCap: 'PG' });
+  assert.equal((await call('DELETE', `/api/library/${r}`, cal)).statusCode, 404, 'not one they may see');
+  assert.equal((await call('DELETE', `/api/library/${g}`, cal)).statusCode, 204);
+  assert.equal((await call('DELETE', `/api/users/${calId}`, cal)).statusCode, 403, 'the role removes titles, nothing else');
+  assert.equal((await call('DELETE', `/api/library/${r}`, chief)).statusCode, 204);
+});

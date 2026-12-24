@@ -135,7 +135,7 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
   ],
   PUT: ['/api/me/views', '/api/works/:id/watched', '/api/works/:id/rating'],
   PATCH: ['/api/profiles/:id'],
-  DELETE: ['/api/profiles/:id'],
+  DELETE: ['/api/profiles/:id', '/api/library/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
 };
 const MUSIC_ROUTE = /^\/(api\/music|rest)(\/|$)/;
 const OWN_ACCOUNT = /^\/api\/auth\//; // sign-in, sign-out and the caller's own password and sessions

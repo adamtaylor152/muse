@@ -1,0 +1,151 @@
+// What a person may do when they play something. One policy per person, set by an admin; every stream route asks here.
+//   - policyOf(user): the rules that apply to this person now (a managed profile never has more than its account)
+//   - playbackRefusal(req, user, file?): why this request may not play, in words for the viewer, or undefined
+//   - streamLimitRefusal(db, user): why another stream may not start (the limit on streams at once)
+//   - applyPolicy(decision, …): the playback decision with the person's rules laid over it
+// The auth guard (auth.ts) runs playbackRefusal on every route in PLAY_ROUTES, so a play route cannot forget it.
+import { isIP } from 'node:net';
+import type { FastifyRequest } from 'fastify';
+import type pg from 'pg';
+import { authClientIp, type User } from './auth.ts';
+import { isPrivateIpv4 } from './local-tls.ts';
+import type { PlaybackDecision } from './playback-decision.ts';
+
+export type PlaybackPolicy = {
+  /** May play video and music at all. */
+  play: boolean;
+  /** May play from outside the home network. */
+  remote: boolean;
+  /** May have a title converted (transcoded) when their device cannot play it as it is. */
+  transcode: boolean;
+  /** May download for offline use. */
+  download: boolean;
+  /** Streams at once; null = no limit of their own. */
+  maxStreams: number | null;
+  /** Highest bitrate when playing away from home, in kbps; null = no limit. */
+  maxRemoteBitrateKbps: number | null;
+};
+export type StoredPolicy = Partial<PlaybackPolicy>;
+
+export const policySchema = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    play: { type: 'boolean' }, remote: { type: 'boolean' }, transcode: { type: 'boolean' }, download: { type: 'boolean' },
+    maxStreams: { type: ['integer', 'null'], minimum: 1, maximum: 10 },
+    maxRemoteBitrateKbps: { type: ['integer', 'null'], minimum: 200, maximum: 1_000_000 },
+  },
+} as const;
+
+const OPEN: PlaybackPolicy = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null };
+const least = (a: number | null | undefined, b: number | null | undefined) => (a == null ? b ?? null : b == null ? a : Math.min(a, b));
+
+type Holder = Pick<User, 'roles' | 'playback' | 'accountPlayback'>;
+
+/** The rules for this person. No user (setup mode) and admins: everything. A managed profile gets the stricter of its own and its account's. */
+export function policyOf(user: Holder | undefined | null): PlaybackPolicy {
+  if (!user || user.roles.includes('admin')) return OPEN;
+  const own = user.playback ?? {};
+  const acct = user.accountPlayback ?? {};
+  const flag = (k: 'play' | 'remote' | 'transcode' | 'download') => own[k] !== false && acct[k] !== false;
+  return {
+    play: flag('play'), remote: flag('remote'), transcode: flag('transcode'), download: flag('download'),
+    maxStreams: least(own.maxStreams, acct.maxStreams),
+    maxRemoteBitrateKbps: least(own.maxRemoteBitrateKbps, acct.maxRemoteBitrateKbps),
+  };
+}
+
+/**
+ * Is this request from outside the home network? Home is this machine and private addresses. Behind a reverse proxy
+ * the proxy must pass the viewer's address on (X-Forwarded-For), or everyone looks like they are at home.
+ */
+export function isRemote(req: FastifyRequest): boolean {
+  const ip = authClientIp(req).replace(/^::ffff:/i, '');
+  if (isIP(ip) === 4) return !(ip.startsWith('127.') || isPrivateIpv4(ip));
+  if (isIP(ip) === 6) return !(ip === '::1' || /^f[cd]/i.test(ip) || /^fe[89ab]/i.test(ip)); // loopback, unique local, link-local
+  return true; // an address we cannot read is not known to be at home
+}
+
+/** Route templates that play something, and those that download. The guard refuses them by policy before any handler runs. */
+const PLAY_ROUTES = new Set([
+  'GET /api/video/files/:id/stream', 'POST /api/video/files/:id/stream-url', 'GET /api/video/files/:id/subtitles', 'GET /api/video/files/:id/subtitles/:track',
+  'POST /api/playback/decision', 'POST /api/playback/sessions', 'GET /api/music/stream/:fileId',
+]);
+const DOWNLOAD_ROUTES = new Set(['POST /api/music/offline/manifest/batch']);
+export const policyKindOf = (method: string, route: string): 'play' | 'download' | null => {
+  const key = `${method === 'HEAD' ? 'GET' : method} ${route}`;
+  return PLAY_ROUTES.has(key) ? 'play' : DOWNLOAD_ROUTES.has(key) ? 'download' : null;
+};
+
+/** Average bitrate of a file in kbps, when its size and length are known. */
+export const fileKbps = (file: { size?: number | null; durationMs?: number | null }) =>
+  file.size && file.durationMs && file.durationMs > 0 ? Math.round((file.size * 8) / file.durationMs) : null;
+
+const mbps = (kbps: number) => `${(kbps / 1000).toFixed(kbps < 10_000 ? 1 : 0)} Mbps`;
+
+/**
+ * Why this person may not play (or download) on this request, in words for them; undefined when they may.
+ * With `file`, also holds the file to the bitrate limit for playing away from home.
+ */
+export function playbackRefusal(req: FastifyRequest, user: Holder | undefined | null, opts: { kind?: 'play' | 'download'; file?: { size?: number | null; durationMs?: number | null } } = {}): string | undefined {
+  const p = policyOf(user);
+  if (p === OPEN) return undefined;
+  if (!p.play) return 'Playback is turned off for your account. Ask whoever runs this server.';
+  if (opts.kind === 'download' && !p.download) return 'Downloads are turned off for your account.';
+  if (!p.remote || p.maxRemoteBitrateKbps != null) {
+    const away = isRemote(req);
+    if (away && !p.remote) return 'Your account can only play at home, on the same network as this server.';
+    const kbps = away && opts.file ? fileKbps(opts.file) : null;
+    if (kbps != null && p.maxRemoteBitrateKbps != null && kbps > p.maxRemoteBitrateKbps) {
+      return `This plays at about ${mbps(kbps)}, over the ${mbps(p.maxRemoteBitrateKbps)} limit on your account for watching away from home.`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Why this person may not start another stream, or undefined. Their own limit counts their own open sessions; their
+ * account's limit counts the whole household's (the account and its managed profiles).
+ */
+export async function streamLimitRefusal(db: pg.Pool, user: (Holder & Pick<User, 'id' | 'parentId'>) | undefined | null): Promise<string | undefined> {
+  if (!user || user.roles.includes('admin')) return undefined;
+  const own = user.parentId ? user.playback?.maxStreams ?? null : null;
+  const household = (user.parentId ? user.accountPlayback : user.playback)?.maxStreams ?? null;
+  if (own == null && household == null) return undefined;
+  // ponytail: count then insert without a lock, so two starts in the same instant can both pass; lock per account if it matters.
+  const { rows: [n] } = await db.query<{ own: number; household: number }>(
+    `select count(*) filter (where s.user_id = $1)::int as own, count(*)::int as household
+       from playback_session s join app_user u on u.id = s.user_id
+      where s.stopped_at is null and (u.id = $2 or u.parent_id = $2)`,
+    [user.id, user.parentId ?? user.id],
+  );
+  const full = (count: number, limit: number | null) => limit != null && count >= limit;
+  if (full(n!.own, own)) return `You are already playing on ${n!.own} ${n!.own === 1 ? 'device' : 'devices'}, the most this profile allows. Stop one to play here.`;
+  if (full(n!.household, household)) return `${n!.household} ${n!.household === 1 ? 'stream is' : 'streams are'} already playing on this account, the most it allows. Stop one to play here.`;
+  return undefined;
+}
+
+export type PolicedDecision = PlaybackDecision & {
+  /** Null when this person may play it this way; otherwise why not, in words for them. */
+  refusal: string | null;
+};
+
+/**
+ * Lays a person's rules over a playback decision: a file over their bitrate limit away from home must be converted,
+ * and anything that must be converted is refused when converting is turned off for them.
+ */
+export function applyPolicy(decision: PlaybackDecision, policy: PlaybackPolicy, ctx: { remote: boolean; kbps: number | null }): PolicedDecision {
+  let d = decision;
+  if (ctx.remote && policy.maxRemoteBitrateKbps != null && ctx.kbps != null && ctx.kbps > policy.maxRemoteBitrateKbps) {
+    d = {
+      ...d, decision: 'transcode', needs: 'video',
+      reasons: [...d.reasons, {
+        code: 'bitrate-limit', needs: 'video',
+        message: `This plays at about ${mbps(ctx.kbps)}, over the ${mbps(policy.maxRemoteBitrateKbps)} limit on your account for watching away from home.`,
+      }],
+    };
+  }
+  const refusal = d.decision === 'transcode' && !policy.transcode
+    ? 'This needs converting to play on this device, and converting is turned off for your account.'
+    : null;
+  return { ...d, refusal };
+}

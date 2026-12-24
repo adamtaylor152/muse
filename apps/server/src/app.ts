@@ -89,7 +89,7 @@ import {
 } from '@muse/cache';
 import { openFields, unsealRecord } from './secrets.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
-import { scopeFor } from './access.ts';
+import { canAccessWork, scopeFor } from './access.ts';
 
 // Calendar dates (air dates) stay 'YYYY-MM-DD' text end to end. As JS Dates they become local midnight, and their
 // UTC form lands on the previous day for anyone east of UTC.
@@ -249,7 +249,8 @@ export function buildApp({
   app.delete<{ Params: { id: string } }>(
     '/api/library/:id',
     { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } },
-    async (req, reply) => ((await removeFromLibrary(db, req.params.id)) ? reply.code(204).send() : reply.code(404).send({ error: 'Not in library' })),
+    // Admins, and members an admin lets remove titles (the `delete` role), for titles they may see.
+    async (req, reply) => ((await canAccessWork(db, req.user, req.params.id)) && (await removeFromLibrary(db, req.params.id)) ? reply.code(204).send() : reply.code(404).send({ error: 'Not in library' })),
   );
 
   releaseDatesHook.lookup = agg ? (tmdbId) => agg.releaseDates(tmdbId, 'US') : undefined;

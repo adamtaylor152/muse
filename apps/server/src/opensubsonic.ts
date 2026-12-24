@@ -5,6 +5,7 @@ import { basename, extname } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { canAccessWork, canUseMusic } from './access.ts';
+import { playbackRefusal } from './playback-policy.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { AUDIO_MIME, cleanMusicTrackTitle, COVER, parseMusicTrackFilename, streamableAudioSql } from './music.ts';
@@ -1137,6 +1138,8 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
 
       case 'stream':
       case 'download': {
+        const why = playbackRefusal(req, viewer, { kind: op === 'download' ? 'download' : 'play' });
+        if (why) return sendSubsonic(reply, params, { error: { code: 50, message: why } }, 'failed');
         const id = params.id ?? '';
         const { rows: [fRow] } = await db.query<{ id: string; path: string }>(
           `select f.id, f.path from file f join work w on w.id = f.work_id

@@ -9,6 +9,7 @@ import { enqueue } from './jobs.ts';
 import { refreshPlaysSoon } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
+import { streamLimitRefusal } from './playback-policy.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
 export type PlaybackSession = {
@@ -167,6 +168,8 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     await reapStalePlayback(db);
     const { rows: [open] } = await db.query<{ n: number }>(`select count(*)::int as n from playback_session where user_id = $1 and stopped_at is null`, [req.user.id]);
     if (open!.n >= MAX_OPEN_SESSIONS) return reply.code(429).send({ error: 'Too many playback sessions are open. Stop one first.' });
+    const limit = await streamLimitRefusal(db, req.user); // the person's own limit on streams at once (playback-policy.ts)
+    if (limit) return reply.code(429).send({ error: limit, code: 'stream-limit' });
     const player = { id: d.id, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip };
     const { rows: [s] } = await db.query<PlaybackSession>(
       `with ins as (

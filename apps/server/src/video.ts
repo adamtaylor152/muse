@@ -3,11 +3,12 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { extname } from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { getSetting } from './jobs.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
 import { decidePlayback, type CapabilityProfile } from './playback-decision.ts';
+import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { isSealed, seal, unseal } from './secrets.ts';
@@ -21,7 +22,7 @@ const VIDEO_MIME: Record<string, string> = {
 /** How long a signed stream URL works. A player asks for a new one when it needs to. */
 export const SIGNED_URL_TTL_SEC = 6 * 3600;
 
-export type PlayableFile = { id: string; path: string; workId: string; unitIds: string[]; durationMs: number | null };
+export type PlayableFile = { id: string; path: string; workId: string; unitIds: string[]; durationMs: number | null; size: number | null };
 
 /**
  * The one place that says whether a person may play a file: a film or episode file of a title in the library, within
@@ -30,7 +31,7 @@ export type PlayableFile = { id: string; path: string; workId: string; unitIds: 
  */
 export async function playableFile(db: pg.Pool, user: Viewer | undefined, fileId: string): Promise<PlayableFile | undefined> {
   return (await db.query<PlayableFile>(
-    `select f.id, f.path, f.work_id as "workId", f.unit_ids as "unitIds", f.duration_ms::float8 as "durationMs"
+    `select f.id, f.path, f.work_id as "workId", f.unit_ids as "unitIds", f.duration_ms::float8 as "durationMs", f.size::float8 as size
        from file f join work w on w.id = f.work_id
       where f.id = $1 and w.kind in ('movie', 'series') and w.status = 'active' and ${withinScope('$2')}`,
     [fileId, scopeFor(user)],
@@ -104,16 +105,24 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return sendAudioFileWithRange(req, reply, file.path, type, { cacheControl: 'private, no-store', extraHeaders: headers });
   };
 
+  /** Answers 403 with the reason when this person's playback rules (playback-policy.ts) do not let them play this file from here. */
+  const policyRefused = (req: FastifyRequest, reply: FastifyReply, user: Parameters<typeof playbackRefusal>[1], file: PlayableFile) => {
+    const why = playbackRefusal(req, user, { file });
+    return why ? reply.code(403).send({ error: why, code: 'playback-policy' }) : undefined;
+  };
+
   /** The file as it is, with Range, for a signed-in person (cookie, API key or Bearer). */
   app.get<{ Params: { id: string } }>('/api/video/files/:id/stream', { schema: { params: idParam } }, async (req, reply) => {
     const file = await playableFile(db, req.user, req.params.id);
-    return file ? send(req, reply, file) : reply.code(404).send({ error: 'File not found' });
+    if (!file) return reply.code(404).send({ error: 'File not found' });
+    return policyRefused(req, reply, req.user, file) ?? send(req, reply, file);
   });
 
   /** A signed URL for the same stream, for a player that cannot send a cookie or key with its media requests. */
   app.post<{ Params: { id: string } }>('/api/video/files/:id/stream-url', { schema: { params: idParam } }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const file = await playableFile(db, req.user, req.params.id);
+    if (file && policyRefused(req, reply, req.user, file)) return reply;
     return (file && await signedStreamUrl(db, file.id, req.user.id)) ?? reply.code(404).send({ error: 'File not found' });
   });
 
@@ -129,7 +138,8 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const expected = Buffer.from(sign(await signingSecret(db), req.params.id, u, user.stamp, e));
     if (given.length !== expected.length || !timingSafeEqual(given, expected) || e < Date.now() / 1000) return refused();
     const file = await playableFile(db, user.viewer, req.params.id); // their access as it is now, not as it was when the link was made
-    return file ? send(req, reply, file) : refused();
+    if (!file) return refused();
+    return policyRefused(req, reply, user.viewer, file) ?? send(req, reply, file); // and their playback rules as they are now
   });
 
   /**
@@ -151,6 +161,7 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     }
     const wanted = req.body.audioStreamIndex;
     if (wanted != null && !streams.some((x) => x.kind === 'audio' && x.idx === wanted)) return reply.code(400).send({ error: 'This file has no audio track with that index' });
-    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...decidePlayback(file, streams, req.body.profile, { audioStreamIndex: req.body.audioStreamIndex }) };
+    const decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: req.body.audioStreamIndex });
+    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...applyPolicy(decision, policyOf(req.user), { remote: isRemote(req), kbps: fileKbps(file) }) };
   });
 }
