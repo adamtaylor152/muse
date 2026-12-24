@@ -31,6 +31,8 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 24, cache: pnpm }
       - run: pnpm install --frozen-lockfile
+      # The video tests make their own short clips (a test pattern and a tone) and read them back.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: pnpm typecheck
       - run: pnpm build:server
       - run: pnpm test
