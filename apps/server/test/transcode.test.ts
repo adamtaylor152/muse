@@ -406,16 +406,18 @@ test('image subtitles are drawn into the picture, in time with it, wherever the 
 });
 
 test('HDR is tone-mapped to SDR when the picture is re-encoded, where this ffmpeg can', { skip }, async (ctx) => {
-  if (!await canTonemap()) return ctx.skip('this ffmpeg was built without zimg (zscale)');
   // A 10-bit pattern tagged as HDR10 (BT.2020, PQ). That the colours come out right was checked by eye and by number in Muse's own ffmpeg build; here, that the chain runs and the result is SDR.
   await run(resolveBin('ffmpeg'), ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24:duration=8', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=8',
-    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le', '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc', '-c:a', 'aac', join(dir, 'hdr.mkv')]);
+    // Marked on the frames: newer ffmpeg takes a file's colour marking from them, not from output options.
+    '-vf', 'setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le', '-c:a', 'aac', join(dir, 'hdr.mkv')]);
   const { rows: [f] } = await db.query<{ id: string }>(`with w as (insert into work (kind, title, added_at) values ('movie', 'An HDR pattern', now()) returning id) insert into file (work_id, path, size) select id, $1, 1000 from w returning id`, [join(dir, 'hdr.mkv')]);
   const made = await begin(f!.id);
   assert.equal(made.statusCode, 201, made.body);
   const t = made.json() as { id: string; video: string; reasons: { code: string }[] };
   assert.equal(t.video, 'h264');
+  assert.deepEqual((await db.query(`select hdr from file_stream where file_id = $1 and kind = 'video'`, [f!.id])).rows[0]?.hdr, ['hdr10'], 'the pattern is read as HDR10');
   await startsOf(t.id, 0);
+  if (!await canTonemap()) { await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana'); return ctx.skip('this ffmpeg was built without zimg (zscale): converted, not tone-mapped'); }
   const { stdout } = await run(resolveBin('ffprobe'), ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=pix_fmt,color_transfer,color_primaries', '-of', 'csv=p=0', join(dir, `probe-${t.id}-0.mp4`)]);
   assert.equal(stdout.trim(), 'yuv420p,bt709,bt709');
   await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
