@@ -99,7 +99,17 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
     assert.equal((await app.inject({ method: 'PUT', url: `/api/works/${t.id}/watched`, headers: guest, payload: { watched: true } })).statusCode, 404);
     assert.equal((await app.inject({ method: 'PUT', url: `/api/works/${t.id}/rating`, headers: guest, payload: { rating: 5 } })).statusCode, 404);
     assert.equal((await app.inject({ method: 'POST', url: '/api/playback/sessions', headers: guest, payload: { fileId: t.fileId } })).statusCode, 404);
+    // Muse's own player: what to play, where it can be played, and its subtitles.
+    for (const u of [`/api/video/play/${t.id}`, `/api/works/${t.id}/play`, `/api/video/files/${t.fileId}/subtitles`, `/api/video/files/${t.fileId}/subtitles/e2.vtt`]) {
+      assert.equal((await get(u, guest)).statusCode, 404, `GET ${u}`);
+    }
   }
+  assert.equal((await get(`/api/video/play/${open.id}`, guest)).json().file.id, open.fileId, 'the player works for a title in their libraries');
+  assert.deepEqual((await get(`/api/works/${open.id}/play`, guest)).json().map((l: { kind: string }) => l.kind), ['muse']);
+  assert.equal((await get(`/api/video/files/${open.fileId}/subtitles`, guest)).statusCode, 200);
+  assert.equal((await get(`/api/video/play/${open.id}`, none)).statusCode, 404);
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/me/play-target', headers: guest, payload: { target: 'plex' } })).statusCode, 200, 'their own setting');
+  assert.deepEqual((await get('/api/me/play-target', guest)).json(), { target: 'plex' });
   assert.equal((await get(`/api/works/${open.id}`, guest)).statusCode, 200);
   assert.equal((await get(`/api/works/${open.id}`, none)).statusCode, 404);
   assert.equal((await app.inject({ method: 'POST', url: '/api/playback/sessions', headers: guest, payload: { fileId: open.fileId } })).statusCode, 201);

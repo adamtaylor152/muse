@@ -25,6 +25,7 @@ const SetupWizard = lazy(() => import('./setup-wizard.tsx').then((m) => ({ defau
 const LibraryImportPage = lazy(() => import('./library-import.tsx').then((m) => ({ default: m.LibraryImportPage })));
 const Queue = lazy(() => import('./downloads-center.tsx').then((m) => ({ default: m.DownloadsCenter })));
 const SeedingPage = lazy(() => import('./ecosystem-panels.tsx').then((m) => ({ default: m.SeedingPage })));
+const Player = lazy(() => import('./player.tsx').then((m) => ({ default: m.Player })));
 const MusicHub = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicHub })));
 const MusicArtistPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicArtistPage })));
 const MusicAlbumPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicAlbumPage })));
@@ -136,6 +137,8 @@ const routeTree = root.addChildren([
   page('/requests', Requests),
   page('/movie-night', MovieNightPage),
   page('/watchlist', WatchlistPage),
+  lazyPage('/play/$id', Player),
+  lazyPage('/play/$id/$unit', Player),
   page('/lists', ListsPage),
   lazyPage('/lists/music/$id', MusicListPage),
   page('/lists/$id', ListPage),

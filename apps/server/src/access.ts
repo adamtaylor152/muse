@@ -126,14 +126,16 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     '/api/works/:id', '/api/works/:id/streams', '/api/works/:id/watch-state', '/api/works/:id/rating',
     '/api/files/:id/streams', '/api/files/:id/keyframes',
     '/api/playback/sessions', '/api/playback/sessions/:id', '/api/video/files/:id/stream',
-    '/api/video/files/:id/subtitles', '/api/video/files/:id/subtitles/:track',
+    // Muse's own player: what to play and its subtitles apply the scope themselves (playTarget, playableFile); the play
+    // links are checked by work id in the guard; the play target is the caller's own setting.
+    '/api/video/play/:id', '/api/video/files/:id/subtitles', '/api/video/files/:id/subtitles/:track', '/api/works/:id/play', '/api/me/play-target',
   ],
   POST: [
     '/api/me/password', '/api/me/api-key', '/api/profiles', '/api/profiles/:id/switch', '/api/library/lookup', '/api/playback/decision', '/api/video/files/:id/stream-url',
     '/api/playback/sessions', '/api/playback/sessions/:id/progress', '/api/playback/sessions/:id/pause',
     '/api/playback/sessions/:id/stop', '/api/playback/sessions/:id/heartbeat',
   ],
-  PUT: ['/api/me/views', '/api/works/:id/watched', '/api/works/:id/rating'],
+  PUT: ['/api/me/views', '/api/me/play-target', '/api/works/:id/watched', '/api/works/:id/rating'],
   PATCH: ['/api/profiles/:id', '/api/devices/:id'],
   DELETE: ['/api/profiles/:id', '/api/devices/:id', '/api/library/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
 };

@@ -6,7 +6,8 @@
 // Usage: node --env-file=.env scripts/preview/seed.ts   then start the "preview-*" launch configs.
 // The owner account uses MUSE_DEV_USERNAME / MUSE_DEV_PASSWORD from .env.
 import { filmFile, PLEX_FILMS } from './plex-films.ts';
-import { closeSync, ftruncateSync, mkdirSync, openSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { closeSync, ftruncateSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { aggregator, PROVIDER_RATES, throttle } from '../../packages/cache/src/index.ts';
@@ -23,7 +24,9 @@ import { addToLibrary, saveTmdbRecord, type TmdbType } from '../../apps/server/s
 import { addArtist, COVER, musicBrainz, syncAlbumTracks } from '../../apps/server/src/music.ts';
 import { migrate } from '../../apps/server/src/migrate.ts';
 import { createRequest } from '../../apps/server/src/routes-people.ts';
+import { resolveBin } from '../../apps/server/src/bins.ts';
 import { mapFileUnits } from '../../apps/server/src/scanner.ts';
+import { probeFileStreams } from '../../apps/server/src/streams.ts';
 import { coreHandlers } from '../../apps/server/src/worker.ts';
 
 const pg = createRequire(new URL('../../apps/server/package.json', import.meta.url))('pg') as typeof import('pg').default;
@@ -76,11 +79,14 @@ const REQUESTS: { type: TmdbType; tmdbId: number; who: string; note?: string }[]
 
 // ---------- Fresh database and folders ----------
 const url = new URL(process.env.DATABASE_URL);
-url.pathname = '/muse_preview';
+// MUSE_PREVIEW_DB: a second preview beside the usual one (two people working at once), in its own database.
+const DB_NAME = process.env.MUSE_PREVIEW_DB ?? 'muse_preview';
+if (!/^muse_preview[a-z0-9_]*$/.test(DB_NAME)) throw new Error('MUSE_PREVIEW_DB must start with muse_preview (letters, digits and _ only)');
+url.pathname = `/${DB_NAME}`;
 const admin = new pg.Client({ connectionString: process.env.DATABASE_URL });
 await admin.connect();
-await admin.query('drop database if exists muse_preview with (force)');
-await admin.query('create database muse_preview');
+await admin.query(`drop database if exists ${DB_NAME} with (force)`);
+await admin.query(`create database ${DB_NAME}`);
 await admin.end();
 const db = new pg.Pool({ connectionString: url.toString(), max: 4 });
 const c = await db.connect();
@@ -203,6 +209,50 @@ for (const [title, ep, name, gb] of [['Sita Sings the Blues', undefined, 'Sita.S
   fakeFile(path, gb * GB);
   await db.query(`insert into file (work_id, path, size, unit_ids, release_title, facts, imported_at) values ($1, $2, $3, $4, $5, $6, $7)`,
     [f.work_id, path, Math.round(gb * GB), f.unit_ids, name, parse(name), ago(300)]);
+}
+
+// ---------- Clips that really play ----------
+// A few titles get a short real clip in place of the empty file, so Muse's own player has something to play: a test
+// pattern with a running clock and a tone, made here by ffmpeg. Nothing from the films themselves. Skipped without ffmpeg.
+try {
+  const ffmpeg = resolveBin('ffmpeg');
+  const pattern = (sec: number, hue = 0) => ['-f', 'lavfi', '-i', `testsrc2=size=1280x720:rate=24:duration=${sec}${hue ? `,hue=h=${hue}` : ''}`];
+  const tone = (hz: number, sec: number) => ['-f', 'lavfi', '-i', `sine=frequency=${hz}:duration=${sec}`];
+  const stamp = (s: number) => `00:${pad(Math.floor(s / 60))}:${pad(s % 60)},000`;
+  const srt = (sec: number, say: string) => Array.from({ length: Math.floor(sec / 4) }, (_, i) => `${i + 1}\n${stamp(i * 4 + 1)} --> ${stamp(i * 4 + 3)}\n${say} ${i + 1}\n`).join('\n');
+  const h264 = ['-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-g', '48'];
+  /** Replaces the largest file of a film or episode with a clip, and reads its streams as a scan would. */
+  const clip = async (tmdbId: number, episode: [number, number] | undefined, ext: string, args: string[]) => {
+    const { rows: [f] } = await db.query<{ id: string; path: string }>(
+      `select f.id, f.path from file f join external_id e on e.work_id = f.work_id and e.provider = 'tmdb' and e.value = $1 left join unit u on u.id = f.unit_ids[1]
+        where $2::int is null or ((u.numbering->'aired'->>'season')::int = $2 and (u.numbering->'aired'->>'episode')::int = $3) order by f.size desc limit 1`,
+      [String(tmdbId), episode?.[0] ?? null, episode?.[1] ?? null]);
+    if (!f) return undefined;
+    const out = f.path.replace(/\.[^.]+$/, `.${ext}`);
+    rmSync(f.path, { force: true });
+    execFileSync(ffmpeg, ['-v', 'error', '-y', ...args, out]);
+    await db.query(`update file set path = $2 where id = $1`, [f.id, out]);
+    await probeFileStreams(db, { id: f.id, path: out });
+    return out;
+  };
+  // Big Buck Bunny: H.264 and AAC in MP4, which every browser plays.
+  await clip(10378, undefined, 'mp4', [...pattern(150), ...tone(440, 150), ...h264, '-c:a', 'aac', '-movflags', '+faststart']);
+  // Pioneer One, first three episodes: MKV with two audio tracks (a low tone in English, a high one in French), English
+  // subtitles inside the file and Spanish ones in a file next to it.
+  const subs = join(ROOT, 'clip.srt');
+  for (const n of [1, 2, 3]) {
+    writeFileSync(subs, srt(60, `English subtitle, episode ${n}, line`));
+    const out = await clip(33050, [1, n], 'mkv', [...pattern(60, n * 70), ...tone(440, 60), ...tone(880, 60), '-i', subs, '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s',
+      ...h264, '-c:a', 'aac', '-c:s', 'srt', '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=fra', '-metadata:s:a:1', 'title=Dubbed', '-metadata:s:s:0', 'language=eng', '-disposition:a:0', 'default']);
+    if (out) writeFileSync(out.replace(/\.mkv$/, '.es.srt'), srt(60, `Subtítulo en español, episodio ${n}, línea`));
+  }
+  rmSync(subs, { force: true });
+  // Elephants Dream: 10-bit HEVC, which many browsers cannot play. Sita Sings the Blues: Dolby Digital 5.1 sound, which most cannot.
+  await clip(9761, undefined, 'mkv', [...pattern(60), ...tone(440, 60), '-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params', 'log-level=error', '-pix_fmt', 'yuv420p10le', '-c:a', 'aac']);
+  await clip(20529, undefined, 'mkv', [...pattern(60), ...tone(440, 60), ...h264, '-c:a', 'ac3', '-ac', '6']);
+  console.log('Made playable clips for Big Buck Bunny, Pioneer One S01E01–03, Elephants Dream and Sita Sings the Blues');
+} catch (err) {
+  console.log(`No playable clips (is ffmpeg installed?): ${(err as Error).message.split('\n')[0]}`);
 }
 
 // The Night Bakery's season 2 episodes after the ones on disk are moved into the coming days, so Up next and the
@@ -636,4 +686,4 @@ fakeFile(join(ROOT, 'incoming/Cosmos.Laundromat.2015.1080p.BluRay.x264.DTS-NORTH
 fakeFile(join(ROOT, 'incoming/The.Night.Bakery.S02E04.1080p.WEB-DL.DDP5.1.H.264-QUILL.mkv'), 1.8 * GB);
 
 await db.end();
-console.log(`\nPreview ready: database muse_preview, files in ${ROOT}.\nStart "preview-fakes", "preview-server" and "preview-web", then open http://localhost:5176 and sign in with the MUSE_DEV_USERNAME account from .env.`);
+console.log(`\nPreview ready: database ${DB_NAME}, files in ${ROOT}.\nStart "preview-fakes", "preview-server" and "preview-web", then open http://localhost:5176 and sign in with the MUSE_DEV_USERNAME account from .env.`);

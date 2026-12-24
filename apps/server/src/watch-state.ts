@@ -176,7 +176,8 @@ export async function continueWatching(db: Db, userId: string) {
      select l.work_id as "workId", l.updated_at as at,
        case when l.position_ms > 0 then 'resume' else 'next' end as kind,
        coalesce(n.id, l.unit_id) as "unitId", coalesce(n.s, l.s) as season, coalesce(n.e, l.e) as episode, coalesce(n.title, l.unit_title) as "episodeTitle",
-       case when l.position_ms > 0 then l.position_ms end as "positionMs", case when l.position_ms > 0 then l.duration_ms end as "durationMs"
+       case when l.position_ms > 0 then l.position_ms end as "positionMs", case when l.position_ms > 0 then l.duration_ms end as "durationMs",
+       exists (select 1 from file f where f.work_id = l.work_id and (coalesce(n.id, l.unit_id) is null or coalesce(n.id, l.unit_id) = any (f.unit_ids))) as playable
      from last l
        left join lateral (
          select u.id, u.title, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e
