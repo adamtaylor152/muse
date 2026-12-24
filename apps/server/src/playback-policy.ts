@@ -259,6 +259,41 @@ export async function streamLimitRefusal(db: pg.Pool | pg.PoolClient, user: (Hol
   return undefined;
 }
 
+/** Does a limit on streams at once apply to this person (their own, or their account's)? Admins have none. */
+export const hasStreamLimit = (user: Holder | undefined | null): boolean =>
+  !!user && !user.roles.includes('admin') && (user.playback?.maxStreams ?? user.accountPlayback?.maxStreams ?? null) != null;
+
+/** How long a file may be read before a playback session has to be playing it: a player fills its buffer before the viewer presses play. */
+export const UNCOUNTED_MS = 5 * 60_000;
+const FORGET_MS = 30 * 60_000;
+const firstRead = new Map<string, number>(); // person and file -> when they first read it without a session
+
+/**
+ * The limit on streams at once is counted in playback sessions, so for a person who has one, a file's bytes are for
+ * a session: without one playing it they stop after UNCOUNTED_MS. A player that never reports is then not a way round
+ * the limit. Undefined when the bytes may go out; otherwise the answer to send.
+ */
+export async function uncountedStreamRefusal(db: pg.Pool, user: (Holder & Pick<User, 'id'>) | undefined | null, fileId: string, now = Date.now()): Promise<{ error: string; code: 'no-session' } | undefined> {
+  if (!hasStreamLimit(user)) return undefined;
+  const key = `${user!.id}:${fileId}`;
+  const first = firstRead.get(key);
+  if (first == null || now - first > FORGET_MS) {
+    // ponytail: one map in memory, forgotten on restart (a restart gives everyone the buffering time again).
+    if (firstRead.size >= 10_000) for (const [k, at] of firstRead) if (now - at > FORGET_MS || firstRead.size >= 10_000) firstRead.delete(k);
+    firstRead.delete(key);
+    firstRead.set(key, now);
+    return undefined;
+  }
+  if (now - first <= UNCOUNTED_MS) return undefined;
+  const playing = () => db.query(`select 1 from playback_session where user_id = $1 and file_id = $2 and stopped_at is null limit 1`, [user!.id, fileId]).then((r) => !!r.rowCount);
+  // A player asks for more of the file in the same instant it starts its session: give the session a moment to land.
+  for (let i = 0; i < 3; i++) {
+    if (await playing()) return undefined;
+    if (i < 2) await new Promise((r) => setTimeout(r, 500));
+  }
+  return { error: 'Start a playback session for this file to keep playing it.', code: 'no-session' };
+}
+
 export type PolicedDecision = PlaybackDecision & {
   /** Null when this person may play it this way; otherwise why not, in words for them. */
   refusal: string | null;

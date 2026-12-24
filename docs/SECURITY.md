@@ -43,6 +43,10 @@ exactly as an id that does not exist.
   hours. Changing a password, signing out of a browser, removing a device, signing out everywhere, switching profile
   and removing the person all end the addresses already made. The person is looked up on every use.
 - Playback sessions belong to their owner. Stream limits are counted under a database lock.
+- A person with a limit on streams at once gets a file's bytes only while a playback session of theirs is playing
+  that file, after five minutes of reading without one (a player fills its buffer before the viewer presses play).
+  A player that never reports is therefore not a way round the limit. A converted stream stops after twelve parts
+  without a session.
 - Requests are not logged, and a file is sent with `Referrer-Policy: no-referrer`, so stream addresses do not end up
   in Muse's logs or other sites' referrers. The in-memory log an admin can read redacts secrets.
 
@@ -140,8 +144,9 @@ exactly as an id that does not exist.
   for a new plan.
 - **Plain HTTP.** The server answers plain HTTP on its port, including from outside when the port is mapped. Sign-in
   over plain HTTP from outside sends the password in the clear. Use the HTTPS address for remote use.
-- **Stream limits bind clients that report playback.** A client that plays a file's address without starting a
-  session is not counted. "No downloads" does not stop a player that can direct play from saving what it plays.
+- **"No downloads" does not stop saving.** A player that can direct play can save what it plays.
+- **Five minutes of a file without a session**, once every half hour for each file, for a person with a stream limit.
+  The time is kept in memory and starts again with the server.
 - **A hidden reverse proxy looks like home.** Behind a proxy that is not named in `MUSE_TRUSTED_PROXIES`, every viewer
   appears to be at the proxy's address: remote rules do not apply and everyone shares one sign-in limit.
 - **Music** is all or nothing per person; it is not filtered by tag or rating.
