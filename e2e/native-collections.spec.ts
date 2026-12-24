@@ -151,7 +151,26 @@ test('Home is built from library titles once an admin turns that on', async ({ p
     await expect(page.getByRole('heading', { name: 'Recently added' })).toBeVisible();
     for (const row of ['Trending this week', 'Coming soon', /^Popular on Muse 360/, /^Because you watched/]) await expect(page.getByRole('heading', { name: row })).toHaveCount(0);
     expect(outside).toEqual([]);
+
+    // Each person arranges their own Home (Settings → Home): a row turned off is gone, a row moved up is drawn earlier,
+    // and the usual rows come back with one button.
+    const rowsOnHome = async () => { await page.goto('/#/'); await page.reload(); await expect(page.getByRole('heading', { name: 'Films', exact: true })).toBeVisible(); return page.locator('section.shelf h2').allTextContents(); };
+    const before = await rowsOnHome();
+    expect(before.indexOf('Films')).toBeLessThan(before.indexOf('Shows'));
+    await page.goto('/#/settings?s=home');
+    await page.getByRole('switch', { name: 'Show Recently added on Home' }).click();
+    await expect(page.getByRole('switch', { name: 'Show Recently added on Home' })).not.toBeChecked();
+    await page.getByRole('button', { name: 'Move Shows up' }).click();
+    await expect(page.getByRole('button', { name: 'Move Shows up' })).toBeFocused();
+    const mine = await rowsOnHome();
+    expect(mine).not.toContain('Recently added');
+    expect(mine.indexOf('Shows')).toBeLessThan(mine.indexOf('Films'));
+    await page.goto('/#/settings?s=home');
+    await page.getByRole('button', { name: 'Use the usual rows' }).click();
+    await expect(page.getByRole('switch', { name: 'Show Recently added on Home' })).toBeChecked();
+    expect(await rowsOnHome()).toEqual(before);
   } finally {
+    await page.request.delete('/api/me/home');
     // Off again, for the specs that follow and for a second run of this one.
     expect((await page.request.put('/api/settings/home', { data: { libraryOnly: false } })).ok()).toBeTruthy();
   }
