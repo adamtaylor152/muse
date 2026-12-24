@@ -13,7 +13,8 @@ import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
 import { libraryMismatch } from './libraries.ts';
 import { entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, removeFromLibrary, runMuseIdLinkTick, upsertWork } from './library.ts';
-import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
+import { ffprobeAvailable, mediaInfoPatch } from './mediainfo.ts';
+import { probeFileStreams } from './streams.ts';
 import { exportLibraryNfoSidecars, writeWorkNfoSidecars } from './nfo.ts';
 import { isAbsoluteCrossPlatform, isRunningInContainer, normalizeRootPath } from './paths.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
@@ -553,7 +554,7 @@ export function coreRoutes(
     const { rows } = await db.query<{ id: string; path: string }>(`select id, path from file where work_id = $1 order by path`, [req.params.id]);
     let probed = 0;
     for (const f of rows) {
-      const info = await probeFile(f.path);
+      const info = await probeFileStreams(db, f);
       if (!info) continue;
       // Atomic JSONB merge preserves any concurrent admin edits (e.g. manual episode match) made while ffprobe ran.
       await db.query(

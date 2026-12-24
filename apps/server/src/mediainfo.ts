@@ -29,10 +29,16 @@ export type MediaInfo = {
   probedAt: string;
 };
 
-type FfprobeStream = {
+export type FfprobeStream = {
+  index?: number;
   codec_type?: string;
   codec_name?: string;
   profile?: string;
+  level?: number;
+  pix_fmt?: string;
+  avg_frame_rate?: string;
+  r_frame_rate?: string;
+  disposition?: Record<string, number>;
   width?: number;
   height?: number;
   channels?: number;
@@ -43,7 +49,7 @@ type FfprobeStream = {
   bit_rate?: string;
   color_transfer?: string;
   color_primaries?: string;
-  side_data_list?: { side_data_type?: string }[];
+  side_data_list?: { side_data_type?: string; dv_profile?: number }[];
   tags?: Record<string, string>;
 };
 
@@ -159,6 +165,25 @@ const SDR_TRANSFERS = new Set([
   'gamma22', 'gamma28', 'iec61966-2-1', 'iec61966-2-4', 'bt1361e', 'bt2020-10', 'bt2020-12', 'linear',
 ]);
 
+/** HDR formats of a video stream; [] when it is known to be SDR, undefined when the file does not say. */
+export function videoHdr(video: FfprobeStream): Hdr[] | undefined {
+  const transfer = (video.color_transfer ?? '').toLowerCase();
+  const hdr: Hdr[] = [];
+  const sideTypes = (video.side_data_list ?? []).map((sd) => (sd.side_data_type ?? '').toLowerCase());
+  if (sideTypes.some((t) => t.includes('dovi') || t.includes('dolby vision'))) hdr.push('dv');
+  if (sideTypes.some((t) => t.includes('hdr10+') || t.includes('dynamic hdr plus'))) hdr.push('hdr10plus');
+  if (transfer === 'smpte2084' && !hdr.includes('hdr10plus')) hdr.push('hdr10');
+  if (transfer === 'arib-std-b67') hdr.push('hlg');
+  if (hdr.length) return [...new Set(hdr)];
+  return transfer && SDR_TRANSFERS.has(transfer) ? [] : undefined;
+}
+
+/** Cover art and thumbnails travel as video streams; they are not something to play. */
+export const isPictureStream = (s: FfprobeStream) =>
+  s.codec_type === 'video' && (Boolean(s.disposition?.attached_pic) || s.codec_name === 'mjpeg' || s.codec_name === 'png');
+export const isTextSubtitle = (codec?: string) => TEXT_SUB_CODECS.has((codec ?? '').toLowerCase());
+export const isAtmos = (s: FfprobeStream) => /atmos|joc/i.test(s.profile ?? '');
+
 /** Converts raw ffprobe JSON into structured MediaInfo facts. */
 export function parseFfprobeOutput(data: FfprobeOutput): MediaInfo {
   const streams = data.streams ?? [];
@@ -171,15 +196,8 @@ export function parseFfprobeOutput(data: FfprobeOutput): MediaInfo {
     info.resolution = resolutionFromDims(video.width, video.height);
     info.videoCodec = mapVideoCodec(video.codec_name);
 
-    const transfer = (video.color_transfer ?? '').toLowerCase();
-    const hdr: Hdr[] = [];
-    const sideTypes = (video.side_data_list ?? []).map((sd) => (sd.side_data_type ?? '').toLowerCase());
-    if (sideTypes.some((t) => t.includes('dovi') || t.includes('dolby vision'))) hdr.push('dv');
-    if (sideTypes.some((t) => t.includes('hdr10+') || t.includes('dynamic hdr plus'))) hdr.push('hdr10plus');
-    if (transfer === 'smpte2084' && !hdr.includes('hdr10plus')) hdr.push('hdr10');
-    if (transfer === 'arib-std-b67') hdr.push('hlg');
-    if (hdr.length) info.hdr = [...new Set(hdr)];
-    else if (transfer && SDR_TRANSFERS.has(transfer)) info.hdr = [];
+    const hdr = videoHdr(video);
+    if (hdr) info.hdr = hdr;
   }
 
   const audioStreams = streams.filter((s) => s.codec_type === 'audio');
@@ -246,9 +264,15 @@ export function parseFfprobeOutput(data: FfprobeOutput): MediaInfo {
 
 /** Runs ffprobe on a file and returns parsed MediaInfo, or null if unavailable/unreadable. */
 export async function probeFile(filePath: string, runner: ProbeRunner = defaultRunner): Promise<MediaInfo | null> {
+  const raw = await probeRaw(filePath, runner);
+  return raw && parseFfprobeOutput(raw);
+}
+
+/** Runs ffprobe on a file and returns its raw output (for callers that also need every stream), or null. */
+export async function probeRaw(filePath: string, runner: ProbeRunner = defaultRunner): Promise<FfprobeOutput | null> {
   const raw = await runner(filePath);
   if (!raw?.streams?.length && !raw?.format) return null;
-  return parseFfprobeOutput(raw);
+  return raw;
 }
 
 /** Returns only the probed media fields suitable for atomic JSONB merges (`facts || patch`). */

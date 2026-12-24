@@ -20,7 +20,7 @@ export const logHook: { record?: (level: 'info' | 'warn' | 'error', source: stri
 const PRIORITY: Record<string, number> = {
   'check-queue': 10, 'import-download': 10, 'apply-import': 10, 'scan-folder': 10,
   'backfill-metadata': -4, 'refresh-metadata': -5, 'identify-artist': -10, 'sync-albums': -10, 'sync-episodes': -11, 'sync-album-tracks': -11,
-  'probe-work': -15, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
+  'probe-work': -15, 'index-streams': -16, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
 };
 
 /** Video metadata job kinds that run serially so concurrent workers don't race each other. */
