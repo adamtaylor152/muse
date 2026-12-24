@@ -289,11 +289,10 @@ export function jellyfinRatingCap(maxRating?: number): string | undefined {
   return undefined;
 }
 
-/** Returns the stricter of an existing cap and a newly observed server cap (never silently loosens an admin cap). */
 /**
  * A managed profile's limit is never looser than its account's: after the account's limit is set to `cap`, by an admin
- * or by a limit brought over from Plex or Jellyfin, its profiles are brought down to it. Their sessions end, so the
- * new limit holds at once.
+ * or by a limit brought over from Plex or Jellyfin, its profiles are brought down to it, and their open pages are told.
+ * The central check already holds a profile to its account's limit; this keeps what is stored, and shown, in step.
  */
 async function clampProfiles(q: Q, accountId: string, cap: string | null | undefined, emit = true): Promise<string[]> {
   if (!cap) return [];
@@ -307,6 +306,7 @@ async function clampProfiles(q: Q, accountId: string, cap: string | null | undef
   return clamped;
 }
 
+/** Returns the stricter of an existing cap and a newly observed server cap (never silently loosens an admin cap). */
 function stricterCap(existing: string | null | undefined, incoming: string | undefined): string | null {
   if (!existing) return incoming ?? null;
   if (!incoming) return existing;
@@ -1041,10 +1041,13 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     if (!profile) return reply.code(404).send({ error: 'That profile isn’t in your Plex Home.' });
     // Someone with limits here gets out of them only past a PIN: a profile without one would be an open door to
     // whatever that profile may see. Moving to a profile Plex limits at least as tightly opens nothing, so that is
-    // allowed (one child to another); tags and chosen libraries have no equal in Plex, so they always need the PIN.
+    // allowed (one child to another). A limit in another country's system has no exact equal in Plex's, so it needs
+    // the PIN. Someone limited by tags or chosen libraries never gets here (the guard refuses them this route); they
+    // are named below so that stays true if the guard changes.
     const scope = scopeFor(req.user);
     const theirs = plexRatingCap(profile);
-    const opensMore = !!scope && (!theirs || !req.user.ratingCap || overCap(theirs, req.user.ratingCap) || !!(scope.libraries || scope.blockedTags || scope.allowedTags || scope.account));
+    const mine = req.user.ratingCap;
+    const opensMore = !!scope && (!theirs || !mine || mine.includes(':') || overCap(theirs, mine) || !!(scope.libraries || scope.blockedTags || scope.allowedTags || scope.account));
     if (!profile.pin && opensMore) return reply.code(403).send({ error: `Your account has limits, so it can only switch to a profile that has a PIN. ${profile.username} has none.` });
     if (profile.pin && !req.body?.pin) return reply.code(400).send({ error: `Enter ${profile.username}’s PIN.` });
     let token: string;
@@ -1058,8 +1061,17 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const cap = plexRatingCap(profile);
     let id = (await db.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)])).rows[0]?.id;
     id ??= (await linkByEmail(db, pu)) ?? (await addUser(db, { username: pu.username || profile.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? profile.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: cap }));
-    if (cap) await db.query(`update app_user set rating_cap = $2 where id = $1`, [id, cap]); // Plex's restriction is the one that counts
-    await clampProfiles(db, id, cap);
+    // Plex's restriction tightens the limit here and never loosens it: a limit an admin set in Muse stays, or a
+    // child could raise their own by switching to themselves with their own PIN.
+    const { rows: [target] } = await db.query<{ roles: string[]; cap: string | null; parental: Parental | null }>(`select roles, rating_cap as cap, parental from app_user where id = $1`, [id]);
+    const nextCap = target!.roles.includes('admin') ? target!.cap : stricterCap(target!.cap, cap);
+    // Without a PIN, the account behind the profile must not allow more than the caller has either: Plex's limit says
+    // nothing about what Muse lets that account see (an admin, unrated titles, a looser limit kept from before).
+    if (!profile.pin && scope && (target!.roles.includes('admin') || !nextCap || overCap(nextCap, mine!) || (!!target!.parental?.allowUnrated && !req.user.parental?.allowUnrated))) {
+      return reply.code(403).send({ error: `Your account has limits, so it can only switch to a profile that has a PIN. ${profile.username} has none.` });
+    }
+    if (nextCap !== target!.cap) await db.query(`update app_user set rating_cap = $2 where id = $1`, [id, nextCap]);
+    await clampProfiles(db, id, nextCap);
     await savePlexToken(db, id, token, pu);
     // The browser's session becomes the profile's: the old one ends.
     const cookie = sessionCookie(req);

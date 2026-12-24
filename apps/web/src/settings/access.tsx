@@ -38,7 +38,8 @@ function RatingSelect({ within, ...select }: { within?: string | null } & Select
   return (
     // Keyed on the list arriving: the choices change then, and a select keeps showing the right one only if it starts again.
     <select key={data ? 'ready' : 'loading'} {...select}>
-      {!within && <option value="">No limit</option>}
+      {/* Under a limited holder a profile with nothing stored is held to the holder's limit; say so, not the first rating in the list. */}
+      {(!within || select.value === '') && <option value="">{within ? `Same as your account (${capText(within)})` : 'No limit'}</option>}
       {value && !known && <option value={value}>{capText(value)}</option>}
       {us.length > 0 && <optgroup label="United States">{us.map((r) => <option key={r}>{r}</option>)}</optgroup>}
       {data?.systems.map((s) => (

@@ -92,8 +92,20 @@ test('Plex Home profiles: switch with the PIN Plex checks, each profile its own 
   assert.deepEqual([teen.username, teen.ratingCap], ['Teen', 'PG-13']);
   assert.equal(await userPlexToken(db, teen.id), 'tok-teen');
 
-  // Teen to Guest: the same open door. Teen to Kids opens nothing (Plex limits Kids more tightly), so no PIN is needed.
+  // An admin has set Teen a tighter limit in Muse than Plex has. Teen switching to themselves with their own PIN does
+  // not bring Plex's looser one back.
+  await db.query(`update app_user set rating_cap = 'PG' where id = $1`, [teen.id]);
+  const self = await app.inject({ method: 'POST', url: '/api/me/plex-home/26', headers: cookie(toTeen), payload: { pin: '2222' } });
+  assert.equal(self.statusCode, 200);
+  assert.equal((await app.inject({ url: '/api/me', headers: cookie(self) })).json().ratingCap, 'PG');
+  toTeen.headers['set-cookie'] = self.headers['set-cookie']; // Teen's session from here on
+
+  // Teen to Guest: the same open door. Teen to Kids opens nothing (Plex limits Kids more tightly), so no PIN is needed,
+  // unless the Kids account in Muse lets through something Teen's does not (titles with no rating).
   assert.equal((await app.inject({ method: 'POST', url: '/api/me/plex-home/27', headers: cookie(toTeen), payload: {} })).statusCode, 403);
+  await db.query(`update app_user set parental = '{"allowUnrated": true}' where id = $1`, [kids.id]);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/me/plex-home/25', headers: cookie(toTeen), payload: {} })).statusCode, 403);
+  await db.query(`update app_user set parental = '{}' where id = $1`, [kids.id]);
   // Kids has two profiles of its own in Muse, one looser than Plex allows Kids and one with no limit: the limit that
   // comes with the switch brings both down to it, as it would if an admin had set it.
   await db.query(`insert into app_user (username, roles, parent_id, rating_cap) values ('Kids tablet', '{request}', $1, 'PG'), ('Kids tv', '{request}', $1, null)`, [kids.id]);
@@ -105,7 +117,7 @@ test('Plex Home profiles: switch with the PIN Plex checks, each profile its own 
   // Back to the owner with their PIN: the same admin account as before.
   const back = await app.inject({ method: 'POST', url: '/api/me/plex-home/10', headers: cookie(again), payload: { pin: '1111' } });
   assert.equal((await app.inject({ url: '/api/me', headers: cookie(back) })).json().id, owner.id);
-  assert.deepEqual(switches, ['25 pin=', '26 pin=9999', '26 pin=2222', '25 pin=', '10 pin=1111']);
+  assert.deepEqual(switches, ['25 pin=', '26 pin=9999', '26 pin=2222', '26 pin=2222', '25 pin=', '25 pin=', '10 pin=1111']);
 
   // Not in this Home: refused before plex.tv is asked.
   assert.equal((await app.inject({ method: 'POST', url: '/api/me/plex-home/77', headers: cookie(back), payload: {} })).statusCode, 404);
