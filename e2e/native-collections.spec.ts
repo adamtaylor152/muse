@@ -65,6 +65,8 @@ test('an admin makes a collection, orders it, and it plays as a queue', async ({
   }
   await page.getByRole('button', { name: 'Move Queue Birch up' }).click();
   await expect(page.locator('.col-order-row .row-title')).toHaveText(['Queue Birch', 'Queue Alder']);
+  // Keyboard focus stays with the row that moved: it is first now, so its up button is off and focus goes to its other one.
+  await expect(page.getByRole('button', { name: 'Move Queue Birch down' })).toBeFocused();
   await page.getByRole('button', { name: 'Done' }).click();
   await expect(page.getByText('2 titles')).toBeVisible();
 

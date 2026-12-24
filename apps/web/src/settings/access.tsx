@@ -5,6 +5,7 @@ import { ago, api, useApi } from '../api.ts';
 import { canDo, signOut as signOutHere, useMe } from '../auth.tsx';
 import { clearSessionOfflineCaches } from '../music-offline.ts';
 import { toast } from '../library.ts';
+import { useFocusBack } from '../ui.tsx';
 import { Empty, LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
 import { Face } from '../history.tsx';
 import { squareImage } from './shared.ts';
@@ -87,7 +88,7 @@ function SeeRows({ cap, parental, account, save }: {
   );
 }
 
-const DAYS: [number, string, string][] = [[1, 'M', 'Monday'], [2, 'T', 'Tuesday'], [3, 'W', 'Wednesday'], [4, 'T', 'Thursday'], [5, 'F', 'Friday'], [6, 'S', 'Saturday'], [0, 'S', 'Sunday']];
+const DAYS: [number, string, string][] = [[1, 'Mo', 'Monday'], [2, 'Tu', 'Tuesday'], [3, 'We', 'Wednesday'], [4, 'Th', 'Thursday'], [5, 'Fr', 'Friday'], [6, 'Sa', 'Saturday'], [0, 'Su', 'Sunday']];
 // An end before the start runs past midnight into the next day (the server reads it the same way).
 const hoursOk = (w: Hours) => w.days.length > 0 && !!w.from && !!w.to && w.from !== w.to;
 
@@ -237,6 +238,7 @@ const SIGN_IN: Record<SignIn['kind'], [string, 'ok' | 'bad' | 'muted' | 'warn']>
 
 function DeviceRow({ d, owner, reload }: { d: Device; owner?: string; reload: () => void }) {
   const [renaming, setRenaming] = useState(false);
+  useFocusBack(renaming);
   const rename = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const name = String(new FormData(e.currentTarget).get('name') ?? '').trim();
@@ -313,7 +315,7 @@ function DeviceSignIn({ reload }: { reload: () => void }) {
   return (
     <Panel title="Sign in a TV or app" lede="Open Muse 360 on the device, choose to sign in with a code, then type the code it shows here.">
       {asking ? (
-        <div className="row device-asking" role="group" aria-label="Device asking to sign in">
+        <div className="row device-asking" role="group" aria-label="Device asking to sign in" tabIndex={-1} ref={(el) => { if (el && !el.contains(document.activeElement)) el.focus(); }}>
           <div className="row-main">
             <span className="row-title">{asking.deviceName}<StatusPill tone="info">{asking.userCode.toUpperCase()}</StatusPill></span>
             <small className="muted">{[PLATFORM[asking.platform] ?? 'App', asking.address && `Asking from ${asking.address}`].filter(Boolean).join(' · ')}</small>
@@ -369,7 +371,7 @@ export function Devices() {
               <header>
                 <Face name={list[0]!.username} avatar={null} size={24} />
                 <h4>{list[0]!.username}</h4>
-                {admin && <button type="button" className="pill pill-glass pill-sm pill-danger" onClick={() => signOutEverywhere(userId, list[0]!.username)}>Sign out everywhere</button>}
+                {admin && <button type="button" className="pill pill-glass pill-sm pill-danger" aria-label={`Sign ${list[0]!.username} out everywhere`} onClick={() => signOutEverywhere(userId, list[0]!.username)}>Sign out everywhere</button>}
               </header>
               <ul className="rows">{list.map((d) => <DeviceRow key={d.id} d={d} reload={reload} />)}</ul>
             </section>
@@ -411,6 +413,8 @@ export function Profiles() {
   const [open, setOpen] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [tries, setTries] = useState(0);
+  useFocusBack(!!asking);
+  useFocusBack(adding);
   const me = useMe();
   if (!me) return <Panel title="Profiles" bare><Empty>Profiles are available once Muse 360 has accounts. Add yourself under People first.</Empty></Panel>;
   if (!data) return error ? <Panel title="Who’s watching?" bare><LoadError what="profiles" error={error} retry={reload} /></Panel> : null;
@@ -459,7 +463,7 @@ export function Profiles() {
           ))}
         </ul>
         {asking && (
-          <form key={`${asking.id}:${tries}`} className="settings-subcard profile-proof" aria-live="polite" onSubmit={(e) => { e.preventDefault(); const v = String(new FormData(e.currentTarget).get('proof') ?? ''); void enter(asking, needs(asking) === 'pin' ? { pin: v } : { password: v }); }}>
+          <form key={`${asking.id}:${tries}`} className="settings-subcard profile-proof" onSubmit={(e) => { e.preventDefault(); const v = String(new FormData(e.currentTarget).get('proof') ?? ''); void enter(asking, needs(asking) === 'pin' ? { pin: v } : { password: v }); }}>
             <label htmlFor="profile-proof">{needs(asking) === 'pin' ? `PIN for ${asking.name}` : `Account password, to leave ${current?.name ?? 'this profile'}`}</label>
             <div className="profile-proof-row">
               <input id="profile-proof" name="proof" required autoFocus {...(needs(asking) === 'pin' ? pinInput : { type: 'password', autoComplete: 'current-password' })} />

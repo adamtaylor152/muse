@@ -888,7 +888,7 @@ export function SetupWizard() {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
       const t = e.target as HTMLElement | null;
-      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.closest('[role="dialog"], dialog'))) return;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.closest('[role="dialog"], dialog, [role="tablist"]'))) return;
       navRef.current(e.key === 'ArrowRight' ? 1 : -1);
     };
     window.addEventListener('keydown', onKey);
@@ -949,6 +949,7 @@ export function SetupWizard() {
           <div className="wizard-side-actions">
             {hydrated && (
               <span
+                role="status"
                 className={`wizard-save-dot${savingProgress ? ' is-saving' : ''}`}
                 title="Every step saves automatically. You can edit Docker volumes, restart the container, and refresh to resume right here."
               >
@@ -1339,6 +1340,7 @@ function CrossAppVerifierCard({
                         type="checkbox"
                         checked={selectedRoots[loc.id] !== false}
                         onChange={(e) => setSelectedRoots((cur) => ({ ...cur, [loc.id]: e.target.checked }))}
+                        aria-label={`Add ${loc.displayName} as a library folder`}
                         title="Add this folder as a Muse 360 library root"
                       />
                     )}
@@ -1401,6 +1403,7 @@ function CrossAppVerifierCard({
                     <input
                       className="input-mono"
                       value={manualPaths[loc.id] ?? ''}
+                      aria-label={`Muse path for ${loc.displayName}`}
                       onChange={(e) => setManualPaths((cur) => ({ ...cur, [loc.id]: e.target.value }))}
                       placeholder="Enter Muse container path (e.g. /media/cartoons) or mount it in Docker"
                     />
@@ -2417,14 +2420,14 @@ function MediaServerStep({
 
       <div className="chips" role="tablist" aria-label="Media server type">
         <button type="button" role="tab" aria-selected={tab === 'plex'} onClick={() => { setTab('plex'); setError(undefined); }}>
-          Plex{detected.some((d) => d.kind === 'plex') ? ' ●' : ''}
+          Plex{detected.some((d) => d.kind === 'plex') && <><span aria-hidden="true"> ●</span><span className="sr-only"> (found)</span></>}
         </button>
         <button type="button" role="tab" aria-selected={tab === 'jellyfin'} onClick={() => { setTab('jellyfin'); setError(undefined); }}>
-          Jellyfin / Emby{detectedJf ? ' ●' : ''}
+          Jellyfin / Emby{detectedJf && <><span aria-hidden="true"> ●</span><span className="sr-only"> (found)</span></>}
         </button>
         {showMusic && (
           <button type="button" role="tab" aria-selected={tab === 'subsonic'} onClick={() => { setTab('subsonic'); setError(undefined); }}>
-            Navidrome{detectedNav ? ' ●' : ''}
+            Navidrome{detectedNav && <><span aria-hidden="true"> ●</span><span className="sr-only"> (found)</span></>}
           </button>
         )}
       </div>
@@ -3002,7 +3005,7 @@ function LibraryAndQualityStep({
                       {bad ? (f.status === 'permission-denied' ? 'Permission denied' : 'Not found in Muse') : 'Reachable'}
                     </StatusPill>
                     {scanOf(f.id)
-                      ? <small className="muted" role="status">{scanText(scanOf(f.id)!)}</small>
+                      ? <small className="muted"><span className="sr-only" role="status">Scanning.</span> {scanText(scanOf(f.id)!)}</small>
                       : <small className="muted">{f.works} {f.works === 1 ? 'title' : 'titles'}</small>}
                   </div>
                   <div className="toolbar">
@@ -4633,6 +4636,7 @@ function DownloadsStep({
                                 type="checkbox"
                                 checked={selectedStackRoots[loc.id] !== false}
                                 onChange={(e) => setSelectedStackRoots((cur) => ({ ...cur, [loc.id]: e.target.checked }))}
+                                aria-label={`Add ${loc.displayName} as a library folder`}
                                 title="Add this folder as a Muse 360 library root"
                               />
                             )}
@@ -4688,6 +4692,7 @@ function DownloadsStep({
                             <input
                               className="input-mono"
                               value={manualMediaPaths[loc.id] ?? ''}
+                              aria-label={`Muse path for ${loc.displayName}`}
                               onChange={(e) => setManualMediaPaths((cur) => ({ ...cur, [loc.id]: e.target.value }))}
                               placeholder="Enter Muse container path (e.g. /data/media/cartoons)"
                             />
@@ -5326,7 +5331,7 @@ function ReadyStep({
             The built-in metadata cache is disabled and no <code>TMDB_API_KEY</code> is set, so Muse 360 will show sample titles until you add a free TMDB API key.
           </p>
           <div className="wizard-inline-add">
-            <input type="password" value={tmdbKey} onChange={(e) => setTmdbKey(e.target.value)} placeholder="Paste TMDB API key" />
+            <input type="password" aria-label="TMDB API key" value={tmdbKey} onChange={(e) => setTmdbKey(e.target.value)} placeholder="Paste TMDB API key" />
             <button className="pill pill-white" disabled={!tmdbKey.trim() || savingKey}>{savingKey ? 'Saving…' : 'Save key'}</button>
           </div>
         </form>

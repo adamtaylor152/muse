@@ -42,7 +42,9 @@ export function ScanStatus({ kind }: { kind?: FolderScan['kind'] }) {
   const folders = scans?.folders.filter((f) => !kind || f.kind === kind) ?? [];
   if (!folders.length && !scans?.matching) return null;
   return (
-    <div className="scan-status" role="status">
+    <div className="scan-status">
+      {/* Read out once when a scan starts or ends, not at every count. */}
+      <p className="sr-only" role="status">{folders.length ? `Scanning ${folders.length === 1 ? folders[0]!.path : `${folders.length} folders`}` : 'Fetching details and artwork'}</p>
       {folders.map((f) => <p key={f.rootId}><code>{f.path}</code> <span>{scanText(f)}</span></p>)}
       {scans!.matching > 0 && <p>Fetching details and artwork for {titles(scans!.matching)}. They appear here as each one is matched.</p>}
     </div>

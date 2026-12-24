@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { announce, api, bytes, useApi } from '../api.ts';
 import { desktopBridge } from '../desktop.ts';
 import { reloadLibrary, toast } from '../library.ts';
+import { useFocusBack } from '../ui.tsx';
 import { Empty, Form, KindTag, LoadError, Panel, StatusPill } from '../settings-primitives.tsx';
 import { scanText, useScans } from '../scan-status.tsx';
 import { del } from './shared.ts';
@@ -26,10 +27,12 @@ export function Folders() {
     roots: { id: string; kind: string; trackedBytes: number; totalBytes: number; freeBytes: number; accessible: boolean }[];
   }>('/storage/overview', ['activity']);
   const [adding, setAdding] = useState(false);
+  useFocusBack(adding);
   const [scanningId, setScanningId] = useState<string | null>(null);
   const scans = useScans();
   const scanOf = (id: string) => scans?.folders.find((f) => f.rootId === id);
   const [remapping, setRemapping] = useState<RootFolderRow | null>(null);
+  useFocusBack(!!remapping);
   const [remapBusyId, setRemapBusyId] = useState<string | null>(null);
   const [remapPatch, setRemapPatch] = useState<{ seq: number; values: Record<string, string> }>();
   const [pathPatch, setPathPatch] = useState<{ seq: number; values: Record<string, string> }>();
@@ -93,7 +96,7 @@ export function Folders() {
       }
     >
       {lensStats && lensStats.totalVol > 0 && (
-        <div className="st-lens-wrap" aria-label="Library storage breakdown">
+        <div className="st-lens-wrap" role="group" aria-label="Library storage breakdown">
           <div className="st-lens-top">
             <strong>Space used by your library</strong>
             <span className="muted tabular">{bytes(lensStats.freeBytes)} free of {bytes(lensStats.totalVol)}</span>
@@ -122,7 +125,7 @@ export function Folders() {
                   {r.readable !== false && r.writable === false && <StatusPill tone="warn">Read-only</StatusPill>}
                 </span>
                 {scanOf(r.id)
-                  ? <small className="muted" role="status">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}. {scanText(scanOf(r.id)!)}</small>
+                  ? <small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}. <span className="sr-only" role="status">Scanning.</span> {scanText(scanOf(r.id)!)}</small>
                   : <small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}, {r.works} {r.works === 1 ? 'title' : 'titles'}</small>}
                 {r.error && <small className="s-problem">{r.error}</small>}
               </div>

@@ -7129,7 +7129,7 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 .move-in-word { font-weight: 600; }
 .move-in-keep, .move-in-skip, .move-in-note-line { color: var(--muted); }
 .move-in-keep .move-in-word, .move-in-skip .move-in-word, .move-in-note-line .move-in-word { font-weight: 500; }
-.move-in-part.is-off ul { opacity: 0.45; }
+.move-in-part.is-off ul, .move-in-part.is-off ul * { color: var(--muted); }
 .move-in-error { margin: 8px 0 0; font-size: 13.5px; color: var(--danger, #ff8f8f); }
 .move-in-go { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; padding-top: 16px; border-top: 1px solid var(--hairline); }
 @media (max-width: 560px) {
