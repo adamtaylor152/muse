@@ -270,9 +270,11 @@ async function loadCatalog(): Promise<Catalog> {
 
 let cache: Promise<Catalog> | undefined;
 
-export function useCatalog(): Catalog | undefined {
+/** What is trending, popular and coming soon. `wanted` false puts off asking until it turns true. */
+export function useCatalog(wanted = true): Catalog | undefined {
   const [catalog, setCatalog] = useState<Catalog>();
   useEffect(() => {
+    if (!wanted) return;
     let alive = true;
     const req = (cache ??= loadCatalog().then((c) => {
       // Never lock the entire browser session into offline sample mode after a transient startup 429/503.
@@ -283,7 +285,7 @@ export function useCatalog(): Catalog | undefined {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [wanted]);
   return catalog;
 }
 

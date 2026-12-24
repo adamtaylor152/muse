@@ -4,7 +4,7 @@ import { useState, useSyncExternalStore } from 'react';
 import { api, useApi } from './api.ts';
 import { useMe } from './auth.tsx';
 import { tmdbImg, type Item } from './data.ts';
-import { toast } from './library.ts';
+import { statusOf, toast, useLibrary } from './library.ts';
 import { LogoMark } from './logo.tsx';
 import { MusicCardTile, useMusicWatchlist } from './music.tsx';
 import { Icon, PosterCard, Shelf } from './ui.tsx';
@@ -60,8 +60,11 @@ export function WatchlistButton({ item }: { item: Item }) {
   );
 }
 
-export function WatchlistShelf() {
-  const list = useWatchlist();
+/** `libraryOnly` (Home from the library) shows the watchlist titles that are in the library; the rest stay on the Watchlist page. */
+export function WatchlistShelf({ libraryOnly = false }: { libraryOnly?: boolean }) {
+  const lib = useLibrary();
+  const all = useWatchlist();
+  const list = libraryOnly ? all?.filter((w) => statusOf(toItem(w), lib) !== 'none') : all;
   if (!list?.length) return null;
   return <Shelf title="Your watchlist" more={{ to: '/watchlist', label: 'All' }}>{list.slice(0, 20).map((w) => <PosterCard key={`${w.type}-${w.tmdbId}`} item={toItem(w)} />)}</Shelf>;
 }

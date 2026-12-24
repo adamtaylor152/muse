@@ -292,6 +292,9 @@ img.avatar { object-fit: cover; flex: none; background: var(--surface-2); }
 
 /* ---------- Shelves ---------- */
 .shelves { position: relative; z-index: 1; margin-top: -6vh; display: grid; grid-template-columns: minmax(0, 1fr); gap: 40px; padding-bottom: 64px; }
+/* Home from the library with nothing to feature yet: no hero above, so the rows start below the bar. */
+.shelves-plain { margin-top: 0; padding-top: calc(var(--nav-h) + 40px); }
+.home-empty { margin: 0; padding: 0 var(--gutter); max-width: 60ch; }
 .shelf-head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 var(--gutter); margin-bottom: 12px; }
 .genre-row { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: baseline; gap: 12px; padding: 0 var(--gutter); margin-bottom: 12px; }
 .shelf h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }

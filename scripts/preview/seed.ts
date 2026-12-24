@@ -312,6 +312,8 @@ for (const p of WATCH) {
   await db.query(`update app_user set plex_id = $2, avatar = null, share_activity = true where username = $1`, [p.name, p.account]);
 }
 await setSetting(db, 'plex.ownerId', '9001');
+// The demo's first screen shows only what is in its own library: open films and made-up titles.
+await setSetting(db, 'home.libraryOnly', true);
 await setAccountToken(db, 'preview-owner'); // the owner's plex.tv account, answered by the stand-in (sharing on the People screen)
 await savePlexToken(db, (await db.query<{ id: string }>(`select id from app_user where username = $1`, [owner])).rows[0]!.id, 'preview-owner'); // so Mark watched reaches the stand-in Plex
 const { rows: [plex] } = await db.query<{ id: string }>(`insert into media_server (kind, name, settings) values ('plex', 'Living Room Plex', $1) returning id`,

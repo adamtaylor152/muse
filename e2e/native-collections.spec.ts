@@ -129,3 +129,28 @@ test('an admin checks what moving in from Plex would change, then brings in the 
   await expect(panel.getByRole('region', { name: 'Collections' })).toContainText('Nothing changed');
   await expect(panel).toContainText('Last brought in on');
 });
+
+// Home from the library (Settings → Libraries → Home screen). Here for the shared sign-in, like the test above.
+test('Home is built from library titles once an admin turns that on', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/settings?s=libraries');
+  const toggle = page.getByRole('switch', { name: 'Build Home from your libraries' });
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+
+  try {
+    // Nothing is asked of the trending catalogue while Home loads.
+    const outside: string[] = [];
+    page.on('request', (r) => { if (/\/api\/(tmdb|popular)\b/.test(r.url())) outside.push(r.url()); });
+    await page.goto('/#/');
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Films', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Recently added' })).toBeVisible();
+    for (const row of ['Trending this week', 'Coming soon', /^Popular on Muse 360/, /^Because you watched/]) await expect(page.getByRole('heading', { name: row })).toHaveCount(0);
+    expect(outside).toEqual([]);
+  } finally {
+    // Off again, for the specs that follow and for a second run of this one.
+    expect((await page.request.put('/api/settings/home', { data: { libraryOnly: false } })).ok()).toBeTruthy();
+  }
+});

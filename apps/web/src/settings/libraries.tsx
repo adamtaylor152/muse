@@ -1,7 +1,7 @@
 import { useId, useState } from 'react';
 import { api, useApi } from '../api.ts';
 import { reloadLibrary, toast } from '../library.ts';
-import { Empty, Form, LoadError, Panel, StatusPill } from '../settings-primitives.tsx';
+import { Empty, Form, LoadError, Panel, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
 
 // ---------- Libraries: named groups of folders of one kind ----------
 type Kind = 'movie' | 'series' | 'music';
@@ -166,6 +166,34 @@ export function Libraries() {
             Open {loose.map((x, i) => <span key={x.href}>{i > 0 && (i === loose.length - 1 ? ' or ' : ', ')}<a href={x.href}>{x.label}</a> ({x.n.toLocaleString()})</span>)}, filter by “No root folder”, select the titles and choose a folder for them.
           </p>
         </div>
+      )}
+    </Panel>
+  );
+}
+
+/** Whether Home is built from the household's own titles or from what is trending elsewhere. */
+export function HomeScreen() {
+  const { data, error, reload, setData } = useApi<{ libraryOnly: boolean }>('/settings/home');
+  const [saving, setSaving] = useState(false);
+  const set = async (libraryOnly: boolean) => {
+    setSaving(true);
+    try {
+      setData(await api<{ libraryOnly: boolean }>('/settings/home', { method: 'PUT', json: { libraryOnly } }));
+      toast(libraryOnly ? 'Home now shows titles from your libraries.' : 'Home now shows what is trending too.');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <Panel title="Home screen">
+      {!data ? (error ? <LoadError what="the Home screen setting" error={error} retry={reload} /> : null) : (
+        <SettingSwitch
+          name="homeLibraryOnly" label="Build Home from your libraries"
+          hint="The featured titles and the rows on Home come from films and shows you have. When off, Home also shows what is trending, popular and coming soon elsewhere."
+          checked={data.libraryOnly} disabled={saving} onChange={(on) => void set(on)}
+        />
       )}
     </Panel>
   );
