@@ -1127,7 +1127,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
         const { rows: [row] } = await db.query<{ metadata: Record<string, unknown> | null; album_mbid: string | null }>(
           `select w.metadata,
                   (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' limit 1) as album_mbid
-             from work w where w.id = $1`,
+             from work w where w.id = $1 and w.kind in ('artist', 'album', 'track')`,
           [id],
         ).catch(() => ({ rows: [] }));
         const url = row ? coverUrlOf(row.metadata, row.album_mbid) : null;

@@ -99,12 +99,13 @@ export async function canAccessFile(db: Db, user: Viewer | undefined | null, fil
   return !!rowCount;
 }
 
-/** Music has no per-title filter yet: a restricted person reaches the music routes only if they may see every music library. */
+/** Music has no per-title filter yet: a restricted person reaches the music routes only if there is a music library and they may see every one. */
 export async function canUseMusic(db: Db, user: Viewer | undefined | null): Promise<boolean> {
   const libraries = scopeFor(user)?.libraries;
   if (!libraries) return true;
-  const { rowCount } = await db.query(`select 1 from library where kind = 'music' and id::text <> all ($1::text[]) limit 1`, [libraries]);
-  return !rowCount;
+  // At least one music library, and every one of them granted.
+  const { rows: [r] } = await db.query<{ ok: boolean }>(`select coalesce(bool_and(id::text = any ($1::text[])), false) as ok from library where kind = 'music'`, [libraries]);
+  return r!.ok;
 }
 
 // ---------- Routes a library-restricted person may call ----------

@@ -128,10 +128,13 @@ async function playUrlMap(db: pg.Pool, workIds: string[]): Promise<Map<string, s
 export async function buildNewsletterPayload(
   db: pg.Pool,
   cfg: NewsletterConfig,
-  opts: { ratingCap?: string | null } = {},
+  opts: { ratingCap?: string | null; libraries?: string[] | null } = {},
 ): Promise<NewsletterPayload> {
   const ratingCap = cfg.respectRatingCaps ? (opts.ratingCap ?? null) : null;
   const allowed = allowedRatings(ratingCap);
+  // The libraries the recipient is limited to (null: all). A title in no library is left out for them, as everywhere else.
+  const libraries = opts.libraries ?? null;
+  const inLibraries = (p: string) => `(${p}::text[] is null or exists (select 1 from root_folder rf where rf.id = w.root_folder_id and rf.library_id::text = any (${p}::text[])))`;
 
   const [recentRes, leavingRes] = await Promise.all([
     db.query<{
@@ -166,10 +169,11 @@ export async function buildNewsletterPayload(
            or w.kind = 'album'
            or coalesce(tmdb_certification(s.payload), w.metadata->>'certification') = any ($2::text[])
          )
+         and ${inLibraries('$3')}
        group by w.id, s.payload
        order by max(f.imported_at) desc
        limit 120`,
-      [cfg.lookbackDays, allowed],
+      [cfg.lookbackDays, allowed, libraries],
     ),
     cfg.includeLeavingSoon
       ? db.query<{
@@ -188,9 +192,10 @@ export async function buildNewsletterPayload(
            left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
            where ri.status = 'queued'
              and ($1::text[] is null or coalesce(tmdb_certification(s.payload), w.metadata->>'certification') = any ($1::text[]))
+             and ${inLibraries('$3')}
            order by ri.expires_at asc
            limit $2`,
-          [allowed, cfg.maxItemsPerSection],
+          [allowed, cfg.maxItemsPerSection, libraries],
         )
       : Promise.resolve({ rows: [] as { workId: string; title: string; year: number | null; kind: string; expiresAt: Date; posterPath: string | null }[] }),
   ]);
@@ -375,9 +380,11 @@ export async function sendNewsletterDigest(
   }
 
   const { rows: channels } = await db.query<{
-    id: string; name: string; kind: string; config: ChannelConfig; user_id: string | null; rating_cap: string | null;
+    id: string; name: string; kind: string; config: ChannelConfig; user_id: string | null; rating_cap: string | null; libraries: string[] | null;
   }>(
-    `select c.id, c.name, c.kind, c.config, c.user_id, u.rating_cap
+    `select c.id, c.name, c.kind, c.config, c.user_id, u.rating_cap,
+            case when u.library_access = 'selected' and not ('admin' = any (u.roles))
+                 then coalesce((select array_agg(ul.library_id::text order by ul.library_id) from user_library ul where ul.user_id = u.id), '{}') end as libraries
      from notification_channel c
      left join app_user u on u.id = c.user_id
      where c.enabled and 'media.digest' = any (c.event_types)`,
@@ -401,10 +408,12 @@ export async function sendNewsletterDigest(
 
   for (const ch of channels) {
     const capKey = cfg.respectRatingCaps && ch.rating_cap ? ch.rating_cap.toUpperCase() : '';
-    let payload = payloadCache.get(capKey);
+    // Library limits always apply (they are access, not a preference like respectRatingCaps).
+    const cacheKey = ch.libraries ? `${capKey}|${ch.libraries.join(',')}` : capKey;
+    let payload = payloadCache.get(cacheKey);
     if (!payload) {
-      payload = await buildNewsletterPayload(db, cfg, { ratingCap: capKey || null });
-      payloadCache.set(capKey, payload);
+      payload = await buildNewsletterPayload(db, cfg, { ratingCap: capKey || null, libraries: ch.libraries });
+      payloadCache.set(cacheKey, payload);
     }
     if (!payload.itemCount && !opts.force) continue;
 

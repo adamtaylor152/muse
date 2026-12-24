@@ -212,7 +212,7 @@ test('a scan writes stream rows next to file.facts; the API serves tracks and ke
     const headers = { cookie: String(login.headers['set-cookie']).split(';')[0]! };
     assert.equal((await app.inject({ url: `/api/files/${scanned.id}/streams`, headers })).statusCode, 404);
     assert.equal((await app.inject({ url: `/api/files/${scanned.id}/keyframes`, headers })).statusCode, 404);
-    assert.deepEqual((await app.inject({ url: `/api/works/${work!.id}/streams`, headers })).json(), []);
+    assert.equal((await app.inject({ url: `/api/works/${work!.id}/streams`, headers })).statusCode, 404, 'a title they may not see answers like one that does not exist');
     await db.query(`delete from app_user where username = 'kid'`);
   } finally {
     await app.close();

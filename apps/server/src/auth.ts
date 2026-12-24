@@ -11,7 +11,7 @@ import { accountToken, plexClientId as installClientId, saveJellyfinToken, saveP
 import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
-import { canAccessFile, canAccessWork, canUseMusic, idCheckFor, isLibraryRestricted, restrictedMayCall } from './access.ts';
+import { canAccessFile, canAccessWork, canUseMusic, idCheckFor, isLibraryRestricted, restrictedMayCall, scopeFor } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** How invites are emailed (tests swap it). */
@@ -323,7 +323,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
  * Sets which libraries a person may see: 'all', or 'selected' with exactly `libraryIds` (replacing any earlier list).
  * Sending only `libraryIds` implies 'selected'. Returns 'ok', 'no user', or the reason it was refused.
  */
-export async function setLibraryAccess(db: pg.Pool, userId: string, mode: 'all' | 'selected' | undefined, libraryIds: string[] | undefined): Promise<string> {
+export async function setLibraryAccess(db: pg.Pool, userId: string, mode: 'all' | 'selected' | undefined, libraryIds: string[] | undefined, rolesAfter?: string[]): Promise<string> {
   const access = mode ?? 'selected';
   if (access === 'selected' && !libraryIds) return 'Send libraryIds with the libraries this person may see';
   const c = await db.connect();
@@ -331,7 +331,7 @@ export async function setLibraryAccess(db: pg.Pool, userId: string, mode: 'all' 
     await c.query('begin');
     const { rows: [u] } = await c.query<{ roles: string[] }>(`select roles from app_user where id = $1 for update`, [userId]);
     if (!u) { await c.query('rollback'); return 'no user'; }
-    if (access === 'selected' && u.roles.includes('admin')) { await c.query('rollback'); return 'Admins always see every library'; }
+    if (access === 'selected' && (rolesAfter ?? u.roles).includes('admin')) { await c.query('rollback'); return 'Admins always see every library'; }
     await c.query(`update app_user set library_access = $2 where id = $1`, [userId, access]);
     await c.query(`delete from user_library where user_id = $1`, [userId]);
     if (access === 'selected' && libraryIds!.length) {
@@ -378,15 +378,18 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
         || (req.method === 'POST' && /^\/api\/music\/(autoplay\/next|dj\/(session|smart-shuffle)|sonic\/(adventure|vibe))$/.test(path));
       if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
     }
-    // Someone limited to chosen libraries reaches only the routes access.ts lists, and a title or file named in
-    // the path is checked here, before any handler runs. Unknown and forbidden ids answer alike (404).
+    // Someone limited to chosen libraries reaches only the routes access.ts lists.
     if (isLibraryRestricted(req.user)) {
       const route = req.routeOptions.url ?? path;
       const verdict = restrictedMayCall(req.method, route);
       if (verdict === 'deny' || (verdict === 'music' && !(await canUseMusic(db, req.user)))) {
         return reply.code(403).send({ error: 'Your account does not have access to this' });
       }
-      const check = idCheckFor(route);
+    }
+    // A title or file named in the path is checked here for anyone with a limit (libraries or rating), before any
+    // handler runs. Unknown and forbidden ids answer alike (404).
+    if (scopeFor(req.user)) {
+      const check = idCheckFor(req.routeOptions.url ?? path);
       const id = (req.params as { id?: string } | undefined)?.id ?? '';
       if (check === 'work' && !(await canAccessWork(db, req.user, id))) return reply.code(404).send({ error: 'Not found' });
       if (check === 'file' && !(await canAccessFile(db, req.user, id))) return reply.code(404).send({ error: 'File not found' });
@@ -1228,7 +1231,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       if (req.user?.id === req.params.id && u && u.n === 0) return reply.code(400).send({ error: 'Set a password first, so you can still sign in.' });
     }
     if (b.libraryAccess !== undefined || b.libraryIds !== undefined) {
-      const saved = await setLibraryAccess(db, req.params.id, b.libraryAccess, b.libraryIds);
+      const saved = await setLibraryAccess(db, req.params.id, b.libraryAccess, b.libraryIds, b.roles);
       if (saved !== 'ok') return reply.code(saved === 'no user' ? 404 : 400).send({ error: saved === 'no user' ? 'User not found' : saved });
       authEvents.emit('user-revoked', req.params.id); // open event streams reconnect under the new access
     }

@@ -42,6 +42,8 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   };
   const open = await title('movie', 'Open Film', filmsFolder, '/films/open.mkv');
   const secret = await title('movie', MARKER, vaultFolder, SECRET_PATH);
+  await db.query(`update work set tags = '{vault-only-tag}', genres = '{Vaultcore}', year = 1931 where id = $1`, [secret.id]);
+  await db.query(`update work set year = 2020 where id = $1`, [open.id]);
   const loose = await title('movie', 'No Folder Film', null, '/elsewhere/loose.mkv');
   await title('artist', 'An Artist', musicFolder, '/records/a.flac');
 
@@ -54,6 +56,7 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await patch(noneId, { libraryAccess: 'selected', libraryIds: [] })).statusCode, 200);
   assert.equal((await patch(guestId, { libraryAccess: 'selected', libraryIds: [randomUUID()] })).statusCode, 400, 'an unknown library is refused');
   assert.equal((await patch(adminId, { libraryAccess: 'selected', libraryIds: [films] })).statusCode, 400, 'an admin cannot be restricted');
+  assert.equal((await patch(mumId, { roles: ['admin'], libraryAccess: 'selected', libraryIds: [films] })).statusCode, 400, 'nor someone being made one');
   const listed = (await app.inject({ url: '/api/users', headers: admin })).json() as { username: string; libraryAccess: string; libraryIds: string[] | null }[];
   const row = (n: string) => listed.find((u) => u.username === n)!;
   assert.deepEqual([row('guest').libraryAccess, row('guest').libraryIds], ['selected', [films]]);
@@ -75,6 +78,13 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.deepEqual(titles((await get('/api/library/search?q=Zyxquorn', guest)).json()), []);
   const page = (await get('/api/library/page?type=movie', guest)).json();
   assert.deepEqual([page.total, titles(page.items)], [1, ['Open Film']]);
+  assert.deepEqual([page.decades, page.genres, page.tags], [[2020], [], []], 'filters offer nothing from hidden titles');
+  // An API key carries the same limit as the session.
+  await db.query(`update app_user set api_key = $2 where id = $1`, [guestId, createHash('sha256').update('guest-key').digest('hex')]);
+  const byKey = { 'x-api-key': 'guest-key' };
+  assert.deepEqual(titles((await app.inject({ url: '/api/library', headers: byKey })).json()), ['Open Film']);
+  assert.equal((await app.inject({ url: `/api/works/${secret.id}`, headers: byKey })).statusCode, 404);
+  assert.equal((await app.inject({ url: '/api/stats', headers: byKey })).statusCode, 403);
   assert.deepEqual((await get('/api/libraries', guest)).json().map((l: { name: string }) => l.name), ['Films'], 'only their libraries are named');
   assert.equal((await get(`/api/libraries/${vault}`, guest)).statusCode, 404);
   assert.deepEqual((await get('/api/libraries', none)).json(), []);
@@ -139,12 +149,15 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   // ----- music: all of it or none of it -----
   assert.equal(await canUseMusic(db, g), false);
   assert.equal((await get('/api/music/overview', guest)).statusCode, 403);
+  // (the sweep above called POST /api/me/api-key, which issued a new key)
   await db.query(`update app_user set api_key = $2 where id = $1`, [guestId, createHash('sha256').update('guest-key').digest('hex')]);
   const ping = async () => (await app.inject({ url: '/rest/ping.view?f=json&apiKey=guest-key' })).json()['subsonic-response'] as { status: string; error?: { code: number } };
   assert.deepEqual([(await ping()).status, (await ping()).error?.code], ['failed', 50], 'the music apps API applies the same rule');
   assert.equal((await patch(guestId, { libraryIds: [films, music] })).statusCode, 200);
   assert.notEqual((await get('/api/music/overview', guest)).statusCode, 403);
   assert.equal((await ping()).status, 'ok');
+  const cover = (id: string) => app.inject({ url: `/rest/getCoverArt.view?f=json&apiKey=guest-key&id=${id}` });
+  assert.equal((await cover(secret.id)).statusCode, 404, 'cover art answers for music only');
 
   // ----- revoking takes effect on the next request; lifting the restriction restores everything -----
   assert.equal((await patch(guestId, { libraryIds: [music] })).statusCode, 200);
@@ -154,10 +167,22 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await get('/api/calendar', guest)).statusCode, 200);
   // Deleting a library removes the grant, never widens access.
   assert.equal((await patch(guestId, { libraryAccess: 'selected', libraryIds: [films] })).statusCode, 200);
+  // The newsletter is built for the reader's libraries.
+  const { buildNewsletterPayload } = await import('../src/newsletter.ts');
+  const { getNewsletterConfig } = await import('../src/newsletter.ts');
+  const news = JSON.stringify(await buildNewsletterPayload(db, await getNewsletterConfig(db), { libraries: [films] }));
+  assert.ok(news.includes('Open Film') && !news.includes(MARKER), 'the newsletter leaves hidden titles out');
+  assert.ok(JSON.stringify(await buildNewsletterPayload(db, await getNewsletterConfig(db), {})).includes(MARKER));
   await db.query(`update work set root_folder_id = null where root_folder_id = $1`, [filmsFolder]);
   await db.query(`delete from root_folder where id = $1`, [filmsFolder]);
   await db.query(`delete from library where id = $1`, [films]);
   assert.deepEqual((await get('/api/library', guest)).json(), []);
+  // With no music library at all, a restricted person has no music routes.
+  await db.query(`update work set root_folder_id = null where root_folder_id = $1`, [musicFolder]);
+  await db.query(`delete from root_folder where id = $1`, [musicFolder]);
+  await db.query(`delete from library where kind = 'music'`);
+  assert.equal(await canUseMusic(db, { ...g, libraryIds: [] }), false);
+  assert.equal((await get('/api/music/overview', guest)).statusCode, 403);
   await app.close();
 });
 
