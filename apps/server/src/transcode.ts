@@ -5,7 +5,7 @@
 // In this process for now; everything goes through the object createTranscoder returns, so it can move to a worker.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
+import { recordLog } from './diagnostics.ts';
 import { createHardware, HARDWARE, testEncode, type HardwareChoice, type HardwareId, type HardwareState } from './hwaccel.ts';
 import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
@@ -144,10 +145,10 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
     : plan.audio === 'aac' ? ['-c:a', 'aac', '-ac', '2', '-b:a', `${AUDIO_KBPS}k`] : [];
   return [
     '-nostdin', '-v', 'error', ...(hw?.input() ?? []),
-    ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-i', t.path,
+    ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-protocol_whitelist', 'file', '-i', t.path,
     // Subtitles drawn in are read from the file a second time, from a little earlier: one that came on screen before
     // this run's first frame is then still there, as it would be in a run from the start.
-    ...(burn != null ? [...(at > 0 ? ['-ss', Math.max(0, at - BURN_LEAD_SEC).toFixed(3)] : []), '-copyts', '-start_at_zero', '-i', t.path] : []),
+    ...(burn != null ? [...(at > 0 ? ['-ss', Math.max(0, at - BURN_LEAD_SEC).toFixed(3)] : []), '-copyts', '-start_at_zero', '-protocol_whitelist', 'file', '-i', t.path] : []),
     '-map', burn != null ? '[out]' : `0:${plan.videoStreamIndex}`, ...(plan.audioStreamIndex != null ? ['-map', `0:${plan.audioStreamIndex}`] : []),
     '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
     ...video, ...audio,
@@ -224,19 +225,49 @@ const MAX_PER_PERSON = 3; // and never every slot the server has: see create()
 const FREE_SEGMENTS = 12;
 const IDLE_KILL_MS = 45_000, IDLE_REMOVE_MS = 15 * 60_000, SEGMENT_TIMEOUT_MS = 60_000;
 
-export const transcodeRoot = () => process.env.MUSE_TRANSCODE_DIR?.trim() || join(tmpdir(), 'muse-transcode');
+/** Where converted video goes: the folder named in MUSE_TRANSCODE_DIR, else the default, else the private folder used in its place (below). */
+export const transcodeRoot = () => process.env.MUSE_TRANSCODE_DIR?.trim() || inPlaceOfDefault || join(tmpdir(), 'muse-transcode');
+let inPlaceOfDefault: string | undefined;
+const oursAlone = (path: string) => {
+  try {
+    const s = lstatSync(path);
+    return s.isDirectory() && (typeof process.getuid !== 'function' || s.uid === process.getuid());
+  } catch { return false; }
+};
 
 let instances = 0;
 const swept = new Set<string>();
 
 export function createTranscoder(opts: TranscoderOptions = {}) {
   const now = opts.now ?? Date.now;
-  const root = opts.root ?? transcodeRoot();
+  let root = opts.root ?? transcodeRoot();
   // Folders are named <process id>.<n>. Left behind by a server that crashed: those of processes that no longer exist,
   // and those under this process's id from before it started. An ffmpeg that outlived such a server fails on its next
   // write, once its folder is gone, and exits (one that was paused at the time stays until the machine restarts).
-  mkdirSync(root, { recursive: true });
+  // The folder holds what people are watching, and only folders with our own kind of name are ever removed from it.
+  // One the admin named (MUSE_TRANSCODE_DIR) is theirs to arrange: it may be a link or a share with its own owner.
+  // The default sits in the shared temporary folder, where anyone can leave something under that name first, so it
+  // must be a real folder of ours alone (0700); when it is not, a fresh private one is used instead and the server
+  // carries on.
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (opts.root === undefined && process.env.MUSE_TRANSCODE_DIR?.trim()) {
+    try { chmodSync(root, 0o700); } catch { /* a share that keeps its own permissions */ }
+  } else {
+    try {
+      if (!oursAlone(root)) throw new Error('not ours');
+      if (process.platform !== 'win32') chmodSync(root, 0o700);
+    } catch {
+      const was = root;
+      // One made at an earlier start is used again, so what a crashed server left in it is found and removed below.
+      const earlier = readdirSync(tmpdir()).filter((n) => /^muse-transcode-[A-Za-z0-9]{6}$/.test(n)).map((n) => join(tmpdir(), n)).find(oursAlone);
+      root = earlier ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
+      if (process.platform !== 'win32') chmodSync(root, 0o700);
+      if (opts.root === undefined) inPlaceOfDefault = root; // the settings page and the health check look where the video is
+      recordLog('warn', 'transcode', `The converting folder ${was} is a link, belongs to someone else or cannot be made private. Using ${root} instead; set MUSE_TRANSCODE_DIR to a folder of Muse's own.`);
+    }
+  }
   if (!swept.has(root)) for (const name of readdirSync(root)) {
+    if (!/^\d+(\.\d+)?$/.test(name)) continue;
     const pid = Number(name.split('.')[0]);
     let alive = Number.isInteger(pid) && pid !== process.pid;
     if (alive) try { process.kill(pid, 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; }
@@ -244,7 +275,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   }
   swept.add(root);
   const mine = join(root, `${process.pid}.${instances++}`);
-  mkdirSync(mine, { recursive: true });
+  mkdirSync(mine, { recursive: true, mode: 0o700 });
 
   const all = new Map<string, Transcode>();
   const file = (t: Transcode, n: number) => join(t.dir, `${n}.m4s`);

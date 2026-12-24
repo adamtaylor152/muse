@@ -6,7 +6,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { canAccessWork, canUseMusic } from './access.ts';
 import { playbackRefusal, policyOf } from './playback-policy.ts';
-import { authClientIp, createAuthRateLimiter, USER_COLS, type User } from './auth.ts';
+import { authClientIp, BROWSER_ONLY, createAuthRateLimiter, isBrowserSession, USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { AUDIO_MIME, cleanMusicTrackTitle, COVER, parseMusicTrackFilename, streamableAudioSql } from './music.ts';
 import { streamAudioWithProfile } from './music-audio.ts';
@@ -547,6 +547,8 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
 
   app.post<{ Body?: { password?: string } }>('/api/me/subsonic-credentials', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    // An app password outlives the key or token that asked for it, and nothing but this route ends it.
+    if (!isBrowserSession(req)) return reply.code(403).send({ error: BROWSER_ONLY });
     const custom = req.body?.password?.trim();
     const password = custom && custom.length >= 8 ? custom.slice(0, 64) : randomBytes(15).toString('base64url');
     const record: SubsonicCred = {

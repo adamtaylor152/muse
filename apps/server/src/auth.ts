@@ -62,6 +62,17 @@ const OIDC_COOKIE = 'muse_oidc_nonce';
 const readCookie = (req: FastifyRequest, name: string) =>
   req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1);
 export const sessionCookie = (req: FastifyRequest) => readCookie(req, COOKIE);
+/**
+ * Signed in by this browser's own session: not an API key, a calendar link or an app's token. Anything that hands out
+ * a new long-lived sign-in (pairing a phone, carrying the session to another address, a first password) asks for this,
+ * so a leaked key cannot be turned into something that outlives it.
+ */
+/** What a route that makes a new way in (a linked account, a key, an app password) answers to an API key or an app's token. */
+export const BROWSER_ONLY = 'Do this from Muse in a browser, signed in as yourself, not with an API key or an app.';
+export const isBrowserSession = (req: FastifyRequest): boolean => {
+  const cookie = sessionCookie(req);
+  return !req.mobileDeviceId && !!cookie && req.sessionTokenHash === hashToken(cookie);
+};
 export const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 
 function shouldSetSecureCookie(req?: FastifyRequest): boolean {
@@ -752,7 +763,14 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const cookie = sessionCookie(req);
     if (cookie) {
       const tokenHash = hashToken(cookie);
-      const { rows: [gone] } = await db.query<{ userId: string; name: string | null; agent: string | null }>(`delete from session where token = $1 returning user_id as "userId", name, user_agent as agent`, [tokenHash]);
+      // Signed stream addresses made for this person stop with the sign-out (a shared computer keeps none that work),
+      // in the same statement that ends the session: one cannot happen without the other, so a sign-out that failed
+      // can be tried again.
+      // ponytail: this ends the person's links on their other devices too; players ask for a new plan. Per-device links if that hurts.
+      const { rows: [gone] } = await db.query<{ userId: string; name: string | null; agent: string | null }>(
+        `with gone as (delete from session where token = $1 returning user_id, name, user_agent),
+              reset as (update app_user set links_reset_at = now() where id in (select user_id from gone))
+         select user_id as "userId", name, user_agent as agent from gone`, [tokenHash]);
       authEvents.emit('session-revoked', tokenHash);
       if (gone) await recordAuthEvent(db, { userId: gone.userId, kind: 'sign-out', device: gone.name ?? describeAgent(gone.agent), address: authClientIp(req) });
     }
@@ -928,8 +946,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   });
 
   // ---------- Linking Plex to an existing account ----------
+  // A linked Plex or Jellyfin account signs in as this person from then on, so linking is done from the person's own
+  // browser session: a leaked API key or app token must not be able to add a sign-in that outlives it.
   app.post('/api/me/plex', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (!isBrowserSession(req)) return reply.code(403).send({ error: BROWSER_ONLY });
     if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
     prunePins();
     const pin = await createPin({ clientId: await plexClientId(), product: 'MUSE', fetch: f });
@@ -938,6 +959,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   });
   app.post<{ Params: { id: string } }>('/api/me/plex/:id', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (!isBrowserSession(req)) return reply.code(403).send({ error: BROWSER_ONLY });
     if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
     prunePins();
     const pinId = Number(req.params.id);
@@ -979,6 +1001,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (!isBrowserSession(req)) return reply.code(403).send({ error: BROWSER_ONLY });
     if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
     const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; settings: { url: string } }>(
       `select kind, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`,
@@ -1070,6 +1093,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     schema: { params: { type: 'object', properties: { id: { type: 'string', pattern: '^\\d{1,12}$' } } }, body: { type: ['object', 'null'], additionalProperties: false, properties: { pin: { type: 'string', pattern: '^\\d{4}$' } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (!isBrowserSession(req)) return reply.code(403).send({ error: BROWSER_ONLY });
     if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
     // A Plex Home profile is a separate account here, without this person's playback rules: not a way around them.
     if (Object.keys(req.user.playback ?? {}).length) return reply.code(403).send({ error: 'Your account has playback limits, so it cannot switch to a Plex Home profile here.' });
@@ -1117,12 +1141,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     await clampProfiles(db, id, nextCap);
     await savePlexToken(db, id, token, pu);
     // The browser's session becomes the profile's: the old one ends.
-    const cookie = sessionCookie(req);
-    if (cookie) {
-      const oldHash = hashToken(cookie);
-      await db.query(`delete from session where token = $1`, [oldHash]);
-      authEvents.emit('session-revoked', oldHash);
-    }
+    // As when switching Muse's own profiles, stream addresses made as the person left stop here, in the statement
+    // that ends their session.
+    const oldHash = hashToken(sessionCookie(req) ?? '');
+    await db.query(`with gone as (delete from session where token = $1) update app_user set links_reset_at = now() where id = $2`, [oldHash, req.user.id]);
+    authEvents.emit('session-revoked', oldHash);
     await startSession(db, reply, id, req);
     return { ok: true, username: pu.username || profile.username };
   });
@@ -1144,6 +1167,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     }
     const { rows: [u] } = await db.query<{ password_hash: string | null }>(`select password_hash from app_user where id = $1`, [req.user.id]);
     if (u?.password_hash && !(await checkPassword(req.body.current ?? '', u.password_hash))) return reply.code(401).send({ error: 'Your current password is wrong' });
+    // A first password has no current one to prove who is asking, so it is set only from the person's own browser session.
+    if (!u?.password_hash && !isBrowserSession(req)) return reply.code(403).send({ error: 'Set your first password from Muse in a browser, signed in as yourself.' });
     await db.query(`update app_user set password_hash = $2 where id = $1`, [req.user.id, await hashPassword(req.body.password)]);
     // Revoke all other browser sessions and mobile device tokens on password change.
     const currentHash = req.sessionTokenHash ?? '';
@@ -1430,9 +1455,19 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   /** A fresh personal API key, shown once. */
   app.post('/api/me/api-key', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (!isBrowserSession(req)) return reply.code(403).send({ error: BROWSER_ONLY });
     const key = randomBytes(24).toString('base64url');
     await db.query(`update app_user set api_key = $2 where id = $1`, [req.user.id, hashToken(key)]);
     return { apiKey: key };
+  });
+
+  /** Ends the caller's API key (a new one is made with POST). */
+  app.delete('/api/me/api-key', async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    // A key ends itself, not the one made since: a request it sent just before it was replaced leaves the new key be.
+    const sent = req.headers['x-api-key'];
+    await db.query(`update app_user set api_key = null where id = $1 and ($2::text is null or api_key = $2)`, [req.user.id, typeof sent === 'string' ? hashToken(sent) : null]);
+    return { ok: true };
   });
 
   /**

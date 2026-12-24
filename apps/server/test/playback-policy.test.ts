@@ -135,7 +135,7 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   ], [403, 403, 403, 403, 403, 403]);
   // Which addresses are home: private networks and this machine; not carrier or overlay ranges, not public IPv6.
   assert.deepEqual([await from({}, '192.168.1.20'), await from({}, '10.1.2.3'), await from({}, 'fd00::1'), await from({}, '::ffff:192.168.1.20')], [200, 200, 200, 200]);
-  assert.deepEqual([await from({}, '100.64.1.2'), await from({}, '2001:db8::1'), await from({}, '::ffff:203.0.113.9'), await from({}, 'fc::1')], [403, 403, 403, 403]);
+  assert.deepEqual([await from({}, '100.64.1.2'), await from({}, '2001:db8::1'), await from({}, '::ffff:203.0.113.9'), await from({}, 'fc::1'), await from({}, 'fd7a:115c:a1e0::12')], [403, 403, 403, 403, 403]);
   // Behind a reverse proxy named in MUSE_TRUSTED_PROXIES: the viewer is the last forwarded address that is not the proxy.
   process.env.MUSE_TRUSTED_PROXIES = '127.0.0.1, 172.18.0.0/16';
   try {

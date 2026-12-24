@@ -110,9 +110,13 @@ for (const [net, bits] of [['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 
 HOME.addAddress('::1', 'ipv6');
 HOME.addSubnet('fc00::', 7, 'ipv6');
 HOME.addSubnet('fe80::', 10, 'ipv6');
+// Tailscale's IPv6 range sits inside the private one, and like its IPv4 range it is somewhere else, not home.
+const OVERLAY = new BlockList();
+OVERLAY.addSubnet('fd7a:115c:a1e0::', 48, 'ipv6');
 const inList = (list: BlockList, ip: string) => {
   const a = ip.trim().replace(/^::ffff:/i, '');
   const family = isIP(a);
+  if (list === HOME && family === 6 && OVERLAY.check(a, 'ipv6')) return false;
   return family !== 0 && list.check(a, family === 4 ? 'ipv4' : 'ipv6');
 };
 

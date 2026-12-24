@@ -210,10 +210,12 @@ test('Audio analysis worker, album loudness rollup, audio-meta API, adaptive tra
       assert.equal(trRes.rawPayload.length, 1024);
 
       // 4. OpenSubsonic exposes replayGain & transcodeOffset extension
+      // An app password is made from the person's own browser session, not with an API key.
+      const signedIn = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'alice', password: 'password123' } });
       const credRes = await app.inject({
         method: 'POST',
         url: '/api/me/subsonic-credentials',
-        headers: adminHeaders,
+        headers: { cookie: String(signedIn.headers['set-cookie']).split(';')[0]! },
         payload: { password: 'subsonic-test-pass' },
       });
       assert.equal(credRes.statusCode, 200);

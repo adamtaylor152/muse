@@ -44,7 +44,7 @@ import {
   type SyncTombstoneDto,
   type SyncTrackDto,
 } from '@muse/music-protocol';
-import { authClientIp, authEvents, can, checkPassword, hashToken, recordAuthEvent, revokeLeftovers, USER_COLS, type User } from './auth.ts';
+import { authClientIp, authEvents, can, checkPassword, hashToken, isBrowserSession, recordAuthEvent, revokeLeftovers, USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { COVER, streamableAudioSql } from './music.ts';
 import { resolveLanBaseUrl } from './music-connect.ts';
@@ -422,6 +422,9 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
   }>('/api/music/mobile/pair', {
     schema: { body: MOBILE_PAIR_CREATE_BODY_SCHEMA },
   }, async (req, reply) => {
+    // A pairing code signs a phone in for months: the person's own browser session or one of their signed-in apps
+    // (each shows on the Devices page and can be signed out there) may make one, an API key or a calendar link may not.
+    if (req.user && !isBrowserSession(req) && !req.mobileDeviceId) return reply.code(403).send({ error: 'Pair a device from Muse in a browser or a signed-in app, not with an API key.' });
     const info = await buildDiscoveryInfo(req, {
       serverName: req.body?.serverName,
       lanUrl: req.body?.lanUrl,
