@@ -238,7 +238,9 @@ test('a playback session records how and why its stream is converted, and the st
 
   // A change of quality: a new stream, the same session.
   await db.query(`update file set size = 10000000 where id = $1`, [copied]); // 4 Mbps
-  const low = (await begin(copied, 'ana', { maxKbps: 700 })).json() as { id: string; decision: string; reasons: { code: string }[] };
+  const lowMade = await begin(copied, 'ana', { maxKbps: 700 });
+  assert.equal(lowMade.statusCode, 201, lowMade.body);
+  const low = lowMade.json() as { id: string; decision: string; reasons: { code: string }[] };
   assert.deepEqual([low.decision, low.reasons.map((r) => r.code)], ['transcode', ['container', 'audio-codec', 'quality']]);
   await db.query(`update file set size = 1000 where id = $1`, [copied]);
   const moved = (await call('POST', `/api/playback/sessions/${s.id}/progress`, 'ana', { positionMs: 1000, transcodeId: low.id })).json();
