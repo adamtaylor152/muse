@@ -1,5 +1,6 @@
 // Sharing the owner's Plex and Jellyfin/Emby servers from MUSE: who can see which libraries, read live from the server
 // (nothing is kept here, so it can't drift), changed per person, provisioned or granted with an invite, and revoked with the account.
+import { capTop } from './access.ts';
 import { explainFailure } from './explain.ts';
 import {
   HttpError,
@@ -61,7 +62,9 @@ export function ratingCapToJellyfinMax(cap: string | null | undefined): number |
   if (!cap) return null;
   // TV caps too: an unmapped cap would create the account with no parental limit at all.
   const map: Record<string, number> = { G: 1, 'TV-Y': 1, 'TV-G': 1, 'TV-Y7': 4, PG: 5, 'TV-PG': 5, 'PG-13': 8, 'TV-14': 8, R: 9, 'TV-MA': 9, 'NC-17': 10 };
-  return map[cap.toUpperCase()] ?? null;
+  // A limit in another country's system ("GB:12") goes over as the highest US film rating for the same age.
+  const us = cap.includes(':') ? capTop(cap).movie ?? 'G' : cap.toUpperCase();
+  return map[us] ?? null;
 }
 
 async function ownerJellyfinServer(db: pg.Pool, f?: Fetch, serverId?: string) {

@@ -49,12 +49,12 @@ const chrome = { containers: ['mp4'], video: [{ codec: 'h264', maxWidth: 4096, m
 const start = (h: Headers, device: string) => call('POST', '/api/playback/sessions', h, { fileId, device: { id: device } });
 
 test('the rules, merged: a managed profile gets the stricter of its own and its account’s; admins have none', () => {
-  const open = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null };
+  const open = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null, schedules: [] };
   assert.deepEqual(policyOf(undefined), open);
   assert.deepEqual(policyOf({ roles: ['request'] }), open, 'nothing stored: everything allowed, as before');
   assert.deepEqual(policyOf({ roles: ['admin'], playback: { play: false, maxStreams: 1 } }), open);
   assert.deepEqual(policyOf({ roles: [], playback: { remote: false, maxStreams: 3 }, accountPlayback: { download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000 } }),
-    { play: true, remote: false, transcode: true, download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000 });
+    { play: true, remote: false, transcode: true, download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000, schedules: [] });
 
   const direct = { decision: 'direct play', reasons: [], needs: null } as unknown as PlaybackDecision;
   const capped = { ...open, maxRemoteBitrateKbps: 4000 };
@@ -85,7 +85,7 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   assert.deepEqual(await playRoutes(ann), [200, 200, 200, 200, 200, 201]);
   assert.deepEqual(await playRoutes(ann, AWAY), [200, 200, 200, 200, 200, 201]);
   const me = (await call('GET', '/api/me', ann)).json();
-  assert.deepEqual(me.playback, { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null });
+  assert.deepEqual(me.playback, { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null, schedules: [] });
   const signed = (await call('POST', `/api/video/files/${fileId}/stream-url`, ann)).json().url as string;
 
   // Only an admin sets them, and only with known keys and sane values.

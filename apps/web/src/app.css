@@ -7057,3 +7057,11 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 .device-group > header h4 { flex: 1; margin: 0; font-family: var(--font); font-size: 14px; font-weight: 600; letter-spacing: 0; }
 .sign-ins time { flex: none; font-size: 13px; font-variant-numeric: tabular-nums; }
 .setting-nested { display: grid; margin-left: 2px; padding-left: 18px; border-left: 2px solid var(--hairline-strong); }
+
+/* Hours someone may play in (settings/access.tsx): day toggles, a start and an end. */
+.hours-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 0; }
+.hours-row + .hours-row { border-top: 1px solid var(--hairline); }
+.hours-days { gap: 4px; margin-right: auto; }
+.hours-days button { min-width: 34px; padding: 0 8px; }
+.hours-row input[type='time'] { width: auto; }
+.hours-row ~ div:last-child { padding: 4px 0 12px; }

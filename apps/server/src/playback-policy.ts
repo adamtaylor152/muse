@@ -23,8 +23,12 @@ export type PlaybackPolicy = {
   maxStreams: number | null;
   /** Highest bitrate when playing away from home, in kbps; null = no limit. */
   maxRemoteBitrateKbps: number | null;
+  /** Hours playback is allowed in: one list per rule holder (the person, and for a managed profile its account). Now must be inside a window of each. */
+  schedules: Window[][];
 };
-export type StoredPolicy = Partial<PlaybackPolicy>;
+/** Allowed hours on some days of the week (0 = Sunday), in the server's time zone: from "HH:MM" up to, not including, "HH:MM" ("24:00" = end of day). */
+export type Window = { days: number[]; from: string; to: string };
+export type StoredPolicy = Partial<Omit<PlaybackPolicy, 'schedules'>> & { schedule?: Window[] };
 
 /** The request schema only says "an object": cleanPolicy checks it, so nothing is coerced or dropped on the way in. */
 export const policySchema = { type: 'object' } as const;
@@ -37,11 +41,17 @@ const LIMITS: Record<string, [number, number]> = { maxStreams: [1, 10], maxRemot
  * Strict on purpose: an unknown key or a wrong type is an error, never dropped or converted, so a rule an admin
  * thinks they set is a rule that is stored.
  */
-export function cleanPolicy(input: unknown): Record<string, boolean | number | null> | string {
+export function cleanPolicy(input: unknown): Record<string, boolean | number | Window[] | null> | string {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return 'playback must be an object';
-  const out: Record<string, boolean | number | null> = {};
+  const out: Record<string, boolean | number | Window[] | null> = {};
   for (const [k, v] of Object.entries(input)) {
     const range = LIMITS[k];
+    if (k === 'schedule') {
+      if (v !== null && !(Array.isArray(v) && v.length <= 14 && v.every(isWindow))) return SCHEDULE_SHAPE;
+      // No hours at all is "any time", the same as no schedule: turning playback off is the `play` rule.
+      out[k] = v?.length ? (v as Window[]).map((w) => ({ days: [...new Set(w.days)].sort(), from: w.from, to: w.to })) : null;
+      continue;
+    }
     if (FLAGS.includes(k)) {
       if (v !== null && typeof v !== 'boolean') return `playback.${k} must be true or false`;
     } else if (range) {
@@ -52,7 +62,20 @@ export function cleanPolicy(input: unknown): Record<string, boolean | number | n
   return out;
 }
 
-const OPEN: PlaybackPolicy = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null };
+const SCHEDULE_SHAPE = 'playback.schedule must be up to 14 entries like { "days": [1, 2, 3, 4, 5], "from": "07:00", "to": "20:00" } (days 0 to 6, 0 = Sunday; "to" after "from", at most "24:00"), or null for any time';
+const minutes = (t: unknown) => (typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$|^24:00$/.test(t) ? Number(t.slice(0, 2)) * 60 + Number(t.slice(3)) : NaN);
+function isWindow(w: unknown): w is Window {
+  if (!w || typeof w !== 'object' || Object.keys(w).some((k) => !['days', 'from', 'to'].includes(k))) return false;
+  const { days, from, to } = w as Window;
+  return Array.isArray(days) && days.length > 0 && days.length <= 7 && days.every((d) => Number.isInteger(d) && d >= 0 && d <= 6) && minutes(from) < minutes(to);
+}
+/** Is this moment inside one of the windows? Uses the server's time zone (set TZ where Muse runs). */
+export const inSchedule = (schedule: Window[], now: Date) => {
+  const m = now.getHours() * 60 + now.getMinutes();
+  return schedule.some((w) => w.days.includes(now.getDay()) && m >= minutes(w.from) && m < minutes(w.to));
+};
+
+const OPEN: PlaybackPolicy = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null, schedules: [] };
 const least = (a: number | null | undefined, b: number | null | undefined) => (a == null ? b ?? null : b == null ? a : Math.min(a, b));
 
 type Holder = Pick<User, 'roles' | 'playback' | 'accountPlayback'>;
@@ -67,6 +90,7 @@ export function policyOf(user: Holder | undefined | null): PlaybackPolicy {
     play: flag('play'), remote: flag('remote'), transcode: flag('transcode'), download: flag('download'),
     maxStreams: least(own.maxStreams, acct.maxStreams),
     maxRemoteBitrateKbps: least(own.maxRemoteBitrateKbps, acct.maxRemoteBitrateKbps),
+    schedules: [own.schedule, acct.schedule].filter((s): s is Window[] => !!s?.length),
   };
 }
 
@@ -149,10 +173,11 @@ const mbps = (kbps: number) => `${(kbps / 1000).toFixed(kbps < 10_000 ? 1 : 0)} 
  * Why this person may not play (or download) on this request, in words for them; undefined when they may.
  * With `file`, also holds the file to the bitrate limit for playing away from home.
  */
-export function playbackRefusal(req: FastifyRequest, user: Holder | undefined | null, opts: { kind?: 'play' | 'download'; file?: { size?: number | null; durationMs?: number | null } } = {}): string | undefined {
+export function playbackRefusal(req: FastifyRequest, user: Holder | undefined | null, opts: { kind?: 'play' | 'download'; now?: Date; file?: { size?: number | null; durationMs?: number | null } } = {}): string | undefined {
   const p = policyOf(user);
   if (p === OPEN) return undefined;
   if (!p.play) return 'Playback is turned off for your account. Ask whoever runs this server.';
+  if (!p.schedules.every((s) => inSchedule(s, opts.now ?? new Date()))) return 'You can’t play anything at this time of day. Your account has set hours for watching and listening.';
   if (opts.kind === 'download' && !p.download) return 'Downloads are turned off for your account.';
   if (!p.remote || p.maxRemoteBitrateKbps != null) {
     const away = isRemote(req);
