@@ -659,9 +659,16 @@ test('a converted stream that dies part way is started again where it stopped', 
   const starts: number[] = [];
   page.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/api/video/transcodes')) starts.push((r.postDataJSON() as { startMs: number }).startMs); });
   await page.route(/\/api\/video\/transcodes\/[\w-]+\/\d+\.m4s/, (r) => (dead && first-- <= 0 ? r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Muse could not convert this part of the file."}' }) : r.continue()));
+  const seen: string[] = [];
+  page.on('response', (r) => { if (r.url().includes('/api/video/transcodes')) seen.push(`${r.request().method()} ${r.url().split('/api/video/transcodes')[1]} ${r.status()}`); });
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') seen.push(`console ${m.text().slice(0, 200)}`); });
   await page.goto(`/#/play/${surround}`);
   await playing(page);
-  await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 60_000 }).catch(async (e: Error) => {
+    // What the page was doing instead, for the log of a run that cannot be watched.
+    const v = await video(page).evaluate((el: HTMLVideoElement) => `t=${el.currentTime} ready=${el.readyState} paused=${el.paused} ended=${el.ended} dur=${el.duration} buffered=${el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0}`).catch((x: Error) => x.message);
+    throw new Error(`${e.message.split('\n')[0]} | the page said: ${(await page.locator('body').innerText()).replace(/\s+/g, ' ').slice(0, 400)} | video ${v} | starts ${starts.join(',')} | ${seen.join(' ; ')}`);
+  });
   dead = false;
   // A new stream is asked for from where the last one stopped (an earlier test may have left a place to resume
   // from, so that is measured from where this one began), and it plays.
