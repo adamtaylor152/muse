@@ -7,7 +7,8 @@
 // (signing in as that person, or the account holder setting a new PIN).
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
-import { overCap, RATING_LIMITS } from './access.ts';
+import { capLabel, cleanParental, isRatingLimit, overCap, RATING_LIMITS, RATING_SYSTEMS, type Parental } from './access.ts';
+import { cleanPolicy, type Window } from './playback-policy.ts';
 import { authEvents, checkPassword, hashPassword, hashToken, sessionCookie, startSession, type User } from './auth.ts';
 
 const MAX_PROFILES = 12;
@@ -16,17 +17,19 @@ const LOCK_AFTER = 10; // wrong tries in a row before the profile is locked unti
 const pin = { type: 'string', pattern: '^\\d{4,8}$' } as const;
 const name = { type: 'string', minLength: 1, maxLength: 40, pattern: '\\S' } as const;
 const avatar = { type: ['string', 'null'], maxLength: 200_000, pattern: '^data:image/(png|jpeg|webp);base64,' } as const; // an uploaded picture, not a web address others' browsers would load
-const ratingCap = { enum: [...RATING_LIMITS, null] } as const;
+const ratingCap = { type: ['string', 'null'], maxLength: 20 } as const; // checked by capProblem: a US rating, or a country's ("GB:12")
+const parental = { type: 'object' } as const; // checked by cleanParental
+const schedule = { type: ['array', 'null'] } as const; // checked by cleanPolicy
 const idParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
-type Profile = { id: string; name: string; avatar: string | null; hasPin: boolean; managed: boolean; ratingCap: string | null };
+type Profile = { id: string; name: string; avatar: string | null; hasPin: boolean; managed: boolean; ratingCap: string | null; parental: Parental; schedule: Window[] | null };
 
 /** The account a person belongs to: their own, or the one a managed profile lives under. */
 export const accountOf = (u: Pick<User, 'id' | 'parentId'>) => u.parentId ?? u.id;
 
 export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const household = async (accountId: string) => (await db.query<Profile>(
-    `select id, username as name, avatar, pin_hash is not null as "hasPin", parent_id is not null as managed, rating_cap as "ratingCap"
+    `select id, username as name, avatar, pin_hash is not null as "hasPin", parent_id is not null as managed, rating_cap as "ratingCap", parental, playback->'schedule' as schedule
        from app_user where id = $1 or parent_id = $1 order by parent_id is not null, created_at, username`, [accountId])).rows;
   const signedIn = (req: FastifyRequest, reply: FastifyReply): User | undefined => {
     if (!req.user) void reply.code(401).send({ error: 'Sign in to continue' });
@@ -44,7 +47,20 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const TAKEN = { error: 'That name is taken. Choose another.' };
   /** A managed profile's limit may not be looser than the account holder's own. */
   const capProblem = (me: User, cap: string | null | undefined) =>
-    me.ratingCap && (!cap || overCap(cap, me.ratingCap)) ? `Choose a rating limit of ${me.ratingCap} or lower` : null;
+    cap && !isRatingLimit(cap) ? 'That is not a rating Muse 360 knows'
+      : me.ratingCap && (!cap || overCap(cap, me.ratingCap)) ? `Choose a rating limit of ${capLabel(me.ratingCap)} or lower` : null;
+  /** The parental settings and hours sent for a profile, checked: what to store (null = leave as it is), or the reason they were refused. */
+  const limitsOf = (b: { parental?: object; schedule?: Window[] | null }) => {
+    const p = b.parental === undefined ? null : cleanParental(b.parental);
+    const s = b.schedule === undefined ? null : cleanPolicy({ schedule: b.schedule });
+    return typeof p === 'string' ? p : typeof s === 'string' ? s : { parental: p && JSON.stringify(p), playback: s && JSON.stringify(s) };
+  };
+
+  /** The ratings a limit can be set to: US ones, and each other country's system (a limit there is written "GB:12"). */
+  app.get('/api/ratings', async () => ({
+    us: RATING_LIMITS,
+    systems: Object.entries(RATING_SYSTEMS).map(([country, s]) => ({ country, name: s.name, ratings: s.ratings.map(([r]) => r) })),
+  }));
 
   /** The profiles someone on this device can switch between. */
   app.get('/api/profiles', async (req, reply) => {
@@ -124,23 +140,26 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   });
 
   /** Add a managed profile under the caller's account. */
-  app.post<{ Body: { name: string; avatar?: string | null; ratingCap?: string | null; pin?: string } }>('/api/profiles', {
-    schema: { body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name, avatar, ratingCap, pin } } },
+  app.post<{ Body: { name: string; avatar?: string | null; ratingCap?: string | null; pin?: string; parental?: object; schedule?: Window[] | null } }>('/api/profiles', {
+    schema: { body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name, avatar, ratingCap, pin, parental, schedule } } },
   }, async (req, reply) => {
     const me = holder(req, reply);
     if (!me) return reply;
     const b = req.body;
-    const problem = capProblem(me, b.ratingCap);
-    if (problem) return reply.code(400).send({ error: problem });
+    const limits = limitsOf(b);
+    const problem = typeof limits === 'string' ? limits : capProblem(me, b.ratingCap);
+    if (problem || typeof limits === 'string') return reply.code(400).send({ error: problem });
     if (await nameTaken(b.name)) return reply.code(409).send(TAKEN);
     if ((await household(me.id)).length >= MAX_PROFILES) return reply.code(400).send({ error: `A household can have up to ${MAX_PROFILES} profiles` });
     try {
       // A managed profile may request and report problems only if its account can; it is never an admin.
       const { rows: [p] } = await db.query<{ id: string }>(
-        `insert into app_user (username, avatar, rating_cap, pin_hash, parent_id, roles)
-         values ($1, $2, $3, $4, $5, (select coalesce(array_agg(r), '{}') from unnest($6::text[]) r where r in ('request', 'create_issues')))
+        `insert into app_user (username, avatar, rating_cap, pin_hash, parent_id, roles, parental, playback)
+         values ($1, $2, $3, $4, $5, (select coalesce(array_agg(r), '{}') from unnest($6::text[]) r where r in ('request', 'create_issues')),
+                 jsonb_strip_nulls(coalesce($7::jsonb, '{}')), jsonb_strip_nulls(coalesce($8::jsonb, '{}')))
          returning id`,
-        [b.name.trim(), b.avatar ?? null, b.ratingCap ?? null, b.pin ? await hashPassword(b.pin) : null, me.id, me.roles.includes('admin') ? ['request', 'create_issues'] : me.roles]);
+        [b.name.trim(), b.avatar ?? null, b.ratingCap ?? null, b.pin ? await hashPassword(b.pin) : null, me.id, me.roles.includes('admin') ? ['request', 'create_issues'] : me.roles,
+          limits.parental, limits.playback]);
       return reply.code(201).send({ id: p!.id });
     } catch (e) {
       if ((e as { code?: string }).code === '23505') return reply.code(409).send(TAKEN);
@@ -149,29 +168,33 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   });
 
   /** Change a managed profile, or set or remove a PIN (`pin: null`) on any profile in the household, the caller's own included. */
-  app.patch<{ Params: { id: string }; Body: { name?: string; avatar?: string | null; ratingCap?: string | null; pin?: string | null } }>('/api/profiles/:id', {
-    schema: { params: idParam, body: { type: 'object', additionalProperties: false, properties: { name, avatar, ratingCap, pin: { ...pin, type: ['string', 'null'] } } } },
+  app.patch<{ Params: { id: string }; Body: { name?: string; avatar?: string | null; ratingCap?: string | null; pin?: string | null; parental?: object; schedule?: Window[] | null } }>('/api/profiles/:id', {
+    schema: { params: idParam, body: { type: 'object', additionalProperties: false, properties: { name, avatar, ratingCap, parental, schedule, pin: { ...pin, type: ['string', 'null'] } } } },
   }, async (req, reply) => {
     const me = holder(req, reply);
     if (!me) return reply;
     const b = req.body;
     const own = req.params.id === me.id;
-    if (own && (b.name !== undefined || b.avatar !== undefined || b.ratingCap !== undefined)) return reply.code(400).send({ error: 'Only the PIN of your own profile is changed here' });
+    if (own && (b.name !== undefined || b.avatar !== undefined || b.ratingCap !== undefined || b.parental !== undefined || b.schedule !== undefined)) return reply.code(400).send({ error: 'Only the PIN of your own profile is changed here' });
     if (b.ratingCap !== undefined) {
       const problem = capProblem(me, b.ratingCap);
       if (problem) return reply.code(400).send({ error: problem });
     }
+    const limits = limitsOf(b);
+    if (typeof limits === 'string') return reply.code(400).send({ error: limits });
     if (await nameTaken(b.name, req.params.id)) return reply.code(409).send(TAKEN);
     try {
       const r = await db.query(
         `update app_user set username = coalesce($3, username), avatar = case when $4 then $5 else avatar end,
            rating_cap = case when $6 then $7 else rating_cap end, pin_hash = case when $8 then $9 else pin_hash end,
-           pin_failures = case when $8 then 0 else pin_failures end, pin_locked_until = case when $8 then null else pin_locked_until end
+           pin_failures = case when $8 then 0 else pin_failures end, pin_locked_until = case when $8 then null else pin_locked_until end,
+           parental = case when $10::jsonb is null then parental else jsonb_strip_nulls(parental || $10::jsonb) end,
+           playback = case when $11::jsonb is null then playback else jsonb_strip_nulls(playback || $11::jsonb) end
          where id = $1 and (parent_id = $2 or id = $2)`,
         [req.params.id, me.id, b.name?.trim() ?? null, b.avatar !== undefined, b.avatar ?? null, b.ratingCap !== undefined, b.ratingCap ?? null,
-          b.pin !== undefined, b.pin ? await hashPassword(b.pin) : null]);
+          b.pin !== undefined, b.pin ? await hashPassword(b.pin) : null, limits.parental, limits.playback]);
       if (!r.rowCount) return reply.code(404).send({ error: 'That profile isn’t in your household' });
-      if (b.ratingCap !== undefined) authEvents.emit('user-revoked', req.params.id);
+      if (b.ratingCap !== undefined || limits.parental) authEvents.emit('user-revoked', req.params.id);
       return { ok: true };
     } catch (e) {
       if ((e as { code?: string }).code === '23505') return reply.code(409).send(TAKEN);

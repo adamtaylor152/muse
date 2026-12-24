@@ -49,12 +49,12 @@ const chrome = { containers: ['mp4'], video: [{ codec: 'h264', maxWidth: 4096, m
 const start = (h: Headers, device: string) => call('POST', '/api/playback/sessions', h, { fileId, device: { id: device } });
 
 test('the rules, merged: a managed profile gets the stricter of its own and its account’s; admins have none', () => {
-  const open = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null };
+  const open = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null, schedules: [] };
   assert.deepEqual(policyOf(undefined), open);
   assert.deepEqual(policyOf({ roles: ['request'] }), open, 'nothing stored: everything allowed, as before');
   assert.deepEqual(policyOf({ roles: ['admin'], playback: { play: false, maxStreams: 1 } }), open);
   assert.deepEqual(policyOf({ roles: [], playback: { remote: false, maxStreams: 3 }, accountPlayback: { download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000 } }),
-    { play: true, remote: false, transcode: true, download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000 });
+    { play: true, remote: false, transcode: true, download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000, schedules: [] });
 
   const direct = { decision: 'direct play', reasons: [], needs: null } as unknown as PlaybackDecision;
   const capped = { ...open, maxRemoteBitrateKbps: 4000 };
