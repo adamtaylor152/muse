@@ -25,7 +25,7 @@ import type { FastifyInstance } from 'fastify';
 import pg from 'pg';
 import { clientCategories, pathMappings, type PathMapping } from './acquire.ts';
 import { normalizeClientCategories, type ClientCategories } from './config.ts';
-import { can } from './auth.ts';
+import { addUser, can } from './auth.ts';
 import { registerImportQueueRoutes } from './import-queue.ts';
 import { enqueue, getSetting, logActivity, raise, setSetting } from './jobs.ts';
 import { upsertWork, workForAliases } from './library.ts';
@@ -536,12 +536,10 @@ export async function applySeerrData(
     const slice = plan.users.slice(i, i + 100);
     for (const u of slice) {
       const username = u.username || u.plexUsername || u.email || u.displayName;
-      const { rows: [row] } = await db.query<{ id: string }>(
-        `insert into app_user (username, email, plex_id, jellyfin_id, roles) values ($1, $2, $3, $4, $5)
-         on conflict (username) do update set email = coalesce(app_user.email, excluded.email) returning id`,
-        [username, u.email ?? null, u.plexId ? String(u.plexId) : null, u.jellyfinUserId ?? null, u.roles],
-      );
-      users.set(u.sourceId, row!.id);
+      // Someone already here keeps what they have. A new person starts with what the admin chose for accounts nobody
+      // invited (the sign-in defaults), as one who signs in for the first time does, not with every library.
+      const { rows: [had] } = await db.query<{ id: string }>(`update app_user set email = coalesce(email, $2) where username = $1 returning id`, [username, u.email ?? null]);
+      users.set(u.sourceId, had?.id ?? await addUser(db, { username, email: u.email ?? null, plexId: u.plexId ? String(u.plexId) : undefined, jellyfinId: u.jellyfinUserId ?? undefined, roles: u.roles, exactUsername: true, uninvited: true }));
       usersCount++;
       processed++;
     }

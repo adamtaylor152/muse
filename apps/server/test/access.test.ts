@@ -411,6 +411,20 @@ test('a TV signed in by someone with limits reaches nothing outside them through
   assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, taggedTv)).statusCode, 404);
   assert.equal((await post('/api/v1/playback/plan', taggedTv, { titleId: gentle.id, profile })).statusCode, 404);
   await db.query(`update work set tags = '{}' where id = $1`, [gentle.id]);
+  // Movie night goes by a person's full limits, not only a US rating: a film rated G in the US and 18 in the country
+  // whose ratings limit this person is not picked for them, and is left out of a ballot they are shown.
+  const abroad = await film(`${HIDDEN} Abroad`, loungeFolder, 'G');
+  await db.query(`insert into external_id (work_id, provider, namespace, value, status) values ($1, 'tmdb', 'movie', '990018', 'current')`, [abroad.id]);
+  await db.query(`insert into source_record (provider, namespace, value, payload) values ('tmdb', 'movie', '990018', $1)`,
+    [JSON.stringify({ release_dates: { results: [{ iso_3166_1: 'GB', release_dates: [{ certification: '18' }] }, { iso_3166_1: 'US', release_dates: [{ certification: 'G' }] }] } })]);
+  await user('tv-abroad', 'GB:12');
+  const abroadTv = await tvFor('tv-abroad');
+  const mixed = (await post('/api/v1/movie-night/sessions', parentTv, { candidateWorkIds: [gentle.id, abroad.id] })).json() as { id: string };
+  const shown = await get('/api/v1/movie-night/sessions', abroadTv);
+  assert.deepEqual([shown.body.includes(mixed.id), shown.body.includes(gentle.id), shown.body.includes(abroad.id), shown.body.includes(HIDDEN)], [true, true, false, false]);
+  const picked = await post('/api/v1/movie-night/pick', abroadTv, { limit: 20 });
+  assert.deepEqual([picked.statusCode, picked.body.includes(gentle.id), picked.body.includes(HIDDEN)], [200, true, false]);
+  assert.ok((await post('/api/v1/movie-night/pick', parentTv, { limit: 20 })).body.includes(abroad.id), 'someone with no limits is still offered it');
   // What they may see still works end to end.
   assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, kidTv)).json().title, 'Lounge Gentle Film');
   assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, teenTv)).json().title, 'Lounge Gentle Film');

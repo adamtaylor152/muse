@@ -36,6 +36,8 @@ test('integration settings map from *arr shapes', () => {
 });
 
 test('applying an import is idempotent and keeps seasons, files, secrets status, users and requests', { skip }, async () => {
+  // What the admin chose for accounts nobody invited (here: no libraries) holds for people brought in from a request manager too.
+  await db.query(`insert into setting (key, value) values ('sign-in-defaults', '{"libraryIds": []}')`);
   const first = await applyPlan(db, structuredClone(plan));
   assert.deepEqual(first.works, { created: 1, matched: 0 });
   assert.equal(first.indexers, 1, 'unsupported implementation skipped');
@@ -57,6 +59,8 @@ test('applying an import is idempotent and keeps seasons, files, secrets status,
   assert.equal(req.status, 'pending');
   assert.equal(req.username, 'sam@example.test');
   assert.equal(req.added_at, null, 'a pending request is not in the library');
+  assert.deepEqual((await db.query(`select library_access as access, plex_id as plex from app_user`)).rows, [{ access: 'selected', plex: '42' }], 'one account, with the sign-in defaults');
+  await db.query(`delete from setting where key = 'sign-in-defaults'`);
 });
 
 test('media server sync matches by GUIDs and records the Plex item', { skip }, async () => {

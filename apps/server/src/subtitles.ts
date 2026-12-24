@@ -783,7 +783,7 @@ export function subtitleRoutes(
     if (streamIdx === undefined) {
       let probed: { streams?: { codec_name?: string; tags?: { language?: string } }[] };
       try {
-        const { stdout } = await runner('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 's', file.path], 15_000);
+        const { stdout } = await runner('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 's', '-protocol_whitelist', 'file', file.path], 15_000);
         probed = JSON.parse(stdout || '{}') as { streams?: { codec_name?: string; tags?: { language?: string } }[] };
       } catch (err) {
         return reply.code(502).send({ error: `Could not inspect embedded subtitle tracks with ffprobe: ${(err as Error).message}` });
@@ -799,7 +799,7 @@ export function subtitleRoutes(
     const outPath = subtitlePathFor(file.path, lang, 'srt');
     const tmpPath = join(dirname(outPath), `.sub-ext-${randomUUID()}.srt`);
     try {
-      await runner('ffmpeg', ['-y', '-v', 'error', '-i', file.path, '-map', `0:s:${streamIdx}`, '-c:s', 'srt', tmpPath], 60_000);
+      await runner('ffmpeg', ['-y', '-v', 'error', '-protocol_whitelist', 'file', '-i', file.path, '-map', `0:s:${streamIdx}`, '-c:s', 'srt', tmpPath], 60_000);
       await rename(tmpPath, outPath);
       await refreshMediaServers(db, [dirname(outPath)], f).catch(() => {});
       await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Extracted embedded ${lang.toUpperCase()} SRT (track #${streamIdx}) from ${basename(file.path)}` });

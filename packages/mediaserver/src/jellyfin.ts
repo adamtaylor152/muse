@@ -73,6 +73,10 @@ export interface JellyfinUser {
   enableAllFolders?: boolean;
   enabledFolders?: string[];
   maxParentalRating?: number;
+  /** The policy's tag lists as the server wrote them, and whether it hides films or shows that have no rating. */
+  blockedTags?: string[];
+  allowedTags?: string[];
+  blockUnrated?: boolean;
   maxActiveSessions?: number;
   enableVideoPlaybackTranscoding?: boolean;
   remoteClientBitrateLimit?: number;
@@ -1029,6 +1033,8 @@ export class JellyfinServer {
   }
 }
 
+const tags = (v: unknown): string[] => (Array.isArray(v) ? v.filter((t): t is string => typeof t === 'string' && !!t.trim()) : []);
+
 const toUser = (u: Record<string, any>): JellyfinUser => {
   const pol = (u.Policy ?? {}) as Record<string, any>;
   const scoreVal = typeof pol.MaxParentalRatingScore === 'number'
@@ -1043,6 +1049,9 @@ const toUser = (u: Record<string, any>): JellyfinUser => {
     ...(pol.EnableAllFolders !== undefined ? { enableAllFolders: Boolean(pol.EnableAllFolders) } : {}),
     ...(Array.isArray(pol.EnabledFolders) ? { enabledFolders: pol.EnabledFolders.map(String) } : {}),
     ...(typeof maxRating === 'number' && Number.isFinite(maxRating) ? { maxParentalRating: maxRating } : {}),
+    ...(tags(pol.BlockedTags).length ? { blockedTags: tags(pol.BlockedTags) } : {}),
+    ...(tags(pol.AllowedTags).length ? { allowedTags: tags(pol.AllowedTags) } : {}),
+    ...(Array.isArray(pol.BlockUnratedItems) && pol.BlockUnratedItems.some((k: unknown) => k === 'Movie' || k === 'Series') ? { blockUnrated: true } : {}),
     ...(typeof pol.MaxActiveSessions === 'number' && Number.isFinite(pol.MaxActiveSessions) ? { maxActiveSessions: pol.MaxActiveSessions } : {}),
     ...(pol.EnableVideoPlaybackTranscoding !== undefined ? { enableVideoPlaybackTranscoding: Boolean(pol.EnableVideoPlaybackTranscoding) } : {}),
     ...(typeof pol.RemoteClientBitrateLimit === 'number' && Number.isFinite(pol.RemoteClientBitrateLimit) ? { remoteClientBitrateLimit: pol.RemoteClientBitrateLimit } : {}),

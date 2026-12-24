@@ -136,6 +136,13 @@ test('pure helpers: overlay badge resolution, filtergraph, log redaction, and se
     'https://media.example/x?sig=SIGVALUE&access_token=ATVALUE&refresh_token=RTVALUE',
   ].join('\n'));
   for (const secret of ['PWVALUE', 'KEYVALUE', 'CLIENTVALUE', 'DBVALUE', 'EMBYVALUE', 'COOKIEVALUE', 'SIGVALUE', 'ATVALUE', 'RTVALUE']) assert.ok(!more.includes(secret), secret);
+  // A secret with no quotes round it, and a signed address carried inside another address, percent-encoded.
+  const bare = redactText([
+    'indexer said token=BARETOKEN and api_key=BAREKEY, apikey: BARECOLON; X-Plex-Token=PLEXVALUE',
+    'GET /cast?url=http%3A%2F%2Fmuse.local%2Fapi%2Fvideo%2Ffiles%2F1%2Fstream%3Fst%3DSTVALUE%26sig%3DENCSIG%26token%3DENCTOKEN%26n%3D2 and %253Fkey%253DTWICEVALUE%2526x%253D1',
+  ].join('\n'));
+  for (const secret of ['BARETOKEN', 'BAREKEY', 'BARECOLON', 'PLEXVALUE', 'STVALUE', 'ENCSIG', 'ENCTOKEN', 'TWICEVALUE']) assert.ok(!bare.includes(secret), secret);
+  assert.ok(bare.includes('%26n%3D2') && bare.includes('stream%3Fst%3D[REDACTED]') && bare.includes('indexer said token=[REDACTED] and'), 'the rest stays readable');
   // A long line costs no more than a short one: it is cut before the patterns run.
   const started = Date.now();
   assert.ok(redactText('/api/video/signed/x '.repeat(20_000)).length <= 1201);
