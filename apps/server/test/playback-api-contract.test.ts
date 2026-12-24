@@ -3,15 +3,22 @@
 // answer's fields are pinned here. A field removed or renamed breaks apps already installed: if a check in this file
 // fails, the change needs a new API version, not a new expectation. Adding a field means adding it here and to the docs.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
+import { resolveBin } from '../src/bins.ts';
 import { skip, testDb, url } from './db.ts';
+
+const run = promisify(execFile);
+process.env.MUSE_HARDWARE_ENCODERS = 'off'; // converting comes out the same on every machine
+const hasFfmpeg = await run(resolveBin('ffmpeg'), ['-version']).then(() => true, () => false);
 
 let db: pg.Pool;
 let drop: () => Promise<void>;
@@ -21,8 +28,10 @@ const BYTES = Buffer.alloc(4096, 7); // made here: the routes under test send by
 before(async () => {
   if (!url) return;
   ({ db, drop } = await testDb('playback_api_contract'));
-  app = buildApp({ db });
   dir = await mkdtemp(join(tmpdir(), 'muse-contract-'));
+  process.env.MUSE_TRANSCODE_DIR = join(dir, 'converted');
+  process.env.MUSE_CACHE_DIR = join(dir, 'cache');
+  app = buildApp({ db });
 });
 after(async () => { if (url) { await app.close(); await drop(); await rm(dir, { recursive: true, force: true }); } });
 
@@ -134,7 +143,8 @@ test('a TV app signs in, browses, plays and resumes using only the documented AP
   const plan = await post('/api/v1/playback/plan', { titleId: film, profile });
   assert.deepEqual(keys(plan), ['decision', 'durationMs', 'episode', 'fileId', 'kind', 'next', 'playable', 'session', 'startPositionMs', 'stream', 'subtitlesUrl', 'title', 'titleId']);
   assert.deepEqual([plan.playable, plan.fileId, plan.startPositionMs, plan.episode, plan.next], [true, filmFile, 0, null, null]);
-  assert.deepEqual(keys(plan.stream), ['signedUrl', 'signedUrlExpiresAt', 'url']);
+  assert.deepEqual(keys(plan.stream), ['signedUrl', 'signedUrlExpiresAt', 'type', 'url']);
+  assert.equal(plan.stream.type, 'file');
   assert.deepEqual(plan.session, { startUrl: '/api/v1/playback/sessions', fileId: filmFile });
   // The decision is the server's own answer; a client relies on these parts of it and ignores the rest.
   for (const k of ['decision', 'reasons', 'audio', 'subtitles', 'selected']) assert.ok(k in (plan.decision as object), `decision.${k}`);
@@ -212,4 +222,110 @@ test('a TV app signs in, browses, plays and resumes using only the documented AP
   await json(await app.inject({ method: 'DELETE', url: `/api/v1/devices/${signedIn.deviceId}`, headers: { cookie } }));
   assert.equal((await app.inject({ url: '/api/v1/playback/home', headers: { authorization: `Bearer ${renewed.accessToken}` } })).statusCode, 401);
   assert.equal((await app.inject({ url: stream.signedUrl })).statusCode, 403, 'and the signed address it held stops working');
+});
+
+test('a client that cannot play a file as it is gets a converted stream: start, seek, change quality, stop', { skip: skip || (!hasFfmpeg && 'ffmpeg not installed') }, async () => {
+  // ----- two test patterns made here: one whose picture this client cannot play, one where only the sound stands in the way -----
+  const lavfi = (seconds: number) => ['-v', 'error', '-f', 'lavfi', '-i', `testsrc2=size=320x180:rate=24:duration=${seconds}`, '-f', 'lavfi', '-i', `sine=frequency=440:duration=${seconds}`];
+  await run(resolveBin('ffmpeg'), [...lavfi(26), '-c:v', 'mpeg2video', '-b:v', '2000k', '-c:a', 'ac3', join(dir, 'old-picture.mkv')]);
+  await run(resolveBin('ffmpeg'), [...lavfi(20), '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '55', '-c:a', 'ac3', join(dir, 'old-sound.mkv')]);
+  const one = async (sql: string, args: unknown[] = []) => (await db.query(sql, args)).rows[0].id as string;
+  const title = async (name: string, path: string) => {
+    const work = await one(`insert into work (kind, title, added_at) values ('movie', $1, now()) returning id`, [name]);
+    await db.query(`insert into file (work_id, path, size) values ($1, $2, $3)`, [work, join(dir, path), (await stat(join(dir, path))).size]);
+    return work;
+  };
+  const [oldPicture, oldSound] = [await title('Old Picture', 'old-picture.mkv'), await title('Old Sound', 'old-sound.mkv')];
+  await db.query(`insert into app_user (username, password_hash, roles) values ('couch', $1, '{request}')`, [await hashPassword('a password')]);
+
+  // ----- signed in by code, as in the test above -----
+  const json = async (r: { statusCode: number; body: string; json: () => unknown }, status = 200) => { assert.equal(r.statusCode, status, r.body); return r.json() as J; };
+  const started = await json(await app.inject({ method: 'POST', url: '/api/v1/auth/device/start', payload: { clientDeviceId: 'contract-tv-2', deviceName: 'Bedroom TV', platform: 'androidtv', appVersion: '1.0' } }), 201);
+  const cookie = String((await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'couch', password: 'a password' } })).headers['set-cookie']).split(';')[0]!;
+  await json(await app.inject({ method: 'POST', url: '/api/v1/devices/sign-in/approve', headers: { cookie }, payload: { userCode: started.userCode } }));
+  const signedIn = await json(await app.inject({ method: 'POST', url: '/api/v1/auth/device/poll', payload: { deviceCode: started.deviceCode } }));
+  const tv = { authorization: `Bearer ${signedIn.accessToken}` };
+  const get = (u: string) => app.inject({ url: u, headers: tv });
+  const post = async (u: string, payload?: object, status = 200) => json(await app.inject({ method: 'POST', url: u, headers: tv, ...(payload ? { payload } : {}) }), status);
+  /** H.264 and AAC in MP4, nothing else: neither file plays as it is. */
+  const profile = { containers: ['mp4'], video: [{ codec: 'h264', maxWidth: 1920, maxHeight: 1080 }], audio: [{ codec: 'aac', maxChannels: 2 }] };
+
+  // ----- the plan is a converted stream: an HLS playlist, and the id to name when the session starts -----
+  const plan = await post('/api/v1/playback/plan', { titleId: oldPicture, profile });
+  assert.deepEqual(keys(plan), ['decision', 'durationMs', 'episode', 'fileId', 'kind', 'next', 'playable', 'session', 'startPositionMs', 'stream', 'subtitlesUrl', 'title', 'titleId']);
+  assert.deepEqual(keys(plan.stream), ['audio', 'audioStreamIndex', 'burnSubtitleStreamIndex', 'height', 'how', 'stopUrl', 'transcodeId', 'type', 'url', 'video', 'videoKbps']);
+  assert.deepEqual([plan.playable, plan.stream.type, plan.stream.how, plan.stream.video, plan.stream.audio], [true, 'hls', 'transcode', 'h264', 'aac']);
+  assert.deepEqual([plan.stream.url, plan.stream.stopUrl], [`/api/v1/video/transcodes/${plan.stream.transcodeId}/index.m3u8`, `/api/v1/video/transcodes/${plan.stream.transcodeId}`]);
+  assert.deepEqual(plan.session, { startUrl: '/api/v1/playback/sessions', fileId: plan.fileId, transcodeId: plan.stream.transcodeId });
+  assert.equal(plan.decision.decision, 'transcode');
+
+  // The playlist is whole from the start, and names its parts beside itself, so a player resolves them against it.
+  const list = await get(plan.stream.url);
+  assert.deepEqual([list.statusCode, list.headers['content-type']], [200, 'application/vnd.apple.mpegurl'], list.body.slice(0, 200));
+  const parts = [...list.body.matchAll(/^(\d+\.m4s)$/gm)].map((m) => m[1]!);
+  assert.ok(parts.length >= 4 && /#EXT-X-MAP:URI="init\.mp4"/.test(list.body) && /#EXT-X-ENDLIST/.test(list.body), list.body);
+  const part = (n: string, from = plan.stream.url as string) => get(from.replace('index.m3u8', n));
+  const [init, first] = [await part('init.mp4'), await part(parts[0]!)];
+  assert.deepEqual([init.statusCode, first.statusCode, first.headers['content-type']], [200, 200, 'video/mp4'], first.body.slice(0, 200));
+  assert.ok(first.rawPayload.length > 1000);
+  assert.equal((await app.inject({ url: plan.stream.url })).statusCode, 401, 'the stream needs the device token');
+
+  const session = await post(plan.session.startUrl, { fileId: plan.fileId, transcodeId: plan.session.transcodeId, positionMs: 0 }, 201);
+
+  // ----- seeking: the player asks for the part at the new time, wherever converting had got to -----
+  const last = await part(parts.at(-1)!);
+  assert.deepEqual([last.statusCode, last.rawPayload.length > 1000], [200, true], last.body.slice(0, 200));
+  await post(`/api/v1/playback/sessions/${session.id}/progress`, { positionMs: 20_000 });
+  // Or, coming back later, a plan that starts converting from that time (the playlist still covers the whole file).
+  const resumed = await post('/api/v1/playback/plan', { titleId: oldPicture, profile, startMs: 18_000 });
+  assert.equal((await part(parts.at(-1)!, resumed.stream.url)).statusCode, 200);
+  assert.equal((await app.inject({ method: 'DELETE', url: resumed.stream.stopUrl, headers: tv })).statusCode, 204);
+
+  // ----- changing quality: a new plan at the bitrate asked for, named in the next progress report; the old stream ends -----
+  const lower = await post('/api/v1/playback/plan', { titleId: oldPicture, profile, maxKbps: 400, startMs: 12_000 });
+  assert.notEqual(lower.stream.transcodeId, plan.stream.transcodeId);
+  assert.ok(lower.stream.videoKbps <= 400 && lower.stream.videoKbps < plan.stream.videoKbps, `${lower.stream.videoKbps} against ${plan.stream.videoKbps}`);
+  await post(`/api/v1/playback/sessions/${session.id}/progress`, { positionMs: 12_000, transcodeId: lower.stream.transcodeId });
+  const old = await get(plan.stream.url);
+  assert.deepEqual([old.statusCode, old.json().code], [404, 'transcode-gone'], 'one converted stream to a session');
+  assert.equal((await part(parts[2]!, lower.stream.url)).statusCode, 200);
+
+  // ----- stopping the session ends its stream -----
+  await post(`/api/v1/playback/sessions/${session.id}/stop`, { positionMs: 14_000 });
+  assert.equal((await get(lower.stream.url)).statusCode, 404);
+
+  // ----- only the sound stands in the way: the picture is copied -----
+  const sound = await post('/api/v1/playback/plan', { titleId: oldSound, profile });
+  assert.deepEqual([sound.stream.type, sound.stream.how, sound.stream.video, sound.stream.audio, sound.stream.videoKbps], ['hls', 'transcode audio', 'copy', 'aac', null]);
+  assert.equal((await app.inject({ method: 'DELETE', url: sound.stream.stopUrl, headers: tv })).statusCode, 204);
+  assert.equal((await get(sound.stream.url)).statusCode, 404);
+
+  // ----- a client that plays the file as it is gets the file, unless it asks for less than the file's bitrate -----
+  const plays = { containers: ['mkv'], video: [{ codec: 'h264' }], audio: [{ codec: 'ac3' }] };
+  const direct = await post('/api/v1/playback/plan', { titleId: oldSound, profile: plays });
+  assert.equal(direct.stream.type, 'file');
+  assert.ok(direct.decision.bitrateKbps > 200, `the pattern is ${direct.decision.bitrateKbps} kbps`);
+  const less = await post('/api/v1/playback/plan', { titleId: oldSound, profile: plays, maxKbps: 200 });
+  assert.deepEqual([less.stream.type, less.stream.how, less.stream.video], ['hls', 'transcode', 'h264']);
+  assert.ok(less.stream.videoKbps <= 300, 'the picture is made at the lowest bitrate there is');
+  // Somebody else's stream is not there for the asking: the same answer as one that never was.
+  await db.query(`insert into app_user (username, password_hash, roles) values ('visitor', $1, '{request}')`, [await hashPassword('a password')]);
+  const visitor = String((await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'visitor', password: 'a password' } })).headers['set-cookie']).split(';')[0]!;
+  assert.equal((await app.inject({ url: less.stream.url, headers: { cookie: visitor } })).statusCode, 404);
+  assert.equal((await app.inject({ method: 'DELETE', url: less.stream.stopUrl, headers: { cookie: visitor } })).statusCode, 404);
+  await app.inject({ method: 'DELETE', url: less.stream.stopUrl, headers: tv });
+
+  // ----- the quality the person saved is the quality of the stream, with nothing asked for in the plan -----
+  assert.equal((await app.inject({ method: 'PATCH', url: '/api/v1/me/playback-preferences', headers: tv, payload: { homeQualityKbps: 200, remoteQualityKbps: 200 } })).statusCode, 200);
+  const saved = await post('/api/v1/playback/plan', { titleId: oldSound, profile: plays });
+  assert.deepEqual([saved.stream.type, saved.stream.how, saved.stream.video], ['hls', 'transcode', 'h264'], 'not a copy at the full bitrate');
+  assert.ok(saved.stream.videoKbps <= 300, `made at ${saved.stream.videoKbps} kbps`);
+  await app.inject({ method: 'DELETE', url: saved.stream.stopUrl, headers: tv });
+  await app.inject({ method: 'PATCH', url: '/api/v1/me/playback-preferences', headers: tv, payload: { homeQualityKbps: null, remoteQualityKbps: null } });
+
+  // ----- converting turned off for the person: the plan says so in words and gives no address -----
+  await db.query(`update app_user set playback = '{"transcode": false}' where username = 'couch'`);
+  const off = await post('/api/v1/playback/plan', { titleId: oldPicture, profile });
+  assert.deepEqual([off.playable, off.reason, 'stream' in off, typeof off.message], [false, 'refused', false, 'string']);
+  assert.equal((await post('/api/v1/playback/plan', { titleId: oldSound, profile: plays })).stream.type, 'file', 'what plays as it is still plays');
 });

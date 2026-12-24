@@ -517,6 +517,8 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     // The keyframe index is only read (and, for a file not indexed yet, made) when the picture would be copied.
     const keyframes = decision.convert.video === 'copy' ? await keyframesOf(db, file) : null;
     if (decision.convert.video === 'copy' && !(keyframes?.streamIdx === video.idx && keyframes.ptsMs.length)) decision = decide(false);
+    // Without an index the picture cannot be copied, and a client that plays no H.264 has nothing else Muse can make.
+    if (!decision.convert) return reply.code(409).send({ error: decision.reasons.find((r) => r.code === 'client' || r.code === 'dolby-vision')?.message ?? 'Muse cannot convert this file for this device.' });
     const audio = streams.find((s) => s.idx === decision.audioStreamIndex);
     const plan: TranscodePlan = { ...decision.convert!, videoStreamIndex: video.idx, audioStreamIndex: audio?.idx ?? null, videoCodec: video.codec, audioCodec: audio?.codec ?? null, sourceWidth: video.width, sourceHeight: video.height };
     const durationSec = file.durationMs / 1000;
