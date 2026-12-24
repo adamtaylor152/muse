@@ -1107,7 +1107,7 @@ export function Title() {
             )}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove} title="Remove from library">Remove</button>}
           </div>
-          {entry && inMuse && <PlayInfo workId={entry.id} />}
+          {entry && inMuse && <PlayInfo key={entry.id} workId={entry.id} />}
         </div>
       </div>
       {watching && about?.trailer && (

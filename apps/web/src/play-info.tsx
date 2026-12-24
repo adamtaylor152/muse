@@ -16,8 +16,8 @@ type Decision = {
   audio: { index: number; codec: string | null; language: string | null; channels: number | null }[];
   subtitles: { index: number; language: string | null; isForced: boolean; isHearingImpaired: boolean }[];
 };
-type Stream = { kind: 'video' | 'audio' | 'subtitle'; codec: string | null; height: number | null; hdr: string[] | null; channels: number | null; language: string | null; isDefault: boolean };
-type FileStreams = { fileId: string; unitIds: string[]; streams: Stream[] };
+type Stream = { kind: 'video' | 'audio' | 'subtitle'; codec: string | null; width: number | null; height: number | null; hdr: string[] | null; channels: number | null; language: string | null; isDefault: boolean };
+type FileStreams = { fileId: string; unitIds: string[]; size: number | null; streams: Stream[] };
 
 const names = typeof Intl.DisplayNames === 'function' ? new Intl.DisplayNames(undefined, { type: 'language' }) : undefined;
 const language = (code: string | null) => {
@@ -47,12 +47,25 @@ export function tracksText(streams: Stream[]) {
 export { clock as playClock };
 export type { FileStreams };
 
+/** The usual name for a picture size. A wide film is 1920 across and only 800 high, and is still called 1080p. */
+const lines = (v: Stream) => {
+  const w = v.width ?? 0;
+  return w >= 3800 ? '2160p' : w >= 2500 ? '1440p' : w >= 1900 ? '1080p' : w >= 1260 ? '720p' : v.height ? `${v.height}p` : '';
+};
+/** The file Play starts for an episode: the largest, as the server picks it. */
+export const playedFile = (files: FileStreams[] | undefined, unitId: string) =>
+  files?.filter((f) => f.unitIds.includes(unitId)).sort((a, b) => (b.size ?? 0) - (a.size ?? 0))[0];
+const left = (ms: number) => {
+  const min = Math.max(1, Math.round(ms / 60000));
+  return min >= 60 ? `${Math.floor(min / 60)} hr ${min % 60} min left` : ms < 60000 ? 'under a minute left' : `${min} min left`;
+};
+
 /** One file in a few words: 2160p HEVC, Dolby Vision, Dolby TrueHD 7.1. */
 export function versionText(streams: Stream[]) {
   const v = streams.find((s) => s.kind === 'video');
   const a = streams.find((s) => s.kind === 'audio' && s.isDefault) ?? streams.find((s) => s.kind === 'audio');
   return [
-    v && [v.height ? `${v.height}p` : '', codec(v.codec)].filter(Boolean).join(' '),
+    v && [lines(v), codec(v.codec)].filter(Boolean).join(' '),
     v?.hdr?.length ? HDR[v.hdr[0]!] ?? v.hdr[0] : '',
     a && [codec(a.codec), channels(a.channels)].filter(Boolean).join(' '),
   ].filter(Boolean).join(', ');
@@ -63,12 +76,19 @@ export function PlayInfo({ workId, unitId }: { workId: string; unitId?: string }
   const { data: files } = useApi<FileStreams[]>(`/works/${workId}/streams`);
   const fileId = target?.file?.id;
   const [decision, setDecision] = useState<Decision>();
+  const [blocked, setBlocked] = useState<string>();
   useEffect(() => {
     setDecision(undefined);
+    setBlocked(undefined);
     if (!fileId) return;
     let live = true;
     // ponytail: asked once per file and device; a limit that changes while the page is open shows on the next visit.
-    api<Decision>('/playback/decision', { json: { fileId, profile: browserProfile() } }).then((d) => { if (live) setDecision(d); }, () => undefined);
+    // The device id is the one the player keeps, so limits and languages chosen for this device count here too.
+    // ponytail: read, never made here; a browser that has not played anything yet has none, and no choices either.
+    let deviceId: string | null = null;
+    try { deviceId = localStorage.getItem('muse.player.device'); } catch { /* private mode */ }
+    api<Decision>('/playback/decision', { json: { fileId, profile: browserProfile(), ...(deviceId ? { deviceId } : {}) } })
+      .then((d) => { if (live) setDecision(d); }, (e: Error) => { if (live) setBlocked(e.message); });
     return () => { live = false; };
   }, [fileId]);
   if (!target?.file) return null;
@@ -77,19 +97,22 @@ export function PlayInfo({ workId, unitId }: { workId: string; unitId?: string }
   // The other files of the same film or episode.
   const others = (files ?? []).filter((f) => f.fileId !== fileId && (target.unit ? f.unitIds.includes(target.unit.id) : true));
   const d = decision;
-  const how = !d ? null
+  // The same test the player makes: refused outright, or it would need converting and nothing can convert it.
+  const how = blocked ? { text: 'Cannot play now', why: blocked }
+    : !d ? null
     : d.refusal ? { text: 'Cannot play here', why: d.refusal }
+    : d.decision !== 'direct play' && !d.convert ? { text: 'Cannot play here', why: d.reasons[0]?.message ?? '' }
     : d.decision === 'direct play' ? { text: 'Plays as it is', why: '' }
-    : !d.mayConvert ? { text: 'Needs converting, which your account does not allow', why: d.reasons[0]?.message ?? '' }
     : d.decision === 'transcode' ? { text: `Converted${d.convert?.height ? ` to ${d.convert.height}p` : ''}`, why: d.reasons[0]?.message ?? '' }
     : d.decision === 'transcode audio' ? { text: 'Sound converted, picture as it is', why: d.reasons[0]?.message ?? '' }
     : { text: 'Repackaged, nothing converted', why: d.reasons[0]?.message ?? '' };
   const audio = d ? unique(d.audio.map((a) => `${language(a.language)}${channels(a.channels) ? ` (${channels(a.channels)})` : ''}`)) : [];
   const subs = d ? unique(d.subtitles.map((s) => `${language(s.language)}${s.isForced ? ' (forced)' : s.isHearingImpaired ? ' (for the hard of hearing)' : ''}`)) : [];
-  const left = target.file.durationMs && target.positionMs > 0 ? Math.max(0, target.file.durationMs - target.positionMs) : null;
+  const remaining = target.file.durationMs && target.positionMs > 0 ? Math.max(0, target.file.durationMs - target.positionMs) : null;
 
   return (
-    <dl className="play-info" role="group" aria-label="Before you play">
+    <div role="group" aria-label="Before you play">
+    <dl className="play-info">
       {(target.unit || target.positionMs > 0 || target.watched) && (
         <div>
           <dt>{target.positionMs > 0 ? 'Resumes' : 'Plays'}</dt>
@@ -97,7 +120,7 @@ export function PlayInfo({ workId, unitId }: { workId: string; unitId?: string }
             {target.unit && `Season ${target.unit.season}, episode ${target.unit.episode}${target.unit.title ? `: ${target.unit.title}` : ''}`}
             {target.unit && (target.positionMs > 0 || target.watched) && ', '}
             {target.positionMs > 0
-              ? `from ${clock(target.positionMs)}${left != null ? `, ${Math.max(1, Math.round(left / 60000))} min left` : ''}`
+              ? `from ${clock(target.positionMs)}${remaining != null ? `, ${left(remaining)}` : ''}`
               : target.watched ? 'from the start; you have watched it' : ''}
           </dd>
         </div>
@@ -110,23 +133,24 @@ export function PlayInfo({ workId, unitId }: { workId: string; unitId?: string }
       )}
       {mine && versionText(mine.streams) && (
         <div>
-          <dt>{others.length ? 'Version' : 'File'}</dt>
+          <dt>File</dt>
           <dd>
             {versionText(mine.streams)}
             {others.length > 0 && (
               <small>
-                The largest of {others.length + 1} versions plays. Also here: {others.map((f) => versionText(f.streams) || 'a file not read yet').join('; ')}.
+                The largest of {others.length + 1} files plays. Also here: {others.map((f) => versionText(f.streams) || 'a file not read yet').join('; ')}.
               </small>
             )}
           </dd>
         </div>
       )}
-      {d && (
+      {d && !(how && how.text.startsWith('Cannot')) && (
         <>
           <div><dt>Audio</dt><dd>{audio.length ? audio.join(', ') : 'No sound track'}</dd></div>
           <div><dt>Subtitles</dt><dd>{subs.length ? subs.join(', ') : 'None in the file'}</dd></div>
         </>
       )}
     </dl>
+    </div>
   );
 }

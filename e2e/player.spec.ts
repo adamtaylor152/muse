@@ -174,6 +174,7 @@ test('leaving part way and coming back resumes there, natively', async ({ page }
   await expect(before).toContainText('Audio');
 
   await page.goto(`/#/play/${film}`);
+  await page.reload();
   await expect(page.getByText(/Resumed at 0:1\d/)).toBeVisible();
   expect(await time(page)).toBeGreaterThan(11);
   await page.getByRole('button', { name: 'Start from the beginning' }).click();
