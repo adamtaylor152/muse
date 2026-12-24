@@ -1,6 +1,7 @@
 // Milestone 4A — Muse Connect (Session Handoff & Remote Control), Multi-Room Hardware Players
 // (Sonos S1/S2 + grouping, Google Cast, DLNA/UPnP, Local Server DAC / Jukebox),
 // Scoped Hardware Audio Stream Pipeline, and Muse Jam Collaborative LAN Queues.
+import { playbackRefusal } from './playback-policy.ts';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { unlink, writeFile } from 'node:fs/promises';
@@ -905,6 +906,9 @@ export function musicConnectRoutes(
     },
   }, async (req, reply) => {
     await ensureConfigLoaded();
+    // Playback rules (playback-policy.ts): starting or moving playback needs them; stopping, pausing and volume never do.
+    const why = !['pause', 'stop', 'volume', 'mute', 'group-volume', 'group-mute'].includes(req.body.action) && playbackRefusal(req, req.user);
+    if (why) return reply.code(403).send({ error: why, code: 'playback-policy' });
     const player = manager.getPlayer(req.params.id);
     if (!player) return reply.code(404).send({ error: 'Player not found' });
 

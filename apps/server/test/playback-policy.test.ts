@@ -104,7 +104,8 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   assert.equal((await call('GET', signed, {})).statusCode, 403, 'a signed link follows the rules as they are now');
   assert.equal((await call('GET', '/api/library', ann)).statusCode, 200, 'browsing is not playback');
   // Speakers and other hardware players, OpenSubsonic apps, and no way around through a Plex Home profile.
-  assert.equal((await call('POST', '/api/music/players/any/command', ann, { action: 'play' })).json().code, 'playback-policy');
+  const command = async (action: string) => (await call('POST', '/api/music/players/no-such-speaker/command', ann, { action })).statusCode;
+  assert.deepEqual([await command('play'), await command('resume'), await command('stop'), await command('pause')], [403, 403, 404, 404], 'stopping and pausing are never refused by the rules');
   assert.equal((await call('POST', '/api/me/plex-home/1', ann)).statusCode, 403);
   // The same for a signed-in app and for an API key, not only a browser.
   await db.query(
@@ -194,6 +195,17 @@ test('streams at once: a person’s own limit, and an account’s limit across i
   const phone = (await call('GET', '/api/playback/sessions', ben)).json().find((s: { device: { id: string } }) => s.device.id === 'phone');
   assert.equal((await call('POST', `/api/playback/sessions/${phone.id}/stop`, ben)).statusCode, 200);
   assert.equal((await start(ben, 'tablet')).statusCode, 201, 'stopping one frees a place');
+
+  // Starts in the same instant cannot both slip under the limit, and a player with no id is counted each time.
+  await db.query(`update playback_session set stopped_at = now() where user_id = $1`, [benId]);
+  const burst = await Promise.all(['a', 'b', 'c', 'd', 'e'].map((dev) => start(ben, dev)));
+  assert.deepEqual(burst.map((r) => r.statusCode).sort(), [201, 201, 429, 429, 429]);
+  await db.query(`update playback_session set stopped_at = now() where user_id = $1`, [benId]);
+  const anon = () => call('POST', '/api/playback/sessions', ben, { fileId, device: { id: '' } });
+  assert.deepEqual([(await anon()).statusCode, (await anon()).statusCode, (await anon()).statusCode], [201, 201, 429]);
+  await db.query(`update playback_session set stopped_at = now() where user_id = $1`, [benId]);
+  await start(ben, 'tv');
+  await start(ben, 'tablet');
 
   // A managed profile's streams count against the account, and the profile can have a lower limit of its own.
   const kidId = (await call('POST', '/api/profiles', ben, { name: 'Kid' })).json().id as string;

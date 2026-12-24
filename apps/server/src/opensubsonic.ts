@@ -5,7 +5,7 @@ import { basename, extname } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { canAccessWork, canUseMusic } from './access.ts';
-import { playbackRefusal } from './playback-policy.ts';
+import { playbackRefusal, policyOf } from './playback-policy.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { AUDIO_MIME, cleanMusicTrackTitle, COVER, parseMusicTrackFilename, streamableAudioSql } from './music.ts';
@@ -1156,6 +1156,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
           bitrate: maxBitRate && Number.isFinite(maxBitRate) && maxBitRate > 0 ? maxBitRate : undefined,
           offsetSec: Number.isFinite(offsetSec) && offsetSec > 0 ? offsetSec : 0,
           attachmentName: op === 'download' ? basename(fRow.path) : undefined,
+          noConvert: !policyOf(viewer).transcode,
         });
       }
 

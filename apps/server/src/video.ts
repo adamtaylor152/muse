@@ -151,13 +151,15 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       fileId: uuid, profile: profileSchema, audioStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 },
     } } },
   }, async (req, reply) => {
-    const file = await playableFile(db, req.user, req.body.fileId);
-    if (!file) return reply.code(404).send({ error: 'File not found' });
-    const read = async () => (await db.query<FileStream>(`select ${STREAM_COLS} from file_stream where file_id = $1 order by idx`, [file.id])).rows;
+    const found = await playableFile(db, req.user, req.body.fileId);
+    if (!found) return reply.code(404).send({ error: 'File not found' });
+    let file = found;
+    const read = async () => (await db.query<FileStream>(`select ${STREAM_COLS} from file_stream where file_id = $1 order by idx`, [found.id])).rows;
     let streams = await read();
     if (!streams.length) {
       await probeFileStreams(db, file).catch(() => null);
       streams = await read();
+      file = (await playableFile(db, req.user, req.body.fileId)) ?? file; // the probe also measures its length
     }
     const wanted = req.body.audioStreamIndex;
     if (wanted != null && !streams.some((x) => x.kind === 'audio' && x.idx === wanted)) return reply.code(400).send({ error: 'This file has no audio track with that index' });

@@ -130,7 +130,7 @@ export function isRemote(req: FastifyRequest): boolean {
 const PLAY_ROUTES = new Set([
   'GET /api/video/files/:id/stream', 'POST /api/video/files/:id/stream-url', 'GET /api/video/files/:id/subtitles', 'GET /api/video/files/:id/subtitles/:track',
   'POST /api/playback/decision', 'POST /api/playback/sessions', 'GET /api/music/stream/:fileId',
-  'POST /api/music/players/:id/command', 'POST /api/music/players/:id/announce', // playing on a speaker or other hardware player
+  'POST /api/music/players/:id/announce', // a speaker or other hardware player; its command route checks in the handler, so stop and pause always work
 ]);
 const DOWNLOAD_ROUTES = new Set(['POST /api/music/offline/manifest/batch', 'GET /api/music/offline/manifest']);
 export const policyKindOf = (method: string, route: string): 'play' | 'download' | null => {
@@ -171,12 +171,11 @@ export function playbackRefusal(req: FastifyRequest, user: Holder | undefined | 
  * account's limit counts the whole household's (the account and its managed profiles). A session this person already
  * has open on `deviceId` is not counted: starting again there replaces it.
  */
-export async function streamLimitRefusal(db: pg.Pool, user: (Holder & Pick<User, 'id' | 'parentId'>) | undefined | null, deviceId?: string): Promise<string | undefined> {
+export async function streamLimitRefusal(db: pg.Pool | pg.PoolClient, user: (Holder & Pick<User, 'id' | 'parentId'>) | undefined | null, deviceId?: string): Promise<string | undefined> {
   if (!user || user.roles.includes('admin')) return undefined;
   const own = user.parentId ? user.playback?.maxStreams ?? null : null;
   const household = (user.parentId ? user.accountPlayback : user.playback)?.maxStreams ?? null;
   if (own == null && household == null) return undefined;
-  // ponytail: count then insert without a lock, so two starts in the same instant can both pass; lock per account if it matters.
   const { rows: [n] } = await db.query<{ own: number; household: number }>(
     `select count(*) filter (where s.user_id = $1)::int as own, count(*)::int as household
        from playback_session s join app_user u on u.id = s.user_id

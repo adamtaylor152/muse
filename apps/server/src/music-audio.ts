@@ -583,7 +583,9 @@ export async function streamAudioWithProfile(
   req: FastifyRequest,
   reply: FastifyReply,
   file: { id: string; path: string },
-  opts: { profile?: StreamProfile; format?: string; bitrate?: number; offsetSec?: number; attachmentName?: string; cacheControl?: string },
+  opts: { profile?: StreamProfile; format?: string; bitrate?: number; offsetSec?: number; attachmentName?: string; cacheControl?: string;
+    /** Send the file as it is, whatever was asked for: this person may not have things converted (playback-policy.ts). */
+    noConvert?: boolean },
 ) {
   const ext = extname(file.path).toLowerCase();
   const rawMime = AUDIO_MIME[ext];
@@ -597,7 +599,7 @@ export async function streamAudioWithProfile(
     ? Math.min(86_400, opts.offsetSec)
     : 0;
 
-  if (!spec && offsetSec === 0) {
+  if (opts.noConvert || (!spec && offsetSec === 0)) {
     return sendAudioFileWithRange(req, reply, file.path, rawMime, {
       attachmentName: opts.attachmentName,
       cacheControl: opts.cacheControl,

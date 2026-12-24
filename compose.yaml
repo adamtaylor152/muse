@@ -35,6 +35,7 @@ services:
       OPENSUBTITLES_API_KEY: ${OPENSUBTITLES_API_KEY:-}
       ACOUSTID_KEY: ${ACOUSTID_KEY:-}
       MUSE_AGGREGATOR_URL: ${MUSE_AGGREGATOR_URL:-https://api.ajtaylor.net}
+      MUSE_TRUSTED_PROXIES: ${MUSE_TRUSTED_PROXIES:-} # Optional: your reverse proxy's address or CIDR, for "at home only" playback rules
       MUSE_DOCKER_HOST: ${MUSE_DOCKER_HOST:-} # Optional: point at tecnativa/docker-socket-proxy instead of mounting docker.sock
     ports: ["4000:4000"]
     # Mount your media and downloads at the same paths your download client uses, so hardlinks work.
