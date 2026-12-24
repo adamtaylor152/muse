@@ -571,7 +571,7 @@ export function SceneMappingsTab({ workId }: { workId: string }) {
     <div style={{ display: 'grid', gap: '0.85rem' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
         <small className="muted">
-          Translates scene/anime release numbering (split cours, absolute numbers) into canonical TVDB/TMDB episodes during search & import.
+          Translates scene/anime release numbering (split cours, absolute numbers) into canonical TVDB/TMDB episodes during search and import.
         </small>
         <button type="button" className="pill pill-white pill-sm" disabled={busy || !data?.tvdbId} onClick={() => void syncXem()}>
           {busy ? 'Syncing…' : 'Sync from XEM'}

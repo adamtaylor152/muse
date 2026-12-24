@@ -143,7 +143,7 @@ export function QualityTargets() {
           })}
         </ul>
       ) : data ? (
-        <Empty>No targets yet. Muse 360 uses “1080p Balanced” for Movies and TV and “Lossless Music (FLAC)” for Music until you create one from a preset below.</Empty>
+        <Empty>No targets yet. Muse 360 uses “1080p Balanced” for Movies and TV, and “Lossless Music (FLAC)” for Music, until you create one from a preset below.</Empty>
       ) : error ? (
         <LoadError what="your quality targets" error={error} retry={reload} />
       ) : null}

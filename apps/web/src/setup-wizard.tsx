@@ -2133,7 +2133,7 @@ function ImportStep({
             {launchingNext
               ? 'Queuing imports…'
               : staged.length > 0
-                ? `Start ${staged.length} queued import${staged.length === 1 ? '' : 's'} & continue →`
+                ? `Start ${staged.length} queued import${staged.length === 1 ? '' : 's'} and continue →`
                 : hasLiveWork
                   ? 'Continue while importing →'
                   : hasAnyQueued

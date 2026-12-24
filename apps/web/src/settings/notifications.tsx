@@ -172,30 +172,26 @@ export function Notifications() {
         )}
       </div>
 
-      {admin && (
-        <>
-          {kind && (
-            <div className="settings-subcard">
-              <div className="subcard-head">
-                <strong>Add {CHANNELS[kind]!.label}</strong>
-              </div>
-              <Advanced label={`Messages to send: ${events.length} of ${allEventKeys.length}`}>
-                <div className="toolbar" role="group" aria-label="Choose messages">
-                  <button type="button" className="pill pill-glass pill-sm" onClick={() => setEvents(allEventKeys)}>All</button>
-                  <button type="button" className="pill pill-glass pill-sm" onClick={() => setEvents(ESSENTIAL_EVENTS)}>Essential</button>
-                  <button type="button" className="pill pill-glass pill-sm" onClick={() => setEvents([])}>None</button>
-                </div>
-                <div className="settings-list">
-                  {Object.entries(EVENT_LABEL).map(([e, l]) => (
-                    <SettingSwitch key={e} label={l} checked={events.includes(e)} onChange={(on) => setEvents(on ? [...events, e] : events.filter((y) => y !== e))} />
-                  ))}
-                </div>
-              </Advanced>
-              <Form key={kind} submit="Send test and save" onCancel={() => setKind(undefined)} initial={{ name: CHANNELS[kind]!.label }} fields={[{ name: 'name', label: 'Name', required: true }, ...CHANNELS[kind]!.fields]}
-                onSubmit={async ({ name, ...v }) => { await api('/notifications', { json: { name, config: toConfig(v), eventTypes: events } }); toast('Test sent and saved.'); setKind(undefined); reload(); }} />
+      {admin && kind && (
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Add {CHANNELS[kind]!.label}</strong>
+          </div>
+          <Advanced label={`Messages to send: ${events.length} of ${allEventKeys.length}`}>
+            <div className="toolbar" role="group" aria-label="Choose messages">
+              <button type="button" className="pill pill-glass pill-sm" onClick={() => setEvents(allEventKeys)}>All</button>
+              <button type="button" className="pill pill-glass pill-sm" onClick={() => setEvents(ESSENTIAL_EVENTS)}>Essential</button>
+              <button type="button" className="pill pill-glass pill-sm" onClick={() => setEvents([])}>None</button>
             </div>
-          )}
-        </>
+            <div className="settings-list">
+              {Object.entries(EVENT_LABEL).map(([e, l]) => (
+                <SettingSwitch key={e} label={l} checked={events.includes(e)} onChange={(on) => setEvents(on ? [...events, e] : events.filter((y) => y !== e))} />
+              ))}
+            </div>
+          </Advanced>
+          <Form key={kind} submit="Send test and save" onCancel={() => setKind(undefined)} initial={{ name: CHANNELS[kind]!.label }} fields={[{ name: 'name', label: 'Name', required: true }, ...CHANNELS[kind]!.fields]}
+            onSubmit={async ({ name, ...v }) => { await api('/notifications', { json: { name, config: toConfig(v), eventTypes: events } }); toast('Test sent and saved.'); setKind(undefined); reload(); }} />
+        </div>
       )}
     </Panel>
     </>

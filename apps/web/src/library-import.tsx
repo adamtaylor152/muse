@@ -1685,7 +1685,7 @@ export function LibraryImportPage() {
 
             <div className="libimp-features">
               <span><strong>Deep matching</strong> — reads <code>{'{tmdb-…}'}</code>, <code>.nfo</code>, container/audio tags, runtime tie-breaks, TVDB romaji and discography</span>
-              <span><strong>Smart layouts</strong> — handles loose movies, grouped TV episodes, anime absolute numbering, <code>BDMV</code>/<code>VIDEO_TS</code> rips and skips NAS junk</span>
+              <span><strong>Smart layouts</strong> — handles loose movies, grouped TV episodes, anime absolute numbering, <code>BDMV</code>/<code>VIDEO_TS</code> rips, and skips NAS junk</span>
               <span><strong>Visual confirmation</strong> — multiple matches open full cover art with <code>1–6</code> keyboard selection, bulk tags and duplicate controls</span>
             </div>
           </section>

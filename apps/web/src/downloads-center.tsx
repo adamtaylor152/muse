@@ -711,7 +711,7 @@ export function DownloadsCenter() {
           {([
             ['all', 'All', counts.all],
             ['active', 'Active', counts.active],
-            ['attention', 'Ready and review', counts.attention],
+            ['attention', 'Ready or needs review', counts.attention],
             ['external', 'External', counts.external],
             ['failed', 'Failed', counts.failed],
             ['completed', 'Imported', counts.completed],
