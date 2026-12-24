@@ -6896,7 +6896,7 @@ export function MusicHealthTab() {
                   <small className="muted">{a.artistName} · {a.have} of {a.total} tracks on disk ({a.total - a.have} missing)</small>
                 </div>
                 {admin && (
-                  <button className="pill pill-glass pill-sm" onClick={async () => { await api(`/works/${a.id}/search`, { method: 'POST' }); toast(`Searching for ${a.title}.`); }}>
+                  <button className="pill pill-glass pill-sm" onClick={() => api(`/works/${a.id}/search`, { method: 'POST' }).then(() => toast(`Searching for ${a.title}.`), (err: Error) => toast(err.message))}>
                     Search
                   </button>
                 )}

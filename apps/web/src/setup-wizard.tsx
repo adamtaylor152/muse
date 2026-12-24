@@ -1,7 +1,7 @@
 // First-time guided setup wizard (#/setup): adapts to fresh installs, existing libraries, *arr migrations, and Desktop vs Docker.
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { absolute, api, ApiError, bytes, useApi } from './api.ts';
+import { absolute, announce, api, ApiError, bytes, useApi } from './api.ts';
 import { canDo, plexPopup, useMe } from './auth.tsx';
 import { desktopBridge, type MuseDesktopInfo } from './desktop.ts';
 import {
@@ -17,6 +17,7 @@ import {
 } from './import-queue.tsx';
 import { reloadLibrary, toast } from './library.ts';
 import { Logo } from './logo.tsx';
+import { ScanStatus, scanText, useScans } from './scan-status.tsx';
 import { CopyBox, KindTag, StatusPill } from './settings-primitives.tsx';
 
 export type WizardStatus = 'in_progress' | 'completed' | 'skipped';
@@ -464,8 +465,8 @@ type StepId = 'start' | 'import' | 'server' | 'library' | 'downloads' | 'ready';
 const STEP_LABELS: Record<StepId, string> = {
   start: 'Start',
   import: 'Import',
-  server: 'Media server',
-  library: 'Folders and quality',
+  server: 'Plex or Jellyfin',
+  library: 'Folders',
   downloads: 'Downloads',
   ready: 'Ready',
 };
@@ -497,9 +498,10 @@ const MEDIA_OPTIONS: { id: WizardMedia; label: string; hint: string }[] = [
 ];
 
 function stepsFor(path: WizardPath | null, hasImports = false): StepId[] {
+  // Folders come first: they are all Muse needs to play a library. Another server and downloads are optional steps after.
   return path === 'migrate' || hasImports
-    ? ['start', 'import', 'server', 'library', 'downloads', 'ready']
-    : ['start', 'server', 'library', 'downloads', 'ready'];
+    ? ['start', 'import', 'library', 'server', 'downloads', 'ready']
+    : ['start', 'library', 'server', 'downloads', 'ready'];
 }
 
 function guessKindFromName(name: string): 'movie' | 'series' | 'music' {
@@ -813,7 +815,7 @@ export function SetupWizard() {
   const choosePathAndContinue = (chosen: WizardPath) => {
     if (finishing || desktopSaving) return;
     setPath(chosen);
-    const nextStep: StepId = chosen === 'migrate' ? 'import' : 'server';
+    const nextStep: StepId = chosen === 'migrate' ? 'import' : 'library';
     goStep(nextStep, chosen);
   };
 
@@ -855,7 +857,7 @@ export function SetupWizard() {
       state: (summary?.servers.length ?? 0) > 0 ? 'done' : 'todo',
       note: summary?.servers.length
         ? `${summary.servers[0]!.name}${summary.servers.length > 1 ? ` and ${summary.servers.length - 1} more` : ''}`
-        : 'Not connected',
+        : 'Optional',
     },
     library: {
       state: badRoots > 0 ? 'attention' : (counts?.folders ?? 0) > 0 ? 'done' : 'todo',
@@ -869,12 +871,11 @@ export function SetupWizard() {
         ? `${pathIssues} folder ${pathIssues === 1 ? 'problem' : 'problems'} to fix`
         : (counts?.indexers ?? 0) || (counts?.clients ?? 0)
         ? `${plural(counts?.indexers ?? 0, 'indexer')}, ${plural(counts?.clients ?? 0, 'client')}`
-        : 'Not set up',
+        : 'Optional',
     },
     ready: { state: 'todo', note: 'Review and finish' },
   };
   const connectSteps = steps.filter((id) => id !== 'start' && id !== 'ready');
-  const connectedCount = connectSteps.filter((id) => stepStatus[id].state === 'done').length;
 
   // Arrow keys move between steps when focus isn't in a field; the ref keeps the listener on the latest goStep.
   const navRef = useRef<(delta: number) => void>(() => undefined);
@@ -942,8 +943,7 @@ export function SetupWizard() {
         <div className="wizard-side-foot">
           {hydrated && connectSteps.length > 0 && (
             <div className="wizard-meter">
-              <progress value={connectedCount} max={connectSteps.length} aria-label="Setup progress" />
-              <small>{connectedCount} of {connectSteps.length} connected. Everything here is optional.</small>
+              <small>{(counts?.folders ?? 0) > 0 ? 'Muse can play what is in your folders now. The other steps are optional.' : 'A folder of films, shows or music is all Muse needs. The other steps are optional.'}</small>
             </div>
           )}
           <div className="wizard-side-actions">
@@ -1080,7 +1080,7 @@ export function SetupWizard() {
                   reloadOnboarding();
                 }}
                 onBack={() => goStep('start')}
-                onNext={() => goStep('server')}
+                onNext={() => goStep('library')}
               />
             )}
 
@@ -1091,8 +1091,8 @@ export function SetupWizard() {
                 servers={summary?.servers ?? []}
                 detected={detectedServers}
                 onChanged={reloadOnboarding}
-                onBack={() => goStep(steps.includes('import') ? 'import' : 'start')}
-                onNext={() => goStep('library')}
+                onBack={() => goStep('library')}
+                onNext={() => goStep('downloads')}
               />
             )}
 
@@ -1105,8 +1105,8 @@ export function SetupWizard() {
                 presets={presets ?? []}
                 inContainer={Boolean(env?.inContainer)}
                 onChanged={() => { reloadOnboarding(); void reloadLibrary(); }}
-                onBack={() => goStep('server')}
-                onNext={() => goStep('downloads')}
+                onBack={() => goStep(steps.includes('import') ? 'import' : 'start')}
+                onNext={() => goStep('server')}
               />
             )}
 
@@ -1121,7 +1121,7 @@ export function SetupWizard() {
                 inContainer={Boolean(env?.inContainer)}
                 onPathIssues={setReportedPathIssues}
                 onChanged={() => { reloadOnboarding(); void reloadAudit(); }}
-                onBack={() => goStep('library')}
+                onBack={() => goStep('server')}
                 onNext={() => goStep('ready')}
               />
             )}
@@ -2006,8 +2006,8 @@ function StartStep({
             {([
               {
                 id: 'fresh' as const,
-                title: 'Start fresh, or point at folders you already have',
-                body: 'Connect Plex, Jellyfin, Emby or Navidrome, choose your media folders and a quality goal, then set up downloads.',
+                title: 'Start with your folders of films, shows and music',
+                body: 'Point Muse at the folders and it scans them, matches each title and plays the files itself. Connecting Plex or Jellyfin and setting up downloads come after, and both are optional.',
                 found: detectedServers,
               },
               {
@@ -2370,9 +2370,10 @@ function MediaServerStep({
   return (
     <section className="wizard-step" aria-labelledby="wiz-server-title">
       <div className="wizard-head">
-        <h1 id="wiz-server-title">Connect your media server</h1>
+        <h1 id="wiz-server-title">Connect Plex or Jellyfin, if you run one</h1>
         <p className="muted">
-          Muse 360 triggers instant library scans when new files land, tracks what your household watches, and puts <strong>Play</strong> links on every title.
+          This step is optional. Muse 360 plays your files and keeps what each person has watched on its own. If you also run Plex, Jellyfin or Emby,
+          connect it and the two work side by side: watch history and collections stay in step, and titles can open in either.
         </p>
       </div>
 
@@ -2679,6 +2680,8 @@ function LibraryAndQualityStep({
   const [error, setError] = useState<string>();
   const browseReqRef = useRef(0);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const scans = useScans();
+  const scanOf = (id: string) => scans?.folders.find((f) => f.rootId === id);
 
   const remapRootFolder = async (folderId: string, targetPath: string) => {
     if (!targetPath.trim()) return;
@@ -2783,17 +2786,21 @@ function LibraryAndQualityStep({
     }
   };
 
+  /** True when the folder was added; false leaves the reason on screen. */
   const addRootFolder = async (p: string, k: 'movie' | 'series' | 'music') => {
     setBusy(`add:${p}`);
     setError(undefined);
     try {
       await api('/root-folders', { json: { path: p.trim(), kind: k } });
-      toast(`Added ${p}. Scanning in the background.`);
+      toast(`Added ${p}. Scanning it now.`);
       setFolderPath('');
       setFolderHint(undefined);
       onChanged();
+      announce('activity');
+      return true;
     } catch (err) {
       setError((err as Error).message);
+      return false;
     } finally {
       setBusy(null);
     }
@@ -2915,9 +2922,10 @@ function LibraryAndQualityStep({
   return (
     <section className="wizard-step" aria-labelledby="wiz-lib-title">
       <div className="wizard-head">
-        <h1 id="wiz-lib-title">Library folders and quality</h1>
+        <h1 id="wiz-lib-title">Add your folders</h1>
         <p className="muted">
-          Point Muse 360 at your media folders and choose a plain-language quality goal.
+          Point Muse 360 at the folders your films, shows and music are in. It scans each one, matches the titles, fetches artwork and plays the files.
+          Nothing in the folders is moved or changed.
         </p>
       </div>
 
@@ -2941,7 +2949,7 @@ function LibraryAndQualityStep({
           className={`wizard-seg-tab${subTab === 'quality' ? ' is-active' : ''}`}
           onClick={() => setSubTab('quality')}
         >
-          <span>Quality goals</span>
+          <span>Quality for downloads</span>
           <span className="wizard-seg-badge is-ok">{activeQualityLabel || 'Default'}</span>
         </button>
       </div>
@@ -2993,7 +3001,9 @@ function LibraryAndQualityStep({
                     <StatusPill tone={bad ? 'bad' : 'ok'}>
                       {bad ? (f.status === 'permission-denied' ? 'Permission denied' : 'Not found in Muse') : 'Reachable'}
                     </StatusPill>
-                    <small className="muted">{f.works} {f.works === 1 ? 'title' : 'titles'}</small>
+                    {scanOf(f.id)
+                      ? <small className="muted" role="status">{scanText(scanOf(f.id)!)}</small>
+                      : <small className="muted">{f.works} {f.works === 1 ? 'title' : 'titles'}</small>}
                   </div>
                   <div className="toolbar">
                     {bad && f.suggestedPath && !isRemapping && (
@@ -3337,13 +3347,15 @@ function LibraryAndQualityStep({
           <button
             type="button"
             className="pill pill-white"
-            onClick={() => {
-              if (subTab === 'folders') setSubTab('quality');
-              else onNext();
+            disabled={busy !== null}
+            onClick={async () => {
+              // A path typed but not added yet is added now, so pressing on never drops it.
+              if (subTab === 'folders' && folderPath.trim() && !(await addRootFolder(folderPath, folderKind))) return;
+              onNext();
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
           >
-            {subTab === 'folders' ? 'Next: quality →' : 'Continue →'}
+            {folders.length > 0 || folderPath.trim() ? 'Continue →' : 'Skip for now →'}
           </button>
         </div>
       </footer>
@@ -4071,7 +4083,8 @@ function DownloadsStep({
       <div className="wizard-head">
         <h1 id="wiz-dl-title">Set up downloads</h1>
         <p className="muted">
-          Add where Muse 360 searches (indexers) and what does the downloading (clients), then check it can reach the folders they save to.
+          This step is optional: Muse 360 plays what is already in your folders without it. To have Muse add new titles for you, add where it
+          searches (indexers) and what does the downloading (clients), then check it can reach the folders they save to.
         </p>
       </div>
 
@@ -4130,7 +4143,7 @@ function DownloadsStep({
           )}
 
           <p className="muted" style={{ margin: '0 0 0.5rem', fontSize: 13 }}>
-            Connect Prowlarr or Jackett and Muse 360 will automatically pull in and keep synced all trackers and Usenet indexers you manage there.
+            Connect Prowlarr or Jackett and Muse 360 brings in the indexers you manage there and keeps them in step.
           </p>
 
           <div className="chips" role="group" aria-label="Indexer manager">
@@ -5049,6 +5062,9 @@ function DownloadsStep({
           ← Back
         </button>
         <div className="wizard-foot-right">
+          {indexers.length + clients.length === 0 && dlTab !== 'audit' && (
+            <button type="button" className="link-btn" onClick={() => { setError(undefined); onNext(); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>Skip downloads</button>
+          )}
           <button
             type="button"
             className="pill pill-white"
@@ -5194,13 +5210,6 @@ function ReadyStep({
         }]
       : []),
     {
-      label: 'Media servers',
-      tone: (counts?.servers ?? 0) > 0 ? 'ok' : 'muted',
-      badge: (counts?.servers ?? 0) > 0 ? 'Ready' : 'Later',
-      value: counts?.servers ? `${counts.servers} connected` : 'None yet. Connect one any time.',
-      jump: 'server',
-    },
-    {
       label: 'Library folders',
       tone: badRoots > 0 ? 'bad' : (counts?.folders ?? 0) > 0 ? 'ok' : 'muted',
       badge: badRoots > 0 ? `${badRoots} unreachable` : (counts?.folders ?? 0) > 0 ? 'Ready' : 'Later',
@@ -5209,7 +5218,14 @@ function ReadyStep({
         : 'None yet. Add them any time.',
       jump: 'library',
     },
-    { label: 'Quality defaults', tone: 'ok', badge: 'Ready', value: qualitySummary || '1080p Balanced', jump: 'library' },
+    {
+      label: 'Plex or Jellyfin',
+      tone: (counts?.servers ?? 0) > 0 ? 'ok' : 'muted',
+      badge: (counts?.servers ?? 0) > 0 ? 'Ready' : 'Optional',
+      value: counts?.servers ? `${counts.servers} connected` : 'Not connected. Muse plays your files without one.',
+      jump: 'server',
+    },
+    { label: 'Quality for downloads', tone: 'ok', badge: 'Ready', value: qualitySummary || '1080p Balanced', jump: 'library' },
     {
       label: 'Automation and storage',
       tone: storageIssues > 0 ? 'bad' : storageWarnings > 0 ? 'warn' : (counts?.indexers ?? 0) > 0 && (counts?.clients ?? 0) > 0 ? 'ok' : 'muted',
@@ -5237,9 +5253,12 @@ function ReadyStep({
         <h1 id="wiz-ready-title">Review and finish</h1>
         <p className="muted">
           {(counts?.servers ?? 0) + (counts?.folders ?? 0) + (counts?.indexers ?? 0) + (counts?.clients ?? 0) + (iqSummary?.total ?? 0) === 0
-            ? 'Nothing is connected yet, and that’s fine. You can finish now and add a media server, folders and downloads later from Settings.'
-            : 'Folder scans, media server syncs and queued imports are already running in the background. You can follow them from the top bar or Settings.'}
+            ? 'Nothing is set up yet, and that’s fine. You can finish now and add a folder later from Settings, Folders.'
+            : (counts?.folders ?? 0) > 0
+              ? 'Muse scans your folders now, and again whenever files in them change. Titles appear on Home, Movies and TV as each one is matched, and you can press Play as soon as one shows.'
+              : 'What you connected is already at work. Add a folder of films, shows or music whenever you want Muse to play them.'}
         </p>
+        <ScanStatus />
       </div>
 
       {importQueue && importQueue.items.length > 0 && (

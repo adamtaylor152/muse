@@ -814,10 +814,10 @@ export function systemRoutes(
       };
     });
     const steps = [
-      { id: 'folders', title: 'Import or add a library folder', detail: 'Scan existing Movies, TV, or Music folders and match every title automatically.', done: c.folders > 0, to: '/library-import', optional: false },
-      { id: 'server', title: 'Connect Plex, Jellyfin, or Emby', detail: 'Sync watch history, live streams, and instant library scans.', done: c.servers > 0, to: '/settings?s=servers', optional: false },
-      { id: 'indexer', title: 'Add an indexer or Prowlarr', detail: 'Connect Torznab/Newznab indexers or import all of Prowlarr in one click.', done: c.indexers > 0, to: '/settings?s=indexers', optional: false },
-      { id: 'client', title: 'Connect a download client', detail: 'Hook up qBittorrent, SABnzbd, NZBGet, Transmission, Deluge, or rTorrent.', done: c.clients > 0, to: '/settings?s=clients', optional: false },
+      { id: 'folders', title: 'Add a folder of films, shows or music', detail: 'Muse scans it, matches every title and plays the files itself.', done: c.folders > 0, to: '/library-import', optional: false },
+      { id: 'server', title: 'Connect Plex, Jellyfin or Emby', detail: 'If you run one already, Muse works beside it: watch history, live streams and collections stay in step.', done: c.servers > 0, to: '/settings?s=servers', optional: true },
+      { id: 'indexer', title: 'Add an indexer or Prowlarr', detail: 'Connect Torznab/Newznab indexers or import all of Prowlarr in one click.', done: c.indexers > 0, to: '/settings?s=indexers', optional: true },
+      { id: 'client', title: 'Connect a download client', detail: 'Hook up qBittorrent, SABnzbd, NZBGet, Transmission, Deluge, or rTorrent.', done: c.clients > 0, to: '/settings?s=clients', optional: true },
       { id: 'import', title: 'Move from Sonarr, Radarr, Lidarr, or Seerr', detail: 'Import existing libraries, quality profiles, requests, and Tautulli history.', done: c.works > 0, to: '/settings?s=import', optional: true },
     ];
     const required = steps.filter((s) => !s.optional);

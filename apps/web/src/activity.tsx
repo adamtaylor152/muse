@@ -128,7 +128,7 @@ export function Activity() {
       {!data ? <p className="empty">Loading…</p> : !allRows.length ? (
         <div className="empty-card">
           <LogoMark size={28} />
-          <p className="empty">{term || kind ? 'No history entries match this filter.' : 'Nothing has happened yet. Add a title or connect a library folder to get started.'}</p>
+          <p className="empty">{term || kind ? 'No history entries match this filter.' : 'Nothing has happened yet. Add a folder in Settings, Folders, and what Muse does with it is listed here.'}</p>
         </div>
       ) : (
         <>

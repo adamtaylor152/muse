@@ -524,7 +524,7 @@ function WrappedDialog({ account, onClose }: { account?: string; onClose: () => 
   const subject = account ? 'you' : 'your household';
   const poss = account ? 'Your' : 'Household';
   const slides: ReactNode[] = err ? [<p key="err" className="muted">{err}</p>] : !w ? [<p key="l" className="muted">Gathering {year}…</p>] : !w.totals.plays ? [
-    <><h2 key="e">Nothing yet</h2><p>Watch or listen on Plex or Jellyfin and your {year} Wrapped will appear here.</p></>,
+    <><h2 key="e">Nothing yet</h2><p>Watch or listen in Muse, or on Plex or Jellyfin if you connect one, and your {year} Wrapped will appear here.</p></>,
   ] : [
     <>
       <p className="rw-kicker">In {year}, {subject} streamed</p>

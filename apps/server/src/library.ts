@@ -509,6 +509,23 @@ export async function attachAliases(db: Db, workId: string, aliases: Alias[]) {
   }
 }
 
+/**
+ * A film the scanner kept under its folder name (no catalogue match) takes the match someone picked for that folder,
+ * so the pick lands on the title that already holds the files. Refused when another title already has that match,
+ * as `POST /api/works/:id/match` refuses it: the two are merged by hand under Library health.
+ */
+export async function claimFolder(db: Db, dir: string, aliases: Alias[]) {
+  const { rows: [held] } = await db.query<{ id: string }>(
+    `select w.id from work w where w.path = $1 and w.status = 'active'
+        and not exists (select 1 from external_id e where e.work_id = w.id and e.provider in ('tmdb', 'tvdb', 'imdb', 'muse'))`, [dir]);
+  if (!held) return;
+  const owner = await workForAliases(db, aliases);
+  if (owner && owner !== held.id) {
+    throw Object.assign(new Error('Another title in your library already has that match. Merge the two under Needs attention, Library health.'), { statusCode: 409 });
+  }
+  await attachAliases(db, held.id, aliases);
+}
+
 /** Finds or creates a work from what an importer or the scanner knows, without calling TMDB. Metadata is filled in by a job. */
 export async function upsertWork(db: Db, w: { kind: string; title: string; year?: number | null; aliases: Alias[]; path?: string | null; rootFolderId?: string | null; monitored?: boolean; addedAt?: string | null; inLibrary?: boolean }): Promise<{ id: string; created: boolean }> {
   const inLib = w.inLibrary ?? true;

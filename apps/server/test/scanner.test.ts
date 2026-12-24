@@ -67,7 +67,7 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   const { rows: [t] } = await db.query<RootFolder>(`insert into root_folder (path, kind) values ($1, 'series') returning id, path, kind`, [tv]);
 
   const r = await scanRoot(db, tmdb, m!);
-  assert.equal(r.added, 2, 'two movie files, sample and txt skipped, unknown folder not imported');
+  assert.equal(r.added, 3, 'three movie files, sample and txt skipped; the film nothing matched is kept under its folder name');
 
   // Series with two aired episode units; one has a file.
   await scanRoot(db, tmdb, t!);
@@ -94,6 +94,9 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   assert.equal(att.length, 1);
   assert.match(att[0].title, /Unknowable Film/);
   assert.equal(att[0].actions[0].action, 'match-folder');
+  // The film nothing matched is in the library and plays, and its notice stays open until someone picks the match.
+  assert.equal(byTitle['Unknowable Film']?.status, 'available');
+  assert.equal(byTitle['Unknowable Film']?.tmdbId ?? null, null);
 
   // A renamed file seen again (no mtime stamped) keeps the facts recorded from its release name,
   // and an already-flagged unmatched folder does not re-query TMDB on subsequent scans.
@@ -101,6 +104,17 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   await db.query(`update file set mtime = null, facts = facts || '{"videoCodec":"h265","releaseGroup":"GRP"}' where path like '%Arrival%'`);
   await scanRoot(db, tmdb, m!);
   assert.equal(tmdbSearchCalls, searchesBeforeRescan, 'already-flagged unmatched folder must not re-query TMDB on rescan');
+  assert.equal((await db.query(`select count(*)::int as n from attention where resolved_at is null`)).rows[0].n, 1, 'the notice survives a rescan');
+  // Picking the match puts it on the title that already holds the file: no second title for the same folder.
+  const { attentionActions } = await import('../src/routes-core.ts');
+  // The notice sends the admin to the title's own page, and a match another title already has is refused, not doubled up.
+  assert.match(att[0].actions[1].payload.to, /^\/work\/[0-9a-f-]{36}$/);
+  await assert.rejects(attentionActions['match-folder']!(db, { ...att[0].actions[0].payload, tmdbId: 550 }), /already has that match/);
+  assert.equal((await import('../src/scanner.ts')).scanProgress.size, 0, 'no scan is counting once it ends');
+  await attentionActions['match-folder']!(db, att[0].actions[0].payload);
+  const { rows: held } = await db.query(`select w.id, (select count(*)::int from external_id e where e.work_id = w.id) as ids from work w where w.path like '%Unknowable Film%'`);
+  assert.equal(held.length, 1);
+  assert.ok(held[0].ids > 0);
   const { rows: kept } = await db.query(`select facts from file where path like '%Arrival%'`);
   assert.equal(kept[0].facts.releaseGroup, 'GRP');
 

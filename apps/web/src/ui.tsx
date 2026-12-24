@@ -147,12 +147,12 @@ export function PrimaryAction({ item, large = false }: { item: Item; large?: boo
   };
   const add = () => run(async () => {
     await addToLibrary(item);
-    return `Added ${item.title}. Muse 360 is looking for a download.`;
+    return `Added ${item.title} to the library as wanted.`;
   });
   const ask = () => run(async () => {
     const r = await api<{ status: string }>('/requests', { json: { type: item.type, tmdbId: item.tmdbId } });
     void reloadLibrary();
-    return r.status === 'pending' ? `Asked for ${item.title}. You’ll hear when it’s approved.` : `Added ${item.title}. Muse 360 is looking for a download.`;
+    return r.status === 'pending' ? `Asked for ${item.title}. You’ll hear when it’s approved.` : `Added ${item.title} to the library as wanted.`;
   });
   if (entry === undefined) return <span className={`${cls} pill-static`} aria-busy="true" />; // still asking the library
   const status = statusOf(item, lib);

@@ -6,7 +6,7 @@ import type { Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type pg from 'pg';
 import { enqueue, logActivity, raise, resolve } from './jobs.ts';
-import { upsertWork, type Alias } from './library.ts';
+import { attachAliases, upsertWork, workForAliases, type Alias } from './library.ts';
 import {
   buildMediaServerIndex,
   canonicalize,
@@ -166,7 +166,7 @@ async function identify(
 
   if (tmdb) {
     // Avoid re-querying TMDB on every 12h scan for folders already flagged (or dismissed) as unmatched.
-    // Renaming the folder, adding an NFO/embedded ID, or matching via Library import still resolves it.
+    // Renaming the folder still resolves it; a film kept under its folder name is matched on its own page.
     const { rows: [knownUnmatched] } = await db.query<{ ok: boolean }>(
       `select true as ok from attention where dedupe_key = $1 limit 1`,
       [`unmatched:${dir}`],
@@ -204,19 +204,26 @@ async function identify(
       return work.id;
     }
     const guess = outcome.match ?? outcome.alternatives[0];
+    // A film nothing matched still plays: it is kept under its folder name until someone picks the match.
+    // ponytail: films only; a show needs its episode list to play, so an unmatched show waits for a match.
+    const kept = root.kind === 'movie' ? (await upsertWork(db, { kind, title, year, aliases: [], path: dir, rootFolderId: root.id })).id : undefined;
     await raise(db, {
       kind: 'unmatched-folder',
       title: `Couldn’t identify “${name}”`,
       detail: guess
         ? `Closest match is ${guess.title} (${guess.year || 'no year'}).${outcome.reason ? ` ${outcome.reason}` : ''}`
-        : 'No TMDB match found. Use Library import to match it by hand, or rename the folder to “Title (Year)”.',
+        : kept ? 'No match found. It plays under its folder name. Pick the match on its page, or rename the folder to “Title (Year)”.'
+        : 'No match found. Use Library import to match it by hand, or rename the folder to “Title (Year)”.',
       actions: [
         ...(guess ? [{ label: `Use ${guess.title}`, action: 'match-folder', payload: { dir, rootId: root.id, type, tmdbId: Number(guess.id) } }] : []),
-        { label: 'Review in Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=${root.kind}&autostart=1` } },
+        // Library import leaves a folder that already holds a title alone, so a kept film is matched on its own page.
+        kept ? { label: 'Pick the match', action: 'open', payload: { to: `/work/${kept}` } }
+          : { label: 'Review in Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=${root.kind}&autostart=1` } },
         { label: 'Ignore', action: 'dismiss' },
       ],
       dedupeKey: `unmatched:${dir}`,
     });
+    if (kept) return kept;
     return undefined;
   }
   // No metadata source configured: keep the title so it shows under Library health, ready to match by hand.
@@ -352,7 +359,15 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   }
   if (!workId || isWorkExcludedFromScan(workId)) return result;
   result.workId = workId;
-  await resolve(db, `unmatched:${dir}`);
+  // A film kept under its folder name is not looked up again on every scan, but an ID since written into the folder
+  // name is read here. ponytail: the folder name only; an .nfo added later is matched by hand or after a rename.
+  const named = root.kind === 'movie' ? folderAliases(basename(dir), root.kind) : [];
+  if (named.length && !(await workForAliases(db, named))) {
+    await attachAliases(db, workId, named);
+    await enqueue(db, 'refresh-metadata', { workId }, { dedupeKey: `refresh-metadata:${workId}` });
+  }
+  // A film kept under its folder name is still waiting for its match, so its notice stays.
+  if ((await db.query(`select 1 from external_id where work_id = $1 and provider in ('tmdb', 'tvdb', 'imdb', 'muse') limit 1`, [workId])).rowCount || root.kind === 'music') await resolve(db, `unmatched:${dir}`);
 
   const { rows: known } = root.kind === 'music'
     ? await db.query<{ path: string; size: string; mtime: Date | null }>(
@@ -431,7 +446,11 @@ export function fileFacts(path: string) {
 
 const stripEmpty = (o: object) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length) && v !== false));
 
-/** Scans every title folder in a root folder (and flags loose movie files at its top level for Library import). */
+/** How far each folder scan has got, for the scan status line (`GET /api/library/scans`).
+ *  ponytail: held in this process, so a worker running in another process reports a scan with no count. */
+export const scanProgress = new Map<string, { done: number; total: number }>();
+
+/** Scans every title folder in a root folder (and flags loose files at its top level, which no title folder holds). */
 export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, opts: { agg?: Aggregator } = {}) {
   const entries = await readdir(root.path, { withFileTypes: true });
   const ignored = new Set(await getIgnoredPaths(db));
@@ -439,6 +458,9 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
   const mediaServerIndex = await buildMediaServerIndex(db, root.kind);
   let added = 0, removed = 0, folders = 0;
   const looseVideos: string[] = [];
+  const progress = { done: 0, total: entries.filter((e) => e.isDirectory()).length };
+  scanProgress.set(root.id, progress);
+  try {
   for (const e of entries) {
     if (isSystemJunkDir(e.name)) continue;
     const full = join(root.path, e.name);
@@ -446,25 +468,38 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
     if (e.isDirectory()) {
       const r = await scanFolder(db, tmdb, root, full, undefined, { agg: opts.agg, mediaServerIndex });
       folders++;
+      progress.done++;
       added += r.added;
       removed += r.removed;
-    } else if (e.isFile() && root.kind === 'movie' && VIDEO.test(e.name) && !SAMPLE.test(e.name)) {
+    } else if (e.isFile() && (root.kind === 'music' ? AUDIO : VIDEO).test(e.name) && !SAMPLE.test(e.name)) {
       looseVideos.push(full);
     }
+  }
+  } finally {
+    scanProgress.delete(root.id); // read, or failed part way: either way nothing is counting now
   }
   if (looseVideos.length) {
     const known = new Set((await db.query<{ path: string }>(`select path from file where path = any ($1::text[])`, [looseVideos])).rows.map((r) => r.path));
     const untracked = looseVideos.filter((p) => !known.has(p));
     if (untracked.length) {
-      await raise(db, {
+      const n = `${untracked.length} loose ${root.kind === 'movie' ? 'movie ' : ''}file${untracked.length === 1 ? '' : 's'} in ${root.path}`;
+      // A film can be imported from a loose file. A show or an artist needs its own folder, so say that and leave the files alone.
+      await raise(db, root.kind === 'movie' ? {
         kind: 'loose-files',
         tone: 'info',
-        title: `${untracked.length} loose movie file${untracked.length === 1 ? '' : 's'} in ${root.path}`,
+        title: n,
         detail: `Files sitting directly inside a movie root folder aren’t auto-created by background scans. Review and import them (optionally organizing them into folders) in Library import.`,
         actions: [
           { label: 'Open Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=movie&autostart=1` } },
           { label: 'Dismiss', action: 'dismiss' },
         ],
+        dedupeKey: `loose-files:${root.id}`,
+      } : {
+        kind: 'loose-files',
+        tone: 'info',
+        title: n,
+        detail: `Muse reads one folder for each ${root.kind === 'music' ? 'artist' : 'show'}, so files sitting directly inside ${root.path} were left out. Move each into a folder named after its ${root.kind === 'music' ? 'artist' : 'show'} and scan the folder again.`,
+        actions: [{ label: 'Dismiss', action: 'dismiss' }],
         dedupeKey: `loose-files:${root.id}`,
       });
     } else {
