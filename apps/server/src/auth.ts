@@ -22,7 +22,9 @@ type Fetch = typeof fetch;
 
 export type User = { id: string; username: string; email: string | null; roles: string[]; avatar: string | null; ratingCap: string | null; quota: Record<string, { limit: number; days: number }>;
   /** The libraries this person is limited to; null = every library. See access.ts. */
-  libraryIds: string[] | null };
+  libraryIds: string[] | null;
+  /** For a managed profile: the account it lives under (profiles.ts). */
+  parentId?: string | null };
 
 /** Emits session/user authorization invalidations so long-lived SSE streams terminate immediately on logout or role changes. */
 export const authEvents = new EventEmitter();
@@ -55,7 +57,7 @@ const PLEX_PIN_COOKIE = 'muse_plex_pin';
 const OIDC_COOKIE = 'muse_oidc_nonce';
 const readCookie = (req: FastifyRequest, name: string) =>
   req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1);
-const sessionCookie = (req: FastifyRequest) => readCookie(req, COOKIE);
+export const sessionCookie = (req: FastifyRequest) => readCookie(req, COOKIE);
 export const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 
 function shouldSetSecureCookie(req?: FastifyRequest): boolean {
@@ -85,7 +87,7 @@ function hashEqual(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
-function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
+export function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
   const hits = new Map<string, number[]>();
   return {
     check(key: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
@@ -109,7 +111,7 @@ function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
   };
 }
 
-function authClientIp(req: FastifyRequest): string {
+export function authClientIp(req: FastifyRequest): string {
   const peer = (req.ip || '').trim();
   const isLocalPeer = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1'
     || peer.startsWith('10.') || peer.startsWith('192.168.') || /^::ffff:(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(peer)
@@ -243,7 +245,11 @@ async function fetchJellyfinAvatarDataUrl(jf: JellyfinServer, userId: string): P
 }
 
 /** The libraries a 'selected' account may see ([] when none are granted), null for 'all'. `u` is the app_user alias, with its dot. */
-const libraryIdsSql = (u = '') => `(case when ${u}library_access = 'selected' then coalesce((select array_agg(ul.library_id::text) from user_library ul where ul.user_id = ${u}id), '{}') end) as "libraryIds"`;
+// A managed profile never sees more than its account: when either is limited, the result is the libraries both may see.
+const libraryIdsSql = (u = 'app_user.') => `(case when ${u}library_access = 'selected' or exists (select 1 from app_user pa where pa.id = ${u}parent_id and pa.library_access = 'selected')
+  then coalesce((select array_agg(l.id::text) from library l where not exists (
+    select 1 from app_user lim where lim.id in (${u}id, ${u}parent_id) and lim.library_access = 'selected'
+      and not exists (select 1 from user_library ul where ul.user_id = lim.id and ul.library_id = l.id))), '{}') end) as "libraryIds", ${u}parent_id as "parentId"`;
 export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota, ${libraryIdsSql()}`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
@@ -264,6 +270,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
       ratingCap: string | null;
       quota: Record<string, { limit: number; days: number }> | null;
       libraryIds: string[] | null;
+      parentId: string | null;
     }>(
       `select d.id as "deviceId", d.user_id as "userId",
               u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota, ${libraryIdsSql('u.')}
@@ -292,6 +299,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
       ratingCap: row.ratingCap,
       quota: row.quota ?? {},
       libraryIds: row.libraryIds,
+      parentId: row.parentId,
     };
   }
 
@@ -342,7 +350,7 @@ export async function setLibraryAccess(c: Q, userId: string, mode: 'all' | 'sele
 /** Paths reachable without signing in. */
 const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/(?:mobile\/)?discovery$/, /^\/api\/music\/spotify\/callback$/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/, /^\/api\/music\/alexa\/webhook\/[a-f0-9]{32,64}$/, /^\/api\/music\/alexa\/stream\/[A-Za-z0-9_.-]+$/, /^\/api\/video\/signed\/[0-9a-fA-F-]{36}$/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/decision$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
+const MEMBER_WRITES = [/^\/api\/profiles(\/|$)/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/decision$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
@@ -869,6 +877,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     schema: { body: { type: 'object', required: ['password'], properties: { password: { type: 'string', minLength: 8 }, current: { type: 'string' } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile has no password. Use a PIN.' });
     const rate = loginLimiter.check(`me-pw:${req.user.id}:${authClientIp(req)}`);
     if (!rate.allowed) {
       reply.header('retry-after', String(rate.retryAfterSec));
@@ -1254,6 +1263,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     } catch (e) {
       await c.query('rollback').catch(() => undefined);
       if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: (e as { constraint?: string }).constraint?.includes('username') ? 'That username is taken.' : 'That account is already linked to someone else.' });
+      if ((e as { constraint?: string }).constraint === 'app_user_managed') return reply.code(400).send({ error: 'A managed profile cannot be an admin' });
       throw e;
     } finally {
       c.release();

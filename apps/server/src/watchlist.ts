@@ -144,7 +144,7 @@ export async function syncWatchlists(db: pg.Pool, tmdb: Tmdb | undefined, f?: Fe
     }
   }
   if (!tmdb) return;
-  const { rows: users } = await db.query<User>(`select ${USER_COLS} from app_user u where exists (select 1 from setting where key = 'watchlist:' || u.id and value = 'true'::jsonb)`);
+  const { rows: users } = await db.query<User>(`select ${USER_COLS} from app_user where exists (select 1 from setting where key = 'watchlist:' || app_user.id and value = 'true'::jsonb)`);
   for (const u of users) {
     // Titles the old Plex-only sync already asked for (it kept them in a setting).
     const seen = new Set((await getSetting<string[]>(db, `watchlist.seen:${u.id}`)) ?? []);
