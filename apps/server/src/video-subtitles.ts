@@ -10,9 +10,12 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
 import { cacheDir } from './paths.ts';
+import { probeFileStreams } from './streams.ts';
 import { playableFile, type PlayableFile } from './video.ts';
 
 const SIDECAR_EXT = /\.(srt|ass|ssa|vtt)$/i;
+/** Subtitle files are small text; anything bigger is not one. */
+const MAX_SIDECAR_BYTES = 20 * 1024 * 1024;
 
 export type SubtitleTrack = {
   /** `e<stream index>` for a track inside the file, `s<hash>` for a subtitle file next to it. */
@@ -26,35 +29,49 @@ export type SubtitleTrack = {
   url: string | null;
 };
 
-type Sidecar = { id: string; path: string; name: string };
+type Sidecar = { id: string; path: string; name: string; language: string | null; isForced: boolean; isHearingImpaired: boolean };
+const FLAGS = new Set(['forced', 'sdh', 'cc', 'hi', 'default', 'foreign']);
+const LANGUAGE = /^[a-z]{2,3}(-[a-z0-9]{2,4})?$/;
 
-/** Subtitle files that belong to a video: same folder, same name, then `.en.srt`, `.en.forced.srt`, `.srt`, … */
+/**
+ * Subtitle files that belong to a video: same folder, same name, then only language and flag words before the
+ * extension ("Film.srt", "Film.en.srt", "Film.pt-br.forced.srt"). "Film.Extended.en.srt" belongs to another file.
+ * ".hi" is Hindi on its own and "hearing impaired" after a language ("Film.en.hi.srt").
+ */
 async function sidecars(videoPath: string): Promise<Sidecar[]> {
   const dir = dirname(videoPath);
   const stem = basename(videoPath, extname(videoPath));
-  const names = (await readdir(dir).catch(() => [] as string[])).filter((n) => SIDECAR_EXT.test(n) && n.startsWith(`${stem}.`)).sort();
-  return names.map((name) => ({ id: `s${createHash('sha1').update(name).digest('hex').slice(0, 12)}`, path: join(dir, name), name }));
-}
-
-/** "Film.en.forced.srt" → language en, forced. */
-function sidecarFacts(videoPath: string, name: string) {
-  const parts = name.slice(basename(videoPath, extname(videoPath)).length + 1).toLowerCase().split('.').slice(0, -1);
-  return {
-    language: parts.find((p) => /^[a-z]{2,3}$/.test(p) && !['sdh', 'cc', 'hi'].includes(p)) ?? null,
-    isForced: parts.includes('forced'),
-    isHearingImpaired: parts.some((p) => ['sdh', 'cc', 'hi'].includes(p)),
-  };
+  const found: Sidecar[] = [];
+  for (const name of (await readdir(dir).catch(() => [] as string[])).sort()) {
+    if (!SIDECAR_EXT.test(name) || !name.startsWith(`${stem}.`)) continue;
+    const words = name.slice(stem.length + 1).toLowerCase().split('.').slice(0, -1);
+    if (!words.every((w) => FLAGS.has(w) || LANGUAGE.test(w))) continue;
+    const language = words.find((w) => !FLAGS.has(w)) ?? (words.length === 1 && words[0] === 'hi' ? 'hi' : null);
+    found.push({
+      id: `s${createHash('sha1').update(name).digest('hex').slice(0, 12)}`, path: join(dir, name), name, language,
+      isForced: words.includes('forced') || words.includes('foreign'),
+      isHearingImpaired: words.some((w) => w === 'sdh' || w === 'cc' || (w === 'hi' && language !== 'hi')),
+    });
+  }
+  return found;
 }
 
 /** Every subtitle track a player can offer for a file. */
 export async function subtitleTracks(db: pg.Pool, file: PlayableFile): Promise<SubtitleTrack[]> {
   const url = (id: string) => `/api/video/files/${file.id}/subtitles/${id}.vtt`;
-  const { rows } = await db.query<{ idx: number; language: string | null; title: string | null; codec: string | null; isDefault: boolean; isForced: boolean; isHearingImpaired: boolean; isText: boolean | null }>(
+  const read = async () => (await db.query<{ idx: number; language: string | null; title: string | null; codec: string | null; isDefault: boolean; isForced: boolean; isHearingImpaired: boolean; isText: boolean | null }>(
     `select idx, language, title, codec, is_default as "isDefault", is_forced as "isForced", is_hearing_impaired as "isHearingImpaired", is_text as "isText"
-       from file_stream where file_id = $1 and kind = 'subtitle' order by idx`, [file.id]);
+       from file_stream where file_id = $1 and kind = 'subtitle' order by idx`, [file.id])).rows;
+  let rows = await read();
+  // A file Muse has not looked inside yet is read now, as the playback decision does.
+  if (!rows.length && !(await db.query(`select 1 from file_stream where file_id = $1 limit 1`, [file.id])).rowCount) {
+    await probeFileStreams(db, file).catch(() => null);
+    rows = await read();
+  }
   const embedded = rows.map((r): SubtitleTrack => ({ ...r, id: `e${r.idx}`, source: 'embedded', isText: r.isText === true, url: r.isText === true ? url(`e${r.idx}`) : null }));
   const files = (await sidecars(file.path)).map((s): SubtitleTrack => ({
-    id: s.id, source: 'file', title: null, codec: extname(s.name).slice(1).toLowerCase(), isDefault: false, isText: true, url: url(s.id), ...sidecarFacts(file.path, s.name),
+    id: s.id, source: 'file', title: null, codec: extname(s.name).slice(1).toLowerCase(), isDefault: false, isText: true, url: url(s.id),
+    language: s.language, isForced: s.isForced, isHearingImpaired: s.isHearingImpaired,
   }));
   return [...files, ...embedded];
 }
@@ -78,9 +95,19 @@ async function webvtt(source: string, streamIdx: number | null): Promise<string>
     job = (async () => {
       await mkdir(dirname(out), { recursive: true });
       const tmp = join(dirname(out), `.${randomUUID()}.vtt`);
+      // A subtitle file is read as the format its name says, never as whatever its contents claim to be: a ".srt"
+      // that is really a playlist or a video must not make ffmpeg open other files. Old files are often not UTF-8.
+      let input: string[] = [];
+      if (streamIdx === null) {
+        if (st.size > MAX_SIDECAR_BYTES) throw new Error('subtitle file too large');
+        const ext = extname(source).slice(1).toLowerCase();
+        const utf8 = await readFile(source).then((b) => { try { new TextDecoder('utf-8', { fatal: true }).decode(b); return true; } catch { return b[0] === 0xff || b[0] === 0xfe; } });
+        input = ['-f', ext === 'vtt' ? 'webvtt' : ext === 'ssa' ? 'ass' : ext, ...(utf8 ? [] : ['-sub_charenc', 'WINDOWS-1252'])];
+      }
       try {
         // -nostdin and no shell: the path is an argument, never a command.
-        await run(resolveBin('ffmpeg'), ['-nostdin', '-v', 'error', '-y', '-i', source, '-map', streamIdx === null ? '0:s:0' : `0:${streamIdx}`, '-c:s', 'webvtt', '-f', 'webvtt', tmp],
+        // ponytail: one ffmpeg per track asked for, no queue; a limit when a busy server shows it needs one.
+        await run(resolveBin('ffmpeg'), ['-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file', ...input, '-i', source, '-map', streamIdx === null ? '0:s:0' : `0:${streamIdx}`, '-c:s', 'webvtt', '-f', 'webvtt', tmp],
           { timeout: 5 * 60_000, maxBuffer: 1024 * 1024 });
         await rename(tmp, out);
         return await readFile(out, 'utf8');
@@ -123,9 +150,11 @@ export function videoSubtitleRoutes(app: FastifyInstance, { db }: { db: pg.Pool 
       if (!found) return reply.code(404).send({ error: 'That subtitle file is not there any more' });
       source = found.path;
     }
+    if (!(await stat(source).catch(() => null))?.isFile()) return reply.code(404).send({ error: 'The file is missing on disk' });
     try {
       const vtt = await webvtt(source, streamIdx);
-      return reply.header('content-type', 'text/vtt; charset=utf-8').header('cache-control', 'private, max-age=3600').send(vtt);
+      // no-cache: asked again each time, so a change of rating cap or a replaced file takes effect at once.
+      return reply.header('content-type', 'text/vtt; charset=utf-8').header('cache-control', 'private, no-cache').header('x-content-type-options', 'nosniff').send(vtt);
     } catch (err) {
       req.log.warn({ err, fileId: file.id, track: id }, 'subtitle conversion failed');
       return reply.code(502).send({ error: 'Muse could not read these subtitles.' });
