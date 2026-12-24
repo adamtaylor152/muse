@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { api, useApi } from './api.ts';
 import { toast } from './library.ts';
-import { KindTag, Panel, StatusPill } from './settings-primitives.tsx';
+import { Empty, KindTag, LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from './settings-primitives.tsx';
 
 type Rule = 'must' | 'prefer' | 'avoid' | 'never';
 type Rules = Record<string, Rule>;
@@ -82,7 +82,7 @@ function uniqueTargetName(base: string, existingNames: ReadonlySet<string>): str
 }
 
 export function QualityTargets() {
-  const { data, reload } = useApi<Target[]>('/quality/targets', ['activity']);
+  const { data, error, reload } = useApi<Target[]>('/quality/targets', ['activity']);
   const { data: presets } = useApi<Preset[]>('/quality/presets');
   const [editing, setEditing] = useState<{ id?: string; config: Config; isDefault: boolean }>();
   const existingTargets = data ?? [];
@@ -112,7 +112,7 @@ export function QualityTargets() {
   };
 
   return (
-    <Panel id="quality-targets" title="Quality" lede="A Quality Target says what a good release looks like in plain language — no custom format scoring spreadsheets needed. Muse 360 picks the best release that fits and upgrades until it reaches your goal. Movies & TV and Music each keep their own default target.">
+    <Panel id="quality-targets" title="Quality targets" lede="A quality target describes the releases you want, and Muse 360 picks the best match and keeps upgrading until it gets there.">
       {data && data.length > 0 ? (
         <ul className="rows">
           {data.map((t) => {
@@ -143,9 +143,9 @@ export function QualityTargets() {
           })}
         </ul>
       ) : data ? (
-        <div className="settings-empty">
-          <p>No targets yet. Muse 360 uses “1080p Balanced” for Movies &amp; TV and “Lossless Music (FLAC)” for Music until you pick presets below.</p>
-        </div>
+        <Empty>No targets yet. Muse 360 uses “1080p Balanced” for Movies &amp; TV and “Lossless Music (FLAC)” for Music until you create one from a preset below.</Empty>
+      ) : error ? (
+        <LoadError what="your quality targets" error={error} retry={reload} />
       ) : null}
 
       {data && data.length > 0 && musicTargets.length === 0 && (
@@ -153,11 +153,11 @@ export function QualityTargets() {
           <div className="row">
             <div className="row-main">
               <span className="row-title">
-                Music downloads currently use the built-in Lossless Music (FLAC) target
+                Music uses the built-in Lossless Music (FLAC) target
                 <KindTag kind="music" />
               </span>
               <small className="muted">
-                Want MP3 or AAC instead of FLAC? Save the Portable Music preset (or customize a Music target) — it won’t affect your Movies &amp; TV default.
+                To get MP3 or AAC instead, save the Portable Music preset, which leaves your Movies &amp; TV default as it is.
               </small>
             </div>
             {portablePreset && (
@@ -170,7 +170,7 @@ export function QualityTargets() {
                     setEditing({ config: structuredClone(cfg), isDefault: true });
                   }}
                 >
-                  Use MP3 (Portable Music)
+                  Use Portable Music
                 </button>
               </div>
             )}
@@ -179,8 +179,8 @@ export function QualityTargets() {
       )}
 
       {presets && presets.length > 0 && (
-        <div className="panel-sub">
-          <h3 className="sub-label">Create or edit a target from a preset</h3>
+        <>
+          <h4 className="settings-subhead">Start from a preset</h4>
           <div className="chips">
             {presets.map(({ id, ...p }) => {
               const existing = existingTargets.find((t) => t.name.trim().toLowerCase() === p.name.trim().toLowerCase());
@@ -195,7 +195,7 @@ export function QualityTargets() {
                 <button
                   key={id}
                   type="button"
-                  title={existing ? `${p.name} is already saved — click to edit it` : `Create a new target from the ${p.name} preset`}
+                  title={existing ? `${p.name} is already saved. Select it to edit.` : `Create a new target from the ${p.name} preset`}
                   onClick={() => {
                     if (existing) {
                       const isMusic = existing.config.kind === 'music';
@@ -215,7 +215,7 @@ export function QualityTargets() {
               );
             })}
           </div>
-        </div>
+        </>
       )}
     </Panel>
   );
@@ -278,11 +278,11 @@ function Editor({
 
   const save = async () => {
     if (!trimmedName) {
-      toast('Enter a name for this Quality Target.');
+      toast('Enter a name for this quality target.');
       return;
     }
     if (duplicateName) {
-      toast(`A Quality Target named “${trimmedName}” already exists. Pick a different name or edit the existing one.`);
+      toast(`A quality target named “${trimmedName}” already exists. Pick a different name or edit the existing one.`);
       return;
     }
     try {
@@ -318,53 +318,50 @@ function Editor({
   return (
     <div className="quality-editor">
       <Panel
-        title={id ? `Edit ${initial.name}` : 'New Quality Target'}
+        title={id ? `Edit ${initial.name}` : 'New quality target'}
         badge={isMusic ? <KindTag kind="music" /> : <StatusPill tone="info">Movies &amp; TV</StatusPill>}
-        actions={
-          <>
-            <button type="button" className="pill pill-glass" onClick={onDone}>Cancel</button>
-            <button type="button" className="pill pill-white" onClick={save}>Save</button>
-          </>
-        }
       >
-        <div className="field-grid">
-          <label className="stacked-field">Name
-            <input value={c.name} onChange={(e) => setC({ ...c, name: e.target.value })} />
-            {duplicateName && <small className="form-error">Another target is already named “{trimmedName}”. Pick a different name.</small>}
-          </label>
+        <div className="settings-list">
+          <SettingRow
+            label="Name"
+            hint={duplicateName ? <span className="form-error">Another target is already named “{trimmedName}”. Pick a different name.</span> : undefined}
+            control={(ids) => <input {...ids} value={c.name} onChange={(e) => setC({ ...c, name: e.target.value })} />}
+          />
           {!id && (
-            <label className="stacked-field">Media
-              <select value={c.kind ?? 'video'} onChange={(e) => setC({ ...c, kind: e.target.value as 'video' | 'music' })}>
-                <option value="video">Movies &amp; TV</option>
-                <option value="music">Music</option>
-              </select>
-            </label>
+            <SettingRow
+              label="Media"
+              control={(ids) => (
+                <select {...ids} value={c.kind ?? 'video'} onChange={(e) => setC({ ...c, kind: e.target.value as 'video' | 'music' })}>
+                  <option value="video">Movies &amp; TV</option>
+                  <option value="music">Music</option>
+                </select>
+              )}
+            />
           )}
           {!isMusic && (
-            <label className="stacked-field">Encoding preference
-              <select value={encoding} onChange={(e) => setEncoding(e.target.value)}>
-                <option value="">No preference</option>
-                <option value="h265">Prefer H.265 (HEVC): smaller files, same picture</option>
-                <option value="h264">Prefer H.264: plays on older devices</option>
-              </select>
-            </label>
+            <SettingRow
+              label="Preferred encoding"
+              hint="H.265 gives smaller files with the same picture, and H.264 plays on older devices."
+              control={(ids) => (
+                <select {...ids} value={encoding} onChange={(e) => setEncoding(e.target.value)}>
+                  <option value="">No preference</option>
+                  <option value="h265">H.265 (HEVC)</option>
+                  <option value="h264">H.264</option>
+                </select>
+              )}
+            />
+          )}
+          {!initialIsDefault && (
+            <SettingSwitch
+              label={`Use as default for ${isMusic ? 'Music' : 'Movies & TV'}`}
+              hint={isMusic
+                ? 'Applies to every album and track without its own target, and leaves your Movies & TV default as it is.'
+                : 'Applies to every movie and show without its own target, and leaves your Music default as it is.'}
+              checked={makeDefault}
+              onChange={setMakeDefault}
+            />
           )}
         </div>
-        {!initialIsDefault && (
-          <div className="settings-list">
-            <label className="setting-row is-switch switch">
-              <span className="setting-row-main">
-                <span className="setting-row-title">Use as default for {isMusic ? 'Music' : 'Movies & TV'}</span>
-                <small className="muted">
-                  {isMusic
-                    ? 'Applies to all albums and tracks without a custom target. Your Movies & TV default is unchanged.'
-                    : 'Applies to all movies and TV shows without a custom target. Your Music default is unchanged.'}
-                </small>
-              </span>
-              <input type="checkbox" checked={makeDefault} onChange={(e) => setMakeDefault(e.target.checked)} />
-            </label>
-          </div>
-        )}
 
         {groups.map((g) => {
           // Rows in preference order: ruled keys first (their order matters), then the rest.
@@ -387,8 +384,8 @@ function Editor({
         })}
 
         <fieldset className="rule-group">
-          <legend>Custom keyword rules (replaces Custom Formats)</legend>
-          <small className="muted block">Match any word or regex pattern in a release title without wrestling with scoring spreadsheets.</small>
+          <legend>Custom keyword rules</legend>
+          <small className="muted block">Match a word or regular expression in the release name.</small>
           <div className="chips">
             {QUICK_CUSTOM_RULES.map((qr) => (
               <button key={qr.pattern} type="button" onClick={() => addCustomRule(qr)}>+ {qr.label}</button>
@@ -401,7 +398,7 @@ function Editor({
                   <div className="row-main">
                     <span className="row-title">
                       {cr.label || cr.pattern}
-                      <StatusPill tone={cr.rule === 'must' || cr.rule === 'prefer' ? 'ok' : cr.rule === 'never' ? 'bad' : 'warn'}>{cr.rule.toUpperCase()}</StatusPill>
+                      <StatusPill tone={cr.rule === 'must' || cr.rule === 'prefer' ? 'ok' : cr.rule === 'never' ? 'bad' : 'warn'}>{RULES.find(([r]) => r === cr.rule)?.[1] ?? cr.rule}</StatusPill>
                     </span>
                     <small className="muted"><code>{cr.pattern}</code></small>
                   </div>
@@ -413,8 +410,8 @@ function Editor({
             </ul>
           )}
           <div className="inline-form">
-            <input aria-label="Rule label" placeholder="Label (e.g. IMAX)" value={ruleLabel} onChange={(e) => setRuleLabel(e.target.value)} />
-            <input aria-label="Word or pattern" className="input-mono grow" placeholder="Word or regex (e.g. IMAX)" value={rulePattern} onChange={(e) => setRulePattern(e.target.value)} />
+            <input aria-label="Rule label" placeholder="Label, such as IMAX" value={ruleLabel} onChange={(e) => setRuleLabel(e.target.value)} />
+            <input aria-label="Word or pattern" className="input-mono grow" placeholder="Word or regular expression" value={rulePattern} onChange={(e) => setRulePattern(e.target.value)} />
             <select aria-label="Rule action" value={ruleKind} onChange={(e) => setRuleKind(e.target.value as Rule)}>
               <option value="must">Must have</option>
               <option value="prefer">Prefer</option>
@@ -427,114 +424,161 @@ function Editor({
 
         <fieldset className="rule-group">
           <legend>Size and upgrades</legend>
-          <div className="field-grid">
-            <label className="stacked-field">Smallest (MB per hour)
-              <input type="number" min={0} placeholder="No min" value={c.sizeMbPerHour?.min ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, min: e.target.value ? Number(e.target.value) : undefined } })} />
-            </label>
-            <label className="stacked-field">Largest (MB per hour)
-              <input type="number" min={0} placeholder="No max" value={c.sizeMbPerHour?.max ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, max: e.target.value ? Number(e.target.value) : undefined } })} />
-            </label>
+          <div className="settings-list">
+            <SettingRow
+              label="Smallest size"
+              control={(ids) => (
+                <span className="with-unit">
+                  <input {...ids} type="number" min={0} placeholder="No minimum" value={c.sizeMbPerHour?.min ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, min: e.target.value ? Number(e.target.value) : undefined } })} />
+                  <span>MB per hour</span>
+                </span>
+              )}
+            />
+            <SettingRow
+              label="Largest size"
+              control={(ids) => (
+                <span className="with-unit">
+                  <input {...ids} type="number" min={0} placeholder="No maximum" value={c.sizeMbPerHour?.max ?? ''} onChange={(e) => setC({ ...c, sizeMbPerHour: { ...c.sizeMbPerHour, max: e.target.value ? Number(e.target.value) : undefined } })} />
+                  <span>MB per hour</span>
+                </span>
+              )}
+            />
             {!isMusic && (
               <>
-                <label className="stacked-field">Prefer episodes around (MB)
-                  <input type="number" min={0} placeholder="e.g. 1000" value={c.sizeAround?.episodeMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, episodeMb: mb(e.target.value) } })} />
-                </label>
-                <label className="stacked-field">Prefer movies around (MB)
-                  <input type="number" min={0} placeholder="e.g. 2000" value={c.sizeAround?.movieMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, movieMb: mb(e.target.value) } })} />
-                </label>
+                <SettingRow
+                  label="Preferred episode size"
+                  control={(ids) => (
+                    <span className="with-unit">
+                      <input {...ids} type="number" min={0} placeholder="1000" value={c.sizeAround?.episodeMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, episodeMb: mb(e.target.value) } })} />
+                      <span>MB</span>
+                    </span>
+                  )}
+                />
+                <SettingRow
+                  label="Preferred movie size"
+                  control={(ids) => (
+                    <span className="with-unit">
+                      <input {...ids} type="number" min={0} placeholder="2000" value={c.sizeAround?.movieMb ?? ''} onChange={(e) => setC({ ...c, sizeAround: { ...c.sizeAround, movieMb: mb(e.target.value) } })} />
+                      <span>MB</span>
+                    </span>
+                  )}
+                />
+                <SettingSwitch
+                  label="Size counts more than HDR, audio and encoding"
+                  hint={`The release closest to your size wins, and season packs count per episode. ${sizeFirst ? 'Resolution and source still come first.' : 'Otherwise size only decides between releases that are equally good on everything else.'}`}
+                  checked={sizeFirst}
+                  onChange={setSizeFirst}
+                />
               </>
             )}
-          </div>
-          {!isMusic && (
-            <div className="settings-list">
-              <label className="setting-row is-switch switch">
-                <span className="setting-row-main">
-                  <span className="setting-row-title">Size counts more than HDR, audio and encoding</span>
-                  <small className="muted">The release closest to your size wins. Season packs count per episode. {sizeFirst ? 'Resolution and source still come first.' : 'Otherwise size only decides between releases that are equally good on everything else.'}</small>
-                </span>
-                <input type="checkbox" checked={sizeFirst} onChange={(e) => setSizeFirst(e.target.checked)} />
-              </label>
-            </div>
-          )}
-          <div className="field-grid">
             {isMusic ? (
-              <label className="stacked-field">Keep upgrading until format
-                <select value={c.upgrade?.until?.audio ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, audio: e.target.value || undefined } } })}>
-                  <option value="">Any format</option>
-                  {MUSIC_GROUPS[0]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-                </select>
-              </label>
+              <SettingRow
+                label="Keep upgrading until format"
+                control={(ids) => (
+                  <select {...ids} value={c.upgrade?.until?.audio ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, audio: e.target.value || undefined } } })}>
+                    <option value="">Any format</option>
+                    {MUSIC_GROUPS[0]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                  </select>
+                )}
+              />
             ) : (
               <>
-                <label className="stacked-field">Keep upgrading until
-                  <select value={c.upgrade?.until?.resolution ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, resolution: e.target.value || undefined } } })}>
-                    <option value="">Any resolution</option>{VIDEO_GROUPS[0]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-                  </select>
-                </label>
-                <label className="stacked-field">From source
-                  <select value={c.upgrade?.until?.source ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, source: e.target.value || undefined } } })}>
-                    <option value="">Any source</option>{VIDEO_GROUPS[1]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-                  </select>
-                </label>
+                <SettingRow
+                  label="Keep upgrading until resolution"
+                  control={(ids) => (
+                    <select {...ids} value={c.upgrade?.until?.resolution ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, resolution: e.target.value || undefined } } })}>
+                      <option value="">Any resolution</option>{VIDEO_GROUPS[0]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                    </select>
+                  )}
+                />
+                <SettingRow
+                  label="Keep upgrading until source"
+                  control={(ids) => (
+                    <select {...ids} value={c.upgrade?.until?.source ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, until: { ...c.upgrade?.until, source: e.target.value || undefined } } })}>
+                      <option value="">Any source</option>{VIDEO_GROUPS[1]!.keys.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                    </select>
+                  )}
+                />
               </>
             )}
-            <label className="stacked-field">Stop upgrading after (days)
-              <input type="number" min={0} placeholder="Never" value={c.upgrade?.stopAfterDays ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, stopAfterDays: e.target.value === '' ? undefined : Number(e.target.value) } })} />
-            </label>
-          </div>
-          <div className="field-grid">
-            <label className="stacked-field">Wait for better releases (minutes)
-              <input
-                type="number"
-                min={0}
-                placeholder="0 (grab immediately)"
-                value={c.delay?.minutes ?? ''}
-                onChange={(e) => setC({
-                  ...c,
-                  delay: Number(e.target.value) > 0
-                    ? { minutes: Number(e.target.value), ...(c.delay?.protocol ? { protocol: c.delay.protocol } : {}) }
-                    : undefined,
-                })}
-              />
-            </label>
+            <SettingRow
+              label="Stop upgrading after"
+              control={(ids) => (
+                <span className="with-unit">
+                  <input {...ids} type="number" min={0} placeholder="Never" value={c.upgrade?.stopAfterDays ?? ''} onChange={(e) => setC({ ...c, upgrade: { ...c.upgrade, stopAfterDays: e.target.value === '' ? undefined : Number(e.target.value) } })} />
+                  <span>days</span>
+                </span>
+              )}
+            />
+            <SettingRow
+              label="Wait for better releases"
+              hint="Leave empty to download straight away."
+              control={(ids) => (
+                <span className="with-unit">
+                  <input
+                    {...ids}
+                    type="number"
+                    min={0}
+                    placeholder="0"
+                    value={c.delay?.minutes ?? ''}
+                    onChange={(e) => setC({
+                      ...c,
+                      delay: Number(e.target.value) > 0
+                        ? { minutes: Number(e.target.value), ...(c.delay?.protocol ? { protocol: c.delay.protocol } : {}) }
+                        : undefined,
+                    })}
+                  />
+                  <span>minutes</span>
+                </span>
+              )}
+            />
             {c.delay?.minutes ? (
-              <label className="stacked-field">Only wait on
-                <select
-                  value={c.delay.protocol ?? ''}
-                  onChange={(e) => setC({
-                    ...c,
-                    delay: { minutes: c.delay!.minutes, ...(e.target.value ? { protocol: e.target.value as 'usenet' | 'torrent' } : {}) },
-                  })}
-                >
-                  <option value="">{isMusic ? 'Any protocol (Usenet, Torrent & Soulseek)' : 'Any protocol (Usenet & Torrent)'}</option>
-                  <option value="torrent">{isMusic ? 'Torrents only (grab Usenet & Soulseek immediately)' : 'Torrents only (grab Usenet immediately)'}</option>
-                  <option value="usenet">{isMusic ? 'Usenet only (grab Torrents & Soulseek immediately)' : 'Usenet only (grab Torrents immediately)'}</option>
-                </select>
-              </label>
+              <SettingRow
+                label="Only wait on"
+                hint="Releases from the other protocols download straight away."
+                control={(ids) => (
+                  <select
+                    {...ids}
+                    value={c.delay!.protocol ?? ''}
+                    onChange={(e) => setC({
+                      ...c,
+                      delay: { minutes: c.delay!.minutes, ...(e.target.value ? { protocol: e.target.value as 'usenet' | 'torrent' } : {}) },
+                    })}
+                  >
+                    <option value="">Any protocol</option>
+                    <option value="torrent">Torrents only</option>
+                    <option value="usenet">Usenet only</option>
+                  </select>
+                )}
+              />
             ) : null}
           </div>
           {c.delay?.minutes ? (
-            <small className="muted block">
-              Held releases appear in Downloads → Pending with a countdown and a Grab now button. Releases that already hit your upgrade goal skip the wait automatically.
-              {isMusic ? ' Soulseek releases have no publish timestamp, so under “Any protocol” the wait is measured from first-seen discovery time.' : ''}
-            </small>
+            <p className="settings-note">
+              Releases that are waiting show under Downloads, Pending, with a countdown and a Grab now button. A release that already meets your upgrade goal skips the wait.
+              {isMusic ? ' Soulseek releases have no publish time, so with “Any protocol” the wait starts when Muse 360 first sees them.' : ''}
+            </p>
           ) : null}
         </fieldset>
 
         <fieldset className="rule-group">
           <legend>Release groups</legend>
-          <div className="field-grid">
-            <label className="stacked-field">Trusted (comma separated)
-              <input value={c.groups?.trusted?.join(', ') ?? ''} placeholder="GroupA, GroupB" onChange={(e) => setC({ ...c, groups: { ...c.groups, trusted: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />
-            </label>
-            <label className="stacked-field">Never use (comma separated)
-              <input value={c.groups?.blocked?.join(', ') ?? ''} placeholder="GroupC, GroupD" onChange={(e) => setC({ ...c, groups: { ...c.groups, blocked: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />
-            </label>
+          <div className="settings-list">
+            <SettingRow
+              label="Trusted groups"
+              hint="Separate names with commas."
+              control={(ids) => <input {...ids} value={c.groups?.trusted?.join(', ') ?? ''} placeholder="GroupA, GroupB" onChange={(e) => setC({ ...c, groups: { ...c.groups, trusted: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />}
+            />
+            <SettingRow
+              label="Groups to never use"
+              hint="Separate names with commas."
+              control={(ids) => <input {...ids} value={c.groups?.blocked?.join(', ') ?? ''} placeholder="GroupC, GroupD" onChange={(e) => setC({ ...c, groups: { ...c.groups, blocked: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } })} />}
+            />
           </div>
         </fieldset>
 
-        <div className="form-actions">
-          <button type="button" className="pill pill-white" onClick={save}>Save</button>
+        <div className="settings-actions">
+          <button type="button" className="pill pill-white" onClick={save}>Save changes</button>
           <button type="button" className="pill pill-glass" onClick={onDone}>Cancel</button>
         </div>
       </Panel>
@@ -543,21 +587,21 @@ function Editor({
         <div className="panel-head">
           <div className="panel-head-main">
             <h2>What this would pick</h2>
-            <p className="muted">Live ranking against pasted or recent releases.</p>
+            <p className="muted">Ranks the release names you paste, or recent releases if you paste none.</p>
           </div>
         </div>
         <label className="stacked-field">
-          Paste release names to test (one per line)
+          Release names to test, one per line
           <textarea
             rows={4}
             className="input-mono"
             aria-label="Test release names"
-            placeholder={isMusic ? 'Example Artist - Example Album (2007) [FLAC 24bit 96kHz]' : 'Big.Buck.Bunny.2008.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H.265-GROUP'}
+            placeholder={isMusic ? 'Quiet Harbour - Low Tide (2003) [FLAC 24bit 96kHz]' : 'Paper.Lanterns.2001.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H.265-GRP'}
             value={sampleInput}
             onChange={(e) => setSampleInput(e.target.value)}
           />
         </label>
-        {!test ? <p className="muted">Testing…</p> : !test.total ? <p className="muted">Paste any release name above — or run a search — to preview how this target ranks and filters releases.</p> : (
+        {!test ? <p className="muted">Testing…</p> : !test.total ? <p className="muted">Paste a release name above, or run a search, to see how this target ranks it.</p> : (
           <div className="settings-stack">
             <div className="test-summary">
               <span><strong>{test.accepted}</strong> of {test.total} {sampleInput.trim() ? 'pasted' : 'recent'} releases fit.</span>

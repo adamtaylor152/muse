@@ -1,7 +1,6 @@
-// Power Intelligence Suite UI Panels:
-// 1. TRaSH Guides Quality Packs & Interactive Release Debugger
-// 2. Interactive Queue Rescue & Manual Import Studio
-// 3. Storage Intelligence & Disk Runway Planner
+// Settings and library panels:
+// 1. Ready-made quality rules (TRaSH Guides) and the release tester
+// 2. Disk space
 // 4. Anime & Scene Numbering (XEM) Editor
 // 5. Personalized "For You" Shelf (the Movie Night page lives in movie-night.tsx)
 import { Link } from '@tanstack/react-router';
@@ -9,10 +8,10 @@ import { useState, type FormEvent } from 'react';
 import { api, bytes, useApi } from './api.ts';
 import { tmdbImg } from './data.ts';
 import { toast } from './library.ts';
-import { Panel, StatusPill } from './settings-primitives.tsx';
+import { Empty, LoadError, Panel, SettingRow, StatusPill } from './settings-primitives.tsx';
 import { Shelf } from './ui.tsx';
 
-// ---------- 1. TRaSH Guides Quality Packs & Release Debugger ----------
+// ---------- 1. Ready-made quality rules and the release tester ----------
 
 type QualityPackItem = {
   id: string;
@@ -26,6 +25,8 @@ type QualityPackItem = {
 };
 
 type QualityTargetLite = { id: string; name: string; isDefault: boolean };
+
+const PACK_CATEGORY: Record<string, string> = { 'movies-tv': 'Movies and TV', anime: 'Anime', music: 'Music' };
 
 type PackPreview = {
   pack: { id: string; name: string; version: string };
@@ -63,13 +64,12 @@ type ReleaseTestRes = {
 };
 
 export function QualityPacksAndDebuggerPanel() {
-  const { data: packsData, reload: reloadPacks } = useApi<{ source: string; version: string; packs: QualityPackItem[] }>('/quality-packs');
+  const { data: packsData, error: packsError, reload: reloadPacks } = useApi<{ source: string; version: string; packs: QualityPackItem[] }>('/quality-packs');
   const { data: targets, reload: reloadTargets } = useApi<QualityTargetLite[]>('/quality/targets');
   const [preview, setPreview] = useState<PackPreview | null>(null);
   const [targetByPack, setTargetByPack] = useState<Record<string, string>>({});
   const [busyPack, setBusyPack] = useState<string | null>(null);
 
-  // Release debugger state
   const [testTargetId, setTestTargetId] = useState('');
   const [releaseTitle, setReleaseTitle] = useState('');
   const [sizeGb, setSizeGb] = useState('');
@@ -102,7 +102,7 @@ export function QualityPacksAndDebuggerPanel() {
           ...(expectedHash ? { expectedHash } : {}),
         },
       });
-      toast(`Synced “${res.targetName}” with TRaSH pack ${res.version}.`);
+      toast(`Updated “${res.targetName}” to version ${res.version}.`);
       setPreview(null);
       reloadPacks();
       reloadTargets();
@@ -137,48 +137,47 @@ export function QualityPacksAndDebuggerPanel() {
   return (
     <>
       <Panel
-        title="TRaSH Guides quality packs"
-        lede="One-click, versioned community quality profiles with low-quality, 3D and DV-trap protection. Packs carry no release groups; add your own to a profile. Zero YAML or Recyclarr sidecar required."
-        badge={packsData ? <StatusPill tone={packsData.source === 'aggregator' ? 'ok' : 'info'}>{packsData.source === 'aggregator' ? `Synced · v${packsData.version}` : `Built-in · v${packsData.version}`}</StatusPill> : undefined}
+        title="Ready-made quality rules"
+        lede="Install a rule set from TRaSH Guides as a new quality target, or use it to update a target you already have."
+        badge={packsData ? <StatusPill tone={packsData.source === 'aggregator' ? 'ok' : 'info'}>{packsData.source === 'aggregator' ? `Up to date, version ${packsData.version}` : `Built in, version ${packsData.version}`}</StatusPill> : undefined}
       >
         {!packsData ? (
-          <p className="muted">Loading quality packs…</p>
+          packsError ? <LoadError what="the rule sets" error={packsError} retry={reloadPacks} /> : <p className="muted">Loading…</p>
+        ) : packsData.packs.length === 0 ? (
+          <Empty>No rule sets are available right now.</Empty>
         ) : (
           <ul className="rows">
             {packsData.packs.map((pack) => (
-              <li key={pack.id} className="row" style={{ alignItems: 'flex-start' }}>
+              <li key={pack.id} className="row row-wrap">
                 <div className="row-main">
                   <span className="row-title">
                     {pack.name}{' '}
-                    <span className="tag" style={{ fontSize: 10 }}>{pack.category}</span>
-                    {pack.syncedTargets.length > 0 && (
-                      <span className="tag" style={{ fontSize: 10, marginLeft: '0.35rem' }}>
-                        Synced ({pack.syncedTargets.map((s) => s.targetName).join(', ')})
-                      </span>
-                    )}
+                    <span className="tag">{PACK_CATEGORY[pack.category] ?? pack.category}</span>
                   </span>
-                  <small className="muted row-sub">{pack.tagline}</small>
-                  <div className="chips" style={{ marginTop: '0.35rem' }}>
+                  <small className="muted">{pack.tagline}</small>
+                  {pack.syncedTargets.length > 0 && (
+                    <small className="muted">Used by {pack.syncedTargets.map((s) => s.targetName).join(', ')}</small>
+                  )}
+                  <div className="chips">
                     {pack.highlights.map((h) => <span key={h} className="chip">{h}</span>)}
                   </div>
                 </div>
-                <div className="row-actions" style={{ flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                <div className="row-actions">
                   {targets && targets.length > 0 && (
                     <select
-                      aria-label={`Apply ${pack.name} to target`}
+                      aria-label={`Where to apply ${pack.name}`}
                       value={targetByPack[pack.id] ?? ''}
                       onChange={(e) => setTargetByPack((p) => ({ ...p, [pack.id]: e.target.value }))}
-                      style={{ maxWidth: '12rem' }}
                     >
-                      <option value="">Create new target</option>
-                      {targets.map((t) => <option key={t.id} value={t.id}>Update: {t.name}</option>)}
+                      <option value="">Create a new target</option>
+                      {targets.map((t) => <option key={t.id} value={t.id}>Update {t.name}</option>)}
                     </select>
                   )}
                   <button type="button" className="pill pill-glass pill-sm" disabled={busyPack === pack.id} onClick={() => void previewPack(pack.id)}>
-                    Preview diff
+                    Preview changes
                   </button>
-                  <button type="button" className="pill pill-white pill-sm" disabled={busyPack === pack.id} onClick={() => void applyPack(pack.id, targetByPack[pack.id] || null)}>
-                    {busyPack === pack.id ? 'Syncing…' : targetByPack[pack.id] ? 'Sync target' : 'Install pack'}
+                  <button type="button" className="pill pill-glass pill-sm" disabled={busyPack === pack.id} onClick={() => void applyPack(pack.id, targetByPack[pack.id] || null)}>
+                    {busyPack === pack.id ? 'Applying…' : targetByPack[pack.id] ? 'Update target' : 'Install'}
                   </button>
                 </div>
               </li>
@@ -187,27 +186,25 @@ export function QualityPacksAndDebuggerPanel() {
         )}
 
         {preview && (
-          <div className="callout" style={{ marginTop: '0.75rem' }}>
-            <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.45rem' }}>
+          <div className="settings-subcard">
+            <div className="subcard-head">
               <strong>
-                {preview.mode === 'update' ? `Diff for “${preview.targetName}”` : `New target “${preview.targetName}”`} · {preview.changedFields} field(s)
+                {preview.mode === 'update' ? `Changes to “${preview.targetName}”` : `New target “${preview.targetName}”`}: {preview.changedFields} {preview.changedFields === 1 ? 'setting' : 'settings'}
               </strong>
-              <div className="toolbar" style={{ gap: '0.35rem' }}>
-                <button type="button" className="pill pill-white pill-sm" onClick={() => void applyPack(preview.pack.id, preview.targetId, preview.configHash)}>Confirm & apply</button>
+              <div className="toolbar">
+                <button type="button" className="pill pill-white pill-sm" onClick={() => void applyPack(preview.pack.id, preview.targetId, preview.configHash)}>Apply changes</button>
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => setPreview(null)}>Close</button>
               </div>
             </div>
             {preview.diffs.length === 0 ? (
-              <p className="muted">Already matches this TRaSH pack identically.</p>
+              <p className="muted">This target already matches the rule set.</p>
             ) : (
               <ul className="rows">
                 {preview.diffs.map((d) => (
                   <li key={d.field} className="row">
                     <div className="row-main">
-                      <span className="row-title" style={{ fontSize: '0.85rem' }}>{d.field}</span>
-                      <small className="muted" style={{ wordBreak: 'break-word' }}>
-                        {JSON.stringify(d.after)}
-                      </small>
+                      <span className="row-title">{d.field}</span>
+                      <small className="muted"><code>{JSON.stringify(d.after)}</code></small>
                     </div>
                   </li>
                 ))}
@@ -218,62 +215,79 @@ export function QualityPacksAndDebuggerPanel() {
       </Panel>
 
       <Panel
-        title="Release decision debugger"
-        lede="Paste any release name to inspect exactly how Muse 360 parses, scores, accepts, or rejects it against a Quality Target."
+        title="Why a release was accepted or rejected"
+        lede="Paste a release name to see how Muse 360 reads it and whether a quality target would take it."
       >
-        <form onSubmit={(e) => void runTest(e)} style={{ display: 'grid', gap: '0.6rem' }}>
-          <div className="inline-form" style={{ flexWrap: 'wrap' }}>
-            <label className="select-label">
-              <span>Quality Target</span>
-              <select value={effectiveTargetId} onChange={(e) => setTestTargetId(e.target.value)}>
-                {(targets ?? []).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-              </select>
-            </label>
-            <label className="select-label grow">
-              <span>Release name</span>
-              <input
-                type="text"
-                placeholder="Big.Buck.Bunny.2008.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos-GROUP"
-                value={releaseTitle}
-                onChange={(e) => setReleaseTitle(e.target.value)}
-              />
-            </label>
-            <label className="select-label" style={{ width: '6.5rem' }}>
-              <span>Size (GB)</span>
-              <input type="number" step="0.1" min="0" placeholder="e.g. 62" value={sizeGb} onChange={(e) => setSizeGb(e.target.value)} />
-            </label>
+        <form className="settings-stack" onSubmit={(e) => void runTest(e)}>
+          <div className="settings-list">
+            <SettingRow
+              label="Quality target"
+              control={(ids) => (
+                <select {...ids} value={effectiveTargetId} onChange={(e) => setTestTargetId(e.target.value)}>
+                  {(targets ?? []).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+              )}
+            />
+            <SettingRow
+              label="Release name"
+              control={(ids) => (
+                <input
+                  {...ids}
+                  type="text"
+                  className="input-mono"
+                  placeholder="Paper.Lanterns.2001.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos-GRP"
+                  value={releaseTitle}
+                  onChange={(e) => setReleaseTitle(e.target.value)}
+                />
+              )}
+            />
+            <SettingRow
+              label="Size"
+              hint="Optional."
+              control={(ids) => (
+                <span className="with-unit">
+                  <input {...ids} type="number" step="0.1" min="0" placeholder="62" value={sizeGb} onChange={(e) => setSizeGb(e.target.value)} />
+                  <span>GB</span>
+                </span>
+              )}
+            />
+            <SettingRow
+              label="File you have now"
+              hint="Optional. Shows whether the release would replace this file."
+              control={(ids) => (
+                <input
+                  {...ids}
+                  type="text"
+                  className="input-mono"
+                  placeholder="Paper.Lanterns.2001.1080p.WEB-DL.DDP5.1-GRP"
+                  value={currentTitle}
+                  onChange={(e) => setCurrentTitle(e.target.value)}
+                />
+              )}
+            />
           </div>
-          <div className="inline-form" style={{ flexWrap: 'wrap' }}>
-            <label className="select-label grow">
-              <span>Optional: compare as upgrade over current file</span>
-              <input
-                type="text"
-                placeholder="Big.Buck.Bunny.2008.1080p.WEB-DL.DDP5.1-GROUP"
-                value={currentTitle}
-                onChange={(e) => setCurrentTitle(e.target.value)}
-              />
-            </label>
-            <button type="submit" className="pill pill-white pill-sm" disabled={testing || !releaseTitle.trim()}>
-              {testing ? 'Evaluating…' : 'Test release'}
+          <div className="settings-actions">
+            <button type="submit" className="pill pill-white" disabled={testing || !releaseTitle.trim()}>
+              {testing ? 'Checking…' : 'Test release'}
             </button>
           </div>
         </form>
 
         {testResult && (
-          <div className="callout" style={{ marginTop: '0.75rem', display: 'grid', gap: '0.4rem' }}>
-            <div className="toolbar" style={{ gap: '0.5rem', flexWrap: 'wrap' }}>
+          <div className="callout">
+            <div className="toolbar">
               <StatusPill tone={testResult.evaluation.accepted ? 'ok' : 'bad'}>
                 {testResult.evaluation.accepted ? 'Accepted' : 'Rejected'}
               </StatusPill>
               <strong>{testResult.evaluation.verdict}</strong>
               {testResult.wouldUpgrade !== null && (
                 <StatusPill tone={testResult.wouldUpgrade ? 'ok' : 'muted'}>
-                  {testResult.wouldUpgrade ? 'Would upgrade current file' : 'Not an upgrade'}
+                  {testResult.wouldUpgrade ? 'Would replace the file you have' : 'Not an upgrade'}
                 </StatusPill>
               )}
             </div>
             <small className="muted">
-              Parsed: {[
+              Read as: {[
                 testResult.parsed.resolution,
                 testResult.parsed.source,
                 testResult.parsed.videoCodec,
@@ -281,7 +295,7 @@ export function QualityPacksAndDebuggerPanel() {
                 ...(testResult.parsed.audioCodecs ?? []),
                 testResult.parsed.streamingService,
                 testResult.parsed.releaseGroup && `Group: ${testResult.parsed.releaseGroup}`,
-              ].filter(Boolean).join(' · ') || 'Minimal metadata'}
+              ].filter(Boolean).join(' · ') || 'Nothing recognised'}
             </small>
             {testResult.evaluation.matches.length > 0 && (
               <small className="s-available">Matched: {testResult.evaluation.matches.join(' · ')}</small>
@@ -296,7 +310,7 @@ export function QualityPacksAndDebuggerPanel() {
   );
 }
 
-// ---------- 2. Storage Intelligence & Disk Runway Planner ----------
+// ---------- 2. Disk space ----------
 
 type StorageOverviewRes = {
   summary: { totalBytes: number; freeBytes: number; usedBytes: number; usedPct: number; orphanBytes: number; unwatched4kBytes: number; extraVersionsBytes: number };
@@ -314,7 +328,7 @@ type ReclaimPlanRes = {
 };
 
 export function StorageIntelPanel() {
-  const { data, reload } = useApi<StorageOverviewRes>('/storage/overview');
+  const { data, error, reload } = useApi<StorageOverviewRes>('/storage/overview');
   const [plan, setPlan] = useState<ReclaimPlanRes | null>(null);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [minAgeDays, setMinAgeDays] = useState(60);
@@ -339,7 +353,7 @@ export function StorageIntelPanel() {
   const executePlan = async () => {
     if (!plan) return;
     const chosen = plan.items.filter((i) => selectedIds.has(i.id));
-    if (!chosen.length) { toast('Select at least one item to reclaim.'); return; }
+    if (!chosen.length) { toast('Select at least one item to remove.'); return; }
     if (!confirm(`Move ${chosen.length} item(s) (${bytes(chosen.reduce((s, x) => s + x.bytes, 0))}) to the recycle bin?`)) return;
     setBusy(true);
     try {
@@ -354,7 +368,7 @@ export function StorageIntelPanel() {
           })),
         },
       });
-      toast(`Moved ${bytes(r.recycledBytes ?? r.reclaimedBytes)} to recycle bin across ${r.processed} item(s).`);
+      toast(`Moved ${bytes(r.recycledBytes ?? r.reclaimedBytes)} to the recycle bin across ${r.processed} item(s).`);
       setPlan(null);
       reload();
     } catch (e) {
@@ -366,20 +380,20 @@ export function StorageIntelPanel() {
 
   return (
     <Panel
-      title="Storage intelligence & disk runway"
-      lede="Live root volume capacity, growth-velocity forecasts, space hogs, untracked orphan files, and safe H&R-aware space reclamation."
-      badge={data?.runway.daysTo95Pct != null ? <StatusPill tone={data.runway.daysTo95Pct < 30 ? 'warn' : 'ok'}>95% full in ~{data.runway.daysTo95Pct}d</StatusPill> : undefined}
-      actions={<button type="button" className="pill pill-glass pill-sm" onClick={reload}>Refresh</button>}
+      title="Disk space"
+      lede="See how full each library folder is, what takes the most room, and move files you no longer need to the recycle bin."
+      badge={data?.runway.daysTo95Pct != null ? <StatusPill tone={data.runway.daysTo95Pct < 30 ? 'warn' : 'ok'}>95% full in about {data.runway.daysTo95Pct} days</StatusPill> : undefined}
+      actions={<button type="button" className="pill pill-glass" onClick={reload}>Refresh</button>}
     >
       {!data ? (
-        <p className="muted">Scanning root folder capacities…</p>
+        error ? <LoadError what="disk space" error={error} retry={reload} /> : <p className="muted">Checking disk space…</p>
       ) : (
-        <div style={{ display: 'grid', gap: '0.85rem' }}>
+        <>
           <dl className="kpi-grid">
             <div className="kpi-card"><dt>Free space</dt><dd>{bytes(data.summary.freeBytes)}</dd></div>
-            <div className="kpi-card"><dt>Growth rate</dt><dd>{data.runway.bytesPerDay > 0 ? `${bytes(data.runway.bytesPerDay)}/day` : 'Steady'}</dd></div>
+            <div className="kpi-card"><dt>Growth</dt><dd>{data.runway.bytesPerDay > 0 ? `${bytes(data.runway.bytesPerDay)} a day` : 'Steady'}</dd></div>
             <div className="kpi-card"><dt>Unwatched 4K</dt><dd>{bytes(data.summary.unwatched4kBytes)}</dd></div>
-            <div className="kpi-card"><dt>Orphan files{data.orphansTruncated ? ' (first 100)' : ''}</dt><dd>{bytes(data.summary.orphanBytes)}</dd></div>
+            <div className="kpi-card"><dt>Files not in the library{data.orphansTruncated ? ' (first 100)' : ''}</dt><dd>{bytes(data.summary.orphanBytes)}</dd></div>
           </dl>
 
           {data.roots.length > 0 && (
@@ -388,12 +402,12 @@ export function StorageIntelPanel() {
                 <li key={r.id} className="row">
                   <div className="row-main">
                     <span className="row-title">{r.path} <small className="muted">({r.kind})</small></span>
-                    <small className="muted row-sub">
+                    <small className="muted">
                       {r.accessible
-                        ? `${bytes(r.freeBytes)} free of ${bytes(r.totalBytes)} (${r.usedPct}% used) · ${r.fileCount} tracked files (${bytes(r.trackedBytes)})`
-                        : 'Volume currently unreachable'}
+                        ? `${bytes(r.freeBytes)} free of ${bytes(r.totalBytes)} (${r.usedPct}% used) · ${r.fileCount} library files (${bytes(r.trackedBytes)})`
+                        : 'This folder can’t be reached right now'}
                     </small>
-                    {r.accessible && <div className="meter" style={{ marginTop: '0.3rem' }}><span style={{ width: `${Math.min(100, r.usedPct)}%` }} /></div>}
+                    {r.accessible && <div className="meter"><span style={{ width: `${Math.min(100, r.usedPct)}%` }} /></div>}
                   </div>
                 </li>
               ))}
@@ -401,8 +415,8 @@ export function StorageIntelPanel() {
           )}
 
           {data.spaceHogs.length > 0 && (
-            <div>
-              <strong style={{ display: 'block', marginBottom: '0.35rem' }}>Largest titles on disk</strong>
+            <>
+              <h4 className="settings-subhead">Largest titles</h4>
               <ul className="rows">
                 {data.spaceHogs.slice(0, 8).map((h) => (
                   <li key={h.workId} className="row">
@@ -414,70 +428,70 @@ export function StorageIntelPanel() {
                   </li>
                 ))}
               </ul>
-            </div>
+            </>
           )}
 
-          <div className="callout">
-            <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
-              <div>
-                <strong>Reclaim space wizard</strong>
-                <small className="muted" style={{ display: 'block' }}>Always protects private-tracker H&R seeds and keep-forever titles.</small>
-              </div>
-              <div className="toolbar" style={{ gap: '0.4rem' }}>
-                <label className="select-label">
-                  <span>Min age (days)</span>
-                  <input type="number" min={0} max={3650} value={minAgeDays} onChange={(e) => setMinAgeDays(Number(e.target.value) || 0)} style={{ width: '5rem' }} />
-                </label>
-                <button type="button" className="pill pill-white pill-sm" disabled={busy} onClick={() => void buildPlan()}>
-                  {busy ? 'Scanning…' : 'Preview reclaim plan'}
-                </button>
-              </div>
-            </div>
-
-            {plan && (
-              <div style={{ marginTop: '0.65rem' }}>
-                <p className="muted" style={{ margin: '0 0 0.45rem' }}>
-                  Found {plan.items.length} safe candidate(s) totaling <strong>{bytes(plan.totalReclaimableBytes)}</strong>
-                  {plan.skippedProtected > 0 ? ` (${plan.skippedProtected} protected by H&R or keep-forever)` : ''}.
-                </p>
-                {plan.items.length > 0 && (
-                  <>
-                    <ul className="rows">
-                      {plan.items.map((item) => (
-                        <li key={item.id} className="row">
-                          <label className="row-main" style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer' }}>
-                            <input
-                              type="checkbox"
-                              checked={selectedIds.has(item.id)}
-                              onChange={(e) => {
-                                setSelectedIds((prev) => {
-                                  const next = new Set(prev);
-                                  if (e.target.checked) next.add(item.id);
-                                  else next.delete(item.id);
-                                  return next;
-                                });
-                              }}
-                            />
-                            <span>
-                              <span className="row-title">{item.title}</span>
-                              <small className="muted row-sub">{item.reason}</small>
-                            </span>
-                          </label>
-                          <strong>{bytes(item.bytes)}</strong>
-                        </li>
-                      ))}
-                    </ul>
-                    <div className="toolbar" style={{ justifyContent: 'flex-end', marginTop: '0.6rem' }}>
-                      <button type="button" className="pill pill-white pill-sm" disabled={busy} onClick={() => void executePlan()}>
-                        Recycle selected ({bytes(plan.items.filter((i) => selectedIds.has(i.id)).reduce((s, x) => s + x.bytes, 0))})
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
+          <h4 className="settings-subhead">Free up space</h4>
+          <p className="settings-note">Titles you marked to keep, and downloads that still have to seed, are never listed.</p>
+          <div className="settings-list">
+            <SettingRow
+              label="Only list files older than"
+              control={(ids) => (
+                <span className="with-unit">
+                  <input {...ids} type="number" min={0} max={3650} value={minAgeDays} onChange={(e) => setMinAgeDays(Number(e.target.value) || 0)} />
+                  <span>days</span>
+                </span>
+              )}
+            />
           </div>
-        </div>
+          <div className="settings-actions">
+            <button type="button" className="pill pill-white" disabled={busy} onClick={() => void buildPlan()}>
+              {busy ? 'Checking…' : 'Find files to remove'}
+            </button>
+          </div>
+
+          {plan && (
+            <>
+              <p className="settings-note">
+                Found {plan.items.length} item(s) totalling <strong>{bytes(plan.totalReclaimableBytes)}</strong>
+                {plan.skippedProtected > 0 ? ` (${plan.skippedProtected} left out because they are kept or still seeding)` : ''}.
+              </p>
+              {plan.items.length > 0 && (
+                <>
+                  <ul className="rows">
+                    {plan.items.map((item) => (
+                      <li key={item.id} className="row">
+                        <input
+                          type="checkbox"
+                          id={`reclaim-${item.id}`}
+                          checked={selectedIds.has(item.id)}
+                          onChange={(e) => {
+                            setSelectedIds((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(item.id);
+                              else next.delete(item.id);
+                              return next;
+                            });
+                          }}
+                        />
+                        <div className="row-main">
+                          <label htmlFor={`reclaim-${item.id}`} className="row-title">{item.title}</label>
+                          <small className="muted">{item.reason}</small>
+                        </div>
+                        <strong>{bytes(item.bytes)}</strong>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="settings-actions">
+                    <button type="button" className="pill pill-glass pill-danger" disabled={busy} onClick={() => void executePlan()}>
+                      Move selected to the recycle bin ({bytes(plan.items.filter((i) => selectedIds.has(i.id)).reduce((s, x) => s + x.bytes, 0))})
+                    </button>
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </>
       )}
     </Panel>
   );

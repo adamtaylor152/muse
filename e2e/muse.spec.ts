@@ -74,7 +74,7 @@ test('connect an indexer, a client and Plex; pick a release, and it downloads, l
   test.setTimeout(120_000);
   await signIn(page);
   await page.goto('/#/settings?s=indexers');
-  await page.getByRole('button', { name: /Advanced: add a direct/ }).click();
+  await page.getByText('Add an indexer directly').click();
   await page.getByLabel('Protocol').selectOption('torznab');
   await page.getByLabel('Name', { exact: true }).fill('Mock indexer');
   await page.getByLabel('Endpoint URL').fill('http://127.0.0.1:4200/torznab/api');

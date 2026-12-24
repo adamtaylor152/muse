@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { absolute, ago, api, useApi } from './api.ts';
 import { toast } from './library.ts';
-import { Panel, StatusPill } from './settings-primitives.tsx';
+import { Advanced, Empty, LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from './settings-primitives.tsx';
 
 type SmartHomeCfg = {
   enabled: boolean;
@@ -33,7 +33,7 @@ type RoomPreset = {
 type PlayerSummary = { id: string; name: string; primaryProtocol: string; state: string };
 
 export function SmartHomePanel() {
-  const { data: cfg, reload: reloadCfg } = useApi<SmartHomeCfg>('/smart-home/config');
+  const { data: cfg, error: cfgErr, reload: reloadCfg } = useApi<SmartHomeCfg>('/smart-home/config');
   const { data: presetsRes, reload: reloadPresets } = useApi<{ presets: RoomPreset[] }>('/smart-home/presets');
   const { data: playersRes } = useApi<{ players: PlayerSummary[] }>('/music/players');
 
@@ -78,7 +78,7 @@ export function SmartHomePanel() {
         },
       });
       setPassword('');
-      toast(r.runtime.connected ? 'Connected to MQTT broker and published Home Assistant discovery.' : r.runtime.lastError ? `Saved (MQTT: ${r.runtime.lastError})` : 'Saved smart home MQTT settings.');
+      toast(r.runtime.connected ? 'Saved. Connected to the MQTT broker and published to Home Assistant.' : r.runtime.lastError ? `Saved, but MQTT reported: ${r.runtime.lastError}` : 'MQTT settings saved.');
       reloadCfg();
     } catch (e) {
       toast((e as Error).message);
@@ -91,7 +91,7 @@ export function SmartHomePanel() {
     setBusy('pub');
     try {
       const r = await api<{ players: number; entityPayloads: number; connected: boolean }>('/smart-home/mqtt/publish', { method: 'POST' });
-      toast(r.connected ? `Published ${r.entityPayloads} Home Assistant entities across ${r.players} rooms.` : `Prepared ${r.entityPayloads} entities (enable & connect MQTT broker first).`);
+      toast(r.connected ? `Published ${r.entityPayloads} Home Assistant entities across ${r.players} rooms.` : `Prepared ${r.entityPayloads} entities. Turn on MQTT and connect the broker to publish them.`);
       reloadCfg();
     } catch (e) {
       toast((e as Error).message);
@@ -105,7 +105,7 @@ export function SmartHomePanel() {
     try {
       const r = await api<{ yaml: string }>('/smart-home/ha-export');
       await navigator.clipboard?.writeText(r.yaml);
-      toast('Copied Home Assistant configuration.yaml snippet.');
+      toast('Copied the Home Assistant configuration.yaml snippet.');
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -114,7 +114,7 @@ export function SmartHomePanel() {
   };
 
   const createPreset = async () => {
-    if (!presetName.trim()) { toast('Enter a preset name (e.g. Morning Kitchen).'); return; }
+    if (!presetName.trim()) { toast('Give the preset a name.'); return; }
     setBusy('create');
     try {
       await api('/smart-home/presets', {
@@ -129,7 +129,7 @@ export function SmartHomePanel() {
       });
       setPresetName('');
       setSelectedRooms([]);
-      toast('Created room preset with Siri Shortcuts / Stream Deck webhook.');
+      toast('Created the room preset and its webhook address.');
       reloadPresets();
     } catch (e) {
       toast((e as Error).message);
@@ -142,7 +142,7 @@ export function SmartHomePanel() {
     setBusy(`run:${p.id}`);
     try {
       await api(`/smart-home/presets/${encodeURIComponent(p.id)}/run`, { method: 'POST' });
-      toast(`Triggered room preset “${p.name}”.`);
+      toast(`Started room preset “${p.name}”.`);
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -169,59 +169,68 @@ export function SmartHomePanel() {
 
   return (
     <Panel
-      title="Home Assistant, MQTT & Room Presets"
-      lede="Auto-discover Muse multi-room speakers in Home Assistant via MQTT, or trigger multi-room presets from Siri Shortcuts, NFC tags, and Stream Deck."
+      title="Home Assistant and MQTT"
+      lede="Shows Muse 360 speakers in Home Assistant over MQTT, and gives each room preset a web address that a shortcut, NFC tag or button can call."
       badge={cfg?.runtime.connected
-        ? <StatusPill tone="ok">MQTT connected · {cfg.runtime.publishedEntities} entities</StatusPill>
+        ? <StatusPill tone="ok">Connected</StatusPill>
         : cfg?.enabled
-          ? <StatusPill tone="warn">{cfg.runtime.lastError || 'Disconnected'}</StatusPill>
-          : <StatusPill tone="muted">MQTT off</StatusPill>}
-      actions={
-        <div className="toolbar">
-          <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void copyHaYaml()}>
-            {busy === 'yaml' ? 'Copying…' : 'Copy HA YAML'}
-          </button>
-          <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void publishNow()}>
-            {busy === 'pub' ? 'Publishing…' : 'Publish discovery'}
-          </button>
-          <button type="button" className="pill pill-brand pill-sm" disabled={Boolean(busy)} onClick={() => void saveMqtt()}>
-            {busy === 'mqtt' ? 'Saving…' : 'Save MQTT'}
-          </button>
-        </div>
-      }
+          ? <StatusPill tone="warn">Disconnected</StatusPill>
+          : <StatusPill tone="muted">Off</StatusPill>}
     >
-      <div style={{ display: 'grid', gap: '0.85rem' }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: 13 }}>
-          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-          Enable Home Assistant MQTT Auto-Discovery bridge
-          {cfg?.runtime.lastPublishAt ? <span className="muted"> · last published {ago(cfg.runtime.lastPublishAt)}</span> : null}
-        </label>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.5rem' }}>
-          <input placeholder="mqtt://homeassistant.local:1883" value={brokerUrl} onChange={(e) => setBrokerUrl(e.target.value)} />
-          <input placeholder="MQTT username (optional)" value={username} onChange={(e) => setUsername(e.target.value)} />
-          <input type="password" placeholder={cfg?.hasPassword ? 'Password (saved)' : 'MQTT password (optional)'} value={password} onChange={(e) => setPassword(e.target.value)} />
-          <input placeholder="Topic prefix (muse)" value={topicPrefix} onChange={(e) => setTopicPrefix(e.target.value)} />
-          <input placeholder="HA discovery prefix (homeassistant)" value={discoveryPrefix} onChange={(e) => setDiscoveryPrefix(e.target.value)} />
+      {cfgErr && !cfg && <LoadError what="the MQTT settings" error={cfgErr} retry={reloadCfg} />}
+      {cfg?.enabled && !cfg.runtime.connected && cfg.runtime.lastError && <p className="form-error" role="alert">{cfg.runtime.lastError}</p>}
+      {cfg?.runtime.connected && (
+        <p className="settings-note">
+          {cfg.runtime.publishedEntities} {cfg.runtime.publishedEntities === 1 ? 'entity' : 'entities'} published{cfg.runtime.lastPublishAt ? `, last ${ago(cfg.runtime.lastPublishAt)}` : ''}.
+        </p>
+      )}
+      <div className="settings-list">
+        <SettingSwitch label="Publish to Home Assistant over MQTT" hint="Home Assistant finds each speaker by itself once the broker is connected." checked={enabled} onChange={setEnabled} />
+        <SettingRow label="Broker address" control={(ids) => <input {...ids} className="input-mono" placeholder="mqtt://homeassistant.local:1883" value={brokerUrl} onChange={(e) => setBrokerUrl(e.target.value)} />} />
+        <SettingRow label="Username" hint="Leave empty if the broker does not ask for one." control={(ids) => <input {...ids} autoComplete="off" value={username} onChange={(e) => setUsername(e.target.value)} />} />
+        <SettingRow label="Password" hint={cfg?.hasPassword ? 'A password is saved; leave this empty to keep it.' : 'Leave empty if the broker does not ask for one.'} state={cfg?.hasPassword ? 'Saved' : undefined} control={(ids) => <input {...ids} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />} />
+      </div>
+      <Advanced>
+        <div className="settings-list">
+          <SettingRow label="Topic prefix" hint="Muse 360 publishes its own topics under this." control={(ids) => <input {...ids} className="input-mono" placeholder="muse" value={topicPrefix} onChange={(e) => setTopicPrefix(e.target.value)} />} />
+          <SettingRow label="Discovery prefix" hint="Change it only if Home Assistant listens somewhere other than homeassistant." control={(ids) => <input {...ids} className="input-mono" placeholder="homeassistant" value={discoveryPrefix} onChange={(e) => setDiscoveryPrefix(e.target.value)} />} />
         </div>
+      </Advanced>
+      <div className="settings-actions">
+        <button type="button" className="pill pill-white" disabled={Boolean(busy)} onClick={() => void saveMqtt()}>
+          {busy === 'mqtt' ? 'Saving…' : 'Save changes'}
+        </button>
+        <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void publishNow()}>
+          {busy === 'pub' ? 'Publishing…' : 'Publish to Home Assistant now'}
+        </button>
+        <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void copyHaYaml()}>
+          {busy === 'yaml' ? 'Copying…' : 'Copy Home Assistant YAML'}
+        </button>
+      </div>
 
-        <div className="panel-sub" style={{ marginTop: '0.4rem' }}>
-          <h3 className="sub-label">Room presets (Siri Shortcuts · Stream Deck · NFC · Home Assistant)</h3>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0.5rem', marginBottom: '0.5rem' }}>
-            <input placeholder="Preset name (e.g. Morning Kitchen)" value={presetName} onChange={(e) => setPresetName(e.target.value)} />
-            <input type="number" min={0} max={100} placeholder="Volume %" value={presetVolume} onChange={(e) => setPresetVolume(e.target.value)} />
-            <select value={presetSource} onChange={(e) => setPresetSource(e.target.value as RoomPreset['sourceKind'])}>
-              <option value="daily_mix">Play Heavy Rotation Daily Mix</option>
-              <option value="resume">Resume current queue</option>
-              <option value="playlist">Play playlist</option>
+      <h4 className="settings-subhead">Room presets</h4>
+      <p className="settings-note">A preset starts music in the rooms you pick, and has a webhook address for Siri Shortcuts, Stream Deck, NFC tags or Home Assistant.</p>
+      <div className="settings-subcard">
+        <div className="settings-list">
+          <SettingRow label="Name" control={(ids) => <input {...ids} placeholder="Morning kitchen" value={presetName} onChange={(e) => setPresetName(e.target.value)} />} />
+          <SettingRow label="Volume" hint="Leave empty to keep each room at its current volume." control={(ids) => (
+            <span className="with-unit">
+              <input {...ids} type="number" min={0} max={100} value={presetVolume} onChange={(e) => setPresetVolume(e.target.value)} />
+              <span>%</span>
+            </span>
+          )} />
+          <SettingRow label="Play" control={(ids) => (
+            <select {...ids} value={presetSource} onChange={(e) => setPresetSource(e.target.value as RoomPreset['sourceKind'])}>
+              <option value="daily_mix">Heavy Rotation daily mix</option>
+              <option value="resume">Resume the current queue</option>
+              <option value="playlist">A playlist</option>
             </select>
-            <button type="button" className="pill pill-brand pill-sm" disabled={busy === 'create'} onClick={() => void createPreset()}>
-              {busy === 'create' ? 'Adding…' : 'Create preset'}
-            </button>
-          </div>
-
-          {players.length > 0 && (
-            <div className="chips" style={{ marginBottom: '0.6rem', gap: '0.35rem' }}>
+          )} />
+        </div>
+        {players.length > 0 && (
+          <>
+            <h4 className="settings-subhead">Rooms</h4>
+            <div className="chips" role="group" aria-label="Rooms">
               {players.map((pl) => (
                 <button
                   key={pl.id}
@@ -233,50 +242,53 @@ export function SmartHomePanel() {
                 </button>
               ))}
             </div>
-          )}
-
-          {presets.length > 0 ? (
-            <ul className="rows">
-              {presets.map((p) => {
-                const webhookUrl = p.webhookToken ? absolute(`api/smart-home/webhook/${p.webhookToken}`) : '';
-                return (
-                  <li key={p.id} className="row">
-                    <div className="row-main">
-                      <span className="row-title">
-                        <strong>{p.name}</strong>{' '}
-                        <StatusPill tone="muted">{p.playerIds.length} {p.playerIds.length === 1 ? 'room' : 'rooms'}</StatusPill>
-                        {p.volume !== null ? <StatusPill tone="muted">{p.volume}% vol</StatusPill> : null}
-                      </span>
-                      {webhookUrl ? <small className="muted">Webhook: <code>{webhookUrl}</code></small> : null}
-                    </div>
-                    <div className="row-actions">
-                      <button type="button" className="pill pill-white pill-sm" disabled={Boolean(busy)} onClick={() => void runPreset(p)}>
-                        {busy === `run:${p.id}` ? 'Running…' : 'Run now'}
-                      </button>
-                      {webhookUrl ? (
-                        <button
-                          type="button"
-                          className="pill pill-glass pill-sm"
-                          onClick={() => void navigator.clipboard?.writeText(webhookUrl).then(() => toast('Copied Siri Shortcut / Stream Deck webhook URL.'))}
-                        >
-                          Copy URL
-                        </button>
-                      ) : null}
-                      <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void deletePreset(p)}>
-                        Delete
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <p className="muted" style={{ fontSize: 13, margin: 0 }}>
-              No room presets yet. Create one above to get a 1-tap webhook URL for Siri Shortcuts, NFC stickers, Stream Deck, or Home Assistant automations.
-            </p>
-          )}
+          </>
+        )}
+        <div className="settings-actions">
+          <button type="button" className="pill pill-glass" disabled={busy === 'create'} onClick={() => void createPreset()}>
+            {busy === 'create' ? 'Adding…' : 'Create preset'}
+          </button>
         </div>
       </div>
+
+      {presets.length > 0 ? (
+        <ul className="rows">
+          {presets.map((p) => {
+            const webhookUrl = p.webhookToken ? absolute(`api/smart-home/webhook/${p.webhookToken}`) : '';
+            return (
+              <li key={p.id} className="row">
+                <div className="row-main">
+                  <span className="row-title">
+                    {p.name}{' '}
+                    <StatusPill tone="muted">{p.playerIds.length} {p.playerIds.length === 1 ? 'room' : 'rooms'}</StatusPill>
+                    {p.volume !== null ? <StatusPill tone="muted">Volume {p.volume}%</StatusPill> : null}
+                  </span>
+                  {webhookUrl ? <small className="muted">Webhook: <code>{webhookUrl}</code></small> : null}
+                </div>
+                <div className="row-actions">
+                  <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void runPreset(p)}>
+                    {busy === `run:${p.id}` ? 'Running…' : 'Run now'}
+                  </button>
+                  {webhookUrl ? (
+                    <button
+                      type="button"
+                      className="pill pill-glass pill-sm"
+                      onClick={() => void navigator.clipboard?.writeText(webhookUrl).then(() => toast('Copied the webhook address.'))}
+                    >
+                      Copy URL
+                    </button>
+                  ) : null}
+                  <button type="button" className="pill pill-glass pill-sm pill-danger" disabled={Boolean(busy)} onClick={() => void deletePreset(p)}>
+                    Delete
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <Empty>No room presets yet. Create one above to get a webhook address you can call from a shortcut, an NFC tag or an automation.</Empty>
+      )}
     </Panel>
   );
 }

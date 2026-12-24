@@ -81,7 +81,8 @@ export function SettingSwitch({ label, hint, name, checked, disabled, onChange }
 /** Settings most people never change, closed until asked for. Search opens it when it finds something inside. */
 export function Advanced({ label = 'Advanced', children }: { label?: string; children: ReactNode }) {
   return (
-    <details className="settings-advanced">
+    // A field in here that fails validation would be blocked with nothing to see, so open up for it.
+    <details className="settings-advanced" onInvalidCapture={(e) => { e.currentTarget.open = true; }}>
       <summary>{label}</summary>
       <div className="settings-advanced-body">{children}</div>
     </details>

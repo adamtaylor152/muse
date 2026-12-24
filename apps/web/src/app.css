@@ -1154,10 +1154,8 @@ a.row-title:hover { text-decoration: underline; }
 .panel-sub-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
 
 /* Quiet inset form block (no heavy nested floating card) */
-.settings-subcard {
-  display: grid; gap: 14px; padding: 16px 18px; border-radius: 8px;
-  background: var(--surface-1); border: 1px solid var(--hairline);
-}
+/* A form opened in place under a row or a button: set in from the page by a rule, not boxed. */
+.settings-subcard { display: grid; gap: 14px; padding: 4px 0 4px 18px; border-left: 2px solid var(--hairline-strong); }
 .subcard-head {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding-bottom: 10px; border-bottom: 1px solid var(--hairline);
@@ -1367,13 +1365,39 @@ a.row-title:hover { text-decoration: underline; }
 
 /* The setting row outside <Form>: same columns, same rhythm. */
 .settings-list { display: grid; }
+/* Buttons that act on a whole panel sit in one row under its settings: the filled one first. */
+.settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 14px; border-top: 1px solid var(--hairline); }
+/* A small heading inside a panel, for a second group of rows. */
+.settings-subhead { margin: 24px 0 0; font-family: var(--font); font-size: 13px; font-weight: 600; letter-spacing: 0; color: var(--muted); }
+/* Help or a status line that belongs to the panel rather than to one setting. */
+.settings-note { max-width: 68ch; font-size: 13px; line-height: 1.5; color: var(--muted); }
 .setting-row-control { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; }
-.setting-row-control > input:not([type='checkbox']), .setting-row-control > select, .setting-row-control > .with-unit { width: min(320px, 100%); }
+/* A fixed width, not a percentage: the column is sized by its content, and a percentage there collapses to nothing. */
+.setting-row-control > input:not([type='checkbox']), .setting-row-control > select, .setting-row-control > .with-unit { width: 320px; max-width: 100%; }
 .setting-row-state { font-size: 13px; color: var(--muted); white-space: nowrap; }
-label.setting-row-title { cursor: pointer; }
 .settings .switch input { flex: none; min-height: 0; height: 26px; align-self: center; }
 .settings .switch input:checked { box-shadow: none; }
 /* Advanced: closed by default, a plain disclosure rather than a card. */
+/* "More" on a row: the actions used least, in a small menu under the button. */
+.row-more { position: relative; }
+.row-more > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; }
+.row-more > summary::-webkit-details-marker { display: none; }
+.row-more-menu {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 5; min-width: 170px;
+  display: grid; gap: 2px; padding: 6px;
+  background: var(--surface-2); border: 1px solid var(--hairline-strong); border-radius: 8px;
+}
+.settings .row-more-menu .pill { justify-content: flex-start; width: 100%; }
+.settings-body iframe { display: block; width: 100%; border: 1px solid var(--hairline); border-radius: 6px; background: var(--surface-1); }
+.settings .callout .settings-actions { margin-top: 12px; }
+.settings .kpi-card dd { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.panel-head + .settings-subhead, .settings-subhead:first-child { margin-top: 10px; }
+/* An address to copy is a row like any other, not a card. */
+.settings .copy-field { padding: 13px 0; border: 0; border-top: 1px solid var(--hairline); border-radius: 0; background: none; }
+.settings .copy-field:first-child { border-top: 0; padding-top: 2px; }
+.settings .copy-field-code { color: var(--text); }
+.settings .chips span.chip { padding: 2px 8px; border: 1px solid var(--hairline); border-radius: 6px; font-size: 12.5px; color: var(--muted); }
+ol.settings-note, ul.settings-note { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
 .settings-advanced { border-top: 1px solid var(--hairline); }
 .settings-advanced > summary {
   display: flex; align-items: center; gap: 8px; padding: 13px 0; cursor: pointer; list-style: none;
@@ -1435,12 +1459,8 @@ label.setting-row-title { cursor: pointer; }
 }
 
 .naming-groups { display: grid; gap: 12px; }
-.naming-group {
-  display: grid; gap: 12px; padding: 16px 18px; border-radius: 10px;
-  background: var(--surface-2); border: 1px solid var(--hairline);
-  transition: border-color 0.15s;
-}
-.naming-group.is-focused { border-color: var(--hairline-strong); }
+.naming-group { display: grid; gap: 12px; padding: 16px 0 4px; border-top: 1px solid var(--hairline); }
+.naming-group:first-child { border-top: 0; padding-top: 0; }
 .naming-group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .naming-fields { display: grid; gap: 10px; }
 .naming-field-row {
@@ -1454,7 +1474,7 @@ label.setting-row-title { cursor: pointer; }
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
   padding-top: 10px; border-top: 1px solid var(--hairline);
 }
-.token-bar-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: 4px; }
+.token-bar-label { font-size: 13px; color: var(--muted); margin-right: 4px; }
 .token-chip {
   height: 25px; padding: 0 8px; border-radius: 6px;
   background: rgb(255 255 255 / 0.05); border: 1px solid var(--hairline);
@@ -1471,8 +1491,8 @@ label.setting-row-title { cursor: pointer; }
 /* Plain label/value pairs: no boxes, the enclosing panel is the only surface. */
 .kpi-grid { display: flex; flex-wrap: wrap; gap: 14px 40px; margin: 0; }
 .kpi-card { display: grid; gap: 2px; }
-.kpi-card dt { font-size: 11px; font-weight: 600; letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted); }
-.kpi-card dd { margin: 0; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.kpi-card dt { font-size: 13px; color: var(--muted); }
+.kpi-card dd { margin: 0; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
 .disk-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
 
 .keys-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
@@ -1522,6 +1542,8 @@ label.setting-row-title { cursor: pointer; }
   .setting-row { grid-template-columns: minmax(0, 1fr); }
   .setting-row.is-switch, .setting-row:has(.switch, > input[type='checkbox']) { grid-template-columns: minmax(0, 1fr) auto; }
   .setting-row-control { justify-content: flex-start; }
+  .setting-row-control > input:not([type='checkbox']), .setting-row-control > select, .setting-row-control > .with-unit { width: 100%; }
+  .settings .row-actions .pill-sm, .settings .row-more-menu .pill { min-height: 44px; }
   .settings .settings-form .field:not(.field-switch) { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .settings .settings-form .field:not(.field-switch) > input,
   .settings .settings-form .field:not(.field-switch) > select,
