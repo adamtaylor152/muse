@@ -292,7 +292,11 @@ test('Settings, Transcoder: an admin runs the self-test and sees what converted 
     await page.getByRole('button', { name: 'Run a test' }).click();
     await expect(page.getByRole('status').filter({ hasText: /Converted with .+, at \d+ frames a second/ })).toBeVisible({ timeout: 40_000 });
     // A setting is saved as it is changed, and is still there after a reload.
-    await page.getByRole('combobox', { name: 'Keep behind the viewer' }).selectOption('300');
+    // (The reload waits for the save: a page that leaves at once can leave before it is sent.)
+    await Promise.all([
+      page.waitForResponse((r) => r.url().includes('/api/settings/transcoder') && r.request().method() !== 'GET'),
+      page.getByRole('combobox', { name: 'Keep behind the viewer' }).selectOption('300'),
+    ]);
     await page.reload();
     await expect(page.getByRole('combobox', { name: 'Keep behind the viewer' })).toHaveValue('300');
     await page.getByRole('combobox', { name: 'Keep behind the viewer' }).selectOption('60');
@@ -418,4 +422,93 @@ test('someone who chose to skip intros has them skipped once, with a way back', 
   } finally {
     await choose('ask');
   }
+});
+
+// Chromecast, as far as it can be shown without one: Google's Cast sender is replaced by a stand-in that records what
+// the player hands it. What a real Chromecast then does with that link is not tested here.
+const fakeCastSender = `
+  window.__cast = { loaded: null, toggled: 0, sought: null, listeners: {} };
+  const fire = (name) => (window.__cast.listeners[name] || []).forEach((f) => f());
+  const player = { currentTime: 0, isPaused: false, isConnected: true };
+  window.__cast.player = player;
+  window.__cast.fire = fire;
+  window.chrome = window.chrome || {};
+  window.chrome.cast = {
+    AutoJoinPolicy: { ORIGIN_SCOPED: 'origin_scoped' },
+    media: {
+      DEFAULT_MEDIA_RECEIVER_APP_ID: 'CC1AD845', HlsSegmentFormat: { FMP4: 'fmp4' }, HlsVideoSegmentFormat: { FMP4: 'fmp4' },
+      MediaInfo: function (url, type) { this.contentId = url; this.contentType = type; },
+      GenericMediaMetadata: function () {},
+      LoadRequest: function (media) { this.media = media; },
+    },
+  };
+  const session = {
+    loadMedia: async (request) => { window.__cast.loaded = JSON.parse(JSON.stringify(request)); player.currentTime = request.currentTime; },
+    getCastDevice: () => ({ friendlyName: 'Living room' }),
+  };
+  const context = { setOptions() {}, requestSession: async () => null, getCurrentSession: () => session, endCurrentSession() { player.isConnected = false; fire('connected'); } };
+  window.cast = { framework: {
+    CastContext: { getInstance: () => context },
+    RemotePlayer: function () { return player; },
+    RemotePlayerController: function () {
+      this.addEventListener = (name, f) => { (window.__cast.listeners[name] = window.__cast.listeners[name] || []).push(f); };
+      this.playOrPause = () => { window.__cast.toggled++; player.isPaused = !player.isPaused; fire('paused'); };
+      this.seek = () => { window.__cast.sought = player.currentTime; fire('time'); };
+    },
+    RemotePlayerEventType: { CURRENT_TIME_CHANGED: 'time', IS_PAUSED_CHANGED: 'paused', IS_CONNECTED_CHANGED: 'connected', PLAYER_STATE_CHANGED: 'state' },
+  } };
+  window.__onGCastApiAvailable(true);
+`;
+
+test('casting: Google’s script loads only when the cast menu is opened, and the device is handed a link that plays with no sign-in', async ({ page, playwright }) => {
+  let asked = 0;
+  await page.route('https://www.gstatic.com/**', (route) => { asked++; return route.fulfill({ contentType: 'text/javascript', body: fakeCastSender }); });
+  await page.addInitScript(() => { (window as unknown as { chrome?: object }).chrome ??= {}; });
+  await open(page, film);
+  await playing(page);
+  await page.keyboard.press(' ');
+  await page.keyboard.press('2'); // six seconds in
+  expect(asked).toBe(0);
+  await page.getByRole('button', { name: 'Play on another screen' }).click();
+  const menu = page.getByRole('dialog', { name: 'Play on another screen' });
+  await expect(menu).toContainText('loaded from gstatic.com when this list is opened');
+  await expect(menu.getByRole('button', { name: 'Chromecast' })).toBeEnabled();
+  expect(asked).toBe(1);
+
+  // The test server listens on this computer only, so no device could reach it: said plainly, and nothing is cast.
+  await menu.getByRole('button', { name: 'Chromecast' }).click();
+  await expect(menu.getByRole('alert')).toContainText('only listening on this computer');
+  expect(await page.evaluate(() => (window as unknown as { __cast: { loaded: unknown } }).__cast.loaded)).toBeNull();
+
+  // Reached by an address on the network (as a proxy in front of Muse would say), the device gets a link there.
+  await page.route('**/api/video/cast', (route) => route.continue({ headers: { ...route.request().headers(), 'x-forwarded-host': '192.168.1.50:4100' } }));
+  await menu.getByRole('button', { name: 'Chromecast' }).click();
+  await expect(page.getByText('Playing on Living room', { exact: true })).toBeVisible({ timeout: 20_000 });
+  const loaded = await page.evaluate(() => (window as unknown as { __cast: { loaded: { currentTime: number; autoplay: boolean; media: { contentId: string; contentType: string; hlsSegmentFormat?: string } } } }).__cast.loaded);
+  expect(loaded.currentTime).toBeGreaterThanOrEqual(5.5);
+  expect(loaded.autoplay).toBe(true);
+  // This film is VP9 in WebM, which a cast device is not counted on to play: it gets a converted stream.
+  expect(loaded.media.contentType).toBe('application/vnd.apple.mpegurl');
+  expect(loaded.media.hlsSegmentFormat).toBe('fmp4');
+  const link = new URL(loaded.media.contentId);
+  expect(link.origin).toBe('http://192.168.1.50:4100');
+  const device = await playwright.request.newContext({ baseURL: 'http://127.0.0.1:4100' }); // no cookie, like the device
+  const playlist = await device.get(link.pathname);
+  expect(playlist.status()).toBe(200);
+  expect(await playlist.text()).toContain('#EXTM3U');
+  expect((await device.get(link.pathname.replace('index.m3u8', 'init.mp4'))).status()).toBe(200);
+
+  // The player's own controls drive the device, and its place is the one shown.
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Pause' }).click();
+  expect(await page.evaluate(() => (window as unknown as { __cast: { toggled: number } }).__cast.toggled)).toBe(1);
+  await page.evaluate(() => { const c = (window as unknown as { __cast: { player: { currentTime: number }; fire: (n: string) => void } }).__cast; c.player.currentTime = 14; c.fire('time'); });
+  await expect(page.locator('.pl-time')).toContainText('0:14');
+
+  // Back in this browser, where the device left off; the link the device had ends with its stream.
+  await page.getByRole('button', { name: 'Play here again' }).click();
+  await expect(page.getByText('Playing on Living room', { exact: true })).toHaveCount(0);
+  await expect.poll(() => time(page), { timeout: 15_000 }).toBeGreaterThanOrEqual(13.5);
+  await expect.poll(async () => (await device.get(link.pathname)).status()).toBe(404);
+  await device.dispose();
 });

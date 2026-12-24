@@ -9,6 +9,7 @@ import { createPortal } from 'react-dom';
 import { api, ApiError } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { currentQueue, placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue, useQueueEndsWithPlayer } from './play-queue.tsx';
+import { airplay, castTo, chromecastOffered, loadCastSender, RECEIVER_PROFILE, type CastLink, type Remote } from './player-cast.ts';
 import { browserProfile } from './player-profile.ts';
 import { playHls, type StreamError } from './player-stream.ts';
 
@@ -97,6 +98,7 @@ const I = {
   volume: line(<><path d="M4 9.5v5h3.6l4.9 4V5.5l-4.9 4H4Z" /><path d="M16 9a4.2 4.2 0 0 1 0 6M18.6 6.4a8 8 0 0 1 0 11.2" /></>),
   muted: line(<><path d="M4 9.5v5h3.6l4.9 4V5.5l-4.9 4H4Z" /><path d="m16.5 9.5 5 5m0-5-5 5" /></>),
   tracks: line(<><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M7 11.5h3.5M13.5 11.5H17M7 15h6M16 15h1" /></>),
+  cast: line(<><path d="M3 8.5V7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5.5" /><path d="M3 12.2A6.8 6.8 0 0 1 9.8 19M3 15.6A3.4 3.4 0 0 1 6.4 19" /><circle cx="3.4" cy="18.6" r="0.7" fill="currentColor" stroke="none" /></>),
   pip: line(<><rect x="3" y="5" width="18" height="14" rx="2" /><rect x="11.5" y="11" width="7" height="5.5" rx="0.8" fill="currentColor" stroke="none" /></>),
   full: line(<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />),
   window: line(<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />),
@@ -280,10 +282,16 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const [s, setS] = useState({ paused: true, time: 0, duration: (target.file.durationMs ?? 0) / 1000, buffered: 0, volume: 1, muted: false, rate: 1, waiting: true, started: false, ended: false, loaded: false });
   const [failed, setFailed] = useState<{ heading: string; line: string; note?: string }>();
   const [idle, setIdle] = useState(false);
-  const [menu, setMenu] = useState(false);
+  const [menu, setMenu] = useState<false | 'settings' | 'cast'>(false);
   const [full, setFull] = useState(false);
   const [inPip, setInPip] = useState(false);
   const [notice, setNotice] = useState<string>();
+  // Playing on another screen: what it fetches, and through what.
+  const [casting, setCasting] = useState<{ via: 'airplay' | 'chromecast'; link: CastLink; transcodeId?: string; device?: string } | null>(null);
+  const [castBusy, setCastBusy] = useState(false);
+  const [castNote, setCastNote] = useState<string>();
+  const [sender, setSender] = useState<boolean>(); // Google's Cast script: not asked for yet, loaded, or failed
+  const [wireless, setWireless] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [watched, setWatched] = useState(target.watched);
   const prefs = decision.preferences;
@@ -344,9 +352,11 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
 
   // Where playback stands, kept apart from the element: React has let go of the <video> by the time the player closes.
   const at = useRef({ time: target.positionMs / 1000, paused: true });
+  // A Chromecast playing this: the place and the controls are the device's, not this page's <video>.
+  const remote = useRef<Remote | undefined>(undefined);
   const sync = useCallback(() => {
     const v = video.current;
-    if (!v) return;
+    if (!v || remote.current) return;
     // Between two sources the element is empty and says 0:00; the place is still where the last one stopped.
     if (v.readyState > 0) at.current = { time: v.currentTime, paused: v.paused };
     let buffered = 0;
@@ -376,7 +386,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     const durationMs = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration * 1000) : undefined;
     const sub = subId?.startsWith('e') ? Number(subId.slice(1)) : undefined;
     const mine: Promise<string | undefined> = api<{ id: string }>('/playback/sessions', { json: {
-      fileId: target.file.id, ...(target.unit ? { unitId: target.unit.id } : {}), positionMs: Math.round(v.currentTime * 1000), ...(durationMs ? { durationMs } : {}),
+      fileId: target.file.id, ...(target.unit ? { unitId: target.unit.id } : {}), positionMs: Math.round((remote.current ? at.current.time : v.currentTime) * 1000), ...(durationMs ? { durationMs } : {}),
       state: 'playing', ...(streamId.current ? { transcodeId: streamId.current } : { decision: 'direct play' }), ...(audioIdx !== null ? { audioStreamIndex: audioIdx } : {}), ...(sub !== undefined ? { subtitleStreamIndex: sub } : {}),
       device: { id: deviceId(), name: 'Web browser', app: 'Muse Web', platform: (navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform },
     } }).then((r) => r.id, (e: unknown) => {
@@ -392,7 +402,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     if (!open) return;
     if (kind === 'stop') session.current = undefined;
     const v = video.current;
-    const now = v ? { time: v.currentTime, paused: v.paused } : at.current;
+    const now = v && !remote.current ? { time: v.currentTime, paused: v.paused } : at.current;
     const body = kind === 'heartbeat' ? {} : { positionMs: Math.round(now.time * 1000), ...(kind === 'progress' ? { state: now.paused ? 'paused' : 'playing' } : {}) };
     // keepalive: the last report still goes out when the page is closing.
     void open.then((id) => id && api(`/playback/sessions/${id}/${kind}`, { json: body, keepalive: true })).catch((e: unknown) => {
@@ -408,7 +418,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   tick.current = () => {
     const v = video.current;
     if (!v) return;
-    if (v.paused) report('heartbeat'); // a paused session stays alive on the server
+    if (remote.current ? remote.current.paused() : v.paused) report('heartbeat'); // a paused session stays alive on the server
     else if (session.current) report('progress');
     else begin();
   };
@@ -420,7 +430,8 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   }, [report]);
 
   // ----- The source: set here, not in the markup, so a change of quality or audio keeps the place -----
-  const source = direct ? 'direct' : `${cap ?? ''}/${audioIdx ?? ''}/${burn ?? ''}`;
+  // ponytail: a change of quality or audio track waits until it plays here again; a cast device gets what was chosen when it started.
+  const source = casting ? `cast/${casting.via}/${casting.link.url}` : direct ? 'direct' : `${cap ?? ''}/${audioIdx ?? ''}/${burn ?? ''}`;
   const speed = useRef((_kbps: number) => {});
   speed.current = (kbps) => {
     // Automatic quality: step down when the stream needs most of what the connection carries. ponytail: it never steps
@@ -435,10 +446,20 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     let live = true;
     let stop: (() => void) | undefined;
     let id: string | undefined;
+    loadedFor.current = ''; // a source set anew is a new start, even one named as the last was (back from a cast device)
     const drop = () => { if (id) dropping.current = api(`/video/transcodes/${id}`, { method: 'DELETE', keepalive: true }).catch(() => undefined); };
     // The open session follows the player to its new source, so history says how it was really played.
     const tell = (body: object) => void session.current?.then((s) => s && api(`/playback/sessions/${s}/progress`, { json: { positionMs: Math.round(resumeAt.current * 1000), ...body } })).catch(() => undefined);
-    if (direct) {
+    if (casting) {
+      // The stream the cast device fetches (and, for AirPlay, that this <video> hands to it). It ends with this source like any other.
+      streamId.current = id = casting.transcodeId;
+      setConverted(undefined);
+      tell(casting.transcodeId ? { transcodeId: casting.transcodeId } : { decision: 'direct play' });
+      if (casting.via === 'airplay') {
+        v.src = casting.link.url;
+        stop = () => { v.removeAttribute('src'); v.load(); };
+      }
+    } else if (direct) {
       streamId.current = undefined;
       setConverted(undefined);
       v.src = `api/video/files/${target.file.id}/stream`;
@@ -528,9 +549,97 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   }, []);
 
   // ----- Actions -----
-  const toggle = () => { const v = video.current; if (v) void (v.paused ? v.play().catch(() => undefined) : v.pause()); };
-  const seekTo = (sec: number) => { const v = video.current; if (v) { v.currentTime = Math.min(Math.max(0, sec), Number.isFinite(v.duration) ? v.duration : sec); setCountdown(null); } };
-  const skip = (by: number) => seekTo((video.current?.currentTime ?? 0) + by);
+  const toggle = () => { const v = video.current; if (remote.current) remote.current.toggle(); else if (v) void (v.paused ? v.play().catch(() => undefined) : v.pause()); };
+  const seekTo = (sec: number) => {
+    const v = video.current;
+    if (remote.current) remote.current.seek(Math.min(Math.max(0, sec), s.duration || sec));
+    else if (v) v.currentTime = Math.min(Math.max(0, sec), Number.isFinite(v.duration) ? v.duration : sec);
+    setCountdown(null);
+  };
+  const skip = (by: number) => seekTo((remote.current?.time() ?? video.current?.currentTime ?? 0) + by);
+
+  // ----- Another screen: AirPlay through Safari, Chromecast through Chrome -----
+  /** A link the device can fetch: the file as it is where the device plays that, or a stream converted for it. */
+  const castLink = async (): Promise<{ link: CastLink; transcodeId?: string }> => {
+    if (!session.current) begin();
+    const sessionId = await session.current;
+    if (!sessionId) throw new Error('Press play first, then choose a screen.');
+    const audio = audioIdx !== null ? { audioStreamIndex: audioIdx } : {};
+    const d = await api<Decision>('/playback/decision', { json: { fileId: target.file.id, profile: RECEIVER_PROFILE, deviceId: deviceId(), ...audio } });
+    if (d.refusal) throw new Error(d.refusal);
+    if (d.decision === 'direct play') return { link: await api<CastLink>('/video/cast', { json: { sessionId } }) };
+    if (!d.convert || !d.mayConvert) throw new Error(d.mayConvert ? 'Muse cannot convert this file for another screen.' : 'This file has to be converted for another screen, and your account does not allow that.');
+    await dropping.current;
+    const made = await api<Converted>('/video/transcodes', { json: {
+      fileId: target.file.id, profile: RECEIVER_PROFILE, startMs: Math.round((video.current?.currentTime || resumeAt.current) * 1000), ...audio, ...(burn !== null ? { burnSubtitleStreamIndex: burn } : {}),
+    } });
+    try {
+      return { link: await api<CastLink>('/video/cast', { json: { sessionId, transcodeId: made.id } }), transcodeId: made.id };
+    } catch (e) {
+      void api(`/video/transcodes/${made.id}`, { method: 'DELETE' }).catch(() => undefined);
+      throw e;
+    }
+  };
+  const startAirplay = async () => {
+    setCastBusy(true);
+    setCastNote(undefined);
+    try { setCasting({ via: 'airplay', ...(await castLink()) }); } catch (e) { setCastNote((e as Error).message); }
+    setCastBusy(false);
+  };
+  const startChromecast = async () => {
+    setCastBusy(true);
+    setCastNote(undefined);
+    let made: Awaited<ReturnType<typeof castLink>> | undefined;
+    /** The device's place and state, shown by this page's own controls and reported as this session's. */
+    const show = (r: Remote) => {
+      at.current = { time: r.time(), paused: r.paused() };
+      setS((p) => ({ ...p, time: r.time(), paused: r.paused(), waiting: false, started: true, loaded: true, ended: false }));
+    };
+    try {
+      const r = await castTo(async () => (made = await castLink()).link, video.current?.currentTime || resumeAt.current, target.title, {
+        change: () => { if (remote.current) show(remote.current); },
+        ended: () => {
+          if (!remote.current) return;
+          // The film ran out on the device: finished, as when it ends here.
+          if (s.duration > 0 && at.current.time >= s.duration - 3) {
+            report('stop');
+            if (next && autoNext) setCountdown(UP_NEXT_SEC);
+          }
+          // Back in this browser where the device left off, paused.
+          remote.current = undefined;
+          resumeAt.current = at.current.time;
+          wasPlaying.current = false;
+          setCasting(null);
+        },
+      });
+      if (!live.current) { // the player was closed while Chrome's list was open
+        r.stop();
+        if (made?.transcodeId) void api(`/video/transcodes/${made.transcodeId}`, { method: 'DELETE' }).catch(() => undefined);
+        return;
+      }
+      video.current?.pause();
+      remote.current = r;
+      show(r);
+      setCasting({ via: 'chromecast', ...made!, device: r.device });
+    } catch (e) {
+      if (made?.transcodeId) void api(`/video/transcodes/${made.transcodeId}`, { method: 'DELETE' }).catch(() => undefined);
+      if (e !== 'cancel') setCastNote(e instanceof Error ? e.message : 'The Chromecast did not connect.');
+    }
+    setCastBusy(false);
+  };
+  /** Plays in this browser again. (AirPlay is ended from Safari's own list; this then follows.) */
+  const playHere = () => { if (remote.current) remote.current.stop(); else setCasting(null); };
+  const live = useRef(true);
+  useEffect(() => { live.current = true; return () => { live.current = false; remote.current?.stop(); }; }, []);
+  useEffect(() => {
+    const v = video.current;
+    if (!v) return;
+    const changed = () => { const on = airplay.wireless(v); setWireless(on); if (!on) setCasting((c) => (c?.via === 'airplay' ? null : c)); };
+    v.addEventListener(airplay.CHANGED, changed);
+    return () => v.removeEventListener(airplay.CHANGED, changed);
+  }, []);
+  // Google's Cast sender is fetched when this menu is first opened, and only where it can work.
+  useEffect(() => { if (menu === 'cast' && chromecastOffered() && window.isSecureContext) void loadCastSender().then(setSender); }, [menu]);
   const setVolume = (x: number) => { const v = video.current; if (v) { v.volume = Math.min(1, Math.max(0, x)); v.muted = v.volume === 0; setPref('volume', String(v.volume)); } };
   const mute = () => { const v = video.current; if (v) v.muted = !v.muted; };
   const setRate = (r: number) => { const v = video.current; if (v) { v.playbackRate = r; setPref('rate', String(r)); } };
@@ -668,10 +777,10 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
 
   // The menu takes focus when it opens and hands it back to its button when it closes.
   const menuBox = useRef<HTMLDivElement>(null);
-  const wasOpen = useRef(false);
+  const wasOpen = useRef<typeof menu>(false);
   useEffect(() => {
     if (menu) menuBox.current?.querySelector<HTMLElement>('[aria-checked="true"], button:not(:disabled)')?.focus();
-    else if (wasOpen.current) root.current?.querySelector<HTMLElement>('[aria-haspopup="dialog"]')?.focus();
+    else if (wasOpen.current) root.current?.querySelector<HTMLElement>(`.pl-bar [aria-haspopup="dialog"][aria-label${wasOpen.current === 'cast' ? '^="Play on"' : '^="Quality"'}]`)?.focus();
     wasOpen.current = menu;
   }, [menu]);
 
@@ -722,7 +831,10 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     loadedFor.current = `${source}#${attempt}`;
     const first = loads.current++ === 0;
     good.current = { quality, autoKbps, audioIdx, audioConvert, burn, subId };
-    if (direct) {
+    if (casting) {
+      if (resumeAt.current > 0) v.currentTime = resumeAt.current;
+      airplay.pick(v); // Safari may open its list by itself here; if not, the button in the menu does
+    } else if (direct) {
       // A converted stream starts at the right place itself; the file is moved there, and to this person's audio track.
       if (resumeAt.current > 0) v.currentTime = resumeAt.current;
       nativeAudio(audioIdx);
@@ -817,7 +929,36 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
         </aside>
       )}
 
-      {menu && (
+      {casting?.via === 'chromecast' && (
+        <div className="pl-elsewhere">
+          <p>Playing on {casting.device}</p>
+          <button type="button" className="pl-btn" onClick={playHere}>Play here again</button>
+        </div>
+      )}
+
+      {menu === 'cast' && (
+        <div className="pl-menu" role="dialog" aria-label="Play on another screen" ref={menuBox}>
+          <section aria-labelledby="pl-menu-cast">
+            <h2 id="pl-menu-cast">Play on another screen</h2>
+            {casting ? <>
+              <p className="pl-menu-note" role="status">{casting.via === 'chromecast' ? `Playing on ${casting.device}.` : wireless ? 'Playing over AirPlay.' : 'Ready. Choose where to play it.'}</p>
+              {casting.via === 'airplay' && <button type="button" onClick={() => airplay.pick(video.current)}><i /><span>Choose an Apple TV or speaker</span></button>}
+              {!(casting.via === 'airplay' && wireless) && <button type="button" onClick={playHere}><i /><span>Play here again</span></button>}
+            </> : <>
+              {airplay.offered() && <button type="button" disabled={castBusy} onClick={() => void startAirplay()}><i /><span>AirPlay</span></button>}
+              {chromecastOffered() && <button type="button" disabled={castBusy || !sender} onClick={() => void startChromecast()}><i /><span>Chromecast</span></button>}
+              {castBusy && <p className="pl-menu-note" role="status">Getting it ready…</p>}
+            </>}
+            {castNote && <p className="pl-menu-note" role="alert">{castNote}</p>}
+            {chromecastOffered() && <p className="pl-menu-note">{!window.isSecureContext ? 'Chrome only casts from a page opened over HTTPS. Open Muse by its HTTPS address to use Chromecast.'
+              : sender === false ? 'Google’s Cast script did not load, so Chromecast is not available.'
+                : 'Chromecast uses Google’s Cast script, loaded from gstatic.com when this list is opened.'}</p>}
+            <p className="pl-menu-note">The other screen fetches the video from Muse itself, so it has to be on a network that can reach this server. Subtitles are not shown there yet, unless they are drawn into the picture.</p>
+          </section>
+        </div>
+      )}
+
+      {menu === 'settings' && (
         <div className="pl-menu" role="dialog" aria-label="Quality, audio, subtitles and speed" ref={menuBox}>
           {converts && decision.canEncode && <section role="radiogroup" aria-labelledby="pl-menu-quality">
             <h2 id="pl-menu-quality">Quality</h2>
@@ -923,7 +1064,8 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           <p className="pl-time"><span>{clock(s.time)}</span> / {clock(s.duration)}</p>
           <span className="pl-gap" />
           {s.rate !== 1 && <span className="pl-rate">{s.rate}×</span>}
-          <button type="button" className="pl-icon" onClick={() => setMenu((m) => !m)} aria-label="Quality, audio, subtitles and speed" aria-haspopup="dialog" aria-expanded={menu} title="Quality, audio, subtitles and speed">{I.tracks}</button>
+          {(airplay.offered() || chromecastOffered()) && <button type="button" className="pl-icon" onClick={() => setMenu((m) => (m === 'cast' ? false : 'cast'))} aria-label="Play on another screen" aria-haspopup="dialog" aria-expanded={menu === 'cast'} aria-pressed={Boolean(casting)} title="Play on another screen">{I.cast}</button>}
+          <button type="button" className="pl-icon" onClick={() => setMenu((m) => (m === 'settings' ? false : 'settings'))} aria-label="Quality, audio, subtitles and speed" aria-haspopup="dialog" aria-expanded={menu === 'settings'} title="Quality, audio, subtitles and speed">{I.tracks}</button>
           {canPip && <button type="button" className="pl-icon" onClick={pip} aria-label="Picture-in-picture" title="Picture-in-picture (P)">{I.pip}</button>}
           <button type="button" className="pl-icon" onClick={fullscreen} aria-label={full ? 'Leave full screen' : 'Full screen'} title="Full screen (F)">{full ? I.window : I.full}</button>
         </div>

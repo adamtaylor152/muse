@@ -10,17 +10,18 @@ import { readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
 import { createHardware, HARDWARE, testEncode, type HardwareChoice, type HardwareId, type HardwareState } from './hwaccel.ts';
 import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
 import { AUDIO_KBPS, capToQuality, conversionKind, decidePlayback, type CapabilityProfile, type Conversion, type PlaybackDecision } from './playback-decision.ts';
-import { applyPolicy, fileKbps, isRemote, policyOf } from './playback-policy.ts';
+import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
 import { isImageSubtitle } from './mediainfo.ts';
 import { keyframesOf, type FileStream } from './streams.ts';
-import { playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
+import { castHeaders, castViewer, playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
+import type { User } from './auth.ts';
 
 /** Length of a segment in seconds: exact when the picture is re-encoded, the least when it is copied (cuts fall on keyframes). */
 export const SEGMENT_SEC = 6;
@@ -550,18 +551,18 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     });
   });
 
-  /** A transcode of the caller's, while they may still play its file. */
-  const own = async (req: FastifyRequest, id: string) => {
+  /** A transcode of the caller's (or of the person a cast ticket stands for), while they may still play its file. */
+  const own = async (req: FastifyRequest, id: string, user: User | undefined = req.user) => {
     const t = transcoder.get(id);
-    if (!t || t.userId !== (req.user?.id ?? null)) return undefined;
-    const policy = policyOf(req.user);
+    if (!t || t.userId !== (user?.id ?? null)) return undefined;
+    const policy = policyOf(user);
     // A stream made at home at the file's own bitrate does not follow the person out past their limit away from home.
     const over = isRemote(req) && policy.maxRemoteBitrateKbps != null && (t.kbps == null || t.kbps > policy.maxRemoteBitrateKbps);
     // Tied to a playback session, it ends with it: stopped by the viewer, by an admin, by a rule, or gone quiet.
     const session = t.sessionId;
     // (Read again after the query: a new session may have taken the stream over while it ran.)
     const ended = session != null && !(await db.query(`select 1 from playback_session where id = $1 and stopped_at is null`, [session])).rowCount && t.sessionId === session;
-    if (policy.transcode && !over && !ended && await playableFile(db, req.user, t.file.id)) return t;
+    if (policy.transcode && !over && !ended && await playableFile(db, user, t.file.id)) return t;
     await transcoder.remove(id); // their access or rules changed while it played
     return undefined;
   };
@@ -569,16 +570,30 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
   /** The playlist (index.m3u8), the init segment (init.mp4) and the segments (0.m4s, 1.m4s, …) of a transcode. */
   app.get<{ Params: { id: string; name: string } }>('/api/video/transcodes/:id/:name', {
     schema: { params: { type: 'object', properties: { id: uuid, name: { type: 'string', pattern: '^(index\\.m3u8|init\\.mp4|\\d{1,7}\\.m4s)$' } } } },
+  }, async (req, reply) => serve(req, reply, await own(req, req.params.id), req.params.name, Boolean(req.user)));
+
+  /** The same, for a cast device: by the ticket in its link, and only the stream of the file the ticket is for. */
+  app.get<{ Params: { ticket: string; id: string; name: string } }>('/api/video/cast/:ticket/:id/:name', {
+    schema: { params: { type: 'object', properties: { id: uuid, name: { type: 'string', pattern: '^(index\\.m3u8|init\\.mp4|\\d{1,7}\\.m4s)$' } } } },
   }, async (req, reply) => {
-    const t = await own(req, req.params.id);
+    castHeaders(reply);
+    const cast = await castViewer(db, req.params.ticket);
+    if (!cast) return reply.code(403).send({ error: 'This link is not valid or has ended' });
+    // The rules every play route is held to by the sign-in guard, which this route (no sign-in) goes round.
+    const why = playbackRefusal(req, cast.viewer, { kind: 'play' });
+    if (why) return reply.code(403).send({ error: why, code: 'playback-policy' });
+    const t = await own(req, req.params.id, cast.viewer);
+    return serve(req, reply, t?.file.id === cast.file.id ? t : undefined, req.params.name, true);
+  });
+
+  const serve = async (req: FastifyRequest, reply: FastifyReply, t: Awaited<ReturnType<typeof own>>, name: string, signedIn: boolean) => {
     if (!t) return reply.code(404).send({ error: 'This stream has ended. Start it again.', code: 'transcode-gone' });
-    const { name } = req.params;
     reply.header('x-content-type-options', 'nosniff');
     if (name === 'index.m3u8') return reply.header('cache-control', 'private, no-store').type('application/vnd.apple.mpegurl').send(playlist(t.segments));
     const i = name === 'init.mp4' ? null : Number.parseInt(name, 10);
     if (i != null && i >= t.segments.starts.length) return reply.code(404).send({ error: 'No such segment' });
     // The limit on streams at once is counted in playback sessions, so a stream cannot go far without one.
-    if (i != null && req.user && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS) {
+    if (i != null && signedIn && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS) {
       return reply.code(409).send({ error: 'Start a playback session for this stream to keep playing it.', code: 'no-session' });
     }
     let open = true;
@@ -596,7 +611,7 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     try { for (const f of files) length += statSync(f).size; } catch { return reply.code(404).send({ error: 'This part is no longer kept. Ask for it again.' }); }
     const body = Readable.from((async function* () { for (const f of files) yield* createReadStream(f); })());
     return reply.header('cache-control', 'private, max-age=3600').header('content-length', length).type('video/mp4').send(body);
-  });
+  };
 
   /** Stop converting and delete what was made. */
   app.delete<{ Params: { id: string } }>('/api/video/transcodes/:id', { schema: { params: { type: 'object', properties: { id: uuid } } } }, async (req, reply) => {
