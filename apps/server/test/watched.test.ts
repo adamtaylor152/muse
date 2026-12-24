@@ -86,7 +86,7 @@ test('marking watched: MUSE shows it, Plex gets it with the person’s own token
 
   // Real viewing history stays when you mark something unwatched.
   await db.query(`insert into play_event (server_id, session, item_key, account, media_type, title, work_id, state, position_ms, duration_ms, source) values ($1, 'history:1', '10', '501', 'movie', 'Dune', $2, 'stopped', 9000000, 9000000, 'plex_history')`, [srv.id, film.id]);
-  assert.match((await mark(film.id, { watched: false })).json().note, /still counts it as watched/);
+  assert.match((await mark(film.id, { watched: false })).json().note, /really watched it stay in your history/);
   assert.equal((await db.query(`select count(*)::int as n from play_event where work_id = $1`, [film.id])).rows[0].n, 1, 'only the mark went');
 
   // Plex not answering: MUSE keeps the mark and says so.
@@ -97,12 +97,17 @@ test('marking watched: MUSE shows it, Plex gets it with the person’s own token
   assert.deepEqual(await ringsFor(show.id), [[0, true], [2, true]]);
   pmsDown = false;
 
-  // Linked to Plex but never signed in with it: MUSE only. Not linked at all: refused. Not on Plex: nothing to mark.
+  // Linked to Plex but never signed in with it, not linked at all, or not on Plex: MUSE keeps it itself.
   const n = await login('nosign');
   assert.deepEqual((await mark(film.id, { watched: true }, n)).json().onPlex, false);
-  assert.equal((await mark(film.id, { watched: true }, await login('solo'))).statusCode, 400);
+  const solo = await login('solo');
+  assert.deepEqual((await mark(film.id, { watched: true }, solo)).json(), { marked: 1, onPlex: false });
+  assert.equal((await app.inject({ url: `/api/works/${film.id}/watch-state`, headers: solo })).json().watched, true);
   const { rows: [elsewhere] } = await db.query(`insert into work (kind, title) values ('movie', 'Not on Plex') returning id`);
-  assert.equal((await mark(elsewhere.id, { watched: true })).statusCode, 404);
+  assert.deepEqual((await mark(elsewhere.id, { watched: true })).json(), { marked: 1, onPlex: false });
+  assert.equal((await db.query(`select account from play_event where work_id = $1`, [elsewhere.id])).rows[0].account, `muse:${kid.id}`, 'kept under their MUSE account');
+  await mark(elsewhere.id, { watched: false });
+  assert.equal((await mark(crypto.randomUUID(), { watched: true })).statusCode, 404);
   assert.equal((await app.inject({ method: 'PUT', url: `/api/works/${film.id}/watched`, payload: { watched: true } })).statusCode, 401);
   await app.close();
 });
@@ -124,8 +129,11 @@ test('what people mark on Plex comes into MUSE, as them; marks Plex dropped go; 
   // Nothing new: nothing changes. Not watched on Plex at all: their marks go, their real plays don't.
   await syncPlexWatched(db, fake);
   assert.equal((await db.query(`select count(*)::int as n from play_event where session like 'manual:' || $1 || ':%'`, [kid.id])).rows[0].n, 2);
+  const native = async () => (await db.query(`select ws.watched from watch_state ws where ws.user_id = $1 and ws.unit_id = $2`, [kid.id, eps[0]])).rows[0].watched;
+  assert.equal(await native(), true, 'their own state in MUSE agrees');
   onPlex.clear();
   await syncPlexWatched(db, fake);
+  assert.equal(await native(), false, 'unmarked on Plex: unmarked in MUSE');
   assert.equal((await db.query(`select count(*)::int as n from play_event where session like 'manual:' || $1 || ':%'`, [kid.id])).rows[0].n, 0);
   assert.equal((await db.query(`select count(*)::int as n from play_history where account = '501' and complete`)).rows[0].n, 1);
 

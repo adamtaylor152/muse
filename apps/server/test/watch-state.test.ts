@@ -1,0 +1,155 @@
+// Native watch state: watched, resume and next-up for someone with no Plex or Jellyfin account, and Plex as a sync peer.
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import type pg from 'pg';
+import { buildApp } from '../src/app.ts';
+import { hashPassword } from '../src/auth.ts';
+import { refreshPlays } from '../src/plays.ts';
+import { unmarkPeerGone } from '../src/watch-state.ts';
+import { skip, testDb, url } from './db.ts';
+
+let db: pg.Pool;
+let drop: () => Promise<void>;
+let app: ReturnType<typeof buildApp>;
+const users: Record<string, { id: string; headers: { cookie: string } }> = {};
+let film: string;
+let filmFile: string;
+let show: string;
+let eps: string[];
+let epFiles: string[];
+
+before(async () => {
+  if (!url) return;
+  ({ db, drop } = await testDb('watch_state'));
+  app = buildApp({ db });
+  for (const [name, plexId] of [['ana', null], ['ben', null], ['pat', '501']] as const) {
+    const { rows: [u] } = await db.query(`insert into app_user (username, password_hash, roles, plex_id) values ($1, $2, '{request}', $3) returning id`, [name, await hashPassword('a password'), plexId]);
+    const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: name, password: 'a password' } });
+    users[name] = { id: u.id, headers: { cookie: String(login.headers['set-cookie']).split(';')[0]! } };
+  }
+  const one = async (sql: string, args: unknown[] = []) => (await db.query<{ id: string }>(sql, args)).rows[0]!.id;
+  film = await one(`insert into work (kind, title) values ('movie', 'Big Buck Bunny') returning id`);
+  filmFile = await one(`insert into file (work_id, path, size, duration_ms) values ($1, '/media/Big Buck Bunny (2008)/film.mkv', 1, 600000) returning id`, [film]);
+  show = await one(`insert into work (kind, title) values ('series', 'Pioneer One') returning id`);
+  eps = [];
+  epFiles = [];
+  for (let e = 1; e <= 3; e++) {
+    const id = await one(`insert into unit (work_id, kind, title, air_date, numbering) values ($1, 'episode', $2, '2010-06-16', jsonb_build_object('aired', jsonb_build_object('season', 1, 'episode', $3::int))) returning id`, [show, `Episode ${e}`, e]);
+    eps.push(id);
+    epFiles.push(await one(`insert into file (work_id, path, size, duration_ms, unit_ids) values ($1, $2, 1, 1800000, $3) returning id`, [show, `/media/Pioneer One/S01E0${e}.mkv`, [id]]));
+  }
+  // A special, and an episode that has not aired and has no file: neither is part of "the whole show".
+  await one(`insert into unit (work_id, kind, title, air_date, numbering) values ($1, 'episode', 'Behind the scenes', '2010-01-01', '{"aired":{"season":0,"episode":1}}') returning id`, [show]);
+  await one(`insert into unit (work_id, kind, title, air_date, numbering) values ($1, 'episode', 'Episode 4', current_date + 30, '{"aired":{"season":1,"episode":4}}') returning id`, [show]);
+});
+after(async () => {
+  if (!url) return;
+  await app.close();
+  await drop();
+});
+
+const as = (who: string) => users[who]!.headers;
+const mark = (who: string, workId: string, body: object) => app.inject({ method: 'PUT', url: `/api/works/${workId}/watched`, headers: as(who), payload: body });
+const state = async (who: string, workId: string) => (await app.inject({ url: `/api/works/${workId}/watch-state`, headers: as(who) })).json();
+const resume = async (who: string) => ((await app.inject({ url: '/api/me/continue', headers: as(who) })).json() as Record<string, unknown>[])
+  .map((c) => [c.workId, c.kind, c.unitId, c.episode, c.positionMs]);
+const session = (who: string, path: string, payload?: object) => app.inject({ method: 'POST', url: `/api/playback/sessions${path}`, headers: as(who), ...(payload ? { payload } : {}) });
+
+test('with no Plex or Jellyfin anywhere, a person marks watched and unwatched, and it shows in rings and history', { skip }, async () => {
+  assert.equal((await db.query(`select count(*)::int as n from media_server`)).rows[0].n, 0);
+  assert.deepEqual(await state('ana', film), { workId: film, watched: false, watchedAt: null, positionMs: 0, durationMs: null, units: [] });
+
+  assert.deepEqual((await mark('ana', film, { watched: true })).json(), { marked: 1, onPlex: false });
+  assert.equal((await state('ana', film)).watched, true);
+  assert.equal((await mark('ana', film, { watched: true })).json().marked, 1, 'marking again changes nothing');
+  assert.equal((await db.query(`select count(*)::int as n from play_event where work_id = $1`, [film])).rows[0].n, 1);
+  const watchers = (await app.inject({ url: `/api/works/${film}/watchers`, headers: as('ana') })).json();
+  assert.deepEqual(watchers.map((w: Record<string, unknown>) => [w.userId, w.finished, w.watchedMs]), [[users.ana!.id, 1, 0]], 'seen, with no watch time added');
+  assert.equal((await state('ben', film)).watched, false, 'each person has their own');
+
+  // The whole show: its aired regular episodes. One season, one episode, and taking one back.
+  assert.equal((await mark('ana', show, { watched: true })).json().marked, 3);
+  assert.deepEqual((await state('ana', show)).units.map((u: Record<string, unknown>) => [u.unitId, u.watched]), eps.map((e) => [e, true]));
+  assert.equal((await mark('ana', show, { watched: false, unitId: eps[2] })).json().marked, 1);
+  assert.deepEqual((await state('ana', show)).units.map((u: Record<string, unknown>) => u.watched), [true, true, false]);
+  const rings = (await app.inject({ url: `/api/works/${show}/episode-watchers`, headers: as('ana') })).json();
+  assert.deepEqual(rings.filter((r: { finished: boolean }) => r.finished).map((r: { unitId: string }) => eps.indexOf(r.unitId)).sort(), [0, 1]);
+  assert.deepEqual(await resume('ana'), [[show, 'next', eps[2], 3, null]], 'next up: the first episode not watched');
+  assert.equal((await mark('ana', show, { watched: false, season: 1 })).json().marked, 3, 'a season: its aired episodes');
+  assert.equal((await mark('ana', film, { watched: false })).json().marked, 1);
+  assert.equal((await state('ana', film)).watched, false);
+  assert.equal((await db.query(`select count(*)::int as n from play_event`)).rows[0].n, 0, 'the marks are gone');
+  assert.deepEqual(await resume('ana'), []);
+
+  assert.equal((await mark('ana', crypto.randomUUID(), { watched: true })).statusCode, 404);
+  assert.equal((await app.inject({ url: `/api/works/${film}/watch-state` })).statusCode, 401);
+});
+
+test('playing through Muse keeps the resume point, marks watched near the end, and offers the next episode', { skip }, async () => {
+  const s = (await session('ben', '', { fileId: filmFile })).json();
+  await session('ben', `/${s.id}/progress`, { positionMs: 200_000 });
+  assert.deepEqual([(await state('ben', film)).positionMs, (await state('ben', film)).durationMs, (await state('ben', film)).watched], [200_000, 600_000, false]);
+  await session('ben', `/${s.id}/heartbeat`);
+  await session('ben', `/${s.id}/stop`, { positionMs: 250_000 });
+  assert.deepEqual(await resume('ben'), [[film, 'resume', null, null, 250_000]], 'resume where they stopped, before any history refresh');
+
+  // Back later, to the end: watched, nothing to resume, and the peers are told once.
+  const again = (await session('ben', '', { fileId: filmFile, positionMs: 250_000 })).json();
+  await session('ben', `/${again.id}/progress`, { positionMs: 560_000 });
+  await session('ben', `/${again.id}/stop`, { positionMs: 590_000 });
+  const done = await state('ben', film);
+  assert.deepEqual([done.watched, done.positionMs, typeof done.watchedAt], [true, 0, 'string']);
+  assert.deepEqual(await resume('ben'), []);
+  assert.equal((await db.query(`select count(*)::int as n from job where kind = 'push-watched' and payload->>'userId' = $1`, [users.ben!.id])).rows[0].n, 1);
+
+  // An episode, finished: the next one is up. Then that one, partway: resume it.
+  const e1 = (await session('ben', '', { fileId: epFiles[0] })).json();
+  await session('ben', `/${e1.id}/stop`, { positionMs: 1_750_000 });
+  assert.deepEqual(await resume('ben'), [[show, 'next', eps[1], 2, null]]);
+  const e2 = (await session('ben', '', { fileId: epFiles[1] })).json();
+  await session('ben', `/${e2.id}/stop`, { positionMs: 700_000 });
+  assert.deepEqual(await resume('ben'), [[show, 'resume', eps[1], 2, 700_000]]);
+
+  // Marking unwatched clears the resume point too, and stays unwatched though the plays are in history.
+  await refreshPlays(db);
+  await mark('ben', film, { watched: false });
+  await refreshPlays(db);
+  assert.equal((await state('ben', film)).watched, false);
+});
+
+test('Plex is a sync peer: plays there come into the native state, newer state here wins, and a mark Plex took back goes', { skip }, async () => {
+  const { rows: [srv] } = await db.query(`insert into media_server (kind, name, settings) values ('plex', 'Home', '{"url":"http://pms","token":"t"}') returning id`);
+  await db.query(`insert into media_item (server_id, key, section_key, type, title, work_id, match) values ($1, '10', '1', 'movie', 'Big Buck Bunny', $2, 'matched')`, [srv.id, film]);
+  for (const [i, e] of eps.entries()) await db.query(`insert into media_item (server_id, key, section_key, type, title, season, episode, work_id, unit_id, match) values ($1, $2, '2', 'episode', 'e', 1, $3, $4, $5, 'matched')`, [srv.id, `2${i}`, i + 1, show, e]);
+  let n = 0;
+  const play = (key: string, workId: string, unitId: string | null, ago: string, pos: number, dur: number) => db.query(
+    `insert into play_event (server_id, session, item_key, account, media_type, title, work_id, unit_id, state, position_ms, duration_ms, source, at)
+     values ($1, $2, $3, '501', $4, 't', $5, $6, 'stopped', $7, $8, 'plex_history', now() - $9::interval)`,
+    [srv.id, `plex${n++}`, key, unitId ? 'episode' : 'movie', workId, unitId, pos, dur, ago]);
+
+  await play('20', show, eps[0]!, '2 days', 1_800_000, 1_800_000); // finished on Plex
+  await play('21', show, eps[1]!, '1 day', 600_000, 1_800_000); // partway on Plex
+  await refreshPlays(db);
+  assert.deepEqual((await state('pat', show)).units.map((u: Record<string, unknown>) => [u.unitId, u.watched, u.positionMs]), [[eps[0], true, 0], [eps[1], false, 600_000]]);
+  assert.deepEqual(await resume('pat'), [[show, 'resume', eps[1], 2, 600_000]]);
+  assert.deepEqual((await state('ana', show)).units.map((u: Record<string, unknown>) => u.watched), [false, false, false], 'only the person whose Plex account it is');
+
+  // Unwatched here, after that play: an old play arriving late does not undo it; a new one does.
+  await mark('pat', show, { watched: false, unitId: eps[0] });
+  await play('20', show, eps[0]!, '3 days', 1_800_000, 1_800_000);
+  await refreshPlays(db);
+  assert.equal((await state('pat', show)).units[0].watched, false);
+  await db.query(`insert into play_event (server_id, session, item_key, account, media_type, title, work_id, unit_id, state, position_ms, duration_ms, source, at)
+    values ($1, 'plex-new', '20', '501', 'episode', 't', $2, $3, 'stopped', 1800000, 1800000, 'plex_history', now() + interval '1 second')`, [srv.id, show, eps[0]]);
+  await refreshPlays(db);
+  assert.equal((await state('pat', show)).units[0].watched, true);
+
+  // A mark Plex no longer has: unwatched here, unless a finished play is left.
+  await mark('pat', film, { watched: true });
+  assert.equal((await state('pat', film)).watched, true);
+  await db.query(`delete from play_event where server_id = $1 and item_key = '10'`, [srv.id]);
+  await refreshPlays(db);
+  assert.equal(await unmarkPeerGone(db, [{ userId: users.pat!.id, workId: film, unitId: null }, { userId: users.pat!.id, workId: show, unitId: eps[0]! }]), 1);
+  assert.equal((await state('pat', film)).watched, false);
+  assert.equal((await state('pat', show)).units[0].watched, true, 'really watched: stays');
+});

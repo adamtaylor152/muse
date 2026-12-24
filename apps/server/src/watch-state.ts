@@ -1,0 +1,214 @@
+// Native watch state: what each person has watched and where they stopped, kept by Muse (watch_state). Mark watched and
+// Muse's own playback write it directly; plays and marks on Plex/Jellyfin are folded in for people who linked an account.
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+
+type Db = pg.Pool | pg.ClientBase;
+export type WatchTarget = { workId: string; unitId: string | null };
+
+/** A film or episode counts as watched from here on (the same line `play` draws for Plex and Jellyfin streams). */
+export const WATCHED_FRACTION = 0.9;
+
+/**
+ * Marks a film, a whole show, one season or one episode watched or not for one person. A whole show means its regular
+ * episodes (no specials) that have aired or are in the library or on a media server. Unwatched also clears the resume
+ * point, and stays even though older plays exist. Returns what was marked; empty when the title has nothing to mark.
+ */
+export async function setWatched(db: Db, userId: string, workId: string, sel: { season?: number; unitId?: string }, watched: boolean): Promise<WatchTarget[]> {
+  return (await db.query<WatchTarget>(
+    `with targets as (
+       select w.id as work_id, null::uuid as unit_id from work w
+        where w.id = $2 and w.kind = 'movie' and $3::int is null and $4::uuid is null
+       union all
+       select u.work_id, u.id from unit u join work w on w.id = u.work_id and w.kind = 'series'
+        where u.work_id = $2 and u.kind = 'episode'
+          and ($3::int is null or (u.numbering->'aired'->>'season')::int = $3) and ($4::uuid is null or u.id = $4)
+          and ($3::int is not null or $4::uuid is not null or coalesce((u.numbering->'aired'->>'season')::int, 1) > 0)
+          and ($4::uuid is not null or u.air_date <= current_date
+               or exists (select 1 from file f where u.id = any (f.unit_ids)) or exists (select 1 from media_item mi where mi.unit_id = u.id))
+     )
+     insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, updated_at)
+     select $1, work_id, unit_id, $5, case when $5 then now() end, 0, now() from targets
+     on conflict (user_id, item_id) do update set
+       watched = excluded.watched, watched_at = case when excluded.watched then coalesce(ws.watched_at, now()) end,
+       position_ms = 0, updated_at = now()
+     returning work_id as "workId", unit_id as "unitId"`,
+    [userId, workId, sel.season ?? null, sel.unitId ?? null, watched],
+  )).rows;
+}
+
+/**
+ * Where someone is in a film or episode they are playing through Muse. Past WATCHED_FRACTION it becomes watched and the
+ * resume point clears. Music and files with no episode are left alone. Returns true when this report is what made it watched.
+ */
+export async function recordProgress(db: Db, p: { userId: string; workId: string | null; unitId: string | null; positionMs: number; durationMs: number | null }): Promise<boolean> {
+  if (!p.workId) return false;
+  const done = p.durationMs !== null && p.durationMs > 0 && p.positionMs >= WATCHED_FRACTION * p.durationMs;
+  const { rows: [row] } = await db.query<{ was: boolean | null }>(
+    `insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, duration_ms, updated_at)
+     select $1, w.id, u.id, $6, case when $6 then now() end, case when $6 then 0 else $4::int end, $5::int, now()
+       from work w left join unit u on u.id = $3 and u.work_id = w.id and w.kind = 'series'
+      where w.id = $2 and (w.kind = 'movie' or (w.kind = 'series' and u.id is not null))
+     on conflict (user_id, item_id) do update set
+       watched = ws.watched or excluded.watched,
+       watched_at = case when excluded.watched then now() else ws.watched_at end,
+       position_ms = excluded.position_ms, duration_ms = coalesce(excluded.duration_ms, ws.duration_ms), updated_at = now()
+     -- The subquery reads the row as it was before this statement.
+     returning (select o.watched from watch_state o where o.user_id = ws.user_id and o.item_id = ws.item_id) as was`,
+    [p.userId, p.workId, p.unitId, p.positionMs, p.durationMs, done],
+  );
+  return Boolean(row) && done && !row!.was;
+}
+
+/** The newest play_event there is: read before refreshing play_history, then handed to foldPeerPlays. */
+export const latestPlayEventId = async (db: Db) => (await db.query<{ id: string }>(`select coalesce(max(id), 0) as id from play_event`)).rows[0]!.id;
+
+/**
+ * Brings plays and marks from Plex and Jellyfin into watch_state for people who linked those accounts: finished plays
+ * make an item watched, the latest unfinished one sets the resume point. Only items with events since the last fold are
+ * read (up to `upTo`, which play_history must already include), and only plays newer than the state they would change,
+ * so marking something unwatched in Muse is not undone by older history.
+ */
+export async function foldPeerPlays(db: pg.Pool, upTo: string): Promise<number> {
+  const c = await db.connect();
+  try {
+    await c.query('begin');
+    const { rows: [cur] } = await c.query<{ last: string }>(`select last_event_id as last from watch_state_cursor for update`);
+    if (!cur || BigInt(upTo) <= BigInt(cur.last)) {
+      await c.query('rollback');
+      return 0;
+    }
+    const { rowCount } = await c.query(
+      `with touched as (
+         select distinct server_id, account, item_key from play_event where id > $1 and id <= $2 and server_id is not null
+       ), plays as (
+         select u.id as user_id, h.work_id, un.id as unit_id, h.complete, h.stopped_at, h.position_ms, h.duration_ms
+           from touched t
+             join play_history h on h.server_id = t.server_id and h.account = t.account and h.item_key = t.item_key
+             join app_user u on h.account in (u.plex_id, u.jellyfin_id)
+             join work w on w.id = h.work_id and w.kind in ('movie', 'series')
+             left join unit un on un.id = h.unit_id and w.kind = 'series'
+             left join watch_state ws on ws.user_id = u.id and ws.item_id = coalesce(un.id, h.work_id)
+          where (w.kind = 'movie' or un.id is not null) and (ws.user_id is null or h.stopped_at > ws.updated_at)
+       ), agg as (
+         select user_id, work_id, unit_id, bool_or(complete) as watched, max(stopped_at) filter (where complete) as watched_at, max(stopped_at) as at,
+                (array_agg(case when complete then 0 else greatest(position_ms, 0) end order by stopped_at desc))[1] as position_ms,
+                (array_agg(duration_ms order by stopped_at desc))[1] as duration_ms
+           from plays group by user_id, work_id, unit_id
+       )
+       insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, duration_ms, updated_at)
+       select user_id, work_id, unit_id, watched, watched_at, position_ms, duration_ms, at from agg
+       on conflict (user_id, item_id) do update set
+         watched = ws.watched or excluded.watched, watched_at = coalesce(excluded.watched_at, ws.watched_at),
+         position_ms = excluded.position_ms, duration_ms = coalesce(excluded.duration_ms, ws.duration_ms), updated_at = excluded.updated_at`,
+      [cur.last, upTo],
+    );
+    await c.query(`update watch_state_cursor set last_event_id = $1`, [upTo]);
+    await c.query('commit');
+    return rowCount ?? 0;
+  } catch (err) {
+    await c.query('rollback').catch(() => undefined);
+    throw err;
+  } finally {
+    c.release();
+  }
+}
+
+/**
+ * What a person's own Plex or Jellyfin account lists as watched (item key and when), for items whose state here is
+ * older: covers a mark made there that adds no play here because an earlier finished play already exists.
+ */
+export async function markPeerSeen(db: Db, userId: string, serverId: string, keys: string[], ats: (number | null)[]): Promise<number> {
+  if (!keys.length) return 0;
+  return (await db.query(
+    `insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, updated_at)
+     select distinct on (coalesce(un.id, w.id)) $1, w.id, un.id, true, to_timestamp(x.at), 0, to_timestamp(x.at)
+       from unnest($3::text[], $4::float8[]) as x(key, at)
+         join media_item mi on mi.server_id = $2 and mi.key = x.key and mi.type in ('movie', 'episode')
+         join work w on w.id = mi.work_id and w.kind in ('movie', 'series')
+         left join unit un on un.id = mi.unit_id and w.kind = 'series'
+      where x.at is not null and (w.kind = 'movie' or un.id is not null)
+      order by coalesce(un.id, w.id), x.at desc
+     on conflict (user_id, item_id) do update set watched = true, watched_at = excluded.watched_at, position_ms = 0, updated_at = excluded.updated_at
+      where not ws.watched and excluded.updated_at > ws.updated_at`,
+    [userId, serverId, keys, ats],
+  )).rowCount ?? 0;
+}
+
+/**
+ * Marks that Plex or Jellyfin took back: the item goes unwatched here too, unless a finished play of theirs is left on
+ * any of their accounts, MUSE's own included (play_history must be fresh).
+ */
+export async function unmarkPeerGone(db: Db, items: (WatchTarget & { userId: string })[]): Promise<number> {
+  if (!items.length) return 0;
+  return (await db.query(
+    `update watch_state ws set watched = false, watched_at = null, updated_at = now()
+       from unnest($1::uuid[], $2::uuid[], $3::uuid[]) as g(user_id, work_id, unit_id)
+      where ws.user_id = g.user_id and ws.item_id = coalesce(g.unit_id, g.work_id) and ws.watched
+        and not exists (
+          select 1 from play_history h join app_user u on u.id = ws.user_id and h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
+           where h.work_id = ws.work_id and (ws.unit_id is null or h.unit_id = ws.unit_id) and h.complete)`,
+    [items.map((i) => i.userId), items.map((i) => i.workId), items.map((i) => i.unitId)],
+  )).rowCount ?? 0;
+}
+
+/**
+ * Continue watching for one person: what they stopped partway through (more than a minute in), and the next episode
+ * of shows they are watching: the first one after their latest watched episode that is in the library or on a media
+ * server and that they have not watched. One row per title, last 60 days, newest first.
+ */
+export async function continueWatching(db: Db, userId: string) {
+  return (await db.query(
+    `with mine as (
+       select ws.*, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e, u.title as unit_title
+         from watch_state ws left join unit u on u.id = ws.unit_id where ws.user_id = $1
+     ), last as (
+       select distinct on (work_id) * from mine
+        where updated_at > now() - interval '60 days' and (watched or position_ms > 0)
+        order by work_id, updated_at desc, s desc nulls last, e desc nulls last
+     )
+     select l.work_id as "workId", l.updated_at as at,
+       case when l.position_ms > 0 then 'resume' else 'next' end as kind,
+       coalesce(n.id, l.unit_id) as "unitId", coalesce(n.s, l.s) as season, coalesce(n.e, l.e) as episode, coalesce(n.title, l.unit_title) as "episodeTitle",
+       case when l.position_ms > 0 then l.position_ms end as "positionMs", case when l.position_ms > 0 then l.duration_ms end as "durationMs"
+     from last l
+       left join lateral (
+         select u.id, u.title, (u.numbering->'aired'->>'season')::int as s, (u.numbering->'aired'->>'episode')::int as e
+           from unit u
+          where l.position_ms = 0 and l.watched and u.work_id = l.work_id and u.kind = 'episode' and (u.numbering->'aired'->>'season')::int > 0
+            and ((u.numbering->'aired'->>'season')::int, (u.numbering->'aired'->>'episode')::int) > (l.s, l.e)
+            and (exists (select 1 from file f where u.id = any (f.unit_ids)) or exists (select 1 from media_item mi where mi.unit_id = u.id))
+            and not exists (select 1 from mine m where m.unit_id = u.id and m.watched)
+          order by 3, 4 limit 1
+       ) n on true
+     where l.position_ms > 60000 or n.id is not null
+     order by l.updated_at desc limit 20`,
+    [userId],
+  )).rows;
+}
+
+export function watchStateRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  /** Your own watched state and resume point for a title: the film itself, or each episode you have touched. */
+  app.get<{ Params: { id: string } }>('/api/works/:id/watch-state', {
+    schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    const { rows } = await db.query<{ unitId: string | null; season: number | null; episode: number | null; watched: boolean; watchedAt: string | null; positionMs: number; durationMs: number | null; updatedAt: string }>(
+      `select ws.unit_id as "unitId", (u.numbering->'aired'->>'season')::int as season, (u.numbering->'aired'->>'episode')::int as episode,
+              ws.watched, ws.watched_at as "watchedAt", ws.position_ms as "positionMs", ws.duration_ms as "durationMs", ws.updated_at as "updatedAt"
+         from watch_state ws left join unit u on u.id = ws.unit_id
+        where ws.user_id = $1 and ws.work_id = $2 order by season nulls first, episode nulls first`,
+      [req.user.id, req.params.id],
+    );
+    const film = rows.find((r) => r.unitId === null);
+    const units = rows.filter((r) => r.unitId !== null);
+    return {
+      workId: req.params.id,
+      watched: film ? film.watched : false,
+      watchedAt: film?.watchedAt ?? null,
+      positionMs: film?.positionMs ?? 0,
+      durationMs: film?.durationMs ?? null,
+      units,
+    };
+  });
+}
