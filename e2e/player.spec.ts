@@ -569,3 +569,119 @@ test('casting: Google’s script loads only when the cast menu is opened, and th
   await expect.poll(async () => (await device.get(link.pathname)).status()).toBe(404);
   await device.dispose();
 });
+
+test('on a phone: the controls fit, a tap shows and hides them, two taps skip, and the menu is a sheet', async ({ page, browser }) => {
+  await signIn(page);
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, storageState: await page.context().storageState() });
+  const p = await phone.newPage();
+  await p.goto(`/#/play/${film}`);
+  await expect(video(p)).toHaveJSProperty('readyState', 4);
+  if (await video(p).evaluate((v: HTMLVideoElement) => v.paused)) await p.getByRole('button', { name: 'Play' }).first().tap();
+  await expect(video(p)).toHaveJSProperty('paused', false);
+
+  // Every button is on the screen and big enough for a finger; the sound is left to the phone's own buttons.
+  const boxes = await p.locator('.pl-row .pl-icon:visible').evaluateAll((all) => all.map((b) => { const r = b.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height }; }));
+  expect(boxes.length).toBeGreaterThanOrEqual(5);
+  for (const b of boxes) {
+    expect(b.left).toBeGreaterThanOrEqual(0);
+    expect(b.right).toBeLessThanOrEqual(390);
+    expect(Math.min(b.width, b.height)).toBeGreaterThanOrEqual(44);
+  }
+  expect(await p.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await expect(p.getByRole('button', { name: 'Mute' })).toBeHidden();
+
+  // The controls go away by themselves; a tap on the picture brings them back without pausing, and another puts them away.
+  const player = p.locator('.pl');
+  await expect(player).toHaveAttribute('data-hidden', 'true', { timeout: 8000 });
+  await p.touchscreen.tap(195, 300);
+  await expect(player).not.toHaveAttribute('data-hidden', 'true');
+  await expect(video(p)).toHaveJSProperty('paused', false);
+  await p.touchscreen.tap(195, 300);
+  await expect(player).toHaveAttribute('data-hidden', 'true');
+  await expect(video(p)).toHaveJSProperty('paused', false);
+
+  // Two quick taps on the left of the picture go back ten seconds.
+  await video(p).evaluate((v: HTMLVideoElement) => { v.currentTime = 21; });
+  await expect.poll(() => time(p)).toBeGreaterThan(20.5);
+  await p.touchscreen.tap(50, 300);
+  await p.touchscreen.tap(50, 300);
+  await expect.poll(() => time(p)).toBeLessThan(15);
+  expect(await time(p)).toBeGreaterThan(10);
+
+  // The menu is a sheet across the bottom, and a tap on the picture above it puts it away.
+  await p.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).tap();
+  const sheet = p.getByRole('dialog', { name: 'Quality, audio, subtitles and speed' });
+  const box = (await sheet.boundingBox())!;
+  expect(box.x).toBe(0);
+  expect(box.width).toBe(390);
+  expect(Math.round(box.y + box.height)).toBe(844);
+  await p.touchscreen.tap(195, 120);
+  await expect(sheet).toBeHidden();
+  await phone.close();
+});
+
+// These two cut the stream's requests from the test, which only reaches requests the page makes itself: once the
+// app's service worker has the page they go through it instead, so it is kept out.
+test.describe('when the stream breaks off', () => {
+  test.use({ serviceWorkers: 'block' });
+
+  test('a file whose connection drops carries on from the same place, and after giving up it can be tried again', async ({ page }) => {
+    test.setTimeout(120_000);
+    await open(page, film);
+    await playing(page);
+    await page.keyboard.press('4');
+    await expect.poll(() => time(page)).toBeGreaterThan(11.5);
+    // The connection is cut and the browser lets go of the file.
+    const cut = async () => {
+      await page.route('**/api/video/files/*/stream', (r) => r.abort());
+      await video(page).evaluate((v: HTMLVideoElement) => v.load());
+    };
+    await cut();
+    const trying = page.getByRole('status').filter({ hasText: 'Trying again from the same place' });
+    await expect(trying).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
+    await page.unroute('**/api/video/files/*/stream');
+    await playing(page);
+    expect(await time(page)).toBeGreaterThan(11.5);
+    await expect(trying).toBeHidden();
+
+    // It stays cut: after a few tries the player says so, keeps the place, and one button starts it again there.
+    await cut();
+    await expect(page.getByRole('heading', { name: 'This stopped playing' })).toBeVisible({ timeout: 40_000 });
+    await page.unroute('**/api/video/files/*/stream');
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await playing(page);
+    expect(await time(page)).toBeGreaterThan(11.5);
+  });
+
+  test('a converted stream that dies part way is started again where it stopped', async ({ page }) => {
+    test.setTimeout(120_000); // it plays a piece, waits for the stream to give up on the next, and starts another
+    await signIn(page);
+    await page.goto('/');
+    test.skip(!(await converts(page)), 'this browser plays nothing Muse converts to');
+    // The first piece arrives and every later one fails, as when the converter dies under the stream.
+    let dead = true, first = 1;
+    const starts: number[] = [];
+    page.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/api/video/transcodes')) starts.push((r.postDataJSON() as { startMs: number }).startMs); });
+    await page.route(/\/api\/video\/transcodes\/[\w-]+\/\d+\.m4s/, (r) => (dead && first-- <= 0 ? r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Muse could not convert this part of the file."}' }) : r.continue()));
+    const seen: string[] = [];
+    page.on('response', (r) => { if (r.url().includes('/api/video/transcodes')) seen.push(`${r.request().method()} ${r.url().split('/api/video/transcodes')[1]} ${r.status()}`); });
+    page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') seen.push(`console ${m.text().slice(0, 200)}`); });
+    await page.goto(`/#/play/${surround}`);
+    await playing(page);
+    await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 60_000 }).catch(async (e: Error) => {
+      // What the page was doing instead, for the log of a run that cannot be watched.
+      const v = await video(page).evaluate((el: HTMLVideoElement) => `t=${el.currentTime} ready=${el.readyState} paused=${el.paused} ended=${el.ended} dur=${el.duration} buffered=${el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0}`).catch((x: Error) => x.message);
+      throw new Error(`${e.message.split('\n')[0]} | the page said: ${(await page.locator('body').innerText()).replace(/\s+/g, ' ').slice(0, 400)} | video ${v} | starts ${starts.join(',')} | ${seen.join(' ; ')}`);
+    });
+    dead = false;
+    // A new stream is asked for from where the last one stopped (an earlier test may have left a place to resume
+    // from, so that is measured from where this one began), and it plays.
+    await expect.poll(() => starts.length, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
+    expect(starts.at(-1)).toBeGreaterThan(starts[0]! + 1000);
+    await expect(video(page)).toHaveJSProperty('readyState', 4, { timeout: 60_000 });
+    await playing(page);
+    expect(await time(page)).toBeGreaterThan(starts[0]! / 1000 + 1);
+    await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
+  });
+});
