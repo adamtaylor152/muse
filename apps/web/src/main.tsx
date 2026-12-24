@@ -15,6 +15,7 @@ import { Blocklist, ImportFiles, Wanted } from './wanted.tsx';
 import { ActivityHub, Credits, Shell } from './shell.tsx';
 import { WatchlistPage } from './watchlist.tsx';
 import { ListPage, ListsPage } from './lists.tsx';
+import { CollectionPage, CollectionsPage, PlaylistPage } from './collections.tsx';
 import { setOfflineSwStatus } from './music-offline.ts';
 import { MovieNightPage } from './movie-night.tsx';
 import { claimLocalHttpsHandoff, upgradeToLocalHttps } from './local-https.ts';
@@ -139,6 +140,10 @@ const routeTree = root.addChildren([
   page('/watchlist', WatchlistPage),
   lazyPage('/play/$id', Player),
   lazyPage('/play/$id/$unit', Player),
+  page('/collections', () => <CollectionsPage tab="collections" />),
+  page('/collections/$id', CollectionPage),
+  page('/playlists', () => <CollectionsPage tab="playlists" />),
+  page('/playlists/$id', PlaylistPage),
   page('/lists', ListsPage),
   lazyPage('/lists/music/$id', MusicListPage),
   page('/lists/$id', ListPage),

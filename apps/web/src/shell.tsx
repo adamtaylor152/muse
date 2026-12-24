@@ -32,6 +32,7 @@ const TABS = [
 ];
 /** The More menu. */
 const MORE = [
+  { path: '/collections', label: 'Collections' },
   { path: '/movie-night', label: 'Movie Night' },
   { path: '/lists', label: 'Lists' },
   { path: '/requests', label: 'Requests' },
@@ -60,6 +61,7 @@ const MOBILE_TABS = [
 /** Secondary destinations in the mobile "More" sheet (balanced 3×3 grid with Activity/Downloads + Settings). */
 const MOBILE_MORE_ITEMS = [
   { path: '/watchlist', label: 'Watchlist', icon: Icon.bookmark },
+  { path: '/collections', label: 'Collections', icon: Icon.grid },
   { path: '/movie-night', label: 'Movie Night', icon: Icon.sparkles },
   { path: '/lists', label: 'Lists', icon: Icon.list },
   { path: '/requests', label: 'Requests', icon: Icon.inbox },

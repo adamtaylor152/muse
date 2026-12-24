@@ -1,0 +1,74 @@
+/* Collections and playlists (collections.tsx), and the queue inside the player's menu (play-queue.tsx). */
+.col-page { max-width: 1400px; }
+.col-crumb { font-size: 13px; color: var(--muted); margin-bottom: -8px; }
+.col-crumb a:hover { color: var(--text); text-decoration: underline; }
+.col-description { max-width: 68ch; line-height: 1.5; }
+.col-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.col-foot { max-width: 68ch; font-size: 13px; line-height: 1.5; }
+.col-foot a, .col-page .empty a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+
+/* The two lists are one place with two views: plain text links, the open one underlined. */
+.col-tabs { display: flex; gap: 24px; border-bottom: 1px solid var(--hairline); }
+.col-tabs a { padding: 10px 0; font-size: 15px; font-weight: 600; color: var(--muted); }
+.col-tabs a:hover { color: var(--text); }
+.col-tabs a[aria-current='page'] { color: var(--text); box-shadow: inset 0 -2px 0 var(--text); }
+
+/* A collection's artwork is its own titles: four posters in a strip, in order. */
+.col-rows .row { padding: 10px 18px 10px 10px; }
+.col-thumbs { display: grid; grid-template-columns: repeat(4, 38px); gap: 2px; flex-shrink: 0; height: 57px; border-radius: 6px; overflow: hidden; background: var(--surface-2); }
+.col-thumbs img { width: 38px; height: 57px; object-fit: cover; }
+.col-thumbs-none { grid-column: 1 / -1; display: grid; place-items: center; font-size: 20px; font-weight: 700; color: var(--muted); }
+.col-rows .row-title { font-size: 16px; }
+
+.col-new { max-width: 640px; }
+.col-edit { display: grid; gap: 24px; max-width: 1000px; }
+.col-details { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) minmax(0, 1.4fr) auto; gap: 12px; align-items: end; }
+.col-details textarea {
+  width: 100%; min-height: 44px; padding: 10px 12px; border-radius: 10px; resize: vertical;
+  background: var(--surface-2); border: 1px solid var(--hairline); color: var(--text); font: inherit;
+}
+.col-details textarea:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus-ring); }
+.col-picker { display: grid; gap: 8px; max-width: 640px; }
+.col-found { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--hairline); }
+.col-found li { display: flex; justify-content: space-between; gap: 16px; padding: 10px 2px; border-bottom: 1px solid var(--hairline); }
+.col-order { counter-reset: none; }
+.col-order-row { padding: 8px 14px; }
+.col-order-n { width: 24px; text-align: right; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.col-order-row .row-poster { width: 36px; }
+.col-order-row .row-actions { flex-wrap: nowrap; align-items: center; }
+.col-danger { color: #fca5a5; }
+
+/* "Add to" on a title or an episode. */
+.addto { position: relative; display: inline-block; }
+.addto-panel {
+  position: absolute; z-index: 20; top: calc(100% + 6px); left: 0; width: 260px; max-height: 320px; overflow: auto;
+  display: grid; gap: 2px; padding: 8px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--hairline-strong); box-shadow: var(--shadow-card);
+  font-size: 14px; font-weight: 400; text-align: left;
+}
+.addto-end { left: auto; right: 0; }
+.addto-sheet { position: fixed; top: auto; bottom: 88px; left: 12px; right: 12px; width: auto; }
+.addto-panel:focus { outline: none; }
+.addto-panel p { margin: 0; padding: 6px 8px; }
+.addto-panel .addto-head { padding: 6px 8px 2px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.addto-panel > button { padding: 8px; border-radius: 6px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.addto-panel > button:hover, .addto-panel > button:focus-visible { background: var(--surface-3); }
+.addto-new { display: flex; gap: 8px; align-items: center; padding: 6px 8px; }
+.addto-new input { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border-radius: 6px; background: var(--surface-1); border: 1px solid var(--hairline); color: var(--text); }
+.addto-new input:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus-ring); }
+
+/* The queue in the player's menu. */
+.pl-queue ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.pl-queue li { display: flex; align-items: center; gap: 4px; }
+.pl-queue li[aria-current] .pl-queue-item { opacity: 1; font-weight: 600; }
+.pl-queue .pl-queue-item { flex: 1; min-width: 0; display: grid; gap: 2px; text-align: left; }
+.pl-queue .pl-queue-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-queue-tools { display: flex; flex-shrink: 0; }
+.pl-queue .pl-queue-tools button { width: 32px; height: 32px; padding: 0; display: grid; place-items: center; border-radius: 6px; }
+
+@media (max-width: 760px) {
+  .col-details { grid-template-columns: minmax(0, 1fr); }
+  .col-thumbs { grid-template-columns: repeat(2, 38px); }
+  .col-thumbs img:nth-child(n + 3) { display: none; }
+  .col-order-row { flex-wrap: wrap; }
+  .col-order-row .row-actions { flex: 1 0 100%; justify-content: flex-start; }
+}

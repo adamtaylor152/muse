@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import type React from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
+import { AddToButton } from './collections.tsx';
 import { hue, img, tmdbImg } from './data.ts';
 import { reloadLibrary, remember, toast, type Entry } from './library.ts';
 import { ReportProblem } from './requests.tsx';
@@ -433,6 +434,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                           <small className="muted">{[ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date', ep.runtime && `${ep.runtime} min`].filter(Boolean).join(' · ')}</small>
                           {ep.overview && <p className="ep-overview">{ep.overview}</p>}
                           {me && <button className="link-btn small" aria-pressed={mine.has(ep.id)} onClick={() => mark({ watched: !mine.has(ep.id), unitId: ep.id })}>{mine.has(ep.id) ? 'Watched ✓' : 'Mark watched'}</button>}
+                          {ep.hasFile && <AddToButton workId={workId} unitId={ep.id} small />}
                         </div>
                         <span className="ep-watchers" aria-label={who.length ? `Watched by ${who.map((w) => w.name).join(', ')}` : undefined}>
                           {who.slice(0, 3).map((w) => <span key={w.account} title={`${w.name}: ${w.finished ? 'watched' : 'started'}, ${ago(w.lastAt)}`}><Ring name={w.name} avatar={w.avatar} share={w.finished ? 1 : 0.5} size={24} /></span>)}
