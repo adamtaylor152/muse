@@ -25,6 +25,7 @@ import { plexSharingRoutes } from './plex-sharing.ts';
 import { plexOpsRoutes } from './plex-ops.ts';
 import { subtitleRoutes, type SubtitleToolRunner } from './subtitles.ts';
 import { collectionRoutes } from './smart-collections.ts';
+import { videoSubtitleRoutes } from './video-subtitles.ts';
 import { videoRoutes } from './video.ts';
 import { watchStateRoutes } from './watch-state.ts';
 import { watchedRoutes } from './watched.ts';
@@ -277,6 +278,7 @@ export function buildApp({
   watchedRoutes(app, { db, fetch: fetchImpl });
   watchStateRoutes(app, { db });
   videoRoutes(app, { db });
+  videoSubtitleRoutes(app, { db });
   ratingsRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: musicFetch, agg });
   musicDiscoverRoutes(app, { db, fetch: musicFetch, agg });
