@@ -5,8 +5,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { can, PRINTABLE } from './auth.ts';
 import { withinAllowed } from './library.ts';
-import { enqueue } from './jobs.ts';
-import { refreshPlaysSoon } from './plays.ts';
+import { enqueue, logActivity } from './jobs.ts';
+import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, refreshPlaysSoon } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
 import { streamLimitRefusal } from './playback-policy.ts';
@@ -19,7 +19,7 @@ export type PlaybackSession = {
   audioStreamIndex: number | null; subtitleStreamIndex: number | null;
   device: { id?: string; name?: string; platform?: string; app?: string; version?: string };
   startedAt: string; updatedAt: string; stoppedAt: string | null;
-  /** What an admin told the viewer when ending this session, if they did. */
+  /** What the viewer is told when Muse ended this session: an admin's message, or a playback rule's. Null when the player stopped or went quiet. */
   endMessage: string | null;
 };
 type Report = {
@@ -84,6 +84,9 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
          updated_at = now(),
          stopped_at = case when $3 = 'stopped' then now() end,
          end_message = case when $3 = 'stopped' and s.user_id <> $13::uuid then $12::text end,
+         -- When this pause began, for the "paused too long" rule; resuming starts the count again.
+         paused_at = case when coalesce($3, s.state) = 'paused' then coalesce(s.paused_at, now()) end,
+         policy_previewed_at = case when coalesce($3, s.state) = 'paused' then s.policy_previewed_at end,
          event_at = case when coalesce($3, s.state) <> s.state or s.event_at < now() - make_interval(secs => $11) then now() else s.event_at end
        where s.id = $1 and ($2::uuid is null or s.user_id = $2) and s.stopped_at is null
        returning s.*
@@ -103,22 +106,22 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
   if (r.positionMs !== undefined) {
     const { userId: uid, workId, unitId } = session;
     if (await recordProgress(db, { userId: uid, workId, unitId, positionMs: session.positionMs, durationMs: session.durationMs })) {
-      await enqueue(db, 'push-watched', { userId: uid, workId, unitId }, { dedupeKey: `push-watched:${uid}:${unitId ?? workId}` });
+      await enqueue(db, 'push-watched', { userId: uid, workId, unitId, since: Date.now() }, { dedupeKey: `push-watched:${uid}:${unitId ?? workId}` });
     }
   }
   if (session.state === 'stopped') await refreshPlaysSoon(db);
   return session;
 }
 
-/** Ends the open sessions matching `where` (over `s`), each with its stopped event as of `at`. */
-async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unknown[], at: 'now()' | 's.updated_at'): Promise<number> {
+/** Ends the open sessions matching `where` (over `s`), each with its stopped event as of `at`. `reason`: why, when Muse chose to. */
+async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unknown[], at: 'now()' | 's.updated_at', reason?: string): Promise<number> {
   const { rowCount } = await db.query(
     `with upd as (
-       update playback_session s set state = 'stopped', stopped_at = ${at}, event_at = now()
+       update playback_session s set state = 'stopped', stopped_at = ${at}, event_at = now(), end_message = $${args.length + 1}
         where s.stopped_at is null and ${where} returning s.*
      ), ev as (${eventInsert('upd', 'true', at === 'now()' ? 'now()' : 's.stopped_at')})
      select 1 from upd`,
-    args,
+    [...args, reason ?? null],
   );
   if (rowCount) await refreshPlaysSoon(db as pg.Pool); // only queries; inside a transaction it is queued with it
   return rowCount ?? 0;
@@ -131,6 +134,38 @@ async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unk
 export async function reapStalePlayback(db: pg.Pool | pg.PoolClient): Promise<number> {
   await db.query(`delete from playback_session where stopped_at < now() - interval '30 days'`);
   return endSessions(db, `s.updated_at < now() - make_interval(secs => $1)`, [STALE_AFTER_SEC], 's.updated_at');
+}
+
+/**
+ * The playback rules (Settings, Playback rules), for streams Muse plays itself: a stream left paused too long is
+ * ended with the rule's message, which the player shows. In dry run nothing is ended; what would have been is written
+ * to the activity log once per pause. People the rules exempt are left alone.
+ * The limit on streams at once is each person's own rule (playback-policy.ts), checked when a session starts.
+ * ponytail: the 4K transcode guard has nothing to guard until Muse transcodes; it joins here with the transcoder.
+ */
+export async function enforcePlaybackPolicy(db: pg.Pool): Promise<number> {
+  const policy = await getPlaybackPolicy(db).catch(() => DEFAULT_PLAYBACK_POLICY);
+  if (policy.autoStopPausedMinutes <= 0) return 0;
+  const { rows } = await db.query<{ id: string; who: string; title: string; workId: string | null }>(
+    `select s.id, u.username as who, coalesce(w.title, 'something') as title, s.work_id as "workId"
+       from playback_session s join app_user u on u.id = s.user_id left join work w on w.id = s.work_id
+      where s.stopped_at is null and s.state = 'paused' and s.paused_at < now() - make_interval(mins => $1)
+        and not (s.user_id::text = any ($2::text[])) and ($3 or s.policy_previewed_at is null)`,
+    [policy.autoStopPausedMinutes, policy.exemptUserIds, !policy.dryRun],
+  );
+  const trigger = `paused > ${policy.autoStopPausedMinutes} min`;
+  let stopped = 0;
+  for (const r of rows) {
+    if (policy.dryRun) {
+      await db.query(`update playback_session set policy_previewed_at = now() where id = $1`, [r.id]);
+      await logActivity(db, { kind: 'playback-policy', workId: r.workId, message: `[Dry run] Would stop ${r.who}’s stream of ${r.title} (${trigger})`, data: { trigger, dryRun: true, sessionId: r.id } });
+    // Still paused that long when it is ended: one that started playing again in between is left alone.
+    } else if (await endSessions(db, `s.id = $1 and s.state = 'paused' and s.paused_at < now() - make_interval(mins => $2)`, [r.id, policy.autoStopPausedMinutes], 'now()', policy.pausedMessage)) {
+      stopped++;
+      await logActivity(db, { kind: 'playback-policy', workId: r.workId, message: `Auto-stopped ${r.who}’s stream of ${r.title} (${trigger})`, data: { trigger, sessionId: r.id } });
+    }
+  }
+  return stopped;
 }
 
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;

@@ -168,3 +168,50 @@ test('Plex is a sync peer: plays there come into the native state, newer state h
   assert.equal(third.watched, true);
   assert.equal((await db.query(`select count(*)::int as n from watch_state where work_id = $1`, [dup.id])).rows[0].n, 0);
 });
+
+test('a finished play that arrives late, or whose title is only matched later, still counts; rings are one per person and follow watch state', { skip }, async () => {
+  const { rows: [lee] } = await db.query(`insert into app_user (username, password_hash, roles, plex_id) values ('lee', $1, '{request}', '777') returning id`, [await hashPassword('a password')]);
+  const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'lee', password: 'a password' } });
+  users.lee = { id: lee.id, headers: { cookie: String(login.headers['set-cookie']).split(';')[0]! } };
+  const { rows: [srv] } = await db.query(`insert into media_server (kind, name, settings) values ('plex', 'Den', '{"url":"http://den","token":"t"}') returning id`);
+  await db.query(`insert into media_item (server_id, key, section_key, type, title, season, episode, work_id, unit_id, match) values ($1, 'e2', '2', 'episode', 'e', 1, 2, $2, $3, 'matched')`, [srv.id, show, eps[1]]);
+  let n = 0;
+  const plexPlay = (key: string, type: string, ago: string) => db.query(
+    `insert into play_event (server_id, session, item_key, account, media_type, title, state, position_ms, duration_ms, source, at)
+     values ($1, $2, $3, '777', $4, 't', 'stopped', 1800000, 1800000, 'plex_history', now() - $5::interval)`, [srv.id, `den${n++}`, key, type, ago]);
+  const second = async () => (await state('lee', show)).units.find((u: { unitId: string }) => u.unitId === eps[1]);
+  const rings = async (who: string) => ((await app.inject({ url: `/api/works/${show}/episode-watchers`, headers: as(who) })).json() as { unitId: string; userId: string; finished: boolean }[])
+    .filter((w) => w.userId === lee.id && w.unitId === eps[1]).map((w) => w.finished);
+
+  // Ten minutes into episode 2 in Muse, now. Then Plex reports a finished play of it from an hour ago.
+  const s = (await session('lee', '', { fileId: epFiles[1] })).json();
+  await session('lee', `/${s.id}/progress`, { positionMs: 600_000 });
+  await session('lee', `/${s.id}/stop`);
+  assert.deepEqual([(await second()).watched, (await second()).positionMs], [false, 600_000]);
+  await plexPlay('e2', 'episode', '1 hour');
+  await refreshPlays(db);
+  assert.deepEqual([(await second()).watched, (await second()).positionMs], [true, 600_000], 'watched, and the newer resume point is kept');
+  assert.deepEqual(await rings('lee'), [true], 'one ring for the person, not one per place they played it');
+  assert.equal(((await app.inject({ url: `/api/works/${show}/watchers`, headers: as('lee') })).json() as { userId: string }[]).filter((w) => w.userId === lee.id).length, 1);
+
+  // Marked unwatched: the ring empties though both plays stay in history, and an older finished play arriving now changes nothing.
+  await mark('lee', show, { watched: false, unitId: eps[1] });
+  assert.deepEqual(await rings('lee'), [false]);
+  await plexPlay('e2', 'episode', '2 hours');
+  await refreshPlays(db);
+  assert.equal((await second()).watched, false);
+  assert.deepEqual(await rings('lee'), [false]);
+
+  // A film Plex has that Muse had not matched when it was played: once it is matched, the play counts.
+  const { rows: [film2] } = await db.query(`insert into work (kind, title) values ('movie', 'Elephants Dream') returning id`);
+  await db.query(`insert into media_item (server_id, key, section_key, type, title) values ($1, 'm9', '1', 'movie', 'Elephants Dream')`, [srv.id]);
+  await plexPlay('m9', 'movie', '3 hours');
+  await refreshPlays(db);
+  assert.equal((await state('lee', film2.id)).watched, false);
+  await db.query(`update media_item set work_id = $2, match = 'manual' where server_id = $1 and key = 'm9'`, [srv.id, film2.id]);
+  assert.equal((await db.query(`select count(*)::int as n from watch_state_refold`)).rows[0].n, 1);
+  await refreshPlays(db);
+  assert.equal((await state('lee', film2.id)).watched, true);
+  await refreshPlays(db);
+  assert.equal((await db.query(`select count(*)::int as n from watch_state_refold`)).rows[0].n, 0, 'read twice, then done');
+});

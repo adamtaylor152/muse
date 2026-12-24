@@ -210,3 +210,28 @@ test('Play buttons: an episode from its season page, for someone who is not an a
   expect((await (await page.request.get('/api/me/play-target')).json()).target).toBe('muse');
   expect((await (await page.request.get(`/api/works/${show}/play`)).json())[0]).toMatchObject({ kind: 'muse' });
 });
+
+test('a stream Muse ended says why, and plays again only when asked', async ({ page }) => {
+  await open(page, film);
+  await playing(page);
+  await expect.poll(async () => ((await (await page.request.get('/api/playback/sessions')).json()) as unknown[]).length).toBeGreaterThan(0);
+  // What a playback rule (or an admin) does: the session is ended with a reason.
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  await db.query(`update playback_session set state = 'stopped', stopped_at = now(), end_message = 'Paused for a while, so the stream was closed.' where stopped_at is null`);
+  await db.end();
+
+  await page.keyboard.press('k'); // pause, and play again: the player hears of it at once
+  await expect(video(page)).toHaveJSProperty('paused', true);
+  await page.keyboard.press('k');
+  const panel = page.getByRole('alertdialog', { name: 'Playback stopped' });
+  await expect(panel).toContainText('Paused for a while, so the stream was closed.');
+  await expect(video(page)).toHaveJSProperty('paused', true);
+  await expect(panel.getByRole('button', { name: 'Keep watching' })).toBeFocused();
+
+  await panel.getByRole('button', { name: 'Keep watching' }).click();
+  await expect(panel).toBeHidden();
+  await playing(page);
+  await expect.poll(async () => ((await (await page.request.get('/api/playback/sessions')).json()) as { endMessage: string | null }[]).map((s) => s.endMessage)).toEqual([null]);
+});

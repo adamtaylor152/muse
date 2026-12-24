@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
 import { withinAllowed } from './library.ts';
-import { raise, resolve } from './jobs.ts';
+import { enqueue, raise, resolve, type HandlerMeta, type HandlerResult } from './jobs.ts';
 import { refreshPlays } from './plays.ts';
 import { applyPlexRatings } from './ratings.ts';
 import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
@@ -118,6 +118,7 @@ async function pushToPeers(db: pg.Pool, f: Fetch | undefined, userId: string, u:
   const jfList = items.filter((it) => it.serverKind === 'jellyfin' || it.serverKind === 'emby');
   let onPlex = false;
   let onJellyfin = false;
+  let failed = false; // a server was away or refused: worth trying again, unlike "sign in with Plex first"
   const notes: string[] = [];
   /** A whole show is marked as the show, not episode by episode. */
   const split = async (serverId: string, list: Item[]) => {
@@ -153,6 +154,7 @@ async function pushToPeers(db: pg.Pool, f: Fetch | undefined, userId: string, u:
         } catch (e) {
           if (e instanceof HttpError && e.status === 401) invalidateServerToken(token, f);
           if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+          failed = true;
           notes.push(`Marked in MUSE, but Plex didn’t take it: ${e.message}`);
         }
       }
@@ -175,24 +177,48 @@ async function pushToPeers(db: pg.Pool, f: Fetch | undefined, userId: string, u:
       } catch (e) {
         if (e instanceof HttpError && e.status === 404 && grouped.size > 1) continue; // user may belong to another JF/Emby server
         if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e;
+        failed = true;
         notes.push(`Marked in MUSE, but ${row.name} didn’t take it: ${e.message}`);
       }
     }
     onJellyfin = jfOk > 0;
   }
-  return { onPlex, onJellyfin, hasJellyfin: jfList.length > 0, notes };
+  return { onPlex, onJellyfin, hasJellyfin: jfList.length > 0, notes, failed };
 }
 
-/** Something became watched by being played in MUSE: the person's Plex and Jellyfin/Emby accounts are told. */
-export async function pushWatchedJob(db: pg.Pool, f: Fetch | undefined, payload: Record<string, unknown> | undefined) {
-  const { userId, workId, unitId } = (payload ?? {}) as { userId?: string; workId?: string; unitId?: string | null };
+/**
+ * Tells the person's Plex and Jellyfin/Emby accounts what MUSE now holds for a film, a show, a season or an episode:
+ * watched or not, as it is when the job runs (not when it was queued, so a mark changed back in between is not undone).
+ * Queued when something is finished in MUSE, and when Mark watched or unwatched did not reach a server. A server that
+ * is away fails the job, which the queue then tries again a few times, further apart (about a quarter of an hour in
+ * all); after that it is tried hourly until a day has passed since the mark, and then given up as failed. While it
+ * waits, the watched sync leaves that title's marks alone (see syncPlexWatched).
+ */
+export const PUSH_GIVE_UP_MS = 24 * 3_600_000;
+export async function pushWatchedJob(db: pg.Pool, f: Fetch | undefined, payload: Record<string, unknown> | undefined, meta?: HandlerMeta): Promise<HandlerResult> {
+  const { userId, workId, unitId, season, since } = (payload ?? {}) as { userId?: string; workId?: string; unitId?: string | null; season?: number; since?: number };
   if (!userId || !workId) return;
   const { u, kinds } = await linkedAccounts(db, userId);
-  const sel = unitId ? { unitId } : {};
+  const sel: Selection = { ...(unitId ? { unitId } : {}), ...(season !== undefined && season !== null ? { season } : {}) };
   const items = await serverItems(db, workId, { ...sel, kinds });
   if (!items.length) return;
-  const { notes } = await pushToPeers(db, f, userId, u, workId, sel, true, items);
-  if (notes.length) console.warn(`push-watched for ${userId}: ${notes.join(' ')}`);
+  const { rows } = await db.query<{ id: string; watched: boolean }>(
+    `select item_id as id, watched from watch_state where user_id = $1 and item_id = any ($2::uuid[])`, [userId, items.map((it) => it.unitId ?? it.workId)]);
+  const state = new Map(rows.map((r) => [r.id, r.watched]));
+  // Only what MUSE holds a state for; an episode it has never heard about is left as the server has it.
+  const parts = [true, false].map((watched) => ({ watched, list: items.filter((it) => state.get(it.unitId ?? it.workId) === watched) })).filter((p) => p.list.length);
+  let failed = false;
+  for (const p of parts) {
+    // Marked as a whole show only when every episode is in this part; otherwise episode by episode, so nothing MUSE
+    // holds no state for is touched (a selection with a unit never marks the whole show).
+    const out = await pushToPeers(db, f, userId, u, workId, p.list.length === items.length ? sel : { unitId: 'each' }, p.watched, p.list);
+    if (out.notes.length) console.warn(`push-watched for ${userId}: ${out.notes.join(' ')}`);
+    failed ||= out.failed;
+  }
+  if (!failed) return;
+  const lastTry = meta && meta.attempts >= meta.maxAttempts;
+  if (lastTry && since && Date.now() - since < PUSH_GIVE_UP_MS) return { rescheduleAfterMs: 3_600_000 };
+  throw new Error('A media server did not take the watched state; it will be tried again');
 }
 
 /**
@@ -260,7 +286,14 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     await markNative(db, me, targets.filter((t) => !onServer.has(t.unitId ?? t.workId)), watched);
     await refreshPlays(db);
 
-    const { onPlex, onJellyfin, hasJellyfin, notes } = await pushToPeers(db, f, me.id, u, req.params.id, sel, watched, items);
+    const { onPlex, onJellyfin, hasJellyfin, notes, failed } = await pushToPeers(db, f, me.id, u, req.params.id, sel, watched, items);
+    // A server that was away hears of it later: the job sends whatever the state is by then.
+    if (failed) {
+      const part = sel.unitId ?? (sel.season !== undefined ? `s${sel.season}` : 'all');
+      await enqueue(db, 'push-watched', { userId: me.id, workId: req.params.id, since: Date.now(), ...(sel.unitId ? { unitId: sel.unitId } : {}), ...(sel.season !== undefined ? { season: sel.season } : {}) },
+        { dedupeKey: `push-watched:${me.id}:${req.params.id}:${part}`, runAfter: new Date(Date.now() + 60_000) });
+      notes.push('MUSE will try again shortly.');
+    }
 
     if (!watched && (onPlex || onJellyfin)) {
       const accounts = [u.plexId, u.jellyfinId].filter((a): a is string => Boolean(a));
@@ -337,6 +370,9 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
           const gone = await db.query(
             `delete from play_event e using media_item mi where e.server_id = $1 and e.session = 'manual:' || $2 || ':' || e.item_key
                and mi.server_id = e.server_id and mi.key = e.item_key and mi.section_key = any($3) and not (e.item_key = any($4))
+               -- A mark of theirs that is still on its way to this server (it was away) is not one the server took back.
+               and not exists (select 1 from job j where j.kind = 'push-watched' and j.status in ('queued', 'running')
+                                and j.payload->>'userId' = $2 and j.payload->>'workId' = mi.work_id::text)
              returning mi.work_id as "workId", mi.unit_id as "unitId"`,
             [row.id, u.id, read, keys]);
           await markPeerSeen(db, u.id, row.id, keys, keys.map((k) => seen.get(k) ?? null));
@@ -401,6 +437,9 @@ export async function syncPlexWatched(db: pg.Pool, f?: Fetch, onlyUserId?: strin
           const gone = await db.query(
             `delete from play_event e using media_item mi where e.server_id = $1 and e.session = 'manual:' || $2 || ':' || e.item_key
                and mi.server_id = e.server_id and mi.key = e.item_key and mi.type in ('movie', 'episode') and not (e.item_key = any($3))
+               -- A mark of theirs that is still on its way to this server (it was away) is not one the server took back.
+               and not exists (select 1 from job j where j.kind = 'push-watched' and j.status in ('queued', 'running')
+                                and j.payload->>'userId' = $2 and j.payload->>'workId' = mi.work_id::text)
              returning mi.work_id as "workId", mi.unit_id as "unitId"`,
             [row.id, u.id, keys],
           );

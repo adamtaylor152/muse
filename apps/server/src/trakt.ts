@@ -450,9 +450,10 @@ type Nested = { ids?: { tmdb?: number }; seasons?: { number: number; episodes?: 
 /** Trakt's `not_found`: what it was sent, as sent. A known show's unknown season or episode comes back nested under the show. */
 type NotFound = { movies?: { ids?: { tmdb?: number } }[]; shows?: Nested[]; seasons?: Nested[]; episodes?: Nested[] };
 const BATCH = 500;
+const MUSE_SERVER = '00000000-0000-0000-0000-000000000000';
 
 /**
- * Sends this person's finished plays (from Plex or Jellyfin, matched to a TMDB title) to their Trakt history, oldest
+ * Sends this person's finished plays (in Muse's own player, on Plex or on Jellyfin, matched to a TMDB title) to their Trakt history, oldest
  * first, once each. Only for people who turned it on, and only plays since then (or all, if they chose that).
  */
 export async function sendTraktHistory(db: pg.Pool, t: TraktClient, userId: string) {
@@ -462,16 +463,17 @@ export async function sendTraktHistory(db: pg.Pool, t: TraktClient, userId: stri
     const { rows } = await db.query<Watched>(
       // A play's key is who, what and when it started: its id (the smallest session) can change when a later session
       // merges into it, its start can't.
-      `select h.server_id, h.account || ':' || h.item_key || ':' || (extract(epoch from h.started_at) * 1000000)::bigint as key,
+      // Plays in Muse's own player have no media server: they are kept under the all-zero id (trakt_history_sent.server_id is not null).
+      `select coalesce(h.server_id, '${MUSE_SERVER}') as server_id, h.account || ':' || h.item_key || ':' || (extract(epoch from h.started_at) * 1000000)::bigint as key,
          coalesce(h.show_title, h.title, '') as title, h.media_type, h.season, h.episode, coalesce(h.stopped_at, h.started_at) as watched_at, tmdb.value::int as tmdb
        from play_history h
-       join app_user u on u.id = $1 and h.account in (u.plex_id, u.jellyfin_id)
+       join app_user u on u.id = $1 and h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
        join identity i on i.user_id = u.id and i.provider = 'trakt' and i.token is not null and i.history_from is not null
        cross join lateral (select e.value from external_id e where e.work_id = h.work_id and e.provider = 'tmdb' and e.status = 'current'
                            and e.namespace = case when h.media_type = 'movie' then 'movie' else 'tv' end limit 1) tmdb
        where h.complete and h.started_at >= i.history_from
          and (h.media_type = 'movie' or (h.media_type = 'episode' and h.season is not null and h.episode is not null))
-         and not exists (select 1 from trakt_history_sent s where s.user_id = $1 and s.server_id = h.server_id and s.play_id = h.account || ':' || h.item_key || ':' || (extract(epoch from h.started_at) * 1000000)::bigint)
+         and not exists (select 1 from trakt_history_sent s where s.user_id = $1 and s.server_id = coalesce(h.server_id, '${MUSE_SERVER}') and s.play_id = h.account || ':' || h.item_key || ':' || (extract(epoch from h.started_at) * 1000000)::bigint)
        order by h.started_at, h.season, h.episode limit ${BATCH}`, [userId]);
     if (!rows.length) break;
     const at = (r: Watched) => new Date(r.watched_at).toISOString();

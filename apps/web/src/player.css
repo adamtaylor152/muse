@@ -79,6 +79,13 @@
 }
 .pl-notice button { background: none; border: 0; padding: 0; color: var(--text); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 
+/* Muse stopped the stream: why, and what to do next */
+.pl-halted {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(30rem, calc(100% - 2rem));
+  padding: 1.1rem 1.25rem; background: var(--pl-band); border: 1px solid var(--pl-line); border-radius: 4px;
+}
+.pl-halted p { margin: 0 0 0.9rem; font-size: 1rem; line-height: 1.45; }
+
 /* Buttons with words */
 .pl-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .pl-btn {

@@ -259,11 +259,20 @@ test('Trakt history: opted in, finished plays go to Trakt once each; from now on
   await sendAllTraktHistory(db, t);
   assert.deepEqual(historyPosts[1]!.movies, [{ ids: { tmdb: 550 }, watched_at: '2020-01-01T20:00:00.000Z' }], 'the past too, when asked, by its current TMDB ID');
 
+  // A film finished in Muse's own player (no media server) goes too, once.
+  await db.query(`insert into play_event (server_id, session, item_key, account, media_type, title, work_id, state, position_ms, duration_ms, source, at)
+    values (null, 'native-1', $1::text, $2, 'movie', 'x', $1::uuid, 'stopped', 1000, 1000, 'live', $3)`, [fight, `muse:${kidId}`, new Date(Date.now() + 90_000).toISOString()]);
+  await refreshPlays(db);
+  await sendAllTraktHistory(db, t);
+  assert.deepEqual(historyPosts[2]!.movies.map((m) => m.ids.tmdb), [550]);
+  await sendAllTraktHistory(db, t);
+  assert.equal(historyPosts.length, 3, 'sent once');
+
   assert.deepEqual((await as('PUT', '/api/me/trakt/history', { enabled: false })).json(), { history: false });
   await play('later', 'p-kid', 'movie', fight, new Date(Date.now() + 120_000).toISOString(), { source: 'plex_history' });
   await refreshPlays(db);
   await sendAllTraktHistory(db, t);
-  assert.equal(historyPosts.length, 2, 'off: nothing more is sent');
+  assert.equal(historyPosts.length, 3, 'off: nothing more is sent');
   await app.close();
 });
 
