@@ -26,28 +26,28 @@ export type QualityPack = {
 const NO_LOW_QUALITY_SOURCES = { telesync: 'never', cam: 'never' } as const;
 
 const COMMON_VIDEO_TRAP_RULES: NonNullable<QualityTarget['customRules']> = [
-  { pattern: '\\b(?:BDMV|BR-?DISK|BDISO|DVD-?R|COMPLETE\\.?BLURAY)\\b', rule: 'never', label: 'Block raw disc images (BR-DISK)' },
-  { pattern: '\\b(?:3D|HSBS|SBS|H-?OU|Half-?OU)\\b', rule: 'never', label: 'Block 3D encodes' },
-  { pattern: '\\b(?:AI[\\s._-]?Upscal|Upscaled)\\b', rule: 'never', label: 'Block AI upscales' },
-  { pattern: '\\b(?:DV|DoVi|Dolby[\\s._-]?Vision)\\b(?!.*HDR)', rule: 'avoid', label: 'Avoid DV-only without HDR10 fallback' },
+  { pattern: '\\b(?:BDMV|BR-?DISK|BDISO|DVD-?R|COMPLETE\\.?BLURAY)\\b', rule: 'never', label: 'Block raw disc images' },
+  { pattern: '\\b(?:3D|HSBS|SBS|H-?OU|Half-?OU)\\b', rule: 'never', label: 'Block 3D' },
+  { pattern: '\\b(?:AI[\\s._-]?Upscal|Upscaled)\\b', rule: 'never', label: 'Block upscaled video' },
+  { pattern: '\\b(?:DV|DoVi|Dolby[\\s._-]?Vision)\\b(?!.*HDR)', rule: 'avoid', label: 'Avoid Dolby Vision without HDR10' },
 ];
 
 const STRICT_DV_TRAP_RULES: NonNullable<QualityTarget['customRules']> = [
   ...COMMON_VIDEO_TRAP_RULES.slice(0, 3),
-  { pattern: '\\b(?:DV|DoVi|Dolby[\\s._-]?Vision)\\b(?!.*HDR)', rule: 'never', label: 'Reject DV-only without HDR10 fallback' },
+  { pattern: '\\b(?:DV|DoVi|Dolby[\\s._-]?Vision)\\b(?!.*HDR)', rule: 'never', label: 'Block Dolby Vision without HDR10' },
 ];
 
 export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
   {
     id: 'trash-4k-remux-hdr',
-    name: 'TRaSH 4K Remux HDR/DV',
+    name: '4K remux with HDR',
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
-    tagline: 'Reference-grade 4K Blu-ray remuxes with lossless audio and HDR/DV safety.',
-    description: 'Prioritizes untouched 2160p Remux releases with Dolby Vision + HDR10 fallback and lossless TrueHD Atmos / DTS-HD MA audio while blocking 3D, upscales, and raw disc images.',
-    highlights: ['2160p Remux + Bluray', 'TrueHD Atmos / DTS-HD MA', 'DV w/ HDR10 guard', 'Blocks 3D & upscales'],
+    tagline: 'Untouched 4K disc copies with lossless audio. The largest files.',
+    description: 'Prefers untouched 4K disc copies with Dolby Vision that falls back to HDR10 and lossless Dolby TrueHD Atmos or DTS-HD MA audio. Blocks 3D, upscaled video and raw disc images.',
+    highlights: ['4K remux or Blu-ray', 'Lossless Atmos or DTS-HD MA', 'Dolby Vision only with HDR10', 'Blocks 3D and upscales'],
     target: {
-      name: 'TRaSH 4K Remux HDR/DV',
+      name: '4K remux with HDR',
       kind: 'video',
       resolutions: { '2160p': 'prefer', '1080p': 'prefer', '720p': 'never', '576p': 'never', '480p': 'never' },
       sources: { remux: 'prefer', bluray: 'prefer', webdl: 'prefer', webrip: 'avoid', hdtv: 'never', dvd: 'never', ...NO_LOW_QUALITY_SOURCES },
@@ -62,20 +62,20 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
       customRules: [
         ...COMMON_VIDEO_TRAP_RULES,
         { pattern: '\\bIMAX(?:[\\s._-]?Enhanced)?\\b', rule: 'prefer', label: 'Prefer IMAX Enhanced' },
-        { pattern: '\\bHybrid\\b', rule: 'prefer', label: 'Prefer Hybrid DV+HDR10 releases' },
+        { pattern: '\\bHybrid\\b', rule: 'prefer', label: 'Prefer hybrid releases (Dolby Vision and HDR10)' },
       ],
     },
   },
   {
     id: 'trash-4k-webdl',
-    name: 'TRaSH 4K Streaming (WEB-DL)',
+    name: '4K streaming quality',
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
-    tagline: 'Crisp 4K HDR/DV streaming releases without 70 GB remux storage overhead.',
-    description: 'Targets 2160p WEB-DL and Bluray encodes from top streaming services (ATVP, AMZN, DSNP, NF, MAX) with Dolby Digital Plus Atmos / TrueHD while rejecting remuxes and DV-only releases without HDR10 fallback.',
-    highlights: ['2160p WEB-DL / Bluray', 'ATVP / AMZN / DSNP / NF', 'No 70GB remux bloat', 'Blocks 3D & DV-only'],
+    tagline: '4K HDR from streaming services, without the size of a remux.',
+    description: 'Prefers 4K releases taken from streaming services and 4K Blu-ray encodes, with Dolby Digital Plus Atmos or TrueHD audio. Blocks remuxes and Dolby Vision releases with no HDR10 fallback.',
+    highlights: ['4K streaming or Blu-ray', 'Major streaming services', 'No remux-sized files', 'Blocks 3D and Dolby Vision without HDR10'],
     target: {
-      name: 'TRaSH 4K Streaming (WEB-DL)',
+      name: '4K streaming quality',
       kind: 'video',
       resolutions: { '2160p': 'prefer', '1080p': 'prefer', '720p': 'never', '576p': 'never', '480p': 'never' },
       sources: { webdl: 'prefer', bluray: 'prefer', webrip: 'prefer', web: 'prefer', remux: 'never', hdtv: 'never', dvd: 'never', ...NO_LOW_QUALITY_SOURCES },
@@ -96,14 +96,14 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
   },
   {
     id: 'trash-1080p-webdl',
-    name: 'TRaSH 1080p Streaming & Bluray',
+    name: '1080p streaming and Blu-ray',
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
-    tagline: 'Daily-driver 1080p profile for fast Direct Play across every TV and mobile client.',
-    description: 'Balances picture quality and storage with trusted 1080p WEB-DL and Bluray releases, top streaming sources, DDP/DD Direct-Play audio, and strict blocking of low-quality sources and raw disc images.',
-    highlights: ['1080p WEB-DL + Bluray', 'Direct-Play friendly audio', 'Top streaming sources', 'Blocks low-quality sources'],
+    tagline: '1080p that plays directly on every TV and phone.',
+    description: 'Balances picture quality and disk space: 1080p releases from streaming services and Blu-ray, with audio most players handle without converting. Blocks low-quality sources and raw disc images.',
+    highlights: ['1080p streaming or Blu-ray', 'Audio that plays directly', 'Major streaming services', 'Blocks low-quality sources'],
     target: {
-      name: 'TRaSH 1080p Streaming & Bluray',
+      name: '1080p streaming and Blu-ray',
       kind: 'video',
       resolutions: { '1080p': 'prefer', '720p': 'prefer', '2160p': 'never', '576p': 'never', '480p': 'never' },
       sources: { webdl: 'prefer', bluray: 'prefer', webrip: 'prefer', web: 'prefer', hdtv: 'avoid', dvd: 'never', remux: 'never', ...NO_LOW_QUALITY_SOURCES },
@@ -120,14 +120,14 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
   },
   {
     id: 'trash-anime-dual',
-    name: 'TRaSH Anime Dual-Audio & Fansubs',
+    name: 'Anime with dual audio',
     version: BUILTIN_PACKS_VERSION,
     category: 'anime',
-    tagline: 'Bluray/WEB-DL anime with Dual-Audio preference and hardsub blocking.',
-    description: 'Built for seasonal and completed anime libraries: prefers Dual-Audio and Uncensored releases, blocks hardsubs, and discourages dub-only releases.',
-    highlights: ['Dual-Audio + Original JP', 'Prefers Uncensored', 'Blocks hardsubs · avoids dub-only'],
+    tagline: 'Anime that prefers Japanese plus a dub, and blocks burned-in subtitles.',
+    description: 'For anime libraries: prefers releases with both the original Japanese and a dubbed track, and uncensored ones. Blocks burned-in subtitles and avoids dub-only releases.',
+    highlights: ['Prefers Japanese and dubbed audio', 'Prefers uncensored', 'Blocks burned-in subtitles', 'Avoids dub-only'],
     target: {
-      name: 'TRaSH Anime Dual-Audio & Fansubs',
+      name: 'Anime with dual audio',
       kind: 'video',
       resolutions: { '1080p': 'prefer', '2160p': 'prefer', '720p': 'prefer', '576p': 'never', '480p': 'never' },
       sources: { bluray: 'prefer', webdl: 'prefer', webrip: 'prefer', web: 'prefer', hdtv: 'avoid', dvd: 'avoid', ...NO_LOW_QUALITY_SOURCES },
@@ -138,23 +138,23 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
       criteriaOrder: ['resolution', 'source', 'releaseGroup', 'customRules', 'language', 'videoCodec', 'audio', 'hdr', 'streamingService', 'edition', 'indexer', 'size'],
       customRules: [
         ...COMMON_VIDEO_TRAP_RULES,
-        { pattern: '\\bDual[\\s._-]?Audio\\b', rule: 'prefer', label: 'Prefer Dual-Audio' },
-        { pattern: '\\bUncensored\\b', rule: 'prefer', label: 'Prefer Uncensored' },
-        { pattern: '\\b(?:Hardsub|Hardcoded|HS)\\b', rule: 'never', label: 'Block hardsubbed releases' },
-        { pattern: '\\b(?:Dub|Dubbed)\\b(?!.*Dual)', rule: 'avoid', label: 'Avoid English-dub-only without Dual-Audio' },
+        { pattern: '\\bDual[\\s._-]?Audio\\b', rule: 'prefer', label: 'Prefer dual audio' },
+        { pattern: '\\bUncensored\\b', rule: 'prefer', label: 'Prefer uncensored' },
+        { pattern: '\\b(?:Hardsub|Hardcoded|HS)\\b', rule: 'never', label: 'Block burned-in subtitles' },
+        { pattern: '\\b(?:Dub|Dubbed)\\b(?!.*Dual)', rule: 'avoid', label: 'Avoid dub-only releases' },
       ],
     },
   },
   {
     id: 'trash-hires-music',
-    name: 'Audiophile Lossless & Hi-Res Music',
+    name: 'Lossless and hi-res music',
     version: BUILTIN_PACKS_VERSION,
     category: 'music',
-    tagline: 'Requires lossless 24-bit Hi-Res or 16-bit FLAC/ALAC/WAV masters, rejecting lossy formats and bootlegs.',
-    description: 'Requires lossless WEB/CD masters in FLAC 24-bit, FLAC, ALAC, or WAV so lossy MP3/AAC/Opus releases never qualify, while avoiding vinyl rips and blocking bootlegs.',
-    highlights: ['Requires FLAC / ALAC / WAV', '24-bit Hi-Res prioritized', 'Blocks all lossy releases', 'Avoids bootlegs'],
+    tagline: 'Lossless music only, hi-res first.',
+    description: 'Accepts only lossless releases (FLAC, including 24-bit, ALAC or WAV), so MP3, AAC and Opus never qualify. Prefers digital and CD sources, avoids vinyl rips and blocks bootlegs.',
+    highlights: ['FLAC, ALAC or WAV only', '24-bit hi-res first', 'Blocks lossy formats', 'Blocks bootlegs'],
     target: {
-      name: 'Audiophile Lossless & Hi-Res Music',
+      name: 'Lossless and hi-res music',
       kind: 'music',
       audio: {
         'flac-24bit': 'must', flac: 'must', alac: 'must', wav: 'must',
@@ -164,10 +164,10 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
       upgrade: { until: { audio: 'flac-24bit' }, stopAfterDays: 60 },
       criteriaOrder: ['audio', 'customRules', 'releaseGroup', 'indexer', 'size'],
       customRules: [
-        { pattern: '\\b(?:24[\\s._-]?bit|Hi-?Res|24-?(?:96|192|88|48))\\b', rule: 'prefer', label: 'Prefer 24-bit Hi-Res masters' },
-        { pattern: '\\b(?:WEB|CD)\\b', rule: 'prefer', label: 'Prefer clean WEB/CD sources' },
-        { pattern: '\\b(?:Bootleg|Cassette|Radio[\\s._-]?Rip)\\b', rule: 'never', label: 'Block bootlegs & radio rips' },
-        { pattern: '\\bVinyl\\b', rule: 'avoid', label: 'Avoid noisy vinyl rips when digital exists' },
+        { pattern: '\\b(?:24[\\s._-]?bit|Hi-?Res|24-?(?:96|192|88|48))\\b', rule: 'prefer', label: 'Prefer 24-bit hi-res' },
+        { pattern: '\\b(?:WEB|CD)\\b', rule: 'prefer', label: 'Prefer digital and CD sources' },
+        { pattern: '\\b(?:Bootleg|Cassette|Radio[\\s._-]?Rip)\\b', rule: 'never', label: 'Block bootlegs and radio rips' },
+        { pattern: '\\bVinyl\\b', rule: 'avoid', label: 'Avoid vinyl rips' },
       ],
     },
   },
@@ -177,7 +177,13 @@ const VALID_CRITERIA = new Set<string>(DEFAULT_ORDER);
 const VALID_CATEGORIES = new Set(['movies-tv', 'anime', 'music']);
 
 /** Validates and normalizes a remote Aggregator pack so malformed entries cannot break UI or quality evaluation. */
-function normalizePack(raw: unknown, fallbackVersion: string): QualityPack | null {
+/** A rule keeps the aggregator's pattern and verdict; its label is Muse's wherever Muse ships a rule with the same pattern. */
+function ownWords(theirs: QualityTarget, ours: QualityTarget): QualityTarget {
+  const label = new Map((ours.customRules ?? []).map((r) => [r.pattern, r.label]));
+  return { ...theirs, name: ours.name, ...(theirs.customRules ? { customRules: theirs.customRules.map((r) => ({ ...r, label: label.get(r.pattern) ?? r.label })) } : {}) };
+}
+
+export function normalizePack(raw: unknown, fallbackVersion: string): QualityPack | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== 'string' || !r.id.trim() || typeof r.name !== 'string' || !r.name.trim()) return null;
@@ -202,15 +208,19 @@ function normalizePack(raw: unknown, fallbackVersion: string): QualityPack | nul
     ? (r.category as QualityPack['category'])
     : 'movies-tv';
   const highlights = Array.isArray(r.highlights) ? r.highlights.filter((h): h is string => typeof h === 'string') : [];
+  // The words people read for a rule set Muse ships are Muse's own, whatever the aggregator sends: its copies are
+  // older, carry a third-party prefix and can name release groups. Rules and versions still come from the aggregator.
+  const id = r.id.trim();
+  const own = BUILTIN_QUALITY_PACKS.find((p) => p.id === id);
   return {
-    id: r.id.trim(),
-    name: r.name.trim(),
+    id,
+    name: own?.name ?? r.name.trim(),
     version,
     category,
-    tagline: typeof r.tagline === 'string' ? r.tagline : '',
-    description: typeof r.description === 'string' ? r.description : '',
-    highlights,
-    target: t as QualityTarget,
+    tagline: own?.tagline ?? (typeof r.tagline === 'string' ? r.tagline : ''),
+    description: own?.description ?? (typeof r.description === 'string' ? r.description : ''),
+    highlights: own?.highlights ?? highlights,
+    target: own ? ownWords(t as QualityTarget, own.target) : (t as QualityTarget),
   };
 }
 

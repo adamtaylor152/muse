@@ -2657,13 +2657,13 @@ export const DEFAULT_NAMING: NamingFormat = {
 
 export const NAMING_PRESETS: Record<string, { label: string; description: string; format: NamingFormat }> = {
   standard: {
-    label: 'Clean & readable (default)',
-    description: 'Simple, clean folder and file names with quality tags.',
+    label: 'Plain names (the default)',
+    description: 'Title and year, with the quality at the end of the file name.',
     format: { ...DEFAULT_NAMING },
   },
   plex: {
-    label: 'Plex recommended ({tmdb-id})',
-    description: 'Embeds {tmdb-...} / {tvdb-...} and {edition-...} tags so Plex never misidentifies a title.',
+    label: 'Names Plex recognises',
+    description: 'Adds the TMDB or TVDB id and the edition in the form Plex reads, so Plex matches each title correctly.',
     format: {
       movieFolder: '{title} ({year}) {tmdb-{tmdbId}}',
       movieFile: '{title} ({year}) {tmdb-{tmdbId}} {edition-{edition}} [{quality}]',
@@ -2676,8 +2676,8 @@ export const NAMING_PRESETS: Record<string, { label: string; description: string
     },
   },
   jellyfin: {
-    label: 'Jellyfin / Emby ([tmdbid-id])',
-    description: 'Uses official Jellyfin bracket ID tags so metadata matches instantly.',
+    label: 'Names Jellyfin and Emby recognise',
+    description: 'Adds the TMDB or TVDB id in the bracket form Jellyfin and Emby read, so each title matches correctly.',
     format: {
       movieFolder: '{title} ({year}) [tmdbid-{tmdbId}]',
       movieFile: '{title} ({year}) [tmdbid-{tmdbId}] - [{quality}]',
@@ -2690,8 +2690,8 @@ export const NAMING_PRESETS: Record<string, { label: string; description: string
     },
   },
   muse: {
-    label: 'Muse 360 + Jellyfin / Plex ({muse-id})',
-    description: 'Embeds canonical {muse-{museId}} tags for permanent, zero-ambiguity identification across Muse 360, Jellyfin, and Plex.',
+    label: 'Names with a Muse id',
+    description: 'Adds the Muse id to each folder and file, so Muse always knows which title a file belongs to, even if the title or year in the name changes.',
     format: {
       movieFolder: '{title} ({year}) {muse-{museId}}',
       movieFile: '{title} ({year}) {muse-{museId}} [{quality}]',
@@ -2704,8 +2704,8 @@ export const NAMING_PRESETS: Record<string, { label: string; description: string
     },
   },
   mediainfo: {
-    label: 'Full MediaInfo & release group',
-    description: 'Includes resolution, HDR, video/audio codecs, channels, edition, and release group (TRaSH style).',
+    label: 'Names with full media details',
+    description: 'Adds the quality, video and audio formats, channels, edition and release group to the file name.',
     format: {
       movieFolder: '{title} ({year}) {tmdb-{tmdbId}}',
       movieFile: '{title} ({year}) {edition-{edition}} [{quality} {videoCodec} {audioCodec} {audioChannels}]-{releaseGroup}',
