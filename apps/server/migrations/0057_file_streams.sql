@@ -33,7 +33,8 @@ create table file_stream (
   primary key (file_id, idx)
 );
 
--- Presentation times (ms) of the main video stream's keyframes, ascending: where segments can be cut without re-encoding.
+-- Presentation times of the main video stream's keyframes, in ms from the start of the file, ascending: where
+-- segments can be cut without re-encoding.
 create table file_keyframes (
   file_id    uuid primary key references file (id) on delete cascade,
   stream_idx int not null,
@@ -43,19 +44,27 @@ create table file_keyframes (
 
 alter table file
   add column duration_ms            bigint,
-  add column streams_probed_at      timestamptz, -- null: stream rows are missing or stale
+  add column streams_probed_at      timestamptz, -- null: stream rows are missing (never probed, or the file was replaced)
   add column keyframes_indexed_at   timestamptz, -- null: keyframes still to index (set without a row when there is no video)
-  add column stream_probe_failed_at timestamptz; -- last time ffprobe could not read the file; retried daily
--- What the backfill sweep still has to visit.
-create index file_streams_pending on file (id) where streams_probed_at is null or keyframes_indexed_at is null;
+  add column stream_probe_failed_at timestamptz, -- last time ffprobe could not read the file
+  add column stream_probe_failures  int not null default 0; -- in a row; each one doubles the wait before the next try
+-- What the background sweep still has to visit, newest files first.
+create index file_streams_unprobed on file (imported_at desc) where streams_probed_at is null;
+create index file_keyframes_unindexed on file (imported_at desc) where keyframes_indexed_at is null;
 
--- A file replaced in place (same path, new size or mtime) by any writer has stale tracks: send it back to the sweep.
+-- A file replaced in place (same path, new size or mtime) by any writer no longer has the tracks and keyframes on
+-- record: drop them, so nothing is served for the old file, and send it back to the sweep. A first mtime for a file
+-- that had none (imports from other apps record size only) is not a replacement.
 create function file_streams_stale() returns trigger language plpgsql as $$
 begin
-  if new.size is distinct from old.size or new.mtime is distinct from old.mtime then
+  if new.size is distinct from old.size or (old.mtime is not null and new.mtime is distinct from old.mtime) then
+    delete from file_stream where file_id = new.id;
+    delete from file_keyframes where file_id = new.id;
     new.streams_probed_at := null;
     new.keyframes_indexed_at := null;
     new.stream_probe_failed_at := null;
+    new.stream_probe_failures := 0;
+    new.duration_ms := null;
   end if;
   return new;
 end $$;

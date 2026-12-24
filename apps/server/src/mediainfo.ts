@@ -178,9 +178,16 @@ export function videoHdr(video: FfprobeStream): Hdr[] | undefined {
   return transfer && SDR_TRANSFERS.has(transfer) ? [] : undefined;
 }
 
-/** Cover art and thumbnails travel as video streams; they are not something to play. */
-export const isPictureStream = (s: FfprobeStream) =>
-  s.codec_type === 'video' && (Boolean(s.disposition?.attached_pic) || s.codec_name === 'mjpeg' || s.codec_name === 'png');
+/**
+ * Cover art and thumbnails travel as video streams; they are not something to play. A still-image codec only counts
+ * as a picture next to real video: a camera clip whose only video stream is MJPEG is a film.
+ */
+export function isPictureStream(s: FfprobeStream, all: FfprobeStream[]): boolean {
+  if (s.codec_type !== 'video') return false;
+  if (s.disposition?.attached_pic) return true;
+  const still = (x: FfprobeStream) => x.codec_name === 'mjpeg' || x.codec_name === 'png';
+  return still(s) && all.some((x) => x.codec_type === 'video' && !x.disposition?.attached_pic && !still(x));
+}
 export const isTextSubtitle = (codec?: string) => TEXT_SUB_CODECS.has((codec ?? '').toLowerCase());
 export const isAtmos = (s: FfprobeStream) => /atmos|joc/i.test(s.profile ?? '');
 

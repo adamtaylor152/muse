@@ -53,16 +53,17 @@ function bitDepth(s: FfprobeStream): number | null {
   const raw = int(s.bits_per_raw_sample) || int(s.bits_per_sample);
   if (raw) return raw;
   if (s.codec_type !== 'video' || !s.pix_fmt) return null;
-  const m = s.pix_fmt.match(/p(\d\d)(?:le|be)?$/); // yuv420p10le → 10
+  const m = s.pix_fmt.match(/(?:p|p0|gray)(\d\d)(?:le|be)?$/); // yuv420p10le, p010le, gray10le → 10; nv12, yuv420p → 8
   return m ? Number(m[1]) : 8;
 }
 
 /** One entry per playable video, audio and subtitle stream, in container order. Cover art, attachments and data are left out. */
 export function parseStreams(raw: FfprobeOutput): FileStream[] {
   const out: FileStream[] = [];
-  (raw.streams ?? []).forEach((s, position) => {
+  const all = raw.streams ?? [];
+  all.forEach((s, position) => {
     const kind = s.codec_type;
-    if ((kind !== 'video' && kind !== 'audio' && kind !== 'subtitle') || isPictureStream(s)) return;
+    if ((kind !== 'video' && kind !== 'audio' && kind !== 'subtitle') || isPictureStream(s, all)) return;
     const tags = Object.fromEntries(Object.entries(s.tags ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
     const language = text(tags.language)?.toLowerCase() ?? null;
     const video = kind === 'video';
@@ -104,16 +105,24 @@ const STREAM_COLS = `idx, kind, codec, profile, level, language, title, is_defau
   channels, channel_layout as "channelLayout", sample_rate as "sampleRate", atmos, is_text as "isText",
   is_hearing_impaired as "isHearingImpaired"`;
 
-/** Replaces a file's stream rows with what ffprobe just reported. Keyframes are indexed later by the sweep. */
-export async function saveFileStreams(db: pg.Pool, fileId: string, raw: FfprobeOutput): Promise<FileStream[]> {
+/**
+ * Replaces a file's stream rows with what ffprobe just reported. The keyframe index is left alone: a file that changed
+ * on disk has already lost it (the file_streams_stale trigger), and re-probing an unchanged file must not throw away
+ * an index that took a full read of the file to build. Returns null when the file row is gone.
+ */
+export async function saveFileStreams(db: pg.Pool, fileId: string, raw: FfprobeOutput): Promise<FileStream[] | null> {
   const streams = parseStreams(raw);
   const duration = num(raw.format?.duration);
   const hasVideo = streams.some((s) => s.kind === 'video');
   const c = await db.connect();
   try {
     await c.query('begin');
+    // One writer per file at a time (a scan and the sweep can both reach it).
+    if (!(await c.query(`select 1 from file where id = $1 for update`, [fileId])).rowCount) {
+      await c.query('rollback');
+      return null;
+    }
     await c.query(`delete from file_stream where file_id = $1`, [fileId]);
-    await c.query(`delete from file_keyframes where file_id = $1`, [fileId]);
     await c.query(
       `insert into file_stream (file_id, idx, kind, codec, profile, level, language, title, is_default, is_forced, bit_rate,
          width, height, bit_depth, frame_rate, pix_fmt, color_transfer, color_primaries, hdr, dv_profile,
@@ -129,9 +138,10 @@ export async function saveFileStreams(db: pg.Pool, fileId: string, raw: FfprobeO
       [fileId, JSON.stringify(streams)],
     );
     // No video stream (music, audio-only): there are no keyframes to index, so the file is complete now.
+    if (!hasVideo) await c.query(`delete from file_keyframes where file_id = $1`, [fileId]);
     await c.query(
-      `update file set streams_probed_at = now(), stream_probe_failed_at = null, duration_ms = $2,
-              keyframes_indexed_at = case when $3 then null else now() end
+      `update file set streams_probed_at = now(), stream_probe_failed_at = null, stream_probe_failures = 0, duration_ms = $2,
+              keyframes_indexed_at = case when $3 then keyframes_indexed_at else now() end
         where id = $1`,
       [fileId, duration !== null && duration > 0 ? Math.round(duration * 1000) : null, hasVideo],
     );
@@ -145,55 +155,73 @@ export async function saveFileStreams(db: pg.Pool, fileId: string, raw: FfprobeO
   return streams;
 }
 
-/** Probes one file, stores its stream rows and returns the summary MediaInfo that file.facts keeps. */
+/**
+ * Probes one file, stores its stream rows and returns the summary MediaInfo that file.facts keeps. A failure to store
+ * the rows does not fail the probe: the sweep comes back for them.
+ */
 export async function probeFileStreams(db: pg.Pool, file: { id: string; path: string }, runner?: ProbeRunner): Promise<MediaInfo | null> {
   const raw = await probeRaw(file.path, runner);
   if (!raw) return null;
-  await saveFileStreams(db, file.id, raw);
+  await saveFileStreams(db, file.id, raw).catch(() => undefined);
   return parseFfprobeOutput(raw);
 }
 
+/** MUSE_KEYFRAME_INDEX=off skips the background keyframe pass (it reads every video file once); tracks are still read. */
+export const keyframeIndexEnabled = () => process.env.MUSE_KEYFRAME_INDEX !== 'off';
+
 // ponytail: lists every packet of the video stream, so ffprobe reads the whole file once (minutes for a large remux on a
-// slow disk). It runs in the background, one file at a time; read the container's own cue/sample tables if that hurts.
+// slow disk). It runs in the background, one file at a time, newest files first; read the container's own cue/sample
+// tables, or index on first play, if that hurts.
 const defaultKeyframeRunner: KeyframeRunner = (filePath, streamIdx) => new Promise((resolve) => {
   const child = spawn(
     resolveBin('ffprobe'),
-    ['-v', 'error', '-select_streams', String(streamIdx), '-show_entries', 'packet=pts_time,flags', '-of', 'csv=p=0', filePath],
+    ['-v', 'error', '-select_streams', String(streamIdx), '-show_entries', 'packet=pts_time,dts_time,flags:format=start_time', '-of', 'csv=p=1', filePath],
     { stdio: ['ignore', 'pipe', 'ignore'], timeout: 30 * 60_000 },
   );
+  const kill = () => child.kill();
+  process.once('exit', kill); // do not leave a half-hour read running after Muse stops
   const times: number[] = [];
+  let start = 0;
   createInterface({ input: child.stdout }).on('line', (line) => {
-    const [pts, flags] = line.split(',');
-    if (!flags?.startsWith('K')) return;
-    const t = Number(pts);
+    const [section, a, b, flags] = line.split(',');
+    if (section === 'format') { start = Number(a) || 0; return; }
+    if (section !== 'packet' || !flags?.startsWith('K')) return;
+    const t = Number.isFinite(Number(a)) ? Number(a) : Number(b); // some containers (AVI, some TS) carry no pts: use dts
     if (Number.isFinite(t)) times.push(t);
   });
-  child.on('error', () => resolve(null));
-  child.on('close', (code) => resolve(code === 0 ? times : null));
+  const done = (ok: boolean) => {
+    process.off('exit', kill);
+    // Transport streams start at an arbitrary clock value; times are kept from the start of the file.
+    resolve(ok && times.length ? times.map((t) => t - start) : null);
+  };
+  child.on('error', () => done(false));
+  child.on('close', (code) => done(code === 0));
 });
 
 /** Seconds → ascending, de-duplicated, non-negative milliseconds. */
 export const keyframeMs = (seconds: number[]) =>
   [...new Set(seconds.map((t) => Math.max(0, Math.round(t * 1000))))].sort((a, b) => a - b);
 
-async function indexKeyframes(db: pg.Pool, file: { id: string; path: string }, runner: KeyframeRunner): Promise<boolean> {
+async function indexKeyframes(db: pg.Pool, file: { id: string; path: string; probedAt: string }, runner: KeyframeRunner): Promise<boolean> {
   const { rows: [video] } = await db.query<{ idx: number }>(
     `select idx from file_stream where file_id = $1 and kind = 'video' order by is_default desc, idx limit 1`, [file.id],
   );
   if (!video) {
-    await db.query(`update file set keyframes_indexed_at = now() where id = $1`, [file.id]);
+    await db.query(`update file set keyframes_indexed_at = now() where id = $1 and streams_probed_at = $2::timestamptz`, [file.id, file.probedAt]);
     return true;
   }
   const seconds = await runner(file.path, video.idx).catch(() => null);
-  if (!seconds) return false;
-  // Guarded on streams_probed_at: a file replaced on disk while ffprobe ran keeps waiting for a fresh index.
+  if (!seconds?.length) return false;
+  // Guarded on the probe this pass started from: a file replaced (and even re-probed) while ffprobe was reading it
+  // keeps waiting for an index of its own.
   await db.query(
     `with done as (
-       update file set keyframes_indexed_at = now() where id = $1 and streams_probed_at is not null returning id
+       update file set keyframes_indexed_at = now(), stream_probe_failed_at = null, stream_probe_failures = 0
+        where id = $1 and streams_probed_at = $4::timestamptz returning id
      )
      insert into file_keyframes (file_id, stream_idx, pts_ms) select id, $2, $3::int[] from done
      on conflict (file_id) do update set stream_idx = excluded.stream_idx, pts_ms = excluded.pts_ms, indexed_at = now()`,
-    [file.id, video.idx, keyframeMs(seconds)],
+    [file.id, video.idx, keyframeMs(seconds), file.probedAt],
   );
   return true;
 }
@@ -202,37 +230,47 @@ export type StreamSweep = { probed: number; keyframed: number; failed: number; r
 
 /**
  * Backfill and catch-all: gives every file that lacks them stream rows and a keyframe index, whichever code path added
- * it. Stream probes (fast) go before keyframe indexing (slow). Stops after `budgetMs`; `remaining` says whether to come back.
- * A file ffprobe cannot read is left for a day before another try.
+ * it, newest files first. Stream probes (fast) all go before keyframe indexing (slow). Stops after `budgetMs`;
+ * `remaining` says whether to come back. A file ffprobe cannot read waits an hour, then twice as long after each
+ * further failure (up to about ten days).
  */
 export async function sweepFileStreams(
   db: pg.Pool,
-  opts: { budgetMs?: number; batch?: number; probe?: ProbeRunner; keyframes?: KeyframeRunner } = {},
+  opts: { budgetMs?: number; batch?: number; probe?: ProbeRunner; keyframes?: KeyframeRunner | false } = {},
 ): Promise<StreamSweep> {
   const res: StreamSweep = { probed: 0, keyframed: 0, failed: 0, remaining: 0 };
   const deadline = Date.now() + (opts.budgetMs ?? 60_000);
-  const PENDING = `(f.streams_probed_at is null or f.keyframes_indexed_at is null)
-    and (f.stream_probe_failed_at is null or f.stream_probe_failed_at < now() - interval '1 day')`;
+  const keyframes = opts.keyframes === false ? null : opts.keyframes ?? (keyframeIndexEnabled() ? defaultKeyframeRunner : null);
+  const DUE = `(f.stream_probe_failed_at is null or f.stream_probe_failed_at < now() - interval '1 hour' * power(2, least(f.stream_probe_failures, 9) - 1))`;
+  const UNPROBED = `f.streams_probed_at is null and ${DUE}`;
+  const UNINDEXED = `f.streams_probed_at is not null and f.keyframes_indexed_at is null and ${DUE}`;
   const failed = async (id: string) => {
     res.failed++;
-    await db.query(`update file set stream_probe_failed_at = now() where id = $1`, [id]);
+    await db.query(`update file set stream_probe_failed_at = now(), stream_probe_failures = stream_probe_failures + 1 where id = $1`, [id]);
   };
+  // Each file is tried once per run, so one that cannot finish now (replaced while being read) does not spin the loop.
+  const tried: string[] = [];
+  // probedAt as text: a JS Date would drop the microseconds the keyframe guard compares.
+  const pending = (where: string) => db.query<{ id: string; path: string; probedAt: string }>(
+    `select f.id, f.path, f.streams_probed_at::text as "probedAt" from file f
+      where ${where} and f.id <> all ($2::uuid[]) order by f.imported_at desc limit $1`,
+    [opts.batch ?? 25, tried],
+  );
   while (Date.now() < deadline) {
-    const { rows } = await db.query<{ id: string; path: string; needsStreams: boolean }>(
-      `select f.id, f.path, f.streams_probed_at is null as "needsStreams" from file f
-        where ${PENDING} order by f.streams_probed_at is not null, f.id limit $1`,
-      [opts.batch ?? 25],
-    );
+    let { rows } = await pending(UNPROBED);
+    const probing = rows.length > 0;
+    if (!probing && keyframes) ({ rows } = await pending(UNINDEXED));
     if (!rows.length) break;
     for (const file of rows) {
       if (Date.now() >= deadline) break;
+      if (!probing) tried.push(file.id);
       try {
-        if (file.needsStreams) {
+        if (probing) {
           const raw = await probeRaw(file.path, opts.probe);
           if (!raw) { await failed(file.id); continue; }
-          await saveFileStreams(db, file.id, raw);
-          res.probed++;
-        } else if (await indexKeyframes(db, file, opts.keyframes ?? defaultKeyframeRunner)) {
+          if (await saveFileStreams(db, file.id, raw)) res.probed++;
+          else tried.push(file.id); // deleted meanwhile
+        } else if (await indexKeyframes(db, file, keyframes!)) {
           res.keyframed++;
         } else {
           await failed(file.id);
@@ -242,14 +280,16 @@ export async function sweepFileStreams(
       }
     }
   }
-  res.remaining = (await db.query<{ n: number }>(`select count(*)::int as n from file f where ${PENDING}`)).rows[0]!.n;
+  res.remaining = (await db.query<{ n: number }>(
+    `select count(*)::int as n from (select 1 from file f where (${UNPROBED}) or (${keyframes ? UNINDEXED : 'false'}) limit 10000) x`,
+  )).rows[0]!.n;
   return res;
 }
 
-/** The `index-streams` job: a sweep per run, asking to be run again while files are waiting. */
-export async function indexStreamsJob(db: pg.Pool): Promise<void | { rescheduleAfterMs: number }> {
-  if (!(await ffprobeAvailable())) return;
-  const res = await sweepFileStreams(db);
+/** The `index-streams` job: a sweep per run, asking to be run again while files are waiting and progress is being made. */
+export async function indexStreamsJob(db: pg.Pool, opts: Parameters<typeof sweepFileStreams>[1] = {}): Promise<void | { rescheduleAfterMs: number }> {
+  if (!opts.probe && !(await ffprobeAvailable())) return;
+  const res = await sweepFileStreams(db, opts);
   if (res.remaining > 0 && res.probed + res.keyframed > 0) return { rescheduleAfterMs: 1000 };
 }
 

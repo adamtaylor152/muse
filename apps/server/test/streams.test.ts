@@ -11,7 +11,7 @@ import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import type { FfprobeOutput } from '../src/mediainfo.ts';
 import { scanFolder } from '../src/scanner.ts';
-import { keyframeMs, parseStreams, sweepFileStreams, type KeyframeRunner } from '../src/streams.ts';
+import { indexStreamsJob, keyframeMs, parseStreams, probeFileStreams, sweepFileStreams, type KeyframeRunner } from '../src/streams.ts';
 import { skip, testDb, url } from './db.ts';
 
 const run = promisify(execFile);
@@ -43,7 +43,10 @@ test('ffprobe streams become one row per playable track', () => {
   assert.deepEqual([commentary!.language, commentary!.bitRate, commentary!.atmos, commentary!.isDefault, commentary!.width], ['fre', 192000, false, false, null]);
   assert.deepEqual([pgs!.isForced, pgs!.isText, pgs!.language], [true, false, 'eng']);
   assert.deepEqual([srt!.isText, srt!.isHearingImpaired, srt!.language], [true, true, null], '"und" is no language');
-  assert.deepEqual(parseStreams({ streams: [{ codec_type: 'video', codec_name: 'h264', pix_fmt: 'yuv420p' }] })[0]!.bitDepth, 8);
+  const depth = (pix_fmt: string) => parseStreams({ streams: [{ codec_type: 'video', codec_name: 'h264', pix_fmt }] })[0]!.bitDepth;
+  assert.deepEqual(['yuv420p', 'nv12', 'p010le', 'gray10le', 'yuv444p12be'].map(depth), [8, 8, 10, 10, 12]);
+  // A camera clip whose only video is MJPEG is a film, not cover art.
+  assert.deepEqual(parseStreams({ streams: [{ index: 0, codec_type: 'video', codec_name: 'mjpeg', width: 1280, height: 720 }, { index: 1, codec_type: 'audio', codec_name: 'pcm_s16le' }] }).map((x) => x.kind), ['video', 'audio']);
   assert.deepEqual(keyframeMs([2.002, 0, 2.002, -0.01, 4.5]), [0, 2002, 4500]);
 });
 
@@ -102,12 +105,72 @@ test('backfill: every file that predates stream rows gets them, and video gets a
   // Every file now has stream rows.
   assert.equal((await db.query(`select count(*)::int as n from file f where not exists (select 1 from file_stream s where s.file_id = f.id)`)).rows[0].n, 0);
 
-  // Replaced on disk (new size) by any writer: tracks are stale, so the sweep visits it again.
+  // Probing an unchanged file again (the admin probe, a rescan that only learns its mtime) keeps the keyframe index.
+  await db.query(`update file set mtime = now() where path = $1`, [OLD.movie]);
+  assert.ok(await probeFileStreams(db, { id: movie.id, path: OLD.movie }, probe));
+  const again = await state(OLD.movie);
+  assert.deepEqual([again.probed, again.keyed, again.streams, again.pts], [true, true, 5, [0, 2002, 4004]]);
+
+  // Replaced on disk (new size or mtime) by any writer: nothing is served for the old file, and the sweep visits it again.
+  await db.query(`update file set mtime = now() + interval '1 second' where path = $1`, [OLD.movie]);
+  const stale = await state(OLD.movie);
+  assert.deepEqual([stale.probed, stale.keyed, stale.streams, stale.pts, stale.durationMs], [false, false, 0, null, null]);
   await db.query(`update file set size = 200 where path = $1`, [OLD.movie]);
-  assert.deepEqual([(await state(OLD.movie)).probed, (await state(OLD.movie)).keyed], [false, false]);
   assert.deepEqual(await sweepFileStreams(db, { probe: async () => album, keyframes }), { probed: 1, keyframed: 0, failed: 0, remaining: 0 });
   const replaced = await state(OLD.movie);
   assert.deepEqual([replaced.streams, replaced.pts, replaced.keyed], [1, null, true], 'old tracks and keyframes are gone');
+});
+
+test('the sweep backs off, keeps a file replaced mid-index waiting, and the job asks to run again while it makes progress', { skip }, async () => {
+  const { rows: [w] } = await db.query(`insert into work (kind, title) values ('movie', 'Tears of Steel') returning id`);
+  const add = async (path: string) => (await db.query(`insert into file (work_id, path, size, mtime) values ($1, $2, 1, now()) returning id`, [w.id, path])).rows[0].id as string;
+  const flaky = await add('/new/flaky.mkv');
+  const waits: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    // Each failure doubles the wait: due again after 1, 2, then 4 hours.
+    assert.equal((await sweepFileStreams(db, { probe: async () => null, keyframes })).failed, 1);
+    assert.equal((await sweepFileStreams(db, { probe: async () => null, keyframes })).failed, 0, 'not retried at once');
+    waits.push(2 ** i);
+    await db.query(`update file set stream_probe_failed_at = now() - make_interval(mins => $2) where id = $1`, [flaky, 2 ** i * 60 - 5]);
+    assert.equal((await sweepFileStreams(db, { probe: async () => null, keyframes })).failed, 0, `still waiting just under ${2 ** i}h`);
+    await db.query(`update file set stream_probe_failed_at = now() - make_interval(mins => $2) where id = $1`, [flaky, 2 ** i * 60 + 5]);
+  }
+  assert.deepEqual(waits, [1, 2, 4]);
+  await db.query(`delete from file where id = $1`, [flaky]);
+
+  // Replaced and re-probed by a scan while the (slow) keyframe read of the old file was still running.
+  const raced = await add('/new/raced.mkv');
+  const racing: KeyframeRunner = async () => {
+    await db.query(`update file set size = size + 1 where id = $1`, [raced]);
+    await probeFileStreams(db, { id: raced, path: '/new/raced.mkv' }, probe);
+    return [0, 9.9];
+  };
+  await sweepFileStreams(db, { probe, keyframes: racing, budgetMs: 200, batch: 1 });
+  const after = await state('/new/raced.mkv');
+  assert.deepEqual([after.probed, after.pts === null || !after.pts.includes(9900)], [true, true], 'the old file’s keyframes are never stored for the new one');
+  await sweepFileStreams(db, { probe, keyframes });
+  assert.deepEqual((await state('/new/raced.mkv')).pts, [0, 2002, 4004]);
+
+  // A keyframe pass that finds none is a failure, not an empty index; tracks stay.
+  const empty = await add('/new/empty.mkv');
+  assert.deepEqual(await sweepFileStreams(db, { probe, keyframes: async () => [] }), { probed: 1, keyframed: 0, failed: 1, remaining: 0 });
+  assert.deepEqual([(await state('/new/empty.mkv')).streams, (await state('/new/empty.mkv')).keyed], [5, false]);
+  // With keyframe indexing turned off, tracks are still read and nothing is left pending.
+  await db.query(`update file set stream_probe_failed_at = null, stream_probe_failures = 0 where id = $1`, [empty]);
+  await add('/new/later.mkv');
+  assert.deepEqual(await sweepFileStreams(db, { probe, keyframes: false }), { probed: 1, keyframed: 0, failed: 0, remaining: 0 });
+
+  // The job: run again soon while files wait and something got done; otherwise leave it to the schedule.
+  assert.deepEqual(await indexStreamsJob(db, { probe, keyframes, budgetMs: 0 }), undefined, 'no progress, no hot loop');
+  await add('/new/one.mkv');
+  await add('/new/two.mkv');
+  let calls = 0;
+  const slow: KeyframeRunner = async (p, i) => { calls++; return keyframes(p, i); };
+  const res = await indexStreamsJob(db, { probe, keyframes: slow, batch: 1, budgetMs: 150 });
+  assert.ok(res === undefined || res.rescheduleAfterMs === 1000);
+  for (let i = 0; i < 10 && (await indexStreamsJob(db, { probe, keyframes: slow })) !== undefined; i++);
+  assert.equal((await db.query(`select count(*)::int as n from file where path like '/new/%' and keyframes_indexed_at is null`)).rows[0].n, 0);
+  assert.ok(calls >= 4);
 });
 
 test('a scan writes stream rows next to file.facts; the API serves tracks and keyframes', { skip }, async () => {
