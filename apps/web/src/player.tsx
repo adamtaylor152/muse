@@ -166,6 +166,8 @@ function Seek({ time, duration, buffered, onSeek }: { time: number; duration: nu
   const bar = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [drag, setDrag] = useState<number | null>(null);
+  // A ref, not the state: a quick tap lifts before React has drawn the press, and must still seek.
+  const dragging = useRef(false);
   const at = (e: ReactPointerEvent) => {
     const r = bar.current!.getBoundingClientRect();
     return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * duration;
@@ -176,10 +178,10 @@ function Seek({ time, duration, buffered, onSeek }: { time: number; duration: nu
     <div
       ref={bar} className="pl-seek" role="slider" tabIndex={0} aria-label="Seek"
       aria-valuemin={0} aria-valuemax={Math.round(duration)} aria-valuenow={Math.round(shown)} aria-valuetext={`${clock(shown)} of ${clock(duration)}`}
-      onPointerDown={(e) => { if (!duration) return; e.currentTarget.setPointerCapture(e.pointerId); setDrag(at(e)); }}
-      onPointerMove={(e) => { if (!duration) return; setHover(at(e)); if (drag !== null) setDrag(at(e)); }}
-      onPointerUp={(e) => { if (drag !== null) { onSeek(at(e)); setDrag(null); } }}
-      onPointerCancel={() => setDrag(null)}
+      onPointerDown={(e) => { if (!duration) return; e.currentTarget.setPointerCapture(e.pointerId); dragging.current = true; setDrag(at(e)); }}
+      onPointerMove={(e) => { if (!duration) return; setHover(at(e)); if (dragging.current) setDrag(at(e)); }}
+      onPointerUp={(e) => { if (dragging.current) { dragging.current = false; onSeek(at(e)); setDrag(null); } }}
+      onPointerCancel={() => { dragging.current = false; setDrag(null); }}
       onPointerLeave={() => setHover(null)}
     >
       <div className="pl-seek-track">
