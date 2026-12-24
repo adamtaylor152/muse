@@ -6,7 +6,8 @@
 #   - never --enable-nonfree: a nonfree build cannot be redistributed
 #   - no disc-decryption or DRM libraries (libdvdcss, libaacs, libbdplus, libbluray)
 #   - x264 and x265 make the result GPL-2.0-or-later, so this script, sources.txt and every
-#     licence text ship with the image under /usr/local/share/licenses/muse-ffmpeg
+#     licence text ship with the image under /usr/local/share/licenses/muse-ffmpeg, and CI
+#     publishes the source tarballs (/src/dist) next to each image
 #
 # Output: /out is copied over / in the runtime image; /src/dist keeps the verified tarballs
 # (the exact corresponding source) for the `ffmpeg-sources` Dockerfile target.
@@ -50,7 +51,8 @@ keep_licence() {
 # --- x264 (GPL): H.264 software encoder, 8 and 10 bit -------------------------------------------
 fetch x264
 ./configure --prefix="$DEPS" --enable-static --enable-pic --disable-cli --bit-depth=all
-make -j"$JOBS" && make install
+make -j"$JOBS"
+make install
 keep_licence x264 COPYING
 
 # --- x265 (GPL): HEVC software encoder, 8 bit with the 10 bit library linked in ------------------
@@ -75,8 +77,16 @@ ninja install
 # --- opus (BSD) ---------------------------------------------------------------------------------
 fetch opus
 ./configure --prefix="$DEPS" --enable-static --disable-shared --with-pic --disable-doc --disable-extra-programs
-make -j"$JOBS" && make install
+make -j"$JOBS"
+make install
 keep_licence opus COPYING
+
+# --- LAME (LGPL): MP3 encoder, used by the music transcoder ------------------------------------------
+fetch lame
+./configure --prefix="$DEPS" --enable-static --disable-shared --with-pic --disable-frontend --disable-decoder
+make -j"$JOBS"
+make install
+keep_licence lame COPYING LICENSE
 
 # --- dav1d (BSD): AV1 software decoder ----------------------------------------------------------
 fetch dav1d
@@ -89,7 +99,8 @@ keep_licence dav1d COPYING
 fetch zimg
 ./autogen.sh
 ./configure --prefix="$DEPS" --enable-static --disable-shared --with-pic
-make -j"$JOBS" && make install
+make -j"$JOBS"
+make install
 keep_licence zimg COPYING
 
 # --- chromaprint library (LGPL/MIT) --------------------------------------------------------------
@@ -108,8 +119,9 @@ keep_licence nv-codec-headers LICENSE.nvEncodeAPI.txt
 
 # --- ffmpeg --------------------------------------------------------------------------------------
 # --disable-autodetect: nothing is linked unless it is named below, so the docs can list it.
-# --extra-libs covers what the static codec libraries above need (C++ runtime, threads, maths, dlopen).
-# libass, fontconfig, freetype, fribidi, harfbuzz, gnutls, zlib, libva, libdrm and libvpl are Debian's
+# --extra-libs covers what the static codec libraries above need (C++ runtime, threads, maths, dlopen);
+# --extra-cflags/--extra-ldflags are for LAME, which has no pkg-config file.
+# libass, fontconfig, freetype, fribidi, harfbuzz, gnutls, zlib, bzip2, libva, libdrm and libvpl are Debian's
 # shared libraries: they parse untrusted fonts or must match the GPU drivers, so they follow Debian updates.
 case "$ARCH" in
   x86_64) HW_ARCH_FLAGS="--enable-libvpl"; HW_ARCH_PACKAGES="libvpl-dev" ;;   # Intel Quick Sync only exists on x86
@@ -123,12 +135,13 @@ fetch ffmpeg
   --enable-shared --disable-static \
   --disable-debug --disable-doc --disable-ffplay \
   --disable-autodetect \
+  --extra-cflags="-I$DEPS/include" --extra-ldflags="-L$DEPS/lib" \
   --extra-libs="-lstdc++ -lpthread -lm -ldl" \
   --enable-gpl \
-  --enable-libx264 --enable-libx265 --enable-libopus --enable-libdav1d \
+  --enable-libx264 --enable-libx265 --enable-libopus --enable-libmp3lame --enable-libdav1d \
   --enable-libzimg --enable-chromaprint \
   --enable-libass --enable-libfontconfig --enable-libfreetype --enable-libfribidi --enable-libharfbuzz \
-  --enable-gnutls --enable-zlib \
+  --enable-gnutls --enable-zlib --enable-bzlib --enable-iconv \
   --enable-vaapi --enable-libdrm --enable-v4l2-m2m \
   --enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuvid --enable-cuda-llvm \
   $HW_ARCH_FLAGS
@@ -148,9 +161,9 @@ install -m 0755 build-tools/src/cmd/fpcalc "$OUT/usr/local/bin/fpcalc"
 rm -rf "$OUT/usr/local/include" "$OUT/usr/local/lib/pkgconfig" "$OUT/usr/local/share/ffmpeg/examples"
 find "$OUT/usr/local/lib" -name '*.so' -type l -delete   # unversioned dev symlinks
 strip --strip-unneeded "$OUT"/usr/local/bin/* "$OUT"/usr/local/lib/*.so.*
-cp "$HERE/sources.txt" "$HERE/build.sh" "$HERE/NOTICE" "$LICENSES/"
+cp "$HERE/sources.txt" "$HERE/build.sh" "$LICENSES/"   # NOTICE is added by the Dockerfile
 # shellcheck disable=SC2086
 dpkg-query -W -f '${Package} ${Version}\n' \
-  libass-dev libfontconfig-dev libfreetype-dev libfribidi-dev libharfbuzz-dev libgnutls28-dev zlib1g-dev \
+  libass-dev libfontconfig-dev libfreetype-dev libfribidi-dev libharfbuzz-dev libgnutls28-dev zlib1g-dev libbz2-dev \
   libva-dev libdrm-dev $HW_ARCH_PACKAGES > "$LICENSES/debian-build-packages.txt"
 rm -rf "$WORK"

@@ -59,7 +59,9 @@ ff $VIDEO $AUDIO -c:v libx265 -preset ultrafast -x265-params log-level=error -pi
 ff $AUDIO -c:a ac3 ac3.mkv && [ "$(codec a:0 ac3.mkv)" = "ac3" ] || fail "ac3 encode"
 # shellcheck disable=SC2086
 ff $AUDIO -c:a eac3 eac3.mkv && [ "$(codec a:0 eac3.mkv)" = "eac3" ] || fail "eac3 encode"
-pass "HEVC 10 bit (libx265), Opus, AC-3, E-AC-3 encode"
+# shellcheck disable=SC2086
+ff $AUDIO -c:a libmp3lame -b:a 128k mp3.mp3 && [ "$(codec a:0 mp3.mp3)" = "mp3" ] || fail "libmp3lame encode"
+pass "HEVC 10 bit (libx265), Opus, AC-3, E-AC-3, MP3 encode"
 
 # 4. Subtitle burn-in (libass + fontconfig): the burned frame must differ from the plain frame.
 printf '1\n00:00:00,000 --> 00:00:02,000\nMuse subtitle burn-in\n' > sub.srt

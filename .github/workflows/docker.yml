@@ -124,6 +124,20 @@ jobs:
           outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
 
+      # GPL corresponding source: the exact tarballs this image's ffmpeg was compiled from, kept in the
+      # registry next to the image as <image>:ffmpeg-sources-<commit> (the stage is architecture-independent).
+      - name: Publish the ffmpeg source tarballs
+        if: matrix.arch == 'amd64'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ffmpeg-sources
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.image.outputs.name }}:ffmpeg-sources-${{ github.sha }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+
       - name: Export digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -189,11 +203,13 @@ jobs:
         env:
           IMAGE: ${{ steps.image.outputs.name }}
         run: |
+          set -euo pipefail
           # shellcheck disable=SC2046
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "${IMAGE}@sha256:%s " *)
           digest="$(docker buildx imagetools inspect "${IMAGE}:${DOCKER_METADATA_OUTPUT_VERSION}" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$digest" == sha256:* ]] || { echo "::error::could not read the manifest digest"; exit 1; }
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
       # Upstream Sigstore Rekor transparency log intermittently returns 500;

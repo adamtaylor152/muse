@@ -21,10 +21,13 @@ Source code
 - build.sh (next to this file) is the complete build script. The same files, the Dockerfile and
   the documentation live in the Muse repository under docker/ffmpeg and docs/FFMPEG.md:
   https://github.com/adamtaylor152/muse
-- To get the exact source tarballs that were compiled, check out the commit the image was built
-  from (the org.opencontainers.image.revision label) and run:
+- The exact source tarballs that were compiled are published with every image, tagged with the
+  commit the image was built from (its org.opencontainers.image.revision label):
+    docker create --name muse-src ghcr.io/adamtaylor152/muse:ffmpeg-sources-<revision> none
+    docker cp muse-src:/ ./ffmpeg-sources && docker rm muse-src
+  They can also be rebuilt from that commit of the repository:
     docker build --target ffmpeg-sources --output type=local,dest=./ffmpeg-sources .
 
-Libraries taken from Debian (libass, fontconfig, freetype, fribidi, harfbuzz, gnutls, zlib, libva,
+Libraries taken from Debian (libass, fontconfig, freetype, fribidi, harfbuzz, gnutls, zlib, bzip2, libva,
 libdrm, libvpl and the Intel media drivers) are unmodified Debian packages; their licences are in
 /usr/share/doc/<package>/copyright and their sources are available from Debian.

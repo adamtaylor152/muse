@@ -12,7 +12,7 @@ Muse runs these programs as child processes. They are separate works with their 
 | Claim | Status |
 | --- | --- |
 | Builds on `linux/amd64` and `linux/arm64` | Verified in CI on native runners for every image build |
-| Software H.264 + AAC encode, HLS fMP4 segments, HEVC 10 bit, Opus, AC-3, E-AC-3, subtitle burn-in, HDR to SDR tone mapping, Chromaprint (`ffmpeg` and `fpcalc`) | Verified: [smoke.sh](../docker/ffmpeg/smoke.sh) runs the built binaries on generated test patterns in CI, on both architectures |
+| Software H.264 + AAC encode, HLS fMP4 segments, HEVC 10 bit, Opus, AC-3, E-AC-3, MP3, subtitle burn-in, HDR to SDR tone mapping, Chromaprint (`ffmpeg` and `fpcalc`) | Verified: [smoke.sh](../docker/ffmpeg/smoke.sh) runs the built binaries on generated test patterns in CI, on both architectures |
 | No `--enable-nonfree`, no disc-decryption or DRM library | Verified: the smoke test fails the build if the configuration contains one |
 | VA-API, Quick Sync (QSV) and NVENC encoders are compiled in | Verified (`ffmpeg -encoders`) |
 | **A real hardware encode on Intel, AMD or NVIDIA hardware** | **Not tested.** Neither the development machine nor GitHub's hosted runners have such a GPU. The compose snippets below follow the upstream documentation but have not been run on real hardware. Run `muse-ffmpeg-check` on your host to find out (see [Self-check](#self-check)). |
@@ -41,6 +41,7 @@ Pinned by exact version and SHA-256 in `sources.txt`; statically linked into the
 | [x264](https://www.videolan.org/developers/x264.html) | stable branch, commit `b35605ac` | GPL-2.0-or-later | H.264 software encode (`libx264`), 8 and 10 bit |
 | [x265](https://www.x265.org) | 4.2 | GPL-2.0-or-later | HEVC software encode (`libx265`), 8 and 10 bit |
 | [Opus](https://opus-codec.org) | 1.6.1 | BSD-3-Clause | Opus encode and decode (`libopus`) |
+| [LAME](https://lame.sourceforge.io) | 3.100 | LGPL-2.0-or-later | MP3 encode (`libmp3lame`), used by the music transcoder |
 | [dav1d](https://code.videolan.org/videolan/dav1d) | 1.5.5 | BSD-2-Clause | AV1 software decode (`libdav1d`) |
 | [zimg](https://github.com/sekrit-twc/zimg) | 3.0.6 | WTFPL | `zscale` filter: colour space conversion for HDR to SDR |
 | [Chromaprint](https://acoustid.org/chromaprint) | 1.6.2 | LGPL-2.1-or-later (with MIT parts; bundled KissFFT is BSD-3-Clause) | `chromaprint` muxer and the `fpcalc` tool for AcoustID fingerprints |
@@ -63,12 +64,13 @@ a pin in this repository. The versions a given image was compiled against are re
 | HarfBuzz | MIT | Text shaping |
 | GnuTLS | LGPL-2.1-or-later | `https` inputs |
 | zlib | Zlib | Compressed streams and PNG |
+| bzip2 (libbz2) | bzip2 licence (BSD-style) | bzip2-compressed Matroska tracks |
 | libva, libva-drm | MIT | VA-API |
 | libdrm | MIT | GPU device access |
 | libvpl (amd64 only) | MIT | Quick Sync dispatcher |
 | Intel VPL GPU runtime `libmfx-gen1.2` (amd64 only, run time) | MIT | Quick Sync on 11th-gen Core (Tiger Lake) and newer |
-| `intel-media-va-driver` (amd64 only, run time) | MIT and BSD-3-Clause | VA-API on Intel Broadwell and newer. This is Debian's free build, not `intel-media-va-driver-non-free` |
-| `i965-va-driver` (amd64 only, run time) | MIT | VA-API on older Intel graphics |
+| `intel-media-va-driver` (amd64 only, run time) | MIT and BSD-3-Clause | VA-API on Intel Broadwell and newer. This is Debian's free build, not `intel-media-va-driver-non-free`: it leaves out Intel's binary-only shader kernels, so on some GPU generations it may decode but not encode, or encode only in low-power mode. Untested |
+| `i965-va-driver` (amd64 only, run time) | MIT | VA-API on older Intel graphics, with the same caveat |
 | DejaVu fonts | Bitstream Vera licence | Default subtitle font |
 
 Debian pulls in further dependencies of these (for example glib, libpng, brotli, nettle); `ldd /usr/local/bin/ffmpeg`
@@ -87,6 +89,7 @@ is linked unless `build.sh` names it.
 | HEVC software | `libx265` | x265 | GPL-2.0-or-later |
 | AAC | `aac` | FFmpeg built-in | LGPL-2.1-or-later code, distributed here under GPL |
 | Opus | `libopus` | Opus | BSD-3-Clause |
+| MP3 | `libmp3lame` | LAME | LGPL-2.0-or-later |
 | AC-3, E-AC-3 | `ac3`, `eac3` | FFmpeg built-in | as AAC |
 | H.264 / HEVC / AV1 on VA-API (Intel, AMD) | `h264_vaapi`, `hevc_vaapi`, `av1_vaapi` | FFmpeg built-in + libva | as AAC; libva is MIT |
 | H.264 / HEVC / AV1 on Quick Sync (amd64) | `h264_qsv`, `hevc_qsv`, `av1_qsv` | FFmpeg built-in + libvpl | as AAC; libvpl is MIT |
@@ -108,7 +111,7 @@ is linked unless `build.sh` names it.
 - Anything nonfree (libfdk-aac, `libnpp`) and all disc or DRM libraries: see [Licence summary](#licence-summary).
 - OpenCL and libplacebo, so there is no `tonemap_opencl` or `libplacebo` filter. On NVIDIA, HDR to SDR tone mapping
   runs in software (`zscale` + `tonemap`); on Intel and AMD, `tonemap_vaapi` is available.
-- MP3, Vorbis, VP8/VP9 and AV1 *software encoders* (libmp3lame, libvorbis, libvpx, SVT-AV1). Decoding those formats
+- Vorbis, VP8/VP9 and AV1 *software encoders* (libvorbis, libvpx, SVT-AV1). Decoding those formats
   works. Add one by pinning it in `sources.txt`, building it in `build.sh` and listing it here.
 - Mesa's VA-API drivers for AMD GPUs are not installed in the image (they pull in LLVM). `h264_vaapi` is compiled
   in, but AMD hardware needs the driver added first.
@@ -177,18 +180,27 @@ Video Codec SDK 12.1 headers, which need NVIDIA driver 530.41.03 or newer on Lin
 
 ### Self-check
 
-The container prints this once at startup, as the user Muse runs as (set `MUSE_FFMPEG_CHECK=off` to skip it):
+When the container starts the server it logs a self-check once, to stderr, as the user Muse runs as (set
+`MUSE_FFMPEG_CHECK=off` to skip it). Captured on a machine with no GPU:
 
 ```text
 muse-ffmpeg-check: ffmpeg version 9.1-muse Copyright (c) 2000-2026 the FFmpeg developers
 muse-ffmpeg-check: software encoders: libx264 libx265 aac libopus ac3 eac3
-muse-ffmpeg-check: hardware encoders compiled in: h264_vaapi hevc_vaapi h264_qsv hevc_qsv h264_nvenc hevc_nvenc h264_v4l2m2m
-muse-ffmpeg-check: VA-API (/dev/dri/renderD128): working
+muse-ffmpeg-check: hardware encoders compiled in: h264_vaapi hevc_vaapi h264_nvenc hevc_nvenc h264_v4l2m2m
+muse-ffmpeg-check: no /dev/dri render device in the container (VA-API and Quick Sync off)
 muse-ffmpeg-check: no NVIDIA device in the container (NVENC off)
 ```
 
+With a working GPU passed in, the last lines should instead read like this (illustrative: not yet observed on real
+hardware):
+
+```text
+muse-ffmpeg-check: VA-API (/dev/dri/renderD128): working
+muse-ffmpeg-check: NVENC: working
+```
+
 "compiled in" only means the encoder exists in the binary. For each GPU visible in the container the check then
-tries a quarter-second real encode and reports `working` or `not usable (<ffmpeg's error>)`. Run it again at any
+tries a quarter-second real encode (stopped after 10 seconds) and reports `working` or `not usable (<ffmpeg's error>)`. Run it again at any
 time, or run the full software smoke test:
 
 ```bash
@@ -199,13 +211,14 @@ docker exec <container> muse-ffmpeg-smoke
 ## Rebuilding
 
 ```bash
-docker build -t muse .                      # whole image; compiles ffmpeg the first time
-docker build --target ffmpeg-smoke .        # also runs the smoke test inside the image
+docker build -t muse .                      # whole image; compiles ffmpeg the first time, no smoke test
+docker build --target ffmpeg-smoke .        # the same image, then the smoke test inside it
 docker build --target ffmpeg -t muse-ffmpeg . # only the ffmpeg stage
 ```
 
-A cold ffmpeg build takes about four minutes on a 12-core Apple M2 Max; after that Docker reuses the layer until
-`build.sh` or `sources.txt` change. Build for your own architecture: cross-building under emulation works but is
+A cold ffmpeg build takes about three and a half minutes on a 12-core Apple M2 Max and six to nine minutes on
+GitHub's hosted runners; after that Docker reuses the layer until
+`build.sh`, `sources.txt` or the stage's package list change. Build for your own architecture: cross-building under emulation works but is
 very slow.
 
 In CI ([docker.yml](../.github/workflows/docker.yml)) each architecture builds on its own native runner, with the
@@ -226,8 +239,15 @@ provides on the build day, so two builds are functionally the same but not bit-f
 
 **Getting the exact source**
 
-The verified source tarballs for an image can be exported from the commit it was built from (the
-`org.opencontainers.image.revision` label):
+CI publishes the verified source tarballs next to every image it pushes, tagged with the commit the image was
+built from (the image's `org.opencontainers.image.revision` label):
+
+```bash
+docker create --name muse-src ghcr.io/adamtaylor152/muse:ffmpeg-sources-<revision> none
+docker cp muse-src:/ ./ffmpeg-sources && docker rm muse-src
+```
+
+They can also be rebuilt from that commit; the download is checked against the pinned SHA-256:
 
 ```bash
 docker build --target ffmpeg-sources --output type=local,dest=./ffmpeg-sources .

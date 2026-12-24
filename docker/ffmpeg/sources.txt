@@ -10,3 +10,4 @@ dav1d 1.5.5 BSD-2-Clause ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a3
 zimg 3.0.6 WTFPL be89390f13a5c9b2388ce0f44a5e89364a20c1c57ce46d382b1fcc3967057577 https://github.com/sekrit-twc/zimg/archive/refs/tags/release-3.0.6.tar.gz
 chromaprint 1.6.2 LGPL-2.1-or-later d54ada62c16b2db396d3251ec54fc7a58909c163131a1cfcf7fa6407dbc14360 https://github.com/acoustid/chromaprint/releases/download/v1.6.2/chromaprint-1.6.2.tar.gz
 nv-codec-headers 12.1.14.1 MIT 043e46265517855f13bcb98b3a225b2761b2a83983b1645fa1d05876f1c3a781 https://github.com/FFmpeg/nv-codec-headers/releases/download/n12.1.14.1/nv-codec-headers-12.1.14.1.tar.gz
+lame 3.100 LGPL-2.0-or-later ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz

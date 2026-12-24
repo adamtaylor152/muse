@@ -9,11 +9,13 @@
 # - Logs which encoders the bundled ffmpeg has and whether a GPU is usable (muse-ffmpeg-check)
 set -eu
 
-# ffmpeg self-check: informational only, never blocks startup. MUSE_FFMPEG_CHECK=off skips it.
-# It runs as the user Muse will run as (pass the privilege-dropping command as arguments), so a GPU
-# it reports as working is one the app can really open.
+# ffmpeg self-check: informational only (stderr), never blocks startup. MUSE_FFMPEG_CHECK=off skips it.
+# It only runs when the container starts the server (node), not for one-off commands, and it runs as
+# the user Muse will run as (pass the privilege-dropping command as arguments), so a GPU it reports
+# as working is one the app can really open.
+MUSE_COMMAND="${1:-}"
 ffmpeg_check() {
-  if [ "${MUSE_FFMPEG_CHECK:-on}" != "off" ] && command -v muse-ffmpeg-check >/dev/null 2>&1; then
+  if [ "$MUSE_COMMAND" = node ] && [ "${MUSE_FFMPEG_CHECK:-on}" != "off" ] && command -v muse-ffmpeg-check >/dev/null 2>&1; then
     "$@" muse-ffmpeg-check || true
   fi
 }
@@ -129,11 +131,10 @@ for dev in /dev/dri/renderD* /dev/dri/card*; do
     ''|*[!0-9]*|0) continue ;;
   esac
   [ "$DEV_GID" = "$TARGET_GID" ] && continue
-  DEV_GROUP="$(awk -F: -v gid="$DEV_GID" '$3 == gid { print $1; exit }' /etc/group || true)"
-  if [ -z "$DEV_GROUP" ]; then
-    DEV_GROUP="gpu$DEV_GID"
-    groupadd -g "$DEV_GID" "$DEV_GROUP" 2>/dev/null || true
-  fi
+  # A dedicated group name per device GID (-o: the number may already be used by an image group).
+  # Access is by number, so the user ends up holding exactly the GIDs that own the passed-in devices.
+  DEV_GROUP="gpu$DEV_GID"
+  grep -q "^${DEV_GROUP}:" /etc/group || groupadd -o -g "$DEV_GID" "$DEV_GROUP" 2>/dev/null || true
   usermod -aG "$DEV_GROUP" "$RUN_USER" 2>/dev/null || true
 done
 

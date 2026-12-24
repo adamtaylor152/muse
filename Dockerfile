@@ -19,14 +19,15 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential nasm cmake meson ninja-build pkg-config autoconf automake libtool clang \
       curl ca-certificates xz-utils bzip2 \
-      libass-dev libfontconfig-dev libfreetype-dev libfribidi-dev libharfbuzz-dev libgnutls28-dev zlib1g-dev \
+      libass-dev libfontconfig-dev libfreetype-dev libfribidi-dev libharfbuzz-dev libgnutls28-dev zlib1g-dev libbz2-dev \
       libva-dev libdrm-dev \
  && if [ "$(dpkg --print-architecture)" = amd64 ]; then apt-get install -y --no-install-recommends libvpl-dev; fi \
  && rm -rf /var/lib/apt/lists/*
-COPY docker/ffmpeg/sources.txt docker/ffmpeg/build.sh docker/ffmpeg/NOTICE /build/
+COPY docker/ffmpeg/sources.txt docker/ffmpeg/build.sh /build/
 RUN /build/build.sh
 
-# The exact source tarballs the ffmpeg stage compiled (GPL corresponding source):
+# The exact source tarballs the ffmpeg stage compiled (GPL corresponding source). CI pushes this stage as
+# ghcr.io/adamtaylor152/muse:ffmpeg-sources-<commit> for every published image. To export it locally:
 #   docker build --target ffmpeg-sources --output type=local,dest=./ffmpeg-sources .
 FROM scratch AS ffmpeg-sources
 COPY --from=ffmpeg /src/dist /
@@ -41,14 +42,15 @@ LABEL org.opencontainers.image.title="Muse 360" \
       org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"
 # pg_dump/pg_restore matching Postgres 17 for backups; espeak-ng for TTS announcements; tzdata for TZ; 7zip for
 # auto-unpacking RAR/7z downloads. ffmpeg, ffprobe (MediaInfo inspection, transcoding) and fpcalc (music
-# fingerprints) come from the ffmpeg stage; the libraries below are what they load at run time: libass and
-# a default font for subtitle burn-in, gnutls for https inputs, libva/libdrm for VA-API and, on amd64, the
+# fingerprints) come from the ffmpeg stage; the libraries below are what they load at run time: libass, the
+# text stack and a default font for subtitle burn-in, gnutls for https inputs, libva/libdrm for VA-API and, on amd64, the
 # Intel VA-API drivers and the Quick Sync (oneVPL) runtime. NVENC needs nothing here: the NVIDIA container
 # runtime injects the driver libraries.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       postgresql-client-17 espeak-ng tzdata 7zip \
-      libass9 libgnutls30t64 fonts-dejavu-core libva2 libva-drm2 libdrm2 \
+      libass9 libfontconfig1 libfreetype6 libfribidi0 libharfbuzz0b fonts-dejavu-core \
+      libgnutls30t64 zlib1g libbz2-1.0 libva2 libva-drm2 libdrm2 \
  && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
       apt-get install -y --no-install-recommends libvpl2 libmfx-gen1.2 intel-media-va-driver i965-va-driver; \
     fi \
@@ -56,6 +58,7 @@ RUN apt-get update \
  && mkdir -p /config /cache \
  && chown -R node:node /config /cache
 COPY --from=ffmpeg /out/ /
+COPY docker/ffmpeg/NOTICE /usr/local/share/licenses/muse-ffmpeg/NOTICE
 COPY docker/ffmpeg/check.sh /usr/local/bin/muse-ffmpeg-check
 COPY docker/ffmpeg/smoke.sh /usr/local/bin/muse-ffmpeg-smoke
 RUN ldconfig
@@ -79,6 +82,8 @@ ENTRYPOINT ["/usr/local/bin/muse-entrypoint.sh"]
 CMD ["node", "apps/server/src/main.ts"]
 
 # CI target: runs the ffmpeg smoke test inside the finished image (docker build --target ffmpeg-smoke .).
-# It is not part of the default build, which stops at the stage above.
 FROM runtime AS ffmpeg-smoke
 RUN muse-ffmpeg-smoke
+
+# Default target: the image itself, without the smoke-test layer. Keep this stage last.
+FROM runtime
