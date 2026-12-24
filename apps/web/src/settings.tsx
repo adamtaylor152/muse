@@ -1,5 +1,6 @@
 // Settings: one list of pages on the left, one page on the right. Each page's body lives in ./settings/.
 import { PlayerSettings } from './settings/player.tsx';
+import { AudioSubtitleSettings } from './settings/audio-subtitles.tsx';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
@@ -67,6 +68,7 @@ const BODY: Record<SectionId, () => ReactNode> = {
   cleanup: Cleanup,
   player: PlayerSettings,
   watching: Watching,
+  audio: AudioSubtitleSettings,
   streams: PlaybackPolicies,
   directplay: MediaOptimizerPanel,
   quality: () => <><QualityTargets /><QualityPacksAndDebuggerPanel /><Companion4kPanel /></>,

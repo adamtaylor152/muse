@@ -78,6 +78,14 @@ test('the decision: direct play, or what stands in the way and what would fix it
   assert.deepEqual(kinds('/m/Film.mkv', [{ ...h264, codec: 'vp9' }, { ...aac, codec: 'opus' }]), ['direct play', null, []], 'a file that plays as it is has no reasons');
   assert.ok(playsAsItIs(capToQuality(decidePlayback({ path: '/m/Film.mkv' }, [h264, aac], chrome), 4000, 20_000)), 'only the chosen quality stands in the way');
   assert.ok(!playsAsItIs(unindexed));
+  // A client that plays neither H.264 nor AAC (a browser without licensed codecs) cannot be converted for, and is told so.
+  const open: CapabilityProfile = { containers: ['webm', 'mkv'], video: [{ codec: 'vp9' }], audio: [{ codec: 'opus' }] };
+  const stuck = decidePlayback({ path: '/m/Film.mkv' }, [{ ...h264, codec: 'vp9' }, { ...aac, codec: 'ac3' }], open);
+  assert.deepEqual([stuck.decision, stuck.convert, stuck.reasons.map((r) => r.code)], ['transcode', null, ['audio-codec', 'video-copy', 'client']]);
+  assert.match(stuck.reasons.at(-1)!.message, /convert this to H\.264 video and AAC sound, which this browser cannot play either/);
+  const plays = decidePlayback({ path: '/m/Film.mkv' }, [{ ...h264, codec: 'vp9' }, { ...aac, codec: 'opus' }], open);
+  assert.deepEqual([plays.decision, plays.convert, plays.reasons], ['direct play', null, []]);
+  assert.equal(capToQuality(plays, 2000, 9000), plays, 'a quality it cannot be converted to changes nothing');
   // A bitrate to stay under: a file above it is re-encoded to fit, for the reason given; one below it is left alone.
   const direct = decidePlayback({ path: '/m/Film.mkv' }, [h264, aac], chrome);
   const capped = capToQuality(direct, 4000, 20_000);
@@ -210,7 +218,7 @@ test('the decision endpoint reads a file it has not seen, and answers for this c
   assert.deepEqual([ok.decision, ok.reasons, ok.container, ok.videoStreamIndex, ok.audioStreamIndex], ['direct play', [], 'mp4', 0, 1]);
   assert.equal((await db.query(`select count(*)::int as n from file_stream where file_id = $1`, [clip])).rows[0].n, 2, 'read on demand and kept');
   const no = (await decide(clip, { containers: ['mp4'], video: [{ codec: 'hevc' }], audio: [{ codec: 'aac' }] })).json();
-  assert.deepEqual([no.decision, no.needs, no.reasons.map((r: { code: string }) => r.code)], ['transcode', 'video', ['video-codec']]);
+  assert.deepEqual([no.decision, no.needs, no.reasons.map((r: { code: string }) => r.code), no.convert], ['transcode', 'video', ['video-codec', 'client'], null], 'a client with no H.264 cannot be converted for');
   const unread = (await decide(film, chrome)).json();
   assert.deepEqual([unread.decision, unread.reasons[0].code], ['transcode', 'unreadable'], 'not a real video file');
   assert.equal((await decide(adult, chrome, 'kid')).statusCode, 404);

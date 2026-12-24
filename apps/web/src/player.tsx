@@ -1,6 +1,7 @@
-// Muse's own video player: a file the browser can play as it is (direct play), with resume, audio and subtitle
-// tracks, speed, picture-in-picture, keyboard shortcuts and the next episode. Progress goes to the playback session
-// API, which keeps watched state. A file the browser cannot play gets a plain explanation, not a spinner.
+// Muse's own video player: a file the browser can play as it is (direct play) or a stream Muse converts while it
+// plays, with resume, quality, audio and subtitle tracks, speed, picture-in-picture, keyboard shortcuts and the next
+// episode. Progress goes to the playback session API, which keeps watched state. A file that cannot be played gets a
+// plain explanation, not a spinner.
 import './player.css';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
@@ -8,6 +9,7 @@ import { createPortal } from 'react-dom';
 import { api, ApiError } from './api.ts';
 import { currentQueue, placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue, useQueueEndsWithPlayer } from './play-queue.tsx';
 import { browserProfile } from './player-profile.ts';
+import { playHls, type StreamError } from './player-stream.ts';
 
 type Target = {
   workId: string; kind: 'movie' | 'series'; title: string; year: number | null;
@@ -17,7 +19,17 @@ type Target = {
   next: { unitId: string; season: number; episode: number; title: string | null } | null;
 };
 type AudioTrack = { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean };
-type Decision = { decision: 'direct play' | 'remux' | 'transcode audio' | 'transcode'; reasons: { code: string; message: string }[]; audioStreamIndex: number | null; audio: AudioTrack[] };
+/** The person's playback choices (Settings → Audio and subtitles), as the decision returns them for this device. */
+type Preferences = { autoPlayNext: boolean; skipBackSeconds: number; skipForwardSeconds: number; subtitleSize: string; subtitleColor: string; subtitleBackground: string };
+type Decision = {
+  decision: 'direct play' | 'remux' | 'transcode audio' | 'transcode'; reasons: { code: string; message: string }[]; refusal: string | null;
+  convert: object | null; bitrateKbps: number | null; videoHeight: number | null; audioStreamIndex: number | null; audio: AudioTrack[];
+  selected: { subtitleStreamIndex: number | null }; quality: { maxKbps: number | null }; preferences: Preferences;
+};
+/** A stream Muse is converting for this player. */
+type Converted = { id: string; playlist: string; decision: 'remux' | 'transcode audio' | 'transcode'; height: number | null };
+/** null: the file's own quality. A number: the most the stream may use, in kbps. auto: Muse picks by the connection's measured speed. */
+type Quality = number | 'auto' | null;
 type Sub = { id: string; source: 'embedded' | 'file'; language: string | null; title: string | null; codec: string | null; isForced: boolean; isHearingImpaired: boolean; isText: boolean; url: string | null };
 type PlayLink = { server: string; kind: string; url: string };
 
@@ -51,17 +63,20 @@ function deviceId() {
 }
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+/** The qualities offered below the file's own: [kbps, picture height], as the server sizes them. */
+const LADDER: [number, number][] = [[12_000, 1080], [8000, 1080], [4000, 720], [2000, 480], [1000, 360]];
+const mbps = (kbps: number) => `${kbps >= 10_000 || kbps % 1000 === 0 ? Math.round(kbps / 1000) : (kbps / 1000).toFixed(1)} Mbps`;
 const UP_NEXT_SEC = 10;
 
 // ---------- Icons: 22px, drawn for the player ----------
 const line = (d: ReactNode) => <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{d}</svg>;
 const solid = (d: ReactNode) => <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">{d}</svg>;
-const ten = <text x="12" y="13.4" fontSize="7" fontWeight="700" textAnchor="middle" dominantBaseline="central" fill="currentColor" stroke="none">10</text>;
+const count = (n: number) => <text x="12" y="13.4" fontSize="7" fontWeight="700" textAnchor="middle" dominantBaseline="central" fill="currentColor" stroke="none">{n}</text>;
 const I = {
   play: solid(<path d="M7 4.6v14.8a.8.8 0 0 0 1.2.7l12.4-7.4a.8.8 0 0 0 0-1.4L8.2 3.9a.8.8 0 0 0-1.2.7Z" />),
   pause: solid(<path d="M6.5 4h3.6v16H6.5zM13.9 4h3.6v16h-3.6z" />),
-  back: line(<><path d="M12 6a7.4 7.4 0 1 1-7.4 7.4" /><path d="M12 2.6 8.6 6 12 9.4" />{ten}</>),
-  forward: line(<><path d="M12 6a7.4 7.4 0 1 0 7.4 7.4" /><path d="M12 2.6 15.4 6 12 9.4" />{ten}</>),
+  back: (n: number) => line(<><path d="M12 6a7.4 7.4 0 1 1-7.4 7.4" /><path d="M12 2.6 8.6 6 12 9.4" />{count(n)}</>),
+  forward: (n: number) => line(<><path d="M12 6a7.4 7.4 0 1 0 7.4 7.4" /><path d="M12 2.6 15.4 6 12 9.4" />{count(n)}</>),
   next: <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 5.2v13.6a.7.7 0 0 0 1.1.6L16 12.6a.7.7 0 0 0 0-1.2L6.1 4.6a.7.7 0 0 0-1.1.6Z" /><path d="M19 5v14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>,
   volume: line(<><path d="M4 9.5v5h3.6l4.9 4V5.5l-4.9 4H4Z" /><path d="M16 9a4.2 4.2 0 0 1 0 6M18.6 6.4a8 8 0 0 1 0 11.2" /></>),
   muted: line(<><path d="M4 9.5v5h3.6l4.9 4V5.5l-4.9 4H4Z" /><path d="m16.5 9.5 5 5m0-5-5 5" /></>),
@@ -106,7 +121,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
         const links = (await api<(PlayLink & { kind?: string })[]>(`/works/${workId}/play`).catch(() => [])).filter((l) => l.kind !== 'muse');
         if (!target.file) { if (live) setLoad({ target, subs: [], links }); return; }
         // One after the other: the decision reads a file Muse has not looked inside yet, and its subtitle tracks come from that.
-        const decision = await api<Decision>('/playback/decision', { json: { fileId: target.file.id, profile: browserProfile() } });
+        const decision = await api<Decision>('/playback/decision', { json: { fileId: target.file.id, profile: browserProfile(), deviceId: deviceId() } });
         const subs = await api<Sub[]>(`/video/files/${target.file.id}/subtitles`).catch(() => []);
         if (live) setLoad({ target, decision, subs, links });
       } catch (e) {
@@ -130,14 +145,15 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   if (!target.file || !decision) {
     return <Blocked title={name} heading={`Muse has no file for this ${target.kind === 'movie' ? 'film' : 'episode'}`} lines={['Once it is in your library it can be played here.']} links={links} onClose={close} at={{ workId: target.workId, unitId: target.unit?.id }} />;
   }
-  // A file only this person's chosen quality would convert plays as it is until the player can play converted streams.
-  if (!decision.reasons.every((r) => r.code === 'quality')) {
+  // Refused by a rule on this person (converting is turned off for them), a file Muse cannot read at all, or one that
+  // needs converting in a browser that cannot play what Muse converts to.
+  if (decision.refusal || (decision.decision !== 'direct play' && !decision.convert)) {
     return (
       <Blocked
         title={name}
-        heading="This can’t be played in this browser yet"
-        lines={decision.reasons.map((r) => r.message)}
-        note="Muse plays files that a browser can play as they are. Converting a file while it plays (transcoding) comes in a later release."
+        heading={decision.refusal ? 'This can’t be played on your account' : decision.reasons.some((r) => r.code === 'unreadable') ? 'Muse could not read this file' : 'This can’t be played in this browser'}
+        lines={decision.refusal ? [decision.refusal] : decision.reasons.filter((r) => !r.code.endsWith('-copy')).map((r) => r.message)}
+        note={decision.refusal ? 'Whoever runs this server can change that for you in Settings, under People.' : undefined}
         links={links}
         onClose={close}
         at={{ workId: target.workId, unitId: target.unit?.id }}
@@ -212,7 +228,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const video = useRef<HTMLVideoElement>(null);
   const cueBox = useRef<HTMLDivElement>(null);
   const [s, setS] = useState({ paused: true, time: 0, duration: (target.file.durationMs ?? 0) / 1000, buffered: 0, volume: 1, muted: false, rate: 1, waiting: true, started: false, ended: false });
-  const [failed, setFailed] = useState<string>();
+  const [failed, setFailed] = useState<{ heading: string; line: string; note?: string }>();
   const [idle, setIdle] = useState(false);
   const [menu, setMenu] = useState(false);
   const [full, setFull] = useState(false);
@@ -220,13 +236,35 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const [notice, setNotice] = useState<string>();
   const [countdown, setCountdown] = useState<number | null>(null);
   const [watched, setWatched] = useState(target.watched);
-  const [autoNext, setAutoNext] = useState(pref('autoNext') !== 'off');
+  const prefs = decision.preferences;
+  const [autoNext, setAutoNext] = useState(prefs.autoPlayNext);
   const [audioIdx, setAudioIdx] = useState(decision.audioStreamIndex);
   const textSubs = subs.filter((t) => t.isText && t.url);
+  // The subtitle track this person's choices pick in this file; a change made here lasts for this play.
   const [subId, setSubId] = useState<string | null>(() => {
-    const want = pref('sub');
-    return want && want !== 'off' ? textSubs.find((t) => t.language === want)?.id ?? null : null;
+    const want = decision.selected.subtitleStreamIndex;
+    return want === null ? null : textSubs.find((t) => t.id === `e${want}`)?.id ?? null;
   });
+
+  // ----- What plays: the file itself, or a stream Muse converts -----
+  // The file plays as it is when nothing but the person's chosen quality stands in the way and they pick the original.
+  const directOk = decision.reasons.every((r) => r.code === 'quality');
+  const [quality, setQuality] = useState<Quality>(directOk && decision.decision !== 'direct play' ? decision.quality.maxKbps : null);
+  const [autoKbps, setAutoKbps] = useState<number | null>(null);
+  const cap = quality === 'auto' ? autoKbps : quality;
+  // An audio track the browser cannot switch to inside the file: Muse sends a stream with that track instead.
+  const [audioConvert, setAudioConvert] = useState(false);
+  const direct = directOk && cap === null && !audioConvert;
+  const [converted, setConverted] = useState<Converted>();
+  const [attempt, setAttempt] = useState(0);
+  const streamId = useRef<string | undefined>(undefined);
+  const start = target.positionMs / 1000;
+  // Where the next source starts: at first where this person left off (unless that is the very start or the very end), later where the last one stopped.
+  const resumeAt = useRef(start > 5 && (!target.file.durationMs || start < target.file.durationMs / 1000 - 10) ? start : 0);
+  const loads = useRef(0);
+  const wasPlaying = useRef(true);
+  const retries = useRef(0);
+  const good = useRef<{ quality: Quality; audioIdx: number | null; audioConvert: boolean } | undefined>(undefined);
 
   // Where playback stands, kept apart from the element: React has let go of the <video> by the time the player closes.
   const at = useRef({ time: target.positionMs / 1000, paused: true });
@@ -262,7 +300,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     const sub = subId?.startsWith('e') ? Number(subId.slice(1)) : undefined;
     const mine: Promise<string | undefined> = api<{ id: string }>('/playback/sessions', { json: {
       fileId: target.file.id, ...(target.unit ? { unitId: target.unit.id } : {}), positionMs: Math.round(v.currentTime * 1000), ...(durationMs ? { durationMs } : {}),
-      state: 'playing', decision: 'direct play', ...(audioIdx !== null ? { audioStreamIndex: audioIdx } : {}), ...(sub !== undefined ? { subtitleStreamIndex: sub } : {}),
+      state: 'playing', ...(streamId.current ? { transcodeId: streamId.current } : { decision: 'direct play' }), ...(audioIdx !== null ? { audioStreamIndex: audioIdx } : {}), ...(sub !== undefined ? { subtitleStreamIndex: sub } : {}),
       device: { id: deviceId(), name: 'Web browser', app: 'Muse Web', platform: (navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform },
     } }).then((r) => r.id, (e: unknown) => {
       if (session.current !== mine) return undefined; // an earlier play's start: a newer one is under way
@@ -303,6 +341,81 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     window.addEventListener('pagehide', leave);
     return () => { clearInterval(every); window.removeEventListener('pagehide', leave); leave(); };
   }, [report]);
+
+  // ----- The source: set here, not in the markup, so a change of quality or audio keeps the place -----
+  const source = direct ? 'direct' : `${cap ?? ''}/${audioIdx ?? ''}`;
+  const speed = useRef((_kbps: number) => {});
+  speed.current = (kbps) => {
+    // Automatic quality: step down when the stream needs most of what the connection carries. ponytail: it never steps
+    // back up during a play, and a file that plays as it is is not measured; both need a bandwidth probe of our own.
+    const now = cap ?? decision.bitrateKbps ?? LADDER[0]![0];
+    const fits = (LADDER.find(([k]) => k <= kbps * 0.7) ?? LADDER[LADDER.length - 1]!)[0];
+    if (quality === 'auto' && now > kbps * 0.8 && fits < now) setAutoKbps(fits);
+  };
+  useEffect(() => {
+    const v = video.current;
+    if (!v) return;
+    let live = true;
+    let stop: (() => void) | undefined;
+    let id: string | undefined;
+    const drop = () => { if (id) void api(`/video/transcodes/${id}`, { method: 'DELETE', keepalive: true }).catch(() => undefined); };
+    // The open session follows the player to its new source, so history says how it was really played.
+    const tell = (body: object) => void session.current?.then((s) => s && api(`/playback/sessions/${s}/progress`, { json: { positionMs: Math.round(resumeAt.current * 1000), ...body } })).catch(() => undefined);
+    if (direct) {
+      streamId.current = undefined;
+      setConverted(undefined);
+      v.src = `api/video/files/${target.file.id}/stream`;
+      tell({ decision: 'direct play' });
+      stop = () => { v.removeAttribute('src'); v.load(); };
+    } else {
+      void (async () => {
+        try {
+          const made = await api<Converted>('/video/transcodes', { json: {
+            fileId: target.file.id, profile: browserProfile(), startMs: Math.round(resumeAt.current * 1000),
+            ...(audioIdx !== null ? { audioStreamIndex: audioIdx } : {}), ...(cap !== null ? { maxKbps: cap } : {}),
+          } });
+          id = made.id;
+          if (!live) return drop();
+          streamId.current = made.id;
+          setConverted(made);
+          tell({ transcodeId: made.id });
+          const end = await playHls(v, new URL(rel(made.playlist), document.baseURI).href, resumeAt.current, (e) => { if (live) streamFailed(e); }, (kbps) => speed.current(kbps));
+          if (live) stop = end; else end();
+        } catch (e) {
+          if (live) cannotStart(e as Error);
+        }
+      })();
+    }
+    return () => {
+      live = false;
+      if (v.currentTime > 0) resumeAt.current = v.currentTime;
+      wasPlaying.current = !v.paused && !v.ended;
+      stop?.();
+      drop();
+    };
+    // The source string says everything that decides what is loaded; the handlers read the latest state themselves.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [source, attempt, target.file.id]);
+  const streamFailed = (e: StreamError) => {
+    // The stream ended on the server (it went unused, or the server restarted): start another where this one stopped.
+    if ([404, 409, 503].includes(e.status ?? 0) && retries.current++ < 3) setAttempt((a) => a + 1);
+    else setFailed({ heading: 'This stopped playing', line: e.message, note: 'Muse was converting this file for your browser and the stream broke off. Going back and playing it again starts a new one.' });
+  };
+  const cannotStart = (e: Error) => {
+    const was = good.current;
+    // A change the server would not make (a quality, another audio track): say why and carry on as before.
+    if (was && (was.quality !== quality || was.audioIdx !== audioIdx)) {
+      setNotice(e.message);
+      setQuality(was.quality); setAudioIdx(was.audioIdx); setAudioConvert(was.audioConvert);
+      return;
+    }
+    const code = e instanceof ApiError ? (e.body as { code?: string } | undefined)?.code : undefined;
+    setFailed({
+      heading: code === 'playback-policy' ? 'This can’t be played on your account' : code === 'transcode-busy' ? 'The server is busy' : 'This could not be played',
+      line: e.message,
+      note: code === 'transcode-busy' ? 'This file has to be converted for your browser, and the server is converting as many as it is set to. Try again when someone else has finished.' : undefined,
+    });
+  };
 
   // ----- Controls that come and go -----
   const idleTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -359,14 +472,25 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     if (place >= 0) jumpTo(place + 1);
     else if (target.next) void navigate({ to: '/play/$id/$unit', params: { id: target.workId, unit: target.next.unitId }, replace: true });
   }, [navigate, jumpTo, place, target.next, target.workId]);
-  const chooseSub = (id: string | null) => { setSubId(id); setPref('sub', id ? subs.find((t) => t.id === id)?.language ?? 'und' : 'off'); };
-  const chooseAudio = (t: AudioTrack) => {
+  const chooseSub = (id: string | null) => setSubId(id);
+  /** Switches the audio track inside the file the browser is playing, where it can. */
+  const nativeAudio = (index: number | null) => {
     const list = (video.current as { audioTracks?: AudioTrackList } | null)?.audioTracks;
-    const at = decision.audio.indexOf(t);
-    if (!list || list.length !== decision.audio.length || !t.selectable) return;
+    const at = decision.audio.findIndex((t) => t.index === index);
+    if (!list || list.length !== decision.audio.length || at < 0) return false;
     for (let i = 0; i < list.length; i++) list[i]!.enabled = i === at;
+    return true;
+  };
+  const chooseAudio = (t: AudioTrack) => {
+    if (t.index === audioIdx) return;
+    const native = direct && t.selectable && nativeAudio(t.index);
+    if (!native && !decision.convert) return;
+    setAudioConvert(!native && t.index !== decision.audioStreamIndex);
     setAudioIdx(t.index);
-    if (t.language) setPref('audio', t.language);
+  };
+  const chooseAutoNext = (on: boolean) => {
+    setAutoNext(on);
+    api(`/me/playback-preferences?device=${encodeURIComponent(deviceId())}`, { method: 'PATCH', json: { autoPlayNext: on } }).catch((e: unknown) => setNotice((e as Error).message));
   };
   const toggleWatched = async () => {
     const to = !watched;
@@ -437,7 +561,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     const v = video.current;
     if (!v) return;
     const act: Record<string, () => void> = {
-      ' ': toggle, k: toggle, ArrowLeft: () => skip(-10), j: () => skip(-10), ArrowRight: () => skip(10), l: () => skip(10),
+      ' ': toggle, k: toggle, ArrowLeft: () => skip(-prefs.skipBackSeconds), j: () => skip(-prefs.skipBackSeconds), ArrowRight: () => skip(prefs.skipForwardSeconds), l: () => skip(prefs.skipForwardSeconds),
       ArrowUp: () => setVolume(v.volume + 0.05), ArrowDown: () => setVolume(v.volume - 0.05), m: mute, f: fullscreen, p: pip,
       c: () => chooseSub(subId ? null : textSubs.find((t) => t.language === pref('subLast'))?.id ?? textSubs[0]?.id ?? null),
       n: goNext, Escape: () => { if (menu) setMenu(false); else if (countdown !== null) setCountdown(null); },
@@ -462,30 +586,38 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     if (volume >= 0 && volume <= 1) v.volume = volume;
     const rate = Number(pref('rate') ?? '1');
     if (SPEEDS.includes(rate)) v.playbackRate = rate;
-    // Pick up where this person left off, unless that is the very start or the very end.
-    const at = target.positionMs / 1000;
-    if (at > 5 && (!Number.isFinite(v.duration) || at < v.duration - 10)) {
-      v.currentTime = at;
-      setNotice(`Resumed at ${clock(at)}`);
+    const first = loads.current++ === 0;
+    good.current = { quality, audioIdx, audioConvert };
+    if (direct) {
+      // A converted stream starts at the right place itself; the file is moved there, and to this person's audio track.
+      if (resumeAt.current > 0) v.currentTime = resumeAt.current;
+      nativeAudio(audioIdx);
     }
-    // The audio language chosen last time, where the browser can switch tracks itself.
-    const wanted = decision.audio.find((t) => t.selectable && t.language === pref('audio') && t.index !== audioIdx);
-    if (wanted) chooseAudio(wanted);
-    void v.play().catch(() => undefined); // a browser may refuse to start without a click: the play button is there
+    if (first && resumeAt.current > 0) setNotice(`Resumed at ${clock(resumeAt.current)}`);
+    // A browser may refuse to start without a click: the play button is there. A change of quality while paused stays paused.
+    if (first || wasPlaying.current) void v.play().catch(() => undefined);
     sync();
   };
 
   if (failed) {
-    return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading="This browser could not play this file" lines={[failed]} note="The file looked playable but the browser gave up on it. It may be damaged, or use a variant of its format this browser does not handle." links={links} onClose={onClose} />;
+    return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading={failed.heading} lines={[failed.line]} note={failed.note} links={links} onClose={onClose} />;
   }
 
-  const audioLocked = decision.audio.some((t) => t.playable && !t.selectable);
+  // The qualities on offer: the file's own, automatic, and each step below the file's bitrate (and the one in use, whatever it is).
+  const steps = LADDER.filter(([k]) => decision.bitrateKbps === null || k < decision.bitrateKbps);
+  if (typeof quality === 'number' && !steps.some(([k]) => k === quality)) steps.push([quality, quality >= 8000 ? 1080 : quality >= 4000 ? 720 : quality >= 2000 ? 480 : 360]);
+  steps.sort((a, b) => b[0] - a[0]);
+  const heightOf = (h: number) => `${Math.min(h, decision.videoHeight ?? h)}p`;
+  const how = !converted ? undefined
+    : converted.decision === 'remux' ? 'Playing the file’s own picture and sound, repackaged for this browser.'
+      : converted.decision === 'transcode audio' ? 'Playing the file’s own picture. The sound is converted for this browser.'
+        : `The picture is converted${converted.height ? ` to ${converted.height}p` : ''} as it plays.`;
   return (
     <div ref={root} className="pl" data-hidden={hidden || undefined} onPointerMove={wake} onPointerDown={wake}
       onFocus={(e) => { wake(); setFocusInside(e.target instanceof HTMLElement && e.target.matches(':focus-visible') && Boolean(e.target.closest('.pl-top, .pl-bar'))); }}
       onBlur={() => setFocusInside(false)}>
       <video
-        ref={video} className="pl-video" src={`api/video/files/${target.file.id}/stream`} playsInline preload="auto"
+        ref={video} className="pl-video" playsInline preload="auto"
         onClick={toggle} onDoubleClick={fullscreen}
         onLoadedMetadata={onLoaded} onTimeUpdate={sync} onDurationChange={sync} onProgress={sync} onVolumeChange={sync} onRateChange={sync}
         onWaiting={sync} onCanPlay={sync} onSeeking={sync}
@@ -494,15 +626,16 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           // Playing again after a pause says so at once, so a session Muse ended meanwhile is heard of now, not mid-scene.
           if (session.current) report('progress'); else begin();
           setCountdown(null);
+          retries.current = 0;
         }}
         onPause={() => { sync(); if (!video.current?.ended) report('pause'); }}
         onSeeked={() => { sync(); report('progress'); }}
         onEnded={() => { sync(); report('stop'); if (next && autoNext) setCountdown(UP_NEXT_SEC); }}
-        onError={() => setFailed(video.current?.error?.message || 'The browser reported a playback error.')}
+        onError={() => setFailed({ heading: 'This browser could not play this file', line: video.current?.error?.message || 'The browser reported a playback error.', note: 'The file looked playable but the browser gave up on it. It may be damaged, or use a variant of its format this browser does not handle.' })}
       >
         {textSubs.map((t) => <track key={t.id} data-id={t.id} kind="subtitles" src={rel(t.url!)} srcLang={t.language ?? 'und'} label={languageName(t.language)} />)}
       </video>
-      <div ref={cueBox} className="pl-cues" />
+      <div ref={cueBox} className="pl-cues" data-size={prefs.subtitleSize} data-color={prefs.subtitleColor} data-back={prefs.subtitleBackground} />
       {s.waiting && !s.ended && <div className="pl-wait" role="status" aria-label="Loading" />}
       {s.paused && !s.started && !s.waiting && <button type="button" className="pl-start" onClick={toggle} aria-label="Play">{I.play}</button>}
       {inPip && <p className="pl-loading">Playing in picture-in-picture</p>}
@@ -545,18 +678,35 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
       )}
 
       {menu && (
-        <div className="pl-menu" role="dialog" aria-label="Audio, subtitles and speed" ref={menuBox}>
+        <div className="pl-menu" role="dialog" aria-label="Quality, audio, subtitles and speed" ref={menuBox}>
+          {decision.convert && <section role="radiogroup" aria-labelledby="pl-menu-quality">
+            <h2 id="pl-menu-quality">Quality</h2>
+            <button type="button" role="radio" aria-checked={quality === null} onClick={() => setQuality(null)}>
+              <i>{quality === null && I.check}</i><span>Original</span>
+              <small>{[decision.videoHeight && `${decision.videoHeight}p`, decision.bitrateKbps && mbps(decision.bitrateKbps)].filter(Boolean).join(' · ')}</small>
+            </button>
+            <button type="button" role="radio" aria-checked={quality === 'auto'} onClick={() => setQuality('auto')}>
+              <i>{quality === 'auto' && I.check}</i><span>Automatic</span>
+              <small>{quality === 'auto' ? (autoKbps ? `Now ${mbps(autoKbps)}` : 'Now original') : 'Lowers it when your connection is slow'}</small>
+            </button>
+            {steps.map(([kbps, height]) => (
+              <button key={kbps} type="button" role="radio" aria-checked={quality === kbps} onClick={() => setQuality(kbps)}>
+                <i>{quality === kbps && I.check}</i><span>{mbps(kbps)}</span><small>{heightOf(height)}</small>
+              </button>
+            ))}
+            {how && <p className="pl-menu-note">{how}</p>}
+          </section>}
           <section role="radiogroup" aria-labelledby="pl-menu-audio">
             <h2 id="pl-menu-audio">Audio</h2>
             {decision.audio.length === 0 && <p className="pl-menu-note">This file has no sound.</p>}
             {decision.audio.map((t) => (
-              <button key={t.index} type="button" role="radio" aria-checked={t.index === audioIdx} disabled={!t.selectable && t.index !== audioIdx} onClick={() => chooseAudio(t)}>
+              <button key={t.index} type="button" role="radio" aria-checked={t.index === audioIdx} disabled={!decision.convert && !t.selectable && t.index !== audioIdx} onClick={() => chooseAudio(t)}>
                 <i>{t.index === audioIdx && I.check}</i>
                 <span>{languageName(t.language)}{t.title ? ` · ${t.title}` : ''}</span>
-                <small>{[CODEC[t.codec ?? ''] ?? t.codec?.toUpperCase(), channelName(t.channels)].filter(Boolean).join(' ')}{t.playable ? '' : ' · not playable here'}</small>
+                <small>{[CODEC[t.codec ?? ''] ?? t.codec?.toUpperCase(), channelName(t.channels)].filter(Boolean).join(' ')}{t.playable ? '' : decision.convert ? ' · converted' : ' · not playable here'}</small>
               </button>
             ))}
-            {audioLocked && <p className="pl-menu-note">This browser plays only a file’s first audio track. The others need transcoding, which Muse cannot do yet.</p>}
+            {!decision.convert && decision.audio.some((t) => !t.selectable && t.index !== audioIdx) && <p className="pl-menu-note">This browser plays only what a file holds as it is: Muse converts to H.264 and AAC, which it cannot play.</p>}
           </section>
           <section role="radiogroup" aria-labelledby="pl-menu-subs">
             <h2 id="pl-menu-subs">Subtitles</h2>
@@ -568,7 +718,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
                 <small>{[t.isForced && 'Forced', t.isHearingImpaired && 'SDH', t.isText ? (t.source === 'file' ? 'File' : 'In the video') : 'Picture subtitles'].filter(Boolean).join(' · ')}</small>
               </button>
             ))}
-            {subs.some((t) => !t.isText) && <p className="pl-menu-note">Picture subtitles (from discs) need transcoding, which Muse cannot do yet.</p>}
+            {subs.some((t) => !t.isText) && <p className="pl-menu-note">Picture subtitles (from discs) can’t be shown here yet.</p>}
           </section>
           <section>
             <h2>Speed</h2>
@@ -580,13 +730,13 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           <section>
             {next && (
               <label className="pl-check">
-                <input type="checkbox" checked={autoNext} onChange={(e) => { setAutoNext(e.target.checked); setPref('autoNext', e.target.checked ? 'on' : 'off'); }} />
+                <input type="checkbox" checked={autoNext} onChange={(e) => chooseAutoNext(e.target.checked)} />
                 {place >= 0 ? 'Play the next in the queue automatically' : 'Play the next episode automatically'}
               </label>
             )}
             <button type="button" onClick={() => void toggleWatched()}><i>{watched && I.check}</i><span>{watched ? 'Watched' : 'Mark as watched'}</span></button>
           </section>
-          <p className="pl-keys"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> 10 s · <kbd>↑</kbd><kbd>↓</kbd> volume · <kbd>M</kbd> mute · <kbd>C</kbd> subtitles · <kbd>F</kbd> full screen · <kbd>P</kbd> picture-in-picture · <kbd>N</kbd> next · <kbd>0</kbd>–<kbd>9</kbd> jump</p>
+          <p className="pl-keys"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> skip · <kbd>↑</kbd><kbd>↓</kbd> volume · <kbd>M</kbd> mute · <kbd>C</kbd> subtitles · <kbd>F</kbd> full screen · <kbd>P</kbd> picture-in-picture · <kbd>N</kbd> next · <kbd>0</kbd>–<kbd>9</kbd> jump</p>
         </div>
       )}
 
@@ -594,15 +744,15 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
         <Seek time={s.time} duration={s.duration} buffered={s.buffered} onSeek={seekTo} />
         <div className="pl-row">
           <button type="button" className="pl-icon" onClick={toggle} aria-label={s.paused ? 'Play' : 'Pause'} title={s.paused ? 'Play (Space)' : 'Pause (Space)'}>{s.paused ? I.play : I.pause}</button>
-          <button type="button" className="pl-icon" onClick={() => skip(-10)} aria-label="Back 10 seconds" title="Back 10 seconds (←)">{I.back}</button>
-          <button type="button" className="pl-icon" onClick={() => skip(10)} aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">{I.forward}</button>
+          <button type="button" className="pl-icon" onClick={() => skip(-prefs.skipBackSeconds)} aria-label={`Back ${prefs.skipBackSeconds} seconds`} title={`Back ${prefs.skipBackSeconds} seconds (←)`}>{I.back(prefs.skipBackSeconds)}</button>
+          <button type="button" className="pl-icon" onClick={() => skip(prefs.skipForwardSeconds)} aria-label={`Forward ${prefs.skipForwardSeconds} seconds`} title={`Forward ${prefs.skipForwardSeconds} seconds (→)`}>{I.forward(prefs.skipForwardSeconds)}</button>
           {next && <button type="button" className="pl-icon" onClick={goNext} aria-label={place >= 0 ? 'Next in the queue' : 'Next episode'} title={`Next: ${next.label} (N)`}>{I.next}</button>}
           <button type="button" className="pl-icon" onClick={mute} aria-label={s.muted ? 'Unmute' : 'Mute'} title="Mute (M)">{s.muted || s.volume === 0 ? I.muted : I.volume}</button>
           <input className="pl-volume" type="range" min={0} max={1} step={0.01} value={s.muted ? 0 : s.volume} onChange={(e) => setVolume(Number(e.target.value))} aria-label="Volume" />
           <p className="pl-time"><span>{clock(s.time)}</span> / {clock(s.duration)}</p>
           <span className="pl-gap" />
           {s.rate !== 1 && <span className="pl-rate">{s.rate}×</span>}
-          <button type="button" className="pl-icon" onClick={() => setMenu((m) => !m)} aria-label="Audio, subtitles and speed" aria-haspopup="dialog" aria-expanded={menu} title="Audio, subtitles and speed">{I.tracks}</button>
+          <button type="button" className="pl-icon" onClick={() => setMenu((m) => !m)} aria-label="Quality, audio, subtitles and speed" aria-haspopup="dialog" aria-expanded={menu} title="Quality, audio, subtitles and speed">{I.tracks}</button>
           {canPip && <button type="button" className="pl-icon" onClick={pip} aria-label="Picture-in-picture" title="Picture-in-picture (P)">{I.pip}</button>}
           <button type="button" className="pl-icon" onClick={fullscreen} aria-label={full ? 'Leave full screen' : 'Full screen'} title="Full screen (F)">{full ? I.window : I.full}</button>
         </div>

@@ -19,7 +19,7 @@ export type CapabilityProfile = {
  * `remux` (new container, streams copied), `audio` (re-encode sound only) or `video` (re-encode the picture).
  */
 export type DecisionReason = {
-  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'video-copy' | 'audio-copy' | 'bitrate-limit' | 'quality';
+  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'video-copy' | 'audio-copy' | 'client' | 'bitrate-limit' | 'quality';
   needs: 'remux' | 'audio' | 'video';
   streamIndex?: number;
   message: string;
@@ -45,7 +45,7 @@ export type PlaybackDecision = {
   reasons: DecisionReason[];
   /** The cheapest change that would make it playable: null for direct play. */
   needs: 'remux' | 'audio' | 'video' | null;
-  /** What converting the file for this client does. Null for a file with no picture Muse can read. */
+  /** What converting the file for this client does. Null for a file with no picture Muse can read, and for a client that cannot play what Muse converts to. */
   convert: Conversion | null;
   container: string;
   videoStreamIndex: number | null;
@@ -116,7 +116,7 @@ export function capBitrate<D extends PlaybackDecision>(d: D, maxKbps: number, fi
 
 const mbps = (kbps: number) => `${(kbps / 1000).toFixed(kbps < 10_000 ? 1 : 0)} Mbps`;
 /** The same for a quality the viewer chose themselves. */
-export const capToQuality = <D extends PlaybackDecision>(d: D, maxKbps: number, fileKbps: number | null): D => capBitrate(d, maxKbps, fileKbps, {
+export const capToQuality = <D extends PlaybackDecision>(d: D, maxKbps: number, fileKbps: number | null): D => !d.convert ? d : capBitrate(d, maxKbps, fileKbps, {
   code: 'quality',
   message: fileKbps == null ? `Muse has not measured this file yet, so it is converted to the ${mbps(maxKbps)} chosen for this device.`
     : `This plays at about ${mbps(fileKbps)}, more than the ${mbps(maxKbps)} chosen for this device.`,
@@ -173,9 +173,16 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
   const playable = (kind: 'video' | 'audio') => !reasons.some((r) => r.needs === kind);
   const copyVideo = video && playable('video') && opts.canCopyVideo !== false && COPY_VIDEO.includes(video.codec ?? '');
   const copyAudio = audio && playable('audio') && COPY_AUDIO.includes(audio.codec ?? '') && audioOk(audio);
-  const convert: Conversion | null = video
+  const plan: Conversion | null = video
     ? { ...(copyVideo ? { video: 'copy', height: null, videoKbps: null } : encodeAt(video.height, null)), audio: audio ? (copyAudio ? 'copy' : 'aac') : null }
     : null;
+  // ponytail: Muse converts to H.264 and AAC only, so a client that plays neither (a browser without licensed codecs)
+  // gets no converted stream. VP9 and Opus output when such clients matter.
+  const lacks = [
+    plan?.video === 'h264' && !profile.video.some((v) => v.codec === 'h264') && 'H.264 video',
+    plan?.audio === 'aac' && !profile.audio.some((a) => a.codec === 'aac') && 'AAC sound',
+  ].filter(Boolean);
+  const convert = lacks.length ? null : plan;
   // A file that has to be converted anyway, with a stream this client plays but the converted stream cannot carry as it
   // is: say so, so the reasons account for everything the decision does.
   if (reasons.length && video && playable('video') && !copyVideo) {
@@ -188,6 +195,9 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
   }
   if (reasons.length && audio && playable('audio') && !copyAudio) {
     reasons.push({ code: 'audio-copy', needs: 'audio', streamIndex: audio.idx, message: `The sound is ${name(audio.codec)}, which Muse converts for streaming rather than repackaging.` });
+  }
+  if (reasons.length && lacks.length) {
+    reasons.push({ code: 'client', needs: plan!.video === 'h264' ? 'video' : 'audio', message: `Muse would convert this to ${lacks.join(' and ')}, which this browser cannot play either.` });
   }
   const needs = reasons.reduce<PlaybackDecision['needs']>((worst, r) => (!worst || RANK[r.needs] > RANK[worst] ? r.needs : worst), null);
   return {
