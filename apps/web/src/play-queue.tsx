@@ -61,7 +61,7 @@ export function QueueSection({ place, onJump }: { place: number; onJump: (index:
   // After a move or a removal the rows are drawn again, so focus is put back on the same control of the row it belongs to.
   const refocus = (row: number, control: string) => requestAnimationFrame(() => {
     const tools = document.querySelectorAll<HTMLElement>('.pl-queue li')[row];
-    (tools?.querySelector<HTMLButtonElement>(`[data-q="${control}"]:not(:disabled)`) ?? tools?.querySelector<HTMLButtonElement>('button:not(:disabled)'))?.focus();
+    (tools?.querySelector<HTMLButtonElement>(`[data-q="${control}"]:not(:disabled)`) ?? tools?.querySelector<HTMLButtonElement>('.pl-queue-tools button:not(:disabled)'))?.focus();
   });
   const swap = (i: number, j: number) => {
     const items = [...q.items];

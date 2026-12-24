@@ -72,3 +72,4 @@
   .col-order-row { flex-wrap: wrap; }
   .col-order-row .row-actions { flex: 1 0 100%; justify-content: flex-start; }
 }
+.col-found:focus { outline: none; }

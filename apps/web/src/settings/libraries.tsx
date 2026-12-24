@@ -60,7 +60,7 @@ export function Libraries() {
   const loose = [{ label: 'Movies', href: '#/movies', n: movies.data?.total ?? 0 }, { label: 'TV', href: '#/tv', n: shows.data?.total ?? 0 }, { label: 'Music', href: '#/music', n: music.data?.total ?? 0 }].filter((x) => x.n > 0);
   const looseTotal = loose.reduce((n, x) => n + x.n, 0);
   const [open, setOpen] = useState<{ form: 'new' } | { form: 'rename' | 'folder'; id: string }>();
-  useFocusBack(!!open);
+  useFocusBack(open ? `${open.form}:${'id' in open ? open.id : ''}` : false);
   const refresh = () => { reload(); void reloadLibrary(); };
   const done = () => { setOpen(undefined); refresh(); };
   const toggle = (form: 'rename' | 'folder', id: string) => setOpen(open && open.form === form && open.id === id ? undefined : { form, id });

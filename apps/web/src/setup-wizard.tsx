@@ -949,7 +949,6 @@ export function SetupWizard() {
           <div className="wizard-side-actions">
             {hydrated && (
               <span
-                role="status"
                 className={`wizard-save-dot${savingProgress ? ' is-saving' : ''}`}
                 title="Every step saves automatically. You can edit Docker volumes, restart the container, and refresh to resume right here."
               >

@@ -158,11 +158,15 @@ function TitlePicker({ has, onPick, hint }: { has: (workId: string) => boolean; 
       {hint && <p className="muted">{hint}</p>}
       <p className="sr-only" role="status">{found ? (found.length ? `${found.length} ${found.length === 1 ? 'title' : 'titles'} found` : 'Nothing found') : ''}</p>
       {found && (found.length ? (
-        <ul className="col-found">
+        <ul className="col-found" tabIndex={-1}>
           {found.map((e) => (
             <li key={e.id}>
               <span>{e.title}{e.year ? <small className="muted"> {e.year}</small> : null}</span>
-              {has(e.id) ? <small className="muted">Already here</small> : <button className="link-btn" onClick={(ev) => { ev.currentTarget.closest('.col-picker')?.querySelector('input')?.focus(); void onPick(e); }}>Add<span className="sr-only"> {e.title}</span></button>}
+              {has(e.id) ? <small className="muted">Already here</small> : <button className="link-btn" onClick={(ev) => {
+                const b = ev.currentTarget, list = b.closest<HTMLElement>('.col-found');
+                // On a collection the button gives way to "Already here": focus stays on the list, not lost and not on the search field (which would bring a phone's keyboard back).
+                void Promise.resolve(onPick(e)).then(() => { if (!b.isConnected) list?.focus(); });
+              }}>Add<span className="sr-only"> {e.title}</span></button>}
             </li>
           ))}
         </ul>
@@ -197,7 +201,9 @@ function OrderRow({ title, sub, poster, index, last, movable, busy = false, onMo
     const b = moved.current;
     moved.current = null;
     if (!b) return;
-    (b.disabled ? b.parentElement?.querySelector<HTMLButtonElement>('button:not(:disabled)') : b)?.focus();
+    // Only while focus is still here or was dropped by the redraw: a move that failed must not pull focus back later.
+    if (document.activeElement !== document.body && !b.parentElement?.contains(document.activeElement)) return;
+    (b.disabled ? b.parentElement?.querySelector<HTMLButtonElement>('button[aria-label^="Move"]:not(:disabled)') : b)?.focus();
   }, [index]);
   return (
     <li className="row col-order-row">

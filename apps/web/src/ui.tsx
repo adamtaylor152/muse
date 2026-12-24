@@ -301,12 +301,13 @@ export function Shelf({ title, children, more }: { title: string; children: Reac
  * Hands focus back when an inline editor closes: to the control that opened it, or, when that control was drawn
  * afresh, to the row or section it sat in. Without this a keyboard user is dropped at the top of the page.
  */
-export function useFocusBack(open: boolean) {
+export function useFocusBack(open: boolean | string) {
   const from = useRef<{ el: HTMLElement | null; near: HTMLElement | null; label: string }>({ el: null, near: null, label: '' });
-  const was = useRef(false);
+  const was = useRef<boolean | string>(false);
   const label = (el: Element) => el.getAttribute('aria-label') ?? el.textContent ?? '';
-  // Read while rendering: by the time an effect runs, the editor's own field has already taken focus.
-  if (open && !was.current) {
+  // Read while rendering: by the time an effect runs, the editor's own field has already taken focus. A page with
+  // several editors passes which one is open, so going from one straight to another remembers the second opener.
+  if (open && open !== was.current) {
     const el = document.activeElement as HTMLElement | null;
     from.current = { el, near: el?.closest<HTMLElement>('li, section, main') ?? null, label: el ? label(el) : '' };
   }
@@ -314,13 +315,13 @@ export function useFocusBack(open: boolean) {
     if (was.current && !open) {
       const { el, near, label: name } = from.current;
       requestAnimationFrame(() => {
-        if (el?.isConnected) return el.focus();
-        if (!near?.isConnected) return;
+        // The editor took focus with it when it went. If focus is somewhere else by now, the person moved on: leave it.
+        if (document.activeElement && document.activeElement !== document.body) return;
+        el?.focus();
+        if (document.activeElement === el || !near?.isConnected) return;
         // A button that is hidden while its editor is open comes back as a new element: find it by its name.
         const again = name ? [...near.querySelectorAll<HTMLElement>('button, a[href]')].find((b) => label(b) === name) : undefined;
-        if (again) return again.focus();
-        near.tabIndex = -1;
-        near.focus();
+        again?.focus();
       });
     }
     was.current = open;

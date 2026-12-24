@@ -1,6 +1,6 @@
 // What Muse 360 itself enforces about people: which libraries each person sees, what they may play, the devices
 // they are signed in on, and the profiles in a household.
-import { useEffect, useState, type FormEvent, type SelectHTMLAttributes } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type SelectHTMLAttributes } from 'react';
 import { ago, api, useApi } from '../api.ts';
 import { canDo, signOut as signOutHere, useMe } from '../auth.tsx';
 import { clearSessionOfflineCaches } from '../music-offline.ts';
@@ -289,6 +289,9 @@ function DeviceSignIn({ reload }: { reload: () => void }) {
   const fromLink = new URLSearchParams(location.hash.split('?')[1] ?? '').get('code') ?? '';
   const [code, setCode] = useState(fromLink);
   const [asking, setAsking] = useState<Asking | null>(null);
+  // The device that is asking takes focus once, when it appears, so it is read out and its two buttons come next.
+  const askingRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (asking) askingRef.current?.focus(); }, [!!asking]); // eslint-disable-line react-hooks/exhaustive-deps
   const [busy, setBusy] = useState(false);
   const send = async <T,>(what: 'check' | 'approve' | 'refuse', userCode: string) => {
     setBusy(true);
@@ -315,7 +318,7 @@ function DeviceSignIn({ reload }: { reload: () => void }) {
   return (
     <Panel title="Sign in a TV or app" lede="Open Muse 360 on the device, choose to sign in with a code, then type the code it shows here.">
       {asking ? (
-        <div className="row device-asking" role="group" aria-label="Device asking to sign in" tabIndex={-1} ref={(el) => { if (el && !el.contains(document.activeElement)) el.focus(); }}>
+        <div className="row device-asking" role="group" aria-label="Device asking to sign in" tabIndex={-1} ref={askingRef}>
           <div className="row-main">
             <span className="row-title">{asking.deviceName}<StatusPill tone="info">{asking.userCode.toUpperCase()}</StatusPill></span>
             <small className="muted">{[PLATFORM[asking.platform] ?? 'App', asking.address && `Asking from ${asking.address}`].filter(Boolean).join(' · ')}</small>
