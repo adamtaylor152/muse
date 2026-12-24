@@ -146,7 +146,7 @@ const uuid = { type: 'string', format: 'uuid' } as const;
 const idParam = { type: 'object', properties: { id: uuid } } as const;
 const short = { type: 'string', minLength: 1, maxLength: 24 } as const;
 const dim = { type: 'integer', minimum: 1, maximum: 100_000 } as const;
-const profileSchema = {
+export const profileSchema = {
   type: 'object', required: ['containers', 'video', 'audio'], additionalProperties: false,
   properties: {
     containers: { type: 'array', maxItems: 32, items: short },
@@ -157,6 +157,20 @@ const profileSchema = {
     audioTrackSwitching: { type: 'boolean' },
   },
 } as const;
+
+/** A file this person may play, with its stream rows. A file that has not been read yet is read now. */
+export async function streamsFor(db: pg.Pool, user: Viewer | undefined, fileId: string): Promise<{ file: PlayableFile; streams: FileStream[] } | undefined> {
+  let file = await playableFile(db, user, fileId);
+  if (!file) return undefined;
+  const read = async () => (await db.query<FileStream>(`select ${STREAM_COLS} from file_stream where file_id = $1 order by idx`, [fileId])).rows;
+  let streams = await read();
+  if (!streams.length) {
+    await probeFileStreams(db, file).catch(() => null);
+    streams = await read();
+    file = (await playableFile(db, user, fileId)) ?? file; // the probe also measures its length
+  }
+  return { file, streams };
+}
 
 export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const send = async (req: Parameters<typeof sendAudioFileWithRange>[0], reply: Parameters<typeof sendAudioFileWithRange>[1], file: PlayableFile) => {
@@ -224,16 +238,9 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       fileId: uuid, profile: profileSchema, audioStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 }, deviceId: DEVICE,
     } } },
   }, async (req, reply) => {
-    const found = await playableFile(db, req.user, req.body.fileId);
+    const found = await streamsFor(db, req.user, req.body.fileId);
     if (!found) return reply.code(404).send({ error: 'File not found' });
-    let file = found;
-    const read = async () => (await db.query<FileStream>(`select ${STREAM_COLS} from file_stream where file_id = $1 order by idx`, [found.id])).rows;
-    let streams = await read();
-    if (!streams.length) {
-      await probeFileStreams(db, file).catch(() => null);
-      streams = await read();
-      file = (await playableFile(db, req.user, req.body.fileId)) ?? file; // the probe also measures its length
-    }
+    const { file, streams } = found;
     const wanted = req.body.audioStreamIndex;
     if (wanted != null && !streams.some((x) => x.kind === 'audio' && x.idx === wanted)) return reply.code(400).send({ error: 'This file has no audio track with that index' });
     // The person's own choices (playback-preferences.ts): the tracks they prefer, and the quality they asked for.

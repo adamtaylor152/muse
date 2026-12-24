@@ -1,0 +1,251 @@
+// Converting while playing: the playlist known up front, segments that line up wherever ffmpeg starts, and who may use it.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { promisify } from 'node:util';
+import type pg from 'pg';
+import { buildApp } from '../src/app.ts';
+import { hashPassword } from '../src/auth.ts';
+import { resolveBin } from '../src/bins.ts';
+import type { CapabilityProfile } from '../src/playback-decision.ts';
+import { createTranscoder, evenSegments, ffmpegArgs, heightFor, keyframeSegments, playlist, type TranscodePlan } from '../src/transcode.ts';
+import { skip as noDb, testDb } from './db.ts';
+
+const run = promisify(execFile);
+const hasFfmpeg = await run(resolveBin('ffmpeg'), ['-version']).then(() => true, () => false);
+const skip = noDb || (!hasFfmpeg && 'ffmpeg not installed');
+
+/** Roughly a desktop Chrome: H.264 in MP4, AAC sound, nothing else. */
+const chrome: CapabilityProfile = { containers: ['mp4'], video: [{ codec: 'h264', maxBitDepth: 8 }], audio: [{ codec: 'aac', maxChannels: 6 }] };
+
+test('segments: equal steps for a re-encoded picture, whole groups of pictures for a copied one', () => {
+  assert.deepEqual(evenSegments(20).starts, [0, 6, 12, 18]);
+  assert.deepEqual(evenSegments(18.2).starts, [0, 6, 12], 'a last sliver joins the segment before it');
+  assert.deepEqual(evenSegments(0.4).starts, [0]);
+  // A keyframe every 2.5 s: three groups to a segment. ffmpeg numbers its files by group.
+  const kf = Array.from({ length: 9 }, (_, i) => i * 2500);
+  const s = keyframeSegments(kf, 22);
+  assert.deepEqual([s.starts, s.first, s.files], [[0, 7.5, 15], [0, 3, 6], 9]);
+  assert.deepEqual(keyframeSegments([83, 30_000], 60).starts, [0, 30], 'a first keyframe just after the start still starts the playlist at 0');
+  const text = playlist(s);
+  assert.match(text, /#EXT-X-TARGETDURATION:8\n/);
+  assert.match(text, /#EXT-X-MAP:URI="init.mp4"\n#EXTINF:7.500000,\n0.m4s\n#EXTINF:7.500000,\n1.m4s\n#EXTINF:7.000000,\n2.m4s\n#EXT-X-ENDLIST\n$/);
+  assert.deepEqual([20_000, 8000, 4000, 2000, 700].map(heightFor), [1080, 1080, 720, 480, 360]);
+
+  const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 2, video: 'copy', audio: 'copy', videoCodec: 'hevc', audioCodec: 'aac', height: null, videoKbps: null };
+  const copy = ffmpegArgs({ path: '/m/film.mkv', plan, segments: s, dir: '/t' }, 1, 4).join(' ');
+  assert.match(copy, /-ss 7\.502 -copyts -start_at_zero -i \/m\/film\.mkv -map 0:0 -map 0:2 /, 'the seek lands on the keyframe or before it');
+  assert.match(copy, /-c:v copy -tag:v hvc1 -bsf:v noise=drop='lt\(pts\*tb,7\.498\)' -c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts\*tb,7\.498\)'/, 'and what comes before it is dropped');
+  assert.match(copy, /-hls_time 0\.001 .*-hls_fmp4_init_filename init\.4\.mp4 .*-start_number 3 \/t\/run\.4\.m3u8$/, 'files are numbered by group of pictures');
+  const encode = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
+  assert.doesNotMatch(encode, /-ss |noise=/);
+  assert.match(encode, /-c:v libx264 .*-maxrate 3808k .*scale=-2:720 .*-force_key_frames expr:gte\(t,n_forced\*6\) -c:a aac -ac 2 .*-hls_time 6 /);
+});
+
+let db: pg.Pool;
+let drop: () => Promise<void>;
+let app: ReturnType<typeof buildApp>;
+let dir: string;
+let copied: string;
+let encoded: string;
+const users: Record<string, { id: string; headers: { cookie: string } }> = {};
+
+before(async () => {
+  if (skip) return;
+  process.env.MUSE_TRANSCODE_DIR = dir = await mkdtemp(join(tmpdir(), 'muse-transcode-test-'));
+  ({ db, drop } = await testDb('transcode'));
+  app = buildApp({ db });
+  // Test patterns made here. One a browser could play but for its container and sound; one whose picture it cannot play.
+  const lavfi = (seconds: number) => ['-v', 'error', '-f', 'lavfi', '-i', `testsrc2=size=320x180:rate=24:duration=${seconds}`, '-f', 'lavfi', '-i', `sine=frequency=440:duration=${seconds}`];
+  await run(resolveBin('ffmpeg'), [...lavfi(20), '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '55', '-c:a', 'ac3', join(dir, 'copied.mkv')]);
+  await run(resolveBin('ffmpeg'), [...lavfi(26), '-c:v', 'mpeg2video', '-c:a', 'ac3', join(dir, 'encoded.mkv')]);
+  for (const name of ['ana', 'ben']) {
+    const { rows: [u] } = await db.query(`insert into app_user (username, password_hash, roles) values ($1, $2, '{request}') returning id`, [name, await hashPassword('a password')]);
+    const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: name, password: 'a password' } });
+    users[name] = { id: u.id, headers: { cookie: String(login.headers['set-cookie']).split(';')[0]! } };
+  }
+  const file = async (title: string, name: string) => (await db.query<{ id: string }>(
+    `with w as (insert into work (kind, title, added_at) values ('movie', $1, now()) returning id)
+     insert into file (work_id, path, size) select id, $2, 1000 from w returning id`, [title, join(dir, name)])).rows[0]!.id;
+  copied = await file('Test pattern', 'copied.mkv');
+  encoded = await file('Another test pattern', 'encoded.mkv');
+});
+after(async () => {
+  if (skip) return;
+  await app.close();
+  await drop();
+  await rm(dir, { recursive: true, force: true });
+});
+
+const call = (method: 'GET' | 'POST' | 'DELETE', url: string, who?: string, payload?: object) =>
+  app.inject({ method, url, headers: who ? users[who]!.headers : {}, payload });
+const begin = (fileId: string, who = 'ana', more: object = {}) => call('POST', '/api/video/transcodes', who, { fileId, profile: chrome, ...more });
+
+/** Where each stream of a segment starts, read by ffprobe from the init segment and the segment together. */
+async function startsOf(id: string, i: number, who = 'ana') {
+  const [init, seg] = await Promise.all([call('GET', `/api/video/transcodes/${id}/init.mp4`, who), call('GET', `/api/video/transcodes/${id}/${i}.m4s`, who)]);
+  assert.deepEqual([init.statusCode, seg.statusCode, seg.headers['content-type']], [200, 200, 'video/mp4'], seg.body.slice(0, 200));
+  assert.equal(Number(seg.headers['content-length']), seg.rawPayload.length);
+  const path = join(dir, `probe-${id}-${i}.mp4`);
+  await writeFile(path, Buffer.concat([init.rawPayload, seg.rawPayload]));
+  const { stdout } = await run(resolveBin('ffprobe'), ['-v', 'error', '-show_entries', 'packet=stream_index,pts_time:stream=index,codec_name,height', '-of', 'json', path]);
+  const out = JSON.parse(stdout) as { packets: { stream_index: number; pts_time: string }[]; streams: { index: number; codec_name: string; height?: number }[] };
+  const first = (s: number) => Math.min(...out.packets.filter((p) => p.stream_index === s).map((p) => Number(p.pts_time)));
+  return { video: first(0), audio: first(1), packets: out.packets.filter((p) => p.stream_index === 0).length, codecs: out.streams.map((s) => s.codec_name), height: out.streams[0]!.height, bytes: seg.rawPayload };
+}
+const near = (a: number, b: number, tolerance = 0.06) => assert.ok(Math.abs(a - b) <= tolerance, `${a} is not near ${b}`);
+
+test('a copied picture: the playlist comes from the keyframes, and a seek starts ffmpeg at that segment', { skip }, async () => {
+  const made = await begin(copied, 'ana', { startMs: 14_000 });
+  assert.equal(made.statusCode, 201, made.body);
+  const t = made.json() as { id: string; playlist: string; video: string; audio: string; durationMs: number };
+  assert.deepEqual([t.video, t.audio, t.playlist], ['copy', 'aac', `/api/video/transcodes/${t.id}/index.m3u8`], 'the picture is copied, the Dolby Digital sound becomes AAC');
+  const list = await call('GET', t.playlist, 'ana');
+  assert.deepEqual([list.statusCode, list.headers['content-type']], [200, 'application/vnd.apple.mpegurl']);
+  const lengths = [...list.body.matchAll(/#EXTINF:([\d.]+),/g)].map((m) => Number(m[1]));
+  // A keyframe every 55 frames at 24 a second: three groups (6.875 s) to a segment.
+  // (Some ffmpeg versions write the clip with its picture starting a few milliseconds in, so times are near, and the
+  // segments are checked against the playlist itself.)
+  assert.equal(lengths.length, 3);
+  near(lengths[0]!, 6.875, 0.02);
+  near(lengths.reduce((a, b) => a + b, 0), t.durationMs / 1000, 0.05);
+
+  // The last segment first, as when resuming near the end: ffmpeg starts there, and the segment starts on its keyframe.
+  const last = await startsOf(t.id, 2);
+  near(last.video, lengths[0]! + lengths[1]!, 0.002);
+  near(last.audio, last.video, 0.1);
+  assert.deepEqual(last.codecs, ['h264', 'aac']);
+  // Then the start: ffmpeg starts again, and makes the segments in between as it goes.
+  const first = await startsOf(t.id, 0);
+  near(first.video, 0, 0.02);
+  const second = await startsOf(t.id, 1);
+  near(second.video, lengths[0]!, 0.002);
+  assert.equal(first.packets + second.packets + last.packets, 20 * 24, 'every frame is in exactly one segment');
+  // The same segment made by a run that began elsewhere is the same picture.
+  const again = await startsOf(t.id, 2);
+  assert.equal(again.packets, last.packets);
+
+  assert.equal((await call('GET', `/api/video/transcodes/${t.id}/3.m4s`, 'ana')).statusCode, 404, 'past the end');
+  assert.equal((await call('GET', `/api/video/transcodes/${t.id}/passwd`, 'ana')).statusCode, 400);
+  assert.equal((await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana')).statusCode, 204);
+  assert.equal((await call('GET', t.playlist, 'ana')).statusCode, 404);
+  assert.deepEqual(await readdir(join(dir, `${process.pid}.0`)), [], 'nothing is left on disk');
+});
+
+test('a re-encoded picture: equal segments, H.264 at the height asked for, in step wherever ffmpeg starts', { skip }, async () => {
+  const made = await begin(encoded, 'ana', { maxKbps: 700, startMs: 13_000 });
+  assert.equal(made.statusCode, 201, made.body);
+  const t = made.json() as { id: string; video: string; audio: string; height: number; videoKbps: number };
+  assert.deepEqual([t.video, t.audio, t.height, t.videoKbps], ['h264', 'aac', 180, 508], 'never larger than the file');
+  const list = (await call('GET', `/api/video/transcodes/${t.id}/index.m3u8`, 'ana')).body;
+  assert.deepEqual([...list.matchAll(/#EXTINF:([\d.]+),/g)].map((m) => Math.round(Number(m[1]))), [6, 6, 6, 6, 2]);
+  // Where it was told playback starts. A keyframe is forced every six seconds from there, so the segment is exactly
+  // six seconds long (the encoder alone would put its next keyframe ten seconds on).
+  const third = await startsOf(t.id, 2);
+  near(third.video, 12, 0.05);
+  near(third.audio, 12, 0.1);
+  assert.deepEqual([third.codecs, third.height, third.packets], [['h264', 'aac'], 180, 6 * 24]);
+  const first = await startsOf(t.id, 0);
+  near(first.video, 0, 0.05);
+  assert.equal(first.packets, 6 * 24);
+  const last = await startsOf(t.id, 4);
+  near(last.video, 24, 0.05);
+  assert.equal(last.packets, 2 * 24);
+  await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
+});
+
+test('who may convert: the person it was started for, while their rules and access allow it, up to the server’s limit', { skip }, async () => {
+  assert.equal((await call('POST', '/api/video/transcodes', undefined, { fileId: copied, profile: chrome })).statusCode, 401);
+  assert.equal((await begin(crypto.randomUUID())).statusCode, 404);
+  assert.equal((await begin(copied, 'ana', { audioStreamIndex: 7 })).statusCode, 400);
+  const t = (await begin(copied)).json() as { id: string; playlist: string };
+  assert.equal((await call('GET', t.playlist, 'ben')).statusCode, 404, 'someone else’s stream');
+  assert.equal((await call('DELETE', `/api/video/transcodes/${t.id}`, 'ben')).statusCode, 404);
+  assert.equal((await call('GET', t.playlist)).statusCode, 401);
+  // A title above the person's rating limit is not there for them, as everywhere else.
+  await db.query(`update app_user set rating_cap = 'PG' where id = $1`, [users.ben!.id]);
+  await db.query(`update work set metadata = '{"certification":"R"}' where id = (select work_id from file where id = $1)`, [encoded]);
+  assert.equal((await begin(encoded, 'ben')).statusCode, 404);
+  await db.query(`update app_user set rating_cap = null where id = $1`, [users.ben!.id]);
+  // A file that is gone from the disk is refused at once, not on the first segment.
+  await db.query(`update file set path = path || '.gone' where id = $1`, [encoded]);
+  assert.equal((await begin(encoded, 'ana')).statusCode, 404);
+  await db.query(`update file set path = replace(path, '.gone', '') where id = $1`, [encoded]);
+
+  // The server's limit on conversions at once.
+  await db.query(`insert into setting (key, value) values ('transcoder', '{"maxConcurrent":1}')`);
+  const busy = await begin(encoded, 'ben');
+  assert.deepEqual([busy.statusCode, busy.json().code], [503, 'transcode-busy']);
+  await db.query(`update setting set value = '{"maxConcurrent":2}' where key = 'transcoder'`);
+  const bens = (await begin(encoded, 'ben')).json() as { id: string; playlist: string };
+
+  // Converting turned off for a person: no new stream, and the one they have ends.
+  await db.query(`update app_user set playback = '{"transcode":false}' where id = $1`, [users.ben!.id]);
+  const off = await begin(copied, 'ben');
+  assert.deepEqual([off.statusCode, off.json().code], [403, 'playback-policy']);
+  const ended = await call('GET', bens.playlist, 'ben');
+  assert.deepEqual([ended.statusCode, ended.json().code], [404, 'transcode-gone']);
+  assert.ok(!existsSync(join(dir, `${process.pid}.0`, bens.id)));
+  // Playback turned off altogether is refused by the same rule every play route has.
+  await db.query(`update app_user set playback = '{"play":false}' where id = $1`, [users.ben!.id]);
+  assert.equal((await begin(copied, 'ben')).json().code, 'playback-policy');
+
+  // A title the person may no longer see.
+  await db.query(`update work set status = 'orphaned' where id = (select work_id from file where id = $1)`, [copied]);
+  assert.equal((await call('GET', `/api/video/transcodes/${t.id}/0.m4s`, 'ana')).statusCode, 404);
+  await db.query(`update work set status = 'active' where id = (select work_id from file where id = $1)`, [copied]);
+  assert.equal((await call('GET', t.playlist, 'ana')).statusCode, 404, 'and it does not come back');
+});
+
+test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later, a crashed server’s folders go at the next start', { skip }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'muse-transcode-root-'));
+  await run('mkdir', ['-p', join(root, '999999999', 'left-behind')]); // no process has this id
+  let clock = Date.now();
+  const transcoder = createTranscoder({ root, now: () => clock, maxConcurrent: () => 1 });
+  try {
+    assert.match((await readdir(root)).join(), new RegExp(`^${process.pid}\\.\\d+$`));
+    const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 1, video: 'h264', audio: 'aac', videoCodec: 'mpeg2video', audioCodec: 'ac3', height: 180, videoKbps: 500 };
+    const file = { id: encoded, path: join(dir, 'encoded.mkv'), workId: '', unitIds: [], durationMs: 26_000, size: 1000 };
+    const t = await transcoder.create({ userId: null, file, plan, segments: evenSegments(26) });
+    assert.ok(t !== 'busy' && t.proc);
+    assert.equal(await transcoder.create({ userId: null, file, plan, segments: evenSegments(26) }), 'busy');
+    assert.equal(transcoder.count(), 1, 'a refused one leaves nothing behind');
+    assert.ok(Array.isArray(await transcoder.segment(t, 0)));
+    clock += 50_000;
+    await transcoder.tick();
+    assert.equal(t.proc, null, 'ffmpeg is stopped after 45 seconds with no request');
+    assert.ok(existsSync(join(t.dir, '0.m4s')), 'what it made is kept for a while');
+    assert.ok(Array.isArray(await transcoder.segment(t, 2)), 'and a later request starts it again');
+    clock += 16 * 60_000;
+    await transcoder.tick();
+    assert.deepEqual([transcoder.count(), existsSync(t.dir)], [0, false]);
+    assert.equal(await transcoder.segment(t, 0), 'gone');
+
+    // A segment behind the run that is no longer on disk (cleared behind the player) starts a new run there.
+    const back = await transcoder.create({ userId: null, file, plan, segments: evenSegments(26) });
+    assert.ok(back !== 'busy');
+    assert.ok(Array.isArray(await transcoder.segment(back, 3)));
+    await rm(join(back.dir, '0.m4s'));
+    const runs = back.run;
+    assert.ok(Array.isArray(await transcoder.segment(back, 0)));
+    assert.equal(back.run, runs + 1);
+    await transcoder.remove(back.id);
+    // Starts that arrive together cannot both take the last place, and one person's fourth stream ends their oldest.
+    const slow = createTranscoder({ root, now: () => clock, maxConcurrent: () => new Promise((r) => setTimeout(() => r(2), 20)) });
+    try {
+      const made = await Promise.all(Array.from({ length: 5 }, (_, i) => slow.create({ userId: `u${i}`, file, plan, segments: evenSegments(26) })));
+      assert.deepEqual([made.filter((m) => m !== 'busy').length, slow.running()], [2, 2]);
+      for (const m of made) if (m !== 'busy') await slow.remove(m.id);
+      const mine = [];
+      for (let i = 0; i < 4; i++) { clock += 1000; mine.push(await slow.create({ userId: 'ana', file, plan: { ...plan, video: 'copy' }, segments: evenSegments(26) })); slow.get((mine[i] as { id: string }).id)!.proc?.kill('SIGKILL'); await new Promise((r) => setTimeout(r, 50)); }
+      assert.deepEqual([slow.count(), slow.get((mine[0] as { id: string }).id)], [3, undefined]);
+    } finally { await slow.close(); }
+  } finally {
+    await transcoder.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

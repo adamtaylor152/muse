@@ -32,6 +32,7 @@ import { subtitleRoutes, type SubtitleToolRunner } from './subtitles.ts';
 import { collectionRoutes } from './smart-collections.ts';
 import { nativeCollectionRoutes } from './native-collections.ts';
 import { videoSubtitleRoutes } from './video-subtitles.ts';
+import { transcodeRoutes } from './transcode.ts';
 import { videoRoutes } from './video.ts';
 import { watchStateRoutes } from './watch-state.ts';
 import { watchedRoutes } from './watched.ts';
@@ -298,6 +299,7 @@ export function buildApp({
   watchStateRoutes(app, { db });
   videoRoutes(app, { db });
   videoSubtitleRoutes(app, { db });
+  transcodeRoutes(app, { db });
   ratingsRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: musicFetch, agg });
   musicDiscoverRoutes(app, { db, fetch: musicFetch, agg });

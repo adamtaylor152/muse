@@ -154,6 +154,7 @@ export function isRemote(req: FastifyRequest): boolean {
 const PLAY_ROUTES = new Set([
   'GET /api/video/files/:id/stream', 'POST /api/video/files/:id/stream-url', 'GET /api/video/files/:id/subtitles', 'GET /api/video/files/:id/subtitles/:track',
   'POST /api/playback/decision', 'POST /api/playback/plan', 'POST /api/playback/sessions', 'GET /api/music/stream/:fileId',
+  'POST /api/video/transcodes', 'GET /api/video/transcodes/:id/:name',
   'POST /api/music/players/:id/announce', // a speaker or other hardware player; its command route checks in the handler, so stop and pause always work
 ]);
 const DOWNLOAD_ROUTES = new Set(['POST /api/music/offline/manifest/batch', 'GET /api/music/offline/manifest']);
