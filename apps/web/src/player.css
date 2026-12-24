@@ -47,11 +47,14 @@
 .pl-seek-buffered, .pl-seek-played { position: absolute; left: 0; top: 0; bottom: 0; }
 .pl-seek-buffered { background: rgb(255 255 255 / 0.32); }
 .pl-seek-played { background: var(--accent); }
+.pl-seek-mark { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #000; }
 .pl-seek-head { position: absolute; top: 3px; width: 3px; height: 15px; margin-left: -1.5px; background: #fff; }
 .pl-seek-tip {
   position: absolute; bottom: 24px; transform: translateX(-50%);
   padding: 0.15rem 0.4rem; background: #fff; color: #000; font-size: 0.78rem; font-weight: 600; border-radius: 2px; pointer-events: none; white-space: nowrap;
 }
+.pl-seek-tip b { display: block; max-width: 15rem; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.pl-seek-tip:has(b) { text-align: center; font-weight: 500; }
 
 /* A picture of the film at the time under the pointer, above the time itself. */
 .pl-seek-preview {
@@ -87,7 +90,7 @@
 .pl-start svg { width: 34px; height: 34px; }
 
 .pl-notice {
-  position: absolute; left: 1rem; bottom: 104px; margin: 0; display: flex; align-items: center; gap: 0.9rem;
+  position: absolute; left: 1rem; bottom: 104px; max-width: calc(100% - 12rem); margin: 0; display: flex; align-items: center; gap: 0.9rem;
   padding: 0.5rem 0.75rem; background: var(--pl-band); border: 1px solid var(--pl-line); border-radius: 4px; font-size: 0.88rem;
 }
 .pl-notice button { background: none; border: 0; padding: 0; color: var(--text); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
@@ -114,6 +117,10 @@
 .pl-upnext { position: absolute; right: 1rem; bottom: 104px; width: min(340px, calc(100% - 2rem)); padding: 0.9rem 1rem 1rem; background: var(--surface-1); border: 1px solid var(--pl-line); border-radius: 6px; display: grid; gap: 0.5rem; }
 .pl-upnext-title { margin: 0 0 0.3rem; font-size: 1.02rem; font-weight: 600; }
 
+/* Skip intro, Skip credits: stays while the controls are away */
+.pl-skip { position: absolute; right: 1rem; bottom: 104px; margin: 0; }
+.pl-skip .pl-btn { background: var(--pl-band); }
+
 /* Audio, subtitles and speed */
 .pl-menu {
   position: absolute; right: 0.6rem; bottom: 96px; width: min(360px, calc(100% - 1.2rem)); max-height: calc(100% - 170px); overflow-y: auto;
@@ -135,6 +142,11 @@
 .pl-speeds button { height: 32px; background: none; border: 0; border-left: 1px solid var(--pl-line); color: var(--muted); font: inherit; font-size: 0.82rem; cursor: pointer; }
 .pl-speeds button:first-child { border-left: 0; }
 .pl-speeds button[aria-checked='true'] { background: #fff; color: #000; font-weight: 600; }
+.pl-marker p { display: flex; align-items: baseline; justify-content: space-between; gap: 0.8rem; margin: 0.35rem 0.9rem 0.3rem; font-size: 0.9rem; }
+.pl-marker small { color: var(--muted); font-size: 0.78rem; text-align: right; }
+.pl-marker-acts { display: flex; gap: 1rem; margin: 0 0.9rem 0.6rem; }
+.pl-marker-acts button { padding: 0; background: none; border: 0; color: var(--text); font: inherit; font-size: 0.82rem; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.pl-marker-acts button:disabled { color: rgb(255 255 255 / 0.3); text-decoration: none; cursor: default; }
 .pl-check { display: flex; align-items: center; gap: 0.6rem; min-height: 36px; padding: 0.2rem 0.9rem; font-size: 0.9rem; cursor: pointer; }
 .pl-check input { width: 16px; height: 16px; margin: 0 3px; accent-color: var(--accent); }
 .pl-keys { margin: 0; padding: 0.6rem 0.9rem 0.7rem; font-size: 0.74rem; line-height: 1.9; color: var(--muted); }

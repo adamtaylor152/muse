@@ -243,15 +243,20 @@ try {
   // Big Buck Bunny: H.264 and AAC in MP4, which every browser plays.
   await clip(10378, undefined, 'mp4', [...pattern(150), ...tone(440, 150), ...h264, '-c:a', 'aac', '-movflags', '+faststart']);
   // Pioneer One, first three episodes: MKV with two audio tracks (a low tone in English, a high one in French), English
-  // subtitles inside the file and Spanish ones in a file next to it.
+  // subtitles inside the file and Spanish ones in a file next to it. Each has chapters, two of them named for what they
+  // are, so the player has an intro and credits to offer to skip.
   const subs = join(ROOT, 'clip.srt');
+  const chapters = join(ROOT, 'clip-chapters.txt');
+  writeFileSync(chapters, `;FFMETADATA1\n${([[0, 6, 'Cold open'], [6, 18, 'Intro'], [18, 36, 'Part one'], [36, 52, 'Part two'], [52, 60, 'End Credits']] as const)
+    .map(([start, end, title]) => `[CHAPTER]\nTIMEBASE=1/1\nSTART=${start}\nEND=${end}\ntitle=${title}\n`).join('')}`);
   for (const n of [1, 2, 3]) {
     writeFileSync(subs, srt(60, `English subtitle, episode ${n}, line`));
-    const out = await clip(33050, [1, n], 'mkv', [...pattern(60, n * 70), ...tone(440, 60), ...tone(880, 60), '-i', subs, '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s',
+    const out = await clip(33050, [1, n], 'mkv', [...pattern(60, n * 70), ...tone(440, 60), ...tone(880, 60), '-i', subs, '-i', chapters, '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s', '-map_chapters', '4',
       ...h264, '-c:a', 'aac', '-c:s', 'srt', '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=fra', '-metadata:s:a:1', 'title=Dubbed', '-metadata:s:s:0', 'language=eng', '-disposition:a:0', 'default']);
     if (out) writeFileSync(out.replace(/\.mkv$/, '.es.srt'), srt(60, `Subtítulo en español, episodio ${n}, línea`));
   }
   rmSync(subs, { force: true });
+  rmSync(chapters, { force: true });
   // Pioneer One, fourth episode: subtitles that are pictures (PGS, as on a disc), which Muse has to draw into the video.
   const sup = join(ROOT, 'clip.sup');
   writeFileSync(sup, pgsTrack(60, 1280, 720));

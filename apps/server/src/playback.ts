@@ -108,8 +108,8 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
   }
   // The person's own watch state: where to resume, and watched once they are nearly through. Plex and Jellyfin hear of it too.
   if (r.positionMs !== undefined) {
-    const { userId: uid, workId, unitId } = session;
-    if (await recordProgress(db, { userId: uid, workId, unitId, positionMs: session.positionMs, durationMs: session.durationMs })) {
+    const { userId: uid, workId, unitId, fileId } = session;
+    if (await recordProgress(db, { userId: uid, workId, unitId, fileId, positionMs: session.positionMs, durationMs: session.durationMs })) {
       await enqueue(db, 'push-watched', { userId: uid, workId, unitId, since: Date.now() }, { dedupeKey: `push-watched:${uid}:${unitId ?? workId}` });
     }
   }

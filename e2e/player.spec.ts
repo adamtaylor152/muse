@@ -19,6 +19,8 @@ let dir: string;
 let film: string;
 let show: string;
 let surround: string;
+let marked: string;
+let markedNext: string;
 
 test.beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'muse-e2e-player-'));
@@ -39,6 +41,10 @@ test.beforeAll(async () => {
     surround: make('Surround.mkv', [...pattern, ...tone(440), '-i', join(dir, 'box.sup'), '-map', '0:v', '-map', '1:a', '-map', '2:s', ...vp9, '-c:a', 'ac3', '-c:s', 'copy', '-metadata:s:s:0', 'language=eng']),
   };
   await writeFile(join(dir, 'Show S01E01.es.srt'), srt('Línea en español'));
+  // The same episode again with chapters, two of them named for what they are.
+  const chapter = (start: number, end: number, title: string) => `[CHAPTER]\nTIMEBASE=1/1\nSTART=${start}\nEND=${end}\ntitle=${title}\n`;
+  await writeFile(join(dir, 'chapters.txt'), `;FFMETADATA1\n${chapter(0, 4, 'Cold open')}${chapter(4, 12, 'Intro')}${chapter(12, 24, 'The story')}${chapter(24, 30, 'End Credits')}`);
+  const chaptered = (n: number) => make(`Marked S01E0${n}.mkv`, ['-i', files.e1, '-i', join(dir, 'chapters.txt'), '-map', '0:v', '-map', '0:a:0', '-map_metadata', '1', '-c', 'copy']);
 
   const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
   const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
@@ -56,6 +62,12 @@ test.beforeAll(async () => {
   for (const [n, path] of [[1, files.e1], [2, files.e2]] as const) {
     const { rows: [u] } = await db.query(`insert into unit (work_id, parent_id, kind, title, numbering) values ($1, $2, 'episode', $3, $4) returning id`, [show, season.id, `Part ${n}`, { aired: { season: 1, episode: n } }]);
     await add(show, path, u.id);
+  }
+  marked = await work('series', 'Chapter Marks');
+  for (const n of [1, 2]) {
+    const { rows: [u] } = await db.query(`insert into unit (work_id, kind, title, numbering) values ($1, 'episode', $2, $3) returning id`, [marked, `Part ${n}`, { aired: { season: 1, episode: n } }]);
+    await add(marked, chaptered(n), u.id);
+    if (n === 2) markedNext = u.id;
   }
   await db.end();
 });
@@ -335,4 +347,75 @@ test('a stream Muse ended says why, and plays again only when asked', async ({ p
   await expect(panel).toBeHidden();
   await playing(page);
   await expect.poll(async () => ((await (await page.request.get('/api/playback/sessions')).json()) as { endMessage: string | null }[]).map((s) => s.endMessage)).toEqual([null]);
+});
+
+test('Skip intro jumps past the intro, Skip credits moves to the next episode, and chapters are marked on the bar', async ({ page }) => {
+  await open(page, marked);
+  await playing(page);
+  await expect(page.locator('.pl-seek-mark')).toHaveCount(3);
+  await expect(page.getByRole('button', { name: 'Skip intro' })).toHaveCount(0); // the cold open comes first
+  await page.keyboard.press(' '); // paused, so nothing here depends on how fast the machine is
+  await page.keyboard.press('2'); // six seconds in: the chapter named "Intro" runs from four to twelve
+  await page.getByRole('button', { name: 'Skip intro' }).click();
+  await expect.poll(() => time(page)).toBeGreaterThanOrEqual(12);
+  expect(await time(page)).toBeLessThan(17);
+  await expect(page.getByRole('button', { name: 'Skip intro' })).toHaveCount(0);
+  // The chapters are listed, and one is a way to get there.
+  await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+  await page.getByRole('button', { name: /^End Credits/ }).click();
+  await page.keyboard.press('Escape');
+  await expect.poll(() => time(page)).toBeGreaterThanOrEqual(24);
+  // These credits run to the end, so skipping them is the next episode.
+  await page.getByRole('button', { name: 'Skip credits' }).click();
+  await expect(page).toHaveURL(new RegExp(`/play/${marked}/${markedNext}$`));
+});
+
+test('an admin sets a file’s intro from the player, and it is offered at once', async ({ page }) => {
+  await signIn(page);
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  try {
+    await db.query(`update app_user set roles = '{admin}' where username = $1`, [username]);
+    await page.goto(`/#/play/${film}`);
+    await playing(page);
+    await page.keyboard.press(' ');
+    await page.keyboard.press('1'); // three seconds in
+    await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+    const intro = page.getByRole('group', { name: 'Intro' });
+    await expect(intro).toContainText('None found');
+    await intro.getByRole('button', { name: 'Starts here' }).click();
+    await expect(intro).toContainText('0:03 to 0:30, set by hand'); // half a minute unless told where it ends, and this film ends first
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('button', { name: 'Skip intro' })).toBeVisible();
+    await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+    await intro.getByRole('button', { name: 'Clear' }).click();
+    await expect(intro).toContainText('None, cleared by hand');
+    await intro.getByRole('button', { name: 'Automatic' }).click();
+    await expect(intro).toContainText('None found');
+  } finally {
+    await db.query(`update app_user set roles = '{request}' where username = $1`, [username]);
+    await db.query(`delete from file_marker m using file f where f.id = m.file_id and f.work_id = $1`, [film]); // if it stopped part way
+    await db.query(`update file set markers_fixed = '{}' where work_id = $1`, [film]);
+    await db.end();
+  }
+});
+
+test('someone who chose to skip intros has them skipped once, with a way back', async ({ page }) => {
+  await signIn(page);
+  const choose = (skipIntro: string) => page.request.patch('/api/me/playback-preferences', { data: { skipIntro } });
+  expect((await choose('auto')).ok()).toBeTruthy();
+  try {
+    await open(page, marked);
+    await playing(page);
+    await expect(page.getByRole('status').filter({ hasText: 'Skipped the intro' })).toBeVisible({ timeout: 15_000 }); // after the four-second cold open
+    expect(await time(page)).toBeGreaterThanOrEqual(12);
+    await page.keyboard.press(' ');
+    await page.getByRole('button', { name: 'Watch it' }).click();
+    await expect.poll(() => time(page)).toBeLessThan(6);
+    // Back in the intro on purpose: it is not skipped again, and the button is there instead.
+    await expect(page.getByRole('button', { name: 'Skip intro' })).toBeVisible();
+  } finally {
+    await choose('ask');
+  }
 });

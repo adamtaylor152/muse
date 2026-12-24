@@ -219,3 +219,22 @@ test('playback rules cover Muse’s own streams: paused too long, dry run, exemp
 
   await setSetting(db, 'playback.policy', {});
 });
+
+test('reaching the credits counts as watched, where Muse knows where they start', { skip }, async () => {
+  const watched = async () => (await db.query<{ watched: boolean }>(`select watched from watch_state where user_id = $1 and work_id = $2`, [users.ana!.id, movieId])).rows[0]?.watched ?? false;
+  const play = async (positionMs: number) => {
+    const s = (await post('', 'ana', { fileId: movieFile })).json();
+    // (An odd length: half of it is not a whole number of milliseconds, which the marker's column would refuse.)
+    assert.equal((await post(`/${s.id}/stop`, 'ana', { positionMs, durationMs: 888_001 })).statusCode, 200);
+  };
+  await db.query(`delete from watch_state where user_id = $1 and work_id = $2`, [users.ana!.id, movieId]); // the tests above finished it
+  // Credits marked in the first half are not where the story ends.
+  await db.query(`insert into file_marker (file_id, kind, start_ms, end_ms, source) values ($1, 'credits', 100000, 160000, 'manual')`, [movieFile]);
+  await play(710_000); // 80% of the way
+  assert.equal(await watched(), false);
+  await db.query(`update file_marker set start_ms = 700000, end_ms = 888000 where file_id = $1`, [movieFile]);
+  await play(690_000);
+  assert.equal(await watched(), false, 'not there yet');
+  await play(710_000);
+  assert.equal(await watched(), true);
+});
