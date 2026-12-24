@@ -17,7 +17,8 @@ import { importHooks } from './routes-import.ts';
 import { redact, SECRET_KEYS } from './routes-mediaserver.ts';
 import { normalizeSettingsUrlSecrets, redactUrlCredentials, sealFields, sealRecord, unsealRecord } from './secrets.ts';
 import { visibleWorks } from './library.ts';
-import { allowedRatings, certification, withinCap } from './routes-people.ts';
+import { certification, withinCap } from './routes-people.ts';
+import { scopeFor } from './access.ts';
 
 type Fetch = typeof fetch;
 export type MetadataKeys = { tmdb?: string; tvdb?: string; omdb?: string; opensubtitles?: string };
@@ -878,8 +879,8 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
        from grab g join work w on w.id = g.work_id left join download_client c on c.id = g.client_id
        where g.status in ('grabbed', 'downloading', 'importing') or g.updated_at > now() - interval '1 day' order by g.grabbed_at desc`,
     );
-    const visible = req.user?.ratingCap
-      ? await visibleWorks(db, [...new Set(rows.map((r) => r.workId))], allowedRatings(req.user.ratingCap))
+    const visible = scopeFor(req.user)
+      ? await visibleWorks(db, [...new Set(rows.map((r) => r.workId))], scopeFor(req.user))
       : null;
     return rows
       .filter((r) => !visible || visible.has(r.workId))
@@ -1080,13 +1081,13 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
   app.get('/api/downloads/overview', async (req) => {
     const isAdmin = can(req.user, 'admin');
     let visibleWorkIds: Set<string> | null = null;
-    if (req.user?.ratingCap) {
+    if (scopeFor(req.user)) {
       const { rows } = await db.query<{ work_id: string }>(
         `select distinct work_id from tracked_download where work_id is not null
          union
          select distinct work_id from grab where work_id is not null`,
       );
-      visibleWorkIds = await visibleWorks(db, rows.map((r) => r.work_id), allowedRatings(req.user.ratingCap));
+      visibleWorkIds = await visibleWorks(db, rows.map((r) => r.work_id), scopeFor(req.user));
     }
     return getDownloadsOverview(db, { isAdmin, visibleWorkIds });
   });
@@ -1607,7 +1608,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const from = parseIsoDate(req.query.from);
     const to = parseIsoDate(req.query.to);
     const raw = await calendar(from, to);
-    const seen = await visibleWorks(db, [...new Set(raw.map((r) => r.workId))], allowedRatings(req.user?.ratingCap));
+    const seen = await visibleWorks(db, [...new Set(raw.map((r) => r.workId))], scopeFor(req.user));
     const rows = raw.filter((r) => seen.has(r.workId));
     if (req.query.mine === 'true' && req.user) return filterForUser(rows, req.user.id, from, to, req.user.ratingCap);
     return rows;
@@ -1649,7 +1650,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     );
 
     const ratingCap = req.user?.ratingCap ?? null;
-    const visible = await visibleWorks(db, libMovies.map((m) => m.workId), allowedRatings(ratingCap));
+    const visible = await visibleWorks(db, libMovies.map((m) => m.workId), scopeFor(req.user));
     const wlRows = uid
       ? (await db.query<{ tmdbId: number; title: string; year: number | null; payload: Record<string, unknown> | null }>(
         `select wi.tmdb_id as "tmdbId", wi.title, wi.year, s.payload
@@ -1743,7 +1744,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const from = d(-30);
     const to = d(180);
     const raw = await calendar(from, to);
-    const seen = await visibleWorks(db, [...new Set(raw.map((r) => r.workId))], allowedRatings(req.user?.ratingCap));
+    const seen = await visibleWorks(db, [...new Set(raw.map((r) => r.workId))], scopeFor(req.user));
     let rows = raw.filter((r) => seen.has(r.workId));
     if (mine && req.user) rows = await filterForUser(rows, req.user.id, from, to, req.user.ratingCap);
     const matchesType = (r: (typeof rows)[number]) => !type || (type === 'tv' ? r.kind === 'episode' : type === 'music' ? r.kind === 'album' : r.kind === 'movie');

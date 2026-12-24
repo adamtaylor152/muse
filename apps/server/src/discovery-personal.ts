@@ -83,6 +83,7 @@ type LibraryPickRow = {
 export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tmdb?: Tmdb }) {
   /** Personalized "For You" taste shelves based on the viewer's (or household's) actual watch history. */
   app.get('/api/discover/for-you', async (req) => {
+    // Rating limit only: people limited to chosen libraries cannot call this route (access.ts).
     const allowed = allowedRatings(req.user?.ratingCap);
     const userId = req.user?.id ?? null;
 

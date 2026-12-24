@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { visibleWorks, withinScope, type Scope } from './access.ts';
 import { cachedJson, type Aggregator, type MuseEntityRecord } from '@muse/cache';
 import { detectRedirect, episodeOrderings, isTmdbNotFoundError, Tvdb, type Tmdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
@@ -247,21 +248,10 @@ const toEntry = (r: Row): LibraryEntry => {
   };
 };
 
-/**
- * Ratings someone may see (from `allowedRatings`), or null for everything. With a list, a film or show is kept only
- * if its US rating is on it: unrated ones go too. Music has no ratings and always stays. `p` is the SQL parameter.
- */
-export type Allowed = string[] | null;
-export const withinAllowed = (p: string) => `(${p}::text[] is null or w.kind not in ('movie', 'series') or coalesce(
-  (select tmdb_certification(s.payload) from external_id e join source_record s on s.provider = 'tmdb' and s.namespace = (case when e.namespace = 'series' then 'tv' else e.namespace end) and s.value = e.value
-   where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1),
-  nullif(w.metadata->>'certification', '')) = any (${p}::text[]))`;
-
-/** Which of these works someone with these allowed ratings may see. */
-export async function visibleWorks(db: Db, ids: string[], allowed: Allowed): Promise<Set<string>> {
-  if (!allowed) return new Set(ids);
-  return new Set((await db.query<{ id: string }>(`select w.id from work w where w.id = any ($1::uuid[]) and ${withinAllowed('$2')}`, [ids, allowed])).rows.map((r) => r.id));
-}
+/** What someone may see (ratings and libraries), or null for everything: see access.ts, the one place this is decided. */
+export type Allowed = Scope;
+export const withinAllowed = withinScope;
+export { visibleWorks };
 
 export async function listLibrary(db: Db, allowed: Allowed = null): Promise<LibraryEntry[]> {
   return (await db.query<Row>(`${SELECT} and ${withinAllowed('$1')} order by w.added_at desc`, [allowed])).rows.map(toEntry);
@@ -336,13 +326,13 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   const byId = new Map((await db.query<Row>(`${SELECT} and w.id = any ($1) and ${withinAllowed('$2')}`, [ids.map((r) => r.id), allowed])).rows.map((r) => [r.id, r]));
   const rows = ids.flatMap((r) => byId.get(r.id) ?? []);
   const { rows: d } = await db.query<{ decade: number }>(
-    `select distinct (year / 10 * 10)::int as decade from work where added_at is not null and status = 'active' and kind = any ($1) and year is not null order by 1 desc`, [kinds],
+    `select distinct (year / 10 * 10)::int as decade from work w where added_at is not null and status = 'active' and kind = any ($1) and year is not null and ${withinAllowed('$2')} order by 1 desc`, [kinds, allowed],
   );
   const { rows: g } = await db.query<{ genre: string }>(
-    `select distinct unnest(genres) as genre from work where added_at is not null and status = 'active' and kind = any ($1) order by 1`, [kinds],
+    `select distinct unnest(genres) as genre from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')} order by 1`, [kinds, allowed],
   );
   const { rows: tg } = await db.query<{ tag: string }>(
-    `select distinct unnest(tags) as tag from work where added_at is not null and status = 'active' and kind = any ($1) order by 1`, [kinds],
+    `select distinct unnest(tags) as tag from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')} order by 1`, [kinds, allowed],
   );
   // ponytail: an offset past the end reports total 0; clients only page forward from 0.
   return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade), genres: g.map((r) => r.genre), tags: tg.map((r) => r.tag) };

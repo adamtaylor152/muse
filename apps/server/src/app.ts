@@ -17,7 +17,7 @@ import { authRoutes, can } from './auth.ts';
 import { localTlsRoutes, type LocalTls } from './local-tls.ts';
 import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
-import { allowedRatings, capTop, certification, peopleRoutes, withinCap } from './routes-people.ts';
+import { capTop, certification, peopleRoutes, withinCap } from './routes-people.ts';
 import { watchlistRoutes } from './watchlist.ts';
 import { listsRoutes } from './lists.ts';
 import { trakt, traktRoutes } from './trakt.ts';
@@ -87,6 +87,7 @@ import {
 } from '@muse/cache';
 import { openFields, unsealRecord } from './secrets.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
+import { scopeFor } from './access.ts';
 
 // Calendar dates (air dates) stay 'YYYY-MM-DD' text end to end. As JS Dates they become local midnight, and their
 // UTC form lands on the previous day for anyone east of UTC.
@@ -180,16 +181,16 @@ export function buildApp({
     }
   });
 
-  // Someone with a rating cap sees only the films and shows rated within it (allowedRatings), here as everywhere.
-  app.get('/api/library', async (req) => listLibrary(db, allowedRatings(req.user?.ratingCap)));
-  app.get('/api/library/index', async (req) => libraryIndex(db, allowedRatings(req.user?.ratingCap)));
+  // Someone with a rating cap sees only the films and shows rated within it or limited to chosen libraries sees only what their scope allows (access.ts), here as everywhere.
+  app.get('/api/library', async (req) => listLibrary(db, scopeFor(req.user)));
+  app.get('/api/library/index', async (req) => libraryIndex(db, scopeFor(req.user)));
   app.post<{ Body: { keys: string[] } }>('/api/library/lookup', {
     schema: { body: { type: 'object', required: ['keys'], additionalProperties: false, properties: { keys: { type: 'array', maxItems: 500, items: { type: 'string', maxLength: 64 } } } } },
-  }, async (req) => libraryLookup(db, req.body.keys, allowedRatings(req.user?.ratingCap)));
+  }, async (req) => libraryLookup(db, req.body.keys, scopeFor(req.user)));
   app.get<{ Querystring: { q?: string; limit?: number } }>('/api/library/search', {
     schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } } },
   }, async (req) => {
-    const items = await librarySearch(db, req.query.q, req.query.limit ?? 8, allowedRatings(req.user?.ratingCap));
+    const items = await librarySearch(db, req.query.q, req.query.limit ?? 8, scopeFor(req.user));
     return hydratePageArtwork(db, tmdb, items, { agg, hasDirectTmdbKey: canDirectTmdb, inlineBudgetMs: 1200, inlineMax: 12 });
   });
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
@@ -201,7 +202,7 @@ export function buildApp({
       offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
     } } },
   }, async (req) => {
-    const page = await libraryPage(db, req.query, allowedRatings(req.user?.ratingCap));
+    const page = await libraryPage(db, req.query, scopeFor(req.user));
     return { ...page, items: await hydratePageArtwork(db, tmdb, page.items, { agg, hasDirectTmdbKey: canDirectTmdb }) };
   });
 
@@ -216,7 +217,7 @@ export function buildApp({
     } } },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can list bulk IDs' });
-    return libraryMatchingIds(db, req.query, allowedRatings(req.user?.ratingCap));
+    return libraryMatchingIds(db, req.query, scopeFor(req.user));
   });
 
   app.post<{ Body: { type: TmdbType; tmdbId: number; monitored?: boolean; search?: boolean } }>(

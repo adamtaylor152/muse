@@ -4,7 +4,7 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { visibleWorks } from './library.ts';
 import { visibleTo } from './plays.ts';
-import { allowedRatings } from './routes-people.ts';
+import { scopeFor } from './access.ts';
 
 /** Write down today's library size (the growth chart reads these). */
 export async function librarySnapshot(db: pg.Pool) {
@@ -389,7 +389,7 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
        limit 200`,
     );
 
-    const visible = await visibleWorks(db, candidates.map((c) => c.workId), allowedRatings(req.user.ratingCap));
+    const visible = await visibleWorks(db, candidates.map((c) => c.workId), scopeFor(req.user));
     const scored = candidates
       .filter((c) => visible.has(c.workId) && !seenWorkIds.has(c.workId))
       .map((c) => {

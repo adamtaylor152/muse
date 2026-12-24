@@ -9,8 +9,8 @@ import {
   ffprobeAvailable, isAtmos, isPictureStream, isTextSubtitle, parseFfprobeOutput, probeRaw, videoHdr,
   type FfprobeOutput, type FfprobeStream, type MediaInfo, type ProbeRunner,
 } from './mediainfo.ts';
-import { withinAllowed } from './library.ts';
-import { allowedRatings } from './routes-people.ts';
+import { withinAllowed, type Allowed } from './library.ts';
+import { scopeFor } from './access.ts';
 
 export type FileStream = {
   /** The stream's index in the container, as ffmpeg addresses it. */
@@ -301,7 +301,7 @@ type FileStreams = {
   keyframes: { streamIndex: number; count: number; indexedAt: string } | null;
 };
 
-async function fileStreams(db: pg.Pool, where: 'f.id = $1' | 'f.work_id = $1', id: string, allowed: string[] | null): Promise<FileStreams[]> {
+async function fileStreams(db: pg.Pool, where: 'f.id = $1' | 'f.work_id = $1', id: string, allowed: Allowed): Promise<FileStreams[]> {
   const { rows } = await db.query<FileStreams>(
     `select f.id as "fileId", f.work_id as "workId", f.unit_ids as "unitIds", f.duration_ms::float8 as "durationMs",
             f.streams_probed_at as "probedAt",
@@ -318,15 +318,15 @@ async function fileStreams(db: pg.Pool, where: 'f.id = $1' | 'f.work_id = $1', i
 
 export function streamRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   app.get<{ Params: { id: string } }>('/api/files/:id/streams', { schema: { params: uuidParam } }, async (req, reply) => {
-    const [file] = await fileStreams(db, 'f.id = $1', req.params.id, allowedRatings(req.user?.ratingCap));
+    const [file] = await fileStreams(db, 'f.id = $1', req.params.id, scopeFor(req.user));
     return file ?? reply.code(404).send({ error: 'File not found' });
   });
 
   app.get<{ Params: { id: string } }>('/api/works/:id/streams', { schema: { params: uuidParam } }, async (req) =>
-    fileStreams(db, 'f.work_id = $1', req.params.id, allowedRatings(req.user?.ratingCap)));
+    fileStreams(db, 'f.work_id = $1', req.params.id, scopeFor(req.user)));
 
   app.get<{ Params: { id: string } }>('/api/files/:id/keyframes', { schema: { params: uuidParam } }, async (req, reply) => {
-    const [file] = await fileStreams(db, 'f.id = $1', req.params.id, allowedRatings(req.user?.ratingCap));
+    const [file] = await fileStreams(db, 'f.id = $1', req.params.id, scopeFor(req.user));
     if (!file) return reply.code(404).send({ error: 'File not found' });
     const { rows: [k] } = await db.query<{ streamIndex: number; ptsMs: number[]; indexedAt: string }>(
       `select stream_idx as "streamIndex", pts_ms as "ptsMs", indexed_at as "indexedAt" from file_keyframes where file_id = $1`,

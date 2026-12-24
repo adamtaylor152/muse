@@ -18,10 +18,10 @@ import { probeFileStreams } from './streams.ts';
 import { exportLibraryNfoSidecars, writeWorkNfoSidecars } from './nfo.ts';
 import { isAbsoluteCrossPlatform, isRunningInContainer, normalizeRootPath } from './paths.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
-import { allowedRatings } from './routes-people.ts';
 import { forgetWanted } from './routes-wanted.ts';
 import { mapFileUnits, withScannerExclusion } from './scanner.ts';
 import { formatPathProbeError, probeLocalDirectory, suggestLocalPathForRemote } from './storage-audit.ts';
+import { scopeFor } from './access.ts';
 
 type DupCandidate = { id: string; kind: string; title: string; year: number | null; path: string | null; files: number; identified: boolean };
 
@@ -316,7 +316,7 @@ export function coreRoutes(
 
   // ---------- Works ----------
   app.get<{ Params: { id: string } }>('/api/works/:id', { schema: { params: uuidParam } }, async (req) => {
-    const allowed = allowedRatings(req.user?.ratingCap);
+    const allowed = scopeFor(req.user);
     const initial = await entryById(db, req.params.id, allowed);
     if (!initial) throw notFound('Title');
     let [entry = initial] = (initial.kind === 'movie' || initial.kind === 'series')
@@ -1287,7 +1287,7 @@ export function coreRoutes(
     if (!w) throw notFound('Title');
     if (w.kind === 'movie' || w.kind === 'series') {
       await refreshMetadata(db, tmdb, req.params.id, agg, { hasDirectTmdbKey, fetch: fetchImpl, force: true });
-      const refreshed = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
+      const refreshed = await entryById(db, req.params.id, scopeFor(req.user));
       return { ok: true, entry: refreshed ?? null };
     }
     if (w.kind === 'artist') {

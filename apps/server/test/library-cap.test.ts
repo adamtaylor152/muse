@@ -51,5 +51,10 @@ test('the library shows someone with a rating cap only films and shows rated wit
   assert.deepEqual(titles((await app.inject({ url: '/api/calendar', headers: kid })).json().map((r: { seriesTitle: string }) => ({ title: r.seriesTitle }))), ['Toy Story']);
   assert.equal((await app.inject({ url: `/api/works/${fury}`, headers: kid })).statusCode, 404);
   assert.equal((await app.inject({ url: `/api/works/${toy}`, headers: kid })).statusCode, 200);
+  // The guard checks a title named in the path for anyone with a limit, so routes that do not filter themselves hold too.
+  assert.equal((await app.inject({ method: 'PUT', url: `/api/works/${fury}/rating`, headers: kid, payload: { rating: 5 } })).statusCode, 404);
+  assert.equal((await app.inject({ url: `/api/works/${fury}/watch-state`, headers: kid })).statusCode, 404);
+  assert.equal((await app.inject({ url: `/api/works/${toy}/watch-state`, headers: kid })).statusCode, 200);
+  assert.equal((await app.inject({ url: '/api/discover/for-you', headers: kid })).statusCode, 200, 'a rating limit alone keeps every route it had');
   await app.close();
 });

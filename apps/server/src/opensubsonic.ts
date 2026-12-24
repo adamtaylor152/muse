@@ -4,6 +4,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
+import { canAccessWork, canUseMusic } from './access.ts';
+import { USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { AUDIO_MIME, cleanMusicTrackTitle, COVER, parseMusicTrackFilename, streamableAudioSql } from './music.ts';
 import { streamAudioWithProfile } from './music-audio.ts';
@@ -827,6 +829,11 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
     if (!user) {
       return sendSubsonic(reply, params, { error: { code: 40, message: 'Wrong username or password' } }, 'failed');
     }
+    // /rest is outside the /api guard, so the library check for music is made here.
+    const { rows: [viewer] } = await db.query<User>(`select ${USER_COLS} from app_user where id = $1`, [user.id]);
+    if (!viewer || !(await canUseMusic(db, viewer))) {
+      return sendSubsonic(reply, params, { error: { code: 50, message: 'Your account does not have access to this' } }, 'failed');
+    }
 
     const loadAllOwned = async () => {
       const { rows } = await db.query<OwnedTrackRow>(
@@ -1120,7 +1127,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
         const { rows: [row] } = await db.query<{ metadata: Record<string, unknown> | null; album_mbid: string | null }>(
           `select w.metadata,
                   (select e.value from external_id e where e.work_id = w.id and e.provider = 'musicbrainz' and e.namespace = 'release_group' and e.status = 'current' limit 1) as album_mbid
-             from work w where w.id = $1`,
+             from work w where w.id = $1 and w.kind in ('artist', 'album', 'track')`,
           [id],
         ).catch(() => ({ rows: [] }));
         const url = row ? coverUrlOf(row.metadata, row.album_mbid) : null;
@@ -1173,6 +1180,8 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
           // Resolve file_id -> work_id if needed
           const { rows: [f] } = await db.query<{ work_id: string }>(`select work_id from file where id = $1`, [rawId]).catch(() => ({ rows: [] }));
           const workId = f?.work_id ?? rawId;
+          // Only a title they may see (a film or show id works here too, so the rating limit and libraries apply).
+          if (!(await canAccessWork(db, viewer, workId))) return sendSubsonic(reply, params, { error: { code: 70, message: 'Not found' } }, 'failed');
           if (op === 'star') {
             await db.query(
               `insert into user_rating (user_id, work_id, rating, rated_at) values ($1, $2, 10, now())

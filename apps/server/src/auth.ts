@@ -11,6 +11,7 @@ import { accountToken, plexClientId as installClientId, saveJellyfinToken, saveP
 import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
+import { canAccessFile, canAccessWork, canUseMusic, idCheckFor, isLibraryRestricted, restrictedMayCall, scopeFor } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** How invites are emailed (tests swap it). */
@@ -19,7 +20,9 @@ export const mail = { send: (o: MailOptions) => sendMail(o) };
 const scrypt = promisify(scryptCb) as (pw: string, salt: Buffer, len: number) => Promise<Buffer>;
 type Fetch = typeof fetch;
 
-export type User = { id: string; username: string; email: string | null; roles: string[]; avatar: string | null; ratingCap: string | null; quota: Record<string, { limit: number; days: number }> };
+export type User = { id: string; username: string; email: string | null; roles: string[]; avatar: string | null; ratingCap: string | null; quota: Record<string, { limit: number; days: number }>;
+  /** The libraries this person is limited to; null = every library. See access.ts. */
+  libraryIds: string[] | null };
 
 /** Emits session/user authorization invalidations so long-lived SSE streams terminate immediately on logout or role changes. */
 export const authEvents = new EventEmitter();
@@ -239,7 +242,9 @@ async function fetchJellyfinAvatarDataUrl(jf: JellyfinServer, userId: string): P
   }
 }
 
-export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota`;
+/** The libraries a 'selected' account may see ([] when none are granted), null for 'all'. `u` is the app_user alias, with its dot. */
+const libraryIdsSql = (u = '') => `(case when ${u}library_access = 'selected' then coalesce((select array_agg(ul.library_id::text) from user_library ul where ul.user_id = ${u}id), '{}') end) as "libraryIds"`;
+export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota, ${libraryIdsSql()}`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
   // 1. Mobile Bearer device token (`Authorization: Bearer <accessToken>`).
@@ -258,9 +263,10 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
       avatar: string | null;
       ratingCap: string | null;
       quota: Record<string, { limit: number; days: number }> | null;
+      libraryIds: string[] | null;
     }>(
       `select d.id as "deviceId", d.user_id as "userId",
-              u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota
+              u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota, ${libraryIdsSql('u.')}
          from mobile_device d
          left join app_user u on u.id = d.user_id
         where d.access_token_hash = $1
@@ -285,6 +291,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
       avatar: row.avatar,
       ratingCap: row.ratingCap,
       quota: row.quota ?? {},
+      libraryIds: row.libraryIds,
     };
   }
 
@@ -307,9 +314,29 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
   const cookie = sessionCookie(req);
   if (!cookie) return undefined;
   const tokenHash = hashToken(cookie);
-  const u = (await db.query<User>(`select u.id, u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota from session s join app_user u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`, [tokenHash])).rows[0];
+  const u = (await db.query<User>(`select u.id, u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota, ${libraryIdsSql('u.')} from session s join app_user u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`, [tokenHash])).rows[0];
   if (u) req.sessionTokenHash = tokenHash;
   return u;
+}
+
+/**
+ * Sets which libraries a person may see: 'all', or 'selected' with exactly `libraryIds` (replacing any earlier list).
+ * Sending only `libraryIds` implies 'selected'. Returns 'ok', 'no user', or the reason it was refused. Runs on the caller's
+ * transaction: roll it back unless the answer is 'ok'.
+ */
+export async function setLibraryAccess(c: Q, userId: string, mode: 'all' | 'selected' | undefined, libraryIds: string[] | undefined, rolesAfter?: string[]): Promise<string> {
+  const access = mode ?? 'selected';
+  if (access === 'selected' && !libraryIds) return 'Send libraryIds with the libraries this person may see';
+  const { rows: [u] } = await c.query<{ roles: string[] }>(`select roles from app_user where id = $1 for update`, [userId]);
+  if (!u) return 'no user';
+  if (access === 'selected' && (rolesAfter ?? u.roles).includes('admin')) return 'Admins always see every library';
+  await c.query(`update app_user set library_access = $2 where id = $1`, [userId, access]);
+  await c.query(`delete from user_library where user_id = $1`, [userId]);
+  if (access === 'selected' && libraryIds!.length) {
+    const r = await c.query(`insert into user_library (user_id, library_id) select $1, id from library where id = any ($2::uuid[])`, [userId, libraryIds]);
+    if (r.rowCount !== libraryIds!.length) return 'One of those libraries does not exist';
+  }
+  return 'ok';
 }
 
 /** Paths reachable without signing in. */
@@ -341,6 +368,22 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
         || (req.method === 'POST' && path === '/api/music/playlists/import' && can(req.user, 'request'))
         || (req.method === 'POST' && /^\/api\/music\/(autoplay\/next|dj\/(session|smart-shuffle)|sonic\/(adventure|vibe))$/.test(path));
       if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
+    }
+    // Someone limited to chosen libraries reaches only the routes access.ts lists.
+    if (isLibraryRestricted(req.user)) {
+      const route = req.routeOptions.url ?? path;
+      const verdict = restrictedMayCall(req.method, route);
+      if (verdict === 'deny' || (verdict === 'music' && !(await canUseMusic(db, req.user)))) {
+        return reply.code(403).send({ error: 'Your account does not have access to this' });
+      }
+    }
+    // A title or file named in the path is checked here for anyone with a limit (libraries or rating), before any
+    // handler runs. Unknown and forbidden ids answer alike (404).
+    if (scopeFor(req.user)) {
+      const check = idCheckFor(req.routeOptions.url ?? path);
+      const id = (req.params as { id?: string } | undefined)?.id ?? '';
+      if (check === 'work' && !(await canAccessWork(db, req.user, id))) return reply.code(404).send({ error: 'Not found' });
+      if (check === 'file' && !(await canAccessFile(db, req.user, id))) return reply.code(404).send({ error: 'File not found' });
     }
   });
 }
@@ -1147,14 +1190,16 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   });
 
   app.get('/api/users', async (req, reply) => adminOnly(req, reply) ?? (await db.query(
-    `select ${USER_COLS}, plex_id as "plexId", jellyfin_id as "jellyfinId", plex_id is not null as plex, jellyfin_id is not null as jellyfin, oidc_sub is not null as sso, password_hash is not null as password, created_at as "createdAt",
+    `select ${USER_COLS}, plex_id as "plexId", jellyfin_id as "jellyfinId", plex_id is not null as plex, jellyfin_id is not null as jellyfin, oidc_sub is not null as sso, password_hash is not null as password, created_at as "createdAt", library_access as "libraryAccess",
             (select count(*) from request r where r.user_id = app_user.id)::int as requests from app_user order by created_at`,
   )).rows);
 
   const userBody = { type: 'object', additionalProperties: false, properties: { username: { type: 'string', minLength: 1 }, email: { type: ['string', 'null'] }, password: { type: 'string', minLength: 8 }, roles: { type: 'array', items: { type: 'string' } }, ratingCap: { type: ['string', 'null'] }, quota: { type: 'object' } } } as const;
   // Profile pictures: an image the browser has already shrunk (a data URL), or a web address. Linked accounts: their ID there, or null to unlink.
   const avatar = { type: ['string', 'null'], maxLength: 200_000, pattern: '^(data:image/(png|jpeg|webp);base64,|https://)' } as const;
-  const patchBody = { ...userBody, properties: { ...userBody.properties, avatar, plexId: { type: ['string', 'null'], maxLength: 40 }, jellyfinId: { type: ['string', 'null'], maxLength: 64 } } } as const;
+  // Library access: 'all' (every library, including ones added later) or 'selected' with the list in libraryIds.
+  const libraryAccess = { libraryAccess: { enum: ['all', 'selected'] }, libraryIds: { type: 'array', maxItems: 500, uniqueItems: true, items: { type: 'string', format: 'uuid' } } } as const;
+  const patchBody = { ...userBody, properties: { ...userBody.properties, ...libraryAccess, avatar, plexId: { type: ['string', 'null'], maxLength: 40 }, jellyfinId: { type: ['string', 'null'], maxLength: 64 } } } as const;
   app.post<{ Body: { username: string; email?: string; password?: string; roles?: string[]; ratingCap?: string; quota?: object } }>('/api/users', { schema: { body: { ...userBody, required: ['username'] } } }, async (req, reply) => {
     const b = req.body;
     try {
@@ -1166,7 +1211,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       throw e;
     }
   });
-  type UserPatch = { username?: string; email?: string | null; password?: string; roles?: string[]; ratingCap?: string | null; quota?: object; avatar?: string | null; plexId?: string | null; jellyfinId?: string | null };
+  type UserPatch = { libraryAccess?: 'all' | 'selected'; libraryIds?: string[]; username?: string; email?: string | null; password?: string; roles?: string[]; ratingCap?: string | null; quota?: object; avatar?: string | null; plexId?: string | null; jellyfinId?: string | null };
   app.patch<{ Params: { id: string }; Body: UserPatch }>('/api/users/:id', { schema: { body: patchBody } }, async (req, reply) => {
     const b = req.body;
     if (b.roles && !b.roles.includes('admin') && req.user?.id === req.params.id) return reply.code(400).send({ error: 'You can’t remove your own admin role' });
@@ -1176,8 +1221,19 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         [req.params.id, b.plexId === null, b.jellyfinId === null]);
       if (req.user?.id === req.params.id && u && u.n === 0) return reply.code(400).send({ error: 'Set a password first, so you can still sign in.' });
     }
+    // One transaction: a change that fails on any field (a taken username, an unknown library) changes nothing.
+    const accessChange = b.libraryAccess !== undefined || b.libraryIds !== undefined;
+    const c = await db.connect();
     try {
-      const r = await db.query(
+      await c.query('begin');
+      if (accessChange) {
+        const saved = await setLibraryAccess(c, req.params.id, b.libraryAccess, b.libraryIds, b.roles);
+        if (saved !== 'ok') {
+          await c.query('rollback');
+          return reply.code(saved === 'no user' ? 404 : 400).send({ error: saved === 'no user' ? 'User not found' : saved });
+        }
+      }
+      const r = await c.query(
         `update app_user set username = coalesce($2, username), email = case when $3 then $4 else email end, password_hash = coalesce($5, password_hash),
            roles = coalesce($6, roles), rating_cap = case when $7 then $8 else rating_cap end, quota = coalesce($9, quota),
            avatar = case when $10 then $11 else avatar end, plex_id = case when $12 then $13 else plex_id end, jellyfin_id = case when $14 then $15 else jellyfin_id end
@@ -1185,18 +1241,22 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         [req.params.id, b.username ?? null, b.email !== undefined, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? null, b.ratingCap !== undefined, b.ratingCap ?? null, b.quota ?? null,
           b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null],
       );
+      await c.query('commit');
       if (r.rowCount && b.password) {
         const keepHash = req.user?.id === req.params.id ? (req.sessionTokenHash ?? '') : '';
         await db.query(`delete from session where user_id = $1 and token <> $2`, [req.params.id, keepHash]);
         await db.query(`update mobile_device set revoked_at = now() where user_id = $1 and revoked_at is null`, [req.params.id]);
         authEvents.emit('user-revoked', req.params.id);
-      } else if (r.rowCount && b.roles !== undefined) {
-        authEvents.emit('user-revoked', req.params.id);
+      } else if (r.rowCount && (b.roles !== undefined || accessChange)) {
+        authEvents.emit('user-revoked', req.params.id); // open event streams reconnect under the new roles or access
       }
       return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'User not found' });
     } catch (e) {
+      await c.query('rollback').catch(() => undefined);
       if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: (e as { constraint?: string }).constraint?.includes('username') ? 'That username is taken.' : 'That account is already linked to someone else.' });
       throw e;
+    } finally {
+      c.release();
     }
   });
   /** `?plex=unshare` takes away Plex access; `?jellyfin=disable|delete` disables or deletes their Jellyfin/Emby account. */

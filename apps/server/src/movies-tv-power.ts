@@ -7,7 +7,8 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, publish, setSetting } from './jobs.ts';
 import { withinAllowed } from './library.ts';
-import { allowedRatings, certification, withinCap } from './routes-people.ts';
+import { certification, withinCap } from './routes-people.ts';
+import { scopeFor } from './access.ts';
 
 const UUID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
 
@@ -249,7 +250,7 @@ export function moviesTvPowerRoutes(app: FastifyInstance, { db }: { db: pg.Pool 
   }, async (req) => {
     const limit = req.query.limit ?? 25;
     const ratingCap = req.user?.ratingCap ?? null;
-    const cap = allowedRatings(ratingCap);
+    const cap = scopeFor(req.user);
     const capClause = cap ? `and ${withinAllowed('$2')}` : '';
     const params: unknown[] = cap ? [limit, cap] : [limit];
 

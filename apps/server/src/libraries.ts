@@ -1,6 +1,7 @@
 // Libraries: named groups of root folders of one kind. Per-library options, and later per-user access, hang off library.id.
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type pg from 'pg';
+import { scopeFor } from './access.ts';
 import { can } from './auth.ts';
 
 export type LibraryKind = 'movie' | 'series' | 'music';
@@ -29,19 +30,21 @@ const SELECT = `
 const pgCode = (err: unknown) => (err as { code?: string }).code;
 
 /** `admin` adds what members must not see: options and disk paths. */
-export async function listLibraries(db: pg.Pool, opts: { id?: string; admin?: boolean } = {}): Promise<Library[]> {
+export async function listLibraries(db: pg.Pool, opts: { id?: string; admin?: boolean; only?: string[] | null } = {}): Promise<Library[]> {
+  // `only`: the libraries the caller is limited to (access.ts); null or absent = all.
   const { rows } = await db.query<Library>(
-    `${SELECT} ${opts.id ? 'where l.id = $1' : ''} order by l.kind, l.created_at, l.id`, opts.id ? [opts.id] : [],
+    `${SELECT} where ($1::uuid is null or l.id = $1) and ($2::text[] is null or l.id::text = any ($2)) order by l.kind, l.created_at, l.id`,
+    [opts.id ?? null, opts.only ?? null],
   );
   return opts.admin ? rows : rows.map(({ folders: _folders, options: _options, ...rest }) => rest);
 }
 
 export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   // Writes are admin-only through the auth guard (anything outside MEMBER_WRITES); reads hide options and disk paths from members.
-  app.get('/api/libraries', async (req) => listLibraries(db, { admin: can(req.user, 'admin') }));
+  app.get('/api/libraries', async (req) => listLibraries(db, { admin: can(req.user, 'admin'), only: scopeFor(req.user)?.libraries }));
 
   app.get<{ Params: { id: string } }>('/api/libraries/:id', { schema: { params: uuidParam } }, async (req, reply) => {
-    const [library] = await listLibraries(db, { id: req.params.id, admin: can(req.user, 'admin') });
+    const [library] = await listLibraries(db, { id: req.params.id, admin: can(req.user, 'admin'), only: scopeFor(req.user)?.libraries });
     return library ?? reply.code(404).send({ error: 'Library not found' });
   });
 

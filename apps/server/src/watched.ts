@@ -8,12 +8,12 @@ import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { userPlexToken } from './identity.ts';
 import { withinAllowed } from './library.ts';
-import { allowedRatings } from './routes-people.ts';
 import { raise, resolve } from './jobs.ts';
 import { refreshPlays } from './plays.ts';
 import { applyPlexRatings } from './ratings.ts';
 import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
 import { markPeerSeen, setWatched, unmarkPeerGone, type WatchTarget } from './watch-state.ts';
+import { scopeFor } from './access.ts';
 
 type Item = {
   serverId: string; serverKind: 'plex' | 'jellyfin' | 'emby'; key: string; parentKey: string | null;
@@ -236,7 +236,7 @@ export function watchedRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     const sel: Selection = { season: req.body.season, unitId: req.body.unitId };
     const { u, kinds } = await linkedAccounts(db, me.id);
     // Only titles this person may see (their rating cap), as everywhere else.
-    const { rowCount: visible } = await db.query(`select 1 from work w where w.id = $1 and ${withinAllowed('$2')}`, [req.params.id, allowedRatings(me.ratingCap)]);
+    const { rowCount: visible } = await db.query(`select 1 from work w where w.id = $1 and ${withinAllowed('$2')}`, [req.params.id, scopeFor(me)]);
     if (!visible) return reply.code(404).send({ error: 'There’s nothing here to mark yet.' });
     const targets = await setWatched(db, me.id, req.params.id, sel, watched);
     const items = await serverItems(db, req.params.id, { ...sel, kinds });

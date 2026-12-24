@@ -7,8 +7,8 @@ import { can } from './auth.ts';
 import { withinAllowed } from './library.ts';
 import { enqueue } from './jobs.ts';
 import { refreshPlaysSoon } from './plays.ts';
-import { allowedRatings } from './routes-people.ts';
 import { recordProgress } from './watch-state.ts';
+import { scopeFor } from './access.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
 export type PlaybackSession = {
@@ -156,7 +156,7 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
               case when $2::uuid is null then f.unit_ids[1] when $2 = any (f.unit_ids) then $2 end as "unitId"
          from file f join work w on w.id = f.work_id
         where f.id = $1 and ${withinAllowed('$3')}`,
-      [b.fileId, b.unitId ?? null, allowedRatings(req.user.ratingCap)],
+      [b.fileId, b.unitId ?? null, scopeFor(req.user)],
     );
     if (!file) return reply.code(404).send({ error: 'File not found' });
     if (b.unitId && !file.unitId) return reply.code(400).send({ error: 'That episode or track is not in this file' });
