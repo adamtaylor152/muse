@@ -26,6 +26,7 @@ export const GROUPS = [
   ]],
   ['Playback', [
     { id: 'player', label: 'Player', description: 'How Muse 360 plays films and shows for you.', member: true },
+    { id: 'audio', label: 'Audio and subtitles', description: 'Your own choices for sound, subtitles and quality. Every device you sign in on follows them.', panels: ['Audio and subtitles', 'Quality', 'Next episode and skipping'], member: true },
     { id: 'watching', label: 'Watched and resume', description: 'When a film or episode Muse 360 plays counts as watched, and when it joins and leaves Continue watching.' },
     { id: 'streams', label: 'Stream rules', description: 'Limits and alerts for what people play on your media servers.' },
     { id: 'directplay', label: 'Direct play', description: 'Find files that force your media server to transcode, and fix them.' },

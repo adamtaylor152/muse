@@ -264,6 +264,6 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const maxKbps = remote ? preferences.remoteQualityKbps : preferences.homeQualityKbps;
     const quality = { maxKbps, over: maxKbps != null && kbps != null && kbps > maxKbps };
     if (quality.over && policy.transcode && !(remote && policy.maxRemoteBitrateKbps != null && policy.maxRemoteBitrateKbps <= maxKbps!)) policed = capToQuality(policed, maxKbps!, kbps);
-    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...policed, selected, quality, preferences };
+    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...policed, bitrateKbps: kbps, mayConvert: policy.transcode, selected, quality, preferences };
   });
 }

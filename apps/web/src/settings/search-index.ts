@@ -16,6 +16,7 @@ export function searchIndex(): Found[] {
     { section: 'files', label: 'Only hardlink, never copy', show: '[data-setting="hardlinkOnly"]' },
     ...extra('subtitles', 'Automatic subtitles', 'OpenSubtitles SRT', 'Subtitle languages'),
     ...extra('directplay', 'Compatibility audio track'),
+    ...extra('audio', 'Audio language', 'Subtitle language, size and colour', 'Quality at home and away from home', 'Play the next episode automatically', 'Skip back and forward'),
     ...extra('streams', 'Automated stream policies', 'Transcoding alerts', 'Concurrent stream limit'),
     ...extra('quality', 'Music quality (FLAC, MP3, Portable Music)', 'Audio format (MP3 320, FLAC, Lossless)', 'Video quality (4K, 1080p, Small & Fast)'),
     ...extra('keys', 'TMDB key', 'TheTVDB key', 'OMDb key (IMDb, Rotten Tomatoes scores)', 'OpenSubtitles key'),

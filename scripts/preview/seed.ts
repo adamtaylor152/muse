@@ -7,7 +7,7 @@
 // The owner account uses MUSE_DEV_USERNAME / MUSE_DEV_PASSWORD from .env.
 import { filmFile, PLEX_FILMS } from './plex-films.ts';
 import { execFileSync } from 'node:child_process';
-import { closeSync, ftruncateSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, ftruncateSync, mkdirSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { aggregator, PROVIDER_RATES, throttle } from '../../packages/cache/src/index.ts';
@@ -231,7 +231,11 @@ try {
     const out = f.path.replace(/\.[^.]+$/, `.${ext}`);
     rmSync(f.path, { force: true });
     execFileSync(ffmpeg, ['-v', 'error', '-y', ...args, out]);
-    await db.query(`update file set path = $2 where id = $1`, [f.id, out]);
+    // The clip's real size, so the bitrate Muse works out for it (and the player's quality menu) is true.
+    await db.query(`update file set path = $2, size = $3 where id = $1`, [f.id, out, statSync(out).size]);
+    // The player plays a title's largest file, and the clip is now far smaller than any other copy of it: it is the only one.
+    const { rows: others } = await db.query<{ path: string }>(`delete from file o using file c where c.id = $1 and o.work_id = c.work_id and o.unit_ids = c.unit_ids and o.id <> c.id returning o.path`, [f.id]);
+    for (const o of others) rmSync(o.path, { force: true });
     await probeFileStreams(db, { id: f.id, path: out });
     return out;
   };

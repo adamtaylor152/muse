@@ -72,6 +72,8 @@ async function open(page: Page, path: string) {
 }
 const video = (page: Page) => page.locator('video.pl-video');
 const time = (page: Page) => video(page).evaluate((v: HTMLVideoElement) => v.currentTime);
+/** Whether this browser plays what Muse converts to (H.264 and AAC). Builds without licensed codecs do not. */
+const converts = (page: Page) => page.evaluate(() => 'MediaSource' in window && MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"') && MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'));
 /** Playing for real: the clock moves. A browser that will not start by itself gets the key a person would press. */
 async function playing(page: Page) {
   await expect(video(page)).toHaveJSProperty('readyState', 4);
@@ -86,21 +88,23 @@ test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ p
   await playing(page);
   await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
 
-  const before = await time(page);
-  await page.keyboard.press('ArrowRight');
-  await expect.poll(() => time(page)).toBeGreaterThan(before + 9);
   await page.keyboard.press('5'); // half way
   await expect.poll(() => time(page)).toBeGreaterThan(14.5);
   expect(await time(page)).toBeLessThan(20);
+  // The arrows skip by the person's own choice: 10 seconds back unless they change it.
+  const before = await time(page);
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(() => time(page)).toBeLessThan(before - 8);
+  await expect(page.getByRole('button', { name: 'Back 10 seconds' })).toBeVisible();
 
   const bar = page.getByRole('slider', { name: 'Seek' });
-  // A click on the bar a fifth of the way along. The locator's own click waits for the bar to be still and to be the
+  // A click on the bar four fifths of the way along. The locator's own click waits for the bar to be still and to be the
   // thing under the pointer (the controls slide away while nothing is touched, and the pointer brings them back).
   await page.mouse.move(200, 200, { steps: 4 });
   const box = (await bar.boundingBox())!;
-  await bar.click({ position: { x: box.width * 0.2, y: box.height / 2 } });
-  await expect.poll(() => time(page)).toBeLessThan(9);
-  expect(await time(page)).toBeGreaterThan(5);
+  await bar.click({ position: { x: box.width * 0.8, y: box.height / 2 } });
+  await expect.poll(() => time(page)).toBeGreaterThan(23);
+  expect(await time(page)).toBeLessThan(28);
   await expect(bar).toHaveAttribute('aria-valuetext', /of 0:30/);
 
   await page.keyboard.press(' ');
@@ -146,13 +150,14 @@ test('subtitle tracks switch, and the choice carries to the next episode', async
   await open(page, show);
   await expect(page.locator('.pl-title')).toContainText('S1 · E1 — Part 1');
   await playing(page);
-  await page.getByRole('button', { name: 'Audio, subtitles and speed' }).click();
-  const menu = page.getByRole('dialog', { name: 'Audio, subtitles and speed' });
-  // Two audio tracks. A browser that cannot switch between them says so instead of offering a dead button.
+  await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+  const menu = page.getByRole('dialog', { name: 'Quality, audio, subtitles and speed' });
+  // Two audio tracks. A browser that can neither switch between them nor play a converted stream says so instead of
+  // offering a dead button.
   await expect(menu.getByRole('radio', { name: /English.*Opus/ })).toHaveAttribute('aria-checked', 'true');
-  if (!(await video(page).evaluate((v) => 'audioTracks' in v))) {
+  if (!(await video(page).evaluate((v) => 'audioTracks' in v)) && !(await converts(page))) {
     await expect(menu.getByRole('radio', { name: /French/ })).toBeDisabled();
-    await expect(menu.getByText('plays only a file’s first audio track')).toBeVisible();
+    await expect(menu.getByText('This browser plays only what a file holds as it is')).toBeVisible();
   }
   await expect(menu.getByRole('radio', { name: 'Off' })).toHaveAttribute('aria-checked', 'true');
 
@@ -182,10 +187,59 @@ test('subtitle tracks switch, and the choice carries to the next episode', async
 
 test('a file the browser cannot play says why instead of failing', async ({ page }) => {
   await open(page, surround);
-  await expect(page.getByRole('heading', { name: 'This can’t be played in this browser yet' })).toBeVisible();
+  if (await converts(page)) {
+    // Dolby Digital sound, which the browser cannot play: Muse converts it as it plays, and seeking and the place hold.
+    await playing(page);
+    expect(await video(page).evaluate((v: HTMLVideoElement) => v.currentSrc)).toMatch(/^blob:/);
+    await page.keyboard.press('5');
+    await expect.poll(() => time(page)).toBeGreaterThan(14.5);
+    await playing(page);
+    await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+    await expect(page.getByText(/converted/).first()).toBeVisible();
+    const sessions = (await (await page.request.get('/api/playback/sessions')).json()) as { decision: string; decisionReasons: string[] }[];
+    expect(sessions.some((s) => s.decision === 'transcode' && s.decisionReasons.includes('audio-codec'))).toBeTruthy();
+    return;
+  }
+  // No licensed codecs: it plays neither the file's sound nor the H.264 and AAC Muse converts to.
+  await expect(page.getByRole('heading', { name: 'This can’t be played in this browser' })).toBeVisible();
   await expect(page.getByText('The sound is Dolby Digital, which this browser cannot play.')).toBeVisible();
+  await expect(page.getByText('which this browser cannot play either')).toBeVisible();
   await expect(page.locator('video')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Go back' })).toBeVisible();
+});
+
+test('someone who may not have titles converted is told so, plainly', async ({ page }) => {
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  try {
+    await db.query(`update app_user set playback = '{"transcode": false}' where username = $1`, [username]);
+    await open(page, surround);
+    await expect(page.getByRole('heading', { name: 'This can’t be played on your account' })).toBeVisible();
+    await expect(page.getByText('converting is turned off for your account')).toBeVisible();
+    await expect(page.getByText('Whoever runs this server can change that for you')).toBeVisible();
+    await expect(page.locator('video')).toHaveCount(0);
+  } finally {
+    await db.query(`update app_user set playback = '{}' where username = $1`, [username]);
+    await db.end();
+  }
+});
+
+test('choices in Settings reach the player, and the quality menu is there only where converted streams can play', async ({ page }) => {
+  await signIn(page);
+  const set = await page.request.patch('/api/me/playback-preferences', { data: { skipForwardSeconds: 60, subtitleSize: 'large', autoPlayNext: false } });
+  expect(set.ok()).toBeTruthy();
+  try {
+    await open(page, film);
+    await playing(page);
+    await expect(page.getByRole('button', { name: 'Forward 60 seconds' })).toBeVisible();
+    await expect(page.locator('.pl-cues')).toHaveAttribute('data-size', 'large');
+    await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+    await expect(page.getByRole('heading', { name: 'Audio', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Quality', exact: true })).toHaveCount((await converts(page)) ? 1 : 0);
+  } finally {
+    await page.request.patch('/api/me/playback-preferences', { data: { skipForwardSeconds: 30, subtitleSize: 'medium', autoPlayNext: true } });
+  }
 });
 
 test('Play buttons: an episode from its season page, for someone who is not an admin', async ({ page }) => {

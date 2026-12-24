@@ -356,7 +356,7 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     };
     let decision = decide(true);
     const video = streams.find((s) => s.idx === decision.videoStreamIndex);
-    if (!video || !decision.convert) return reply.code(409).send({ error: 'This file has no picture Muse can read.' });
+    if (!video || !decision.convert) return reply.code(409).send({ error: decision.reasons.find((r) => r.code === 'client')?.message ?? 'This file has no picture Muse can read.' });
     if (!existsSync(file.path)) return reply.code(404).send({ error: 'The file is missing on disk' });
     // The keyframe index is only read (and, for a file not indexed yet, made) when the picture would be copied.
     const keyframes = decision.convert.video === 'copy' ? await keyframesOf(db, file) : null;
