@@ -103,6 +103,22 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await app.inject({ method: 'POST', url: '/api/playback/sessions', headers: guest, payload: { fileId: open.fileId } })).statusCode, 201);
   assert.equal((await get(`/api/works/${secret.id}`, mum)).statusCode, 200);
 
+  // ----- video: the stream, a signed link and the playback decision -----
+  const profile = { containers: ['mkv'], video: [{ codec: 'h264' }], audio: [{ codec: 'aac' }] };
+  for (const f of [secret.fileId, loose.fileId, randomUUID()]) {
+    assert.equal((await get(`/api/video/files/${f}/stream`, guest)).statusCode, 404);
+    assert.equal((await app.inject({ method: 'HEAD', url: `/api/video/files/${f}/stream`, headers: guest })).statusCode, 404);
+    assert.equal((await app.inject({ method: 'POST', url: `/api/video/files/${f}/stream-url`, headers: guest })).statusCode, 404);
+    assert.equal((await app.inject({ method: 'POST', url: '/api/playback/decision', headers: guest, payload: { fileId: f, profile } })).statusCode, 404);
+  }
+  assert.deepEqual((await get(`/api/video/files/${open.fileId}/stream`, guest)).json(), { error: 'The file is missing on disk' }, 'allowed: it gets as far as the disk');
+  const link = (await app.inject({ method: 'POST', url: `/api/video/files/${open.fileId}/stream-url`, headers: guest })).json().url as string;
+  assert.equal((await app.inject({ url: link })).statusCode, 404, 'a signed link for a file they may play reaches the disk');
+  // A link is checked against the person's access when it is used: one for a hidden file is refused even with a good signature.
+  const { signedStreamUrl } = await import('../src/video.ts');
+  assert.equal((await app.inject({ url: (await signedStreamUrl(db, secret.fileId, guestId))!.url })).statusCode, 403);
+  assert.equal((await app.inject({ url: (await signedStreamUrl(db, secret.fileId, mumId))!.url })).statusCode, 404, 'unrestricted: reaches the disk');
+
   // ----- the one check the stream endpoint calls -----
   const viewer = async (id: string) => (await app.inject({ url: '/api/me', headers: id === guestId ? guest : id === noneId ? none : mum })).json() as User;
   const g = await viewer(guestId);
@@ -162,6 +178,7 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   // ----- revoking takes effect on the next request; lifting the restriction restores everything -----
   assert.equal((await patch(guestId, { libraryIds: [music] })).statusCode, 200);
   assert.equal((await get(`/api/works/${open.id}`, guest)).statusCode, 404);
+  assert.equal((await app.inject({ url: link })).statusCode, 403, 'a signed link made earlier stops working too');
   assert.equal((await patch(guestId, { libraryAccess: 'all' })).statusCode, 200);
   assert.equal((await get(`/api/works/${secret.id}`, guest)).statusCode, 200);
   assert.equal((await get('/api/calendar', guest)).statusCode, 200);

@@ -6,10 +6,10 @@ import { extname } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { getSetting } from './jobs.ts';
-import { withinAllowed } from './library.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
 import { decidePlayback, type CapabilityProfile } from './playback-decision.ts';
-import { allowedRatings } from './routes-people.ts';
+import { scopeFor, withinScope, type Viewer } from './access.ts';
+import { USER_COLS, type User } from './auth.ts';
 import { isSealed, seal, unseal } from './secrets.ts';
 import { probeFileStreams, STREAM_COLS, type FileStream } from './streams.ts';
 
@@ -25,15 +25,15 @@ export type PlayableFile = { id: string; path: string; workId: string; unitIds: 
 
 /**
  * The one place that says whether a person may play a file: a film or episode file of a title in the library, within
- * their rating cap. Everything that serves video (the stream, signed URLs, the decision, subtitles) asks here.
- * ponytail: per-library access is being built elsewhere; its check slots in here when it lands.
+ * their libraries and rating limit (access.ts). Everything that serves video (the stream, signed URLs, the decision,
+ * subtitles) asks here.
  */
-export async function playableFile(db: pg.Pool, user: { ratingCap: string | null } | undefined, fileId: string): Promise<PlayableFile | undefined> {
+export async function playableFile(db: pg.Pool, user: Viewer | undefined, fileId: string): Promise<PlayableFile | undefined> {
   return (await db.query<PlayableFile>(
     `select f.id, f.path, f.work_id as "workId", f.unit_ids as "unitIds", f.duration_ms::float8 as "durationMs"
        from file f join work w on w.id = f.work_id
-      where f.id = $1 and w.kind in ('movie', 'series') and w.status = 'active' and ${withinAllowed('$2')}`,
-    [fileId, allowedRatings(user?.ratingCap)],
+      where f.id = $1 and w.kind in ('movie', 'series') and w.status = 'active' and ${withinScope('$2')}`,
+    [fileId, scopeFor(user)],
   )).rows[0];
 }
 
@@ -57,8 +57,8 @@ const signingSecret = (db: pg.Pool) => (secret ??= (async () => {
 
 /** What a link is tied to besides the file and time: the person, and their password as it was (changing it ends their links). */
 const userStamp = async (db: pg.Pool, userId: string) => {
-  const { rows: [u] } = await db.query<{ ratingCap: string | null; hash: string | null }>(`select rating_cap as "ratingCap", password_hash as hash from app_user where id = $1`, [userId]);
-  return u && { ratingCap: u.ratingCap, stamp: createHmac('sha256', 'muse-video-link').update(u.hash ?? '').digest('base64url') };
+  const { rows: [u] } = await db.query<User & { hash: string | null }>(`select ${USER_COLS}, password_hash as hash from app_user where id = $1`, [userId]);
+  return u && { viewer: u, stamp: createHmac('sha256', 'muse-video-link').update(u.hash ?? '').digest('base64url') };
 };
 
 const sign = (key: string, fileId: string, userId: string, stamp: string, exp: number) =>
@@ -128,7 +128,7 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const given = Buffer.from(s);
     const expected = Buffer.from(sign(await signingSecret(db), req.params.id, u, user.stamp, e));
     if (given.length !== expected.length || !timingSafeEqual(given, expected) || e < Date.now() / 1000) return refused();
-    const file = await playableFile(db, user, req.params.id);
+    const file = await playableFile(db, user.viewer, req.params.id); // their access as it is now, not as it was when the link was made
     return file ? send(req, reply, file) : refused();
   });
 

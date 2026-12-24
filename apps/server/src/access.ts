@@ -42,7 +42,7 @@ export const withinCap = (cert: string | undefined, cap: string) => !!cert && (R
  */
 export type Scope = { ratings: string[] | null; libraries: string[] | null } | null;
 
-type Viewer = Pick<User, 'roles' | 'ratingCap' | 'libraryIds'>;
+export type Viewer = Pick<User, 'roles' | 'ratingCap' | 'libraryIds'>;
 
 /** No user means setup mode (no accounts yet) or an internal caller: everything. Admins always see everything. */
 export function scopeFor(user: Viewer | undefined | null): Scope {
@@ -119,10 +119,11 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     '/api/library', '/api/library/index', '/api/library/search', '/api/library/page', '/api/library/ids',
     '/api/works/:id', '/api/works/:id/streams', '/api/works/:id/watch-state', '/api/works/:id/rating',
     '/api/files/:id/streams', '/api/files/:id/keyframes',
-    '/api/playback/sessions', '/api/playback/sessions/:id',
+    '/api/playback/sessions', '/api/playback/sessions/:id', '/api/video/files/:id/stream',
   ],
   POST: [
-    '/api/me/password', '/api/me/api-key', '/api/library/lookup', '/api/playback/sessions', '/api/playback/sessions/:id/progress', '/api/playback/sessions/:id/pause',
+    '/api/me/password', '/api/me/api-key', '/api/library/lookup', '/api/playback/decision', '/api/video/files/:id/stream-url',
+    '/api/playback/sessions', '/api/playback/sessions/:id/progress', '/api/playback/sessions/:id/pause',
     '/api/playback/sessions/:id/stop', '/api/playback/sessions/:id/heartbeat',
   ],
   PUT: ['/api/me/views', '/api/works/:id/watched', '/api/works/:id/rating'],
