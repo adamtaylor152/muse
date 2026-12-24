@@ -8,6 +8,8 @@ import { del, squareImage } from './shared.ts';
 import { PersonAccess, type Playback } from './access.tsx';
 
 // ---------- People ----------
+/** A managed profile can only ask for titles and report problems (the server holds it to these). */
+const PROFILE_ROLES = ['request', 'create_issues'];
 const ROLES: [string, string][] = [['admin', 'Full control'], ['request', 'Can ask for titles'], ['auto_approve', 'Requests are added without approval'], ['manage_requests', 'Can approve requests'], ['delete', 'Can remove titles from the library'], ['create_issues', 'Can report problems'], ['manage_issues', 'Can fix reported problems']];
 export type UserRow = { id: string; username: string; email: string | null; avatar: string | null; roles: string[]; ratingCap: string | null; quota: { movie?: { limit: number; days: number }; tv?: { limit: number; days: number } }; plexId: string | null; jellyfinId: string | null; sso: boolean; password: boolean; requests: number; libraryIds: string[] | null; parentId: string | null; playback: Playback };
 type Account = { id: string; name: string; thumb: string | null };
@@ -286,8 +288,8 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
                   {u.avatar && <button type="button" className="pill pill-glass pill-sm" onClick={() => patch({ avatar: null })}>Remove picture</button>}
                 </>
               )} />
-            {accounts?.plex && link('plexId', accounts.plex, 'Plex')}
-            {accounts?.jellyfin && link('jellyfinId', accounts.jellyfin, jfName)}
+            {accounts?.plex && !u.parentId && link('plexId', accounts.plex, 'Plex')}
+            {accounts?.jellyfin && !u.parentId && link('jellyfinId', accounts.jellyfin, jfName)}
           </div>
           {!(accounts && (accounts.plex || accounts.jellyfin)) && <p className="settings-note">Connect Plex, Jellyfin or Emby under Plex and Jellyfin to link accounts.</p>}
 
@@ -311,7 +313,7 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
 
           <h4 className="settings-subhead">What they can do</h4>
           <div className="settings-list">
-            {ROLES.map(([r, l]) => (
+            {ROLES.filter(([r]) => !u.parentId || PROFILE_ROLES.includes(r)).map(([r, l]) => (
               <SettingSwitch key={r} label={l} checked={u.roles.includes(r)} disabled={you && r === 'admin'} onChange={(on) => void patch({ roles: on ? [...u.roles, r] : u.roles.filter((x) => x !== r) })} />
             ))}
           </div>
