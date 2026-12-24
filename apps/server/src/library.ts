@@ -48,7 +48,7 @@ export type LibraryEntry = {
   contentRating?: string | null;
   scores?: LibraryScores | null;
   path: string | null;
-  rootFolderId: string | null;
+  rootFolderId?: string | null;
   targetId: string | null;
   ordering: 'aired' | 'dvd' | 'absolute';
   /** Extra quality targets this title also keeps a copy at. */
@@ -222,7 +222,7 @@ const toEntry = (r: Row): LibraryEntry => {
     ...(contentRating ? { contentRating } : {}),
     ...(scores ? { scores } : {}),
     path: r.path,
-    rootFolderId: r.root_folder_id,
+    ...(r.root_folder_id ? { rootFolderId: r.root_folder_id } : {}),
     targetId: r.target_id,
     ordering: r.ordering as LibraryEntry['ordering'],
     versions: r.versions,
