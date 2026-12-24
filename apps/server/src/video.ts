@@ -56,11 +56,11 @@ export type PlayTarget = {
  * one they are partway through, else the first they have not seen. Undefined when they may not see the title.
  * ponytail: with several versions of a film or episode the largest file plays; a version picker when someone needs one.
  */
-export async function playTarget(db: pg.Pool, user: { id?: string; ratingCap: string | null } | undefined, workId: string, unitId?: string): Promise<PlayTarget | undefined> {
+export async function playTarget(db: pg.Pool, user: (Viewer & { id?: string }) | undefined, workId: string, unitId?: string): Promise<PlayTarget | undefined> {
   const { rows: [work] } = await db.query<{ id: string; kind: 'movie' | 'series'; title: string; year: number | null }>(
     `select w.id, w.kind, w.title, w.year from work w
-      where w.id = $1 and w.kind in ('movie', 'series') and w.status = 'active' and ${withinAllowed('$2')}`,
-    [workId, allowedRatings(user?.ratingCap)],
+      where w.id = $1 and w.kind in ('movie', 'series') and w.status = 'active' and ${withinScope('$2')}`,
+    [workId, scopeFor(user)],
   );
   if (!work) return undefined;
   const base = { workId: work.id, kind: work.kind, title: work.title, year: work.year };

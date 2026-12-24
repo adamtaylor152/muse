@@ -242,11 +242,11 @@ test('play links: Muse’s own player when Muse has the file, in the order this 
   const { rows: [noFile] } = await db.query(`insert into work (kind, title, metadata, added_at) values ('movie', 'Elephants Dream', '{"certification":"G"}', now()) returning id`);
   const { rows: [jf] } = await db.query(`insert into media_server (kind, name, settings) values ('jellyfin', 'Jelly', '{"url":"http://jf.local:8096","token":"t"}') returning id`);
   for (const [w, key] of [[bunny, 'b1'], [restricted, 'r1'], [noFile.id, 'n1']]) await db.query(`insert into external_id (provider, namespace, value, work_id) values ('jellyfin', $1, $2, $3)`, [jf.id, key, w]);
-  const links = async (workId: string, who = 'ana') => ((await get(`/api/works/${workId}/play`, who)).json() as { kind: string; url: string }[]).map((l) => l.kind);
+  const links = async (workId: string, who = 'ana') => { const r = await get(`/api/works/${workId}/play`, who); return r.statusCode === 200 ? (r.json() as { kind: string; url: string }[]).map((l) => l.kind) : `${r.statusCode} ${r.body}`; };
   assert.deepEqual(await links(bunny), ['muse', 'jellyfin']);
   assert.equal(((await get(`/api/works/${bunny}/play`, 'ana')).json() as { url: string }[])[0]!.url, `#/play/${bunny}`);
   assert.deepEqual(await links(noFile.id), ['jellyfin'], 'nothing for Muse to play');
-  assert.deepEqual(await links(restricted, 'kid'), ['jellyfin'], 'the route’s old answer for a capped person, without Muse’s player');
+  assert.match(String(await links(restricted, 'kid')), /^404/, 'a title above their rating cap is not found at all');
 
   const put = (target: string, who = 'ana') => app.inject({ method: 'PUT', url: '/api/me/play-target', headers: users[who]!.headers, payload: { target } });
   assert.deepEqual((await get('/api/me/play-target', 'ana')).json(), { target: 'muse' });
