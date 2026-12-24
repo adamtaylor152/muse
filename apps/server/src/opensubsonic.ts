@@ -4,6 +4,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
+import { canUseMusic } from './access.ts';
+import { USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { AUDIO_MIME, cleanMusicTrackTitle, COVER, parseMusicTrackFilename, streamableAudioSql } from './music.ts';
 import { streamAudioWithProfile } from './music-audio.ts';
@@ -826,6 +828,11 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
     const user = await authenticateSubsonic(params, req);
     if (!user) {
       return sendSubsonic(reply, params, { error: { code: 40, message: 'Wrong username or password' } }, 'failed');
+    }
+    // /rest is outside the /api guard, so the library check for music is made here.
+    const { rows: [viewer] } = await db.query<User>(`select ${USER_COLS} from app_user where id = $1`, [user.id]);
+    if (!viewer || !(await canUseMusic(db, viewer))) {
+      return sendSubsonic(reply, params, { error: { code: 50, message: 'Your account does not have access to this' } }, 'failed');
     }
 
     const loadAllOwned = async () => {

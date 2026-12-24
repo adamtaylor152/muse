@@ -382,6 +382,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl }: {
       username: u.username,
       email: u.email,
       roles: u.roles,
+      libraryIds: u.libraryIds,
       avatar: u.avatar,
       ratingCap: u.ratingCap,
       quota: u.quota,

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { visibleWorks, withinScope, type Scope } from './access.ts';
 import { cachedJson, type Aggregator, type MuseEntityRecord } from '@muse/cache';
 import { detectRedirect, episodeOrderings, isTmdbNotFoundError, Tvdb, type Tmdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
@@ -247,21 +248,10 @@ const toEntry = (r: Row): LibraryEntry => {
   };
 };
 
-/**
- * Ratings someone may see (from `allowedRatings`), or null for everything. With a list, a film or show is kept only
- * if its US rating is on it: unrated ones go too. Music has no ratings and always stays. `p` is the SQL parameter.
- */
-export type Allowed = string[] | null;
-export const withinAllowed = (p: string) => `(${p}::text[] is null or w.kind not in ('movie', 'series') or coalesce(
-  (select tmdb_certification(s.payload) from external_id e join source_record s on s.provider = 'tmdb' and s.namespace = (case when e.namespace = 'series' then 'tv' else e.namespace end) and s.value = e.value
-   where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1),
-  nullif(w.metadata->>'certification', '')) = any (${p}::text[]))`;
-
-/** Which of these works someone with these allowed ratings may see. */
-export async function visibleWorks(db: Db, ids: string[], allowed: Allowed): Promise<Set<string>> {
-  if (!allowed) return new Set(ids);
-  return new Set((await db.query<{ id: string }>(`select w.id from work w where w.id = any ($1::uuid[]) and ${withinAllowed('$2')}`, [ids, allowed])).rows.map((r) => r.id));
-}
+/** What someone may see (ratings and libraries), or null for everything: see access.ts, the one place this is decided. */
+export type Allowed = Scope;
+export const withinAllowed = withinScope;
+export { visibleWorks };
 
 export async function listLibrary(db: Db, allowed: Allowed = null): Promise<LibraryEntry[]> {
   return (await db.query<Row>(`${SELECT} and ${withinAllowed('$1')} order by w.added_at desc`, [allowed])).rows.map(toEntry);

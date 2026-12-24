@@ -15,6 +15,8 @@ import type pg from 'pg';
 import { addToBlocklist, notifyHook, qualityLabel, recycle, type NotifyPayload } from './acquire.ts';
 import { parse } from '@muse/parser';
 import { can, USER_COLS, type User } from './auth.ts';
+import { allowedRatings, capTop, overCap, scopeFor, withinCap } from './access.ts';
+export { allowedRatings, capTop, overCap, withinCap };
 import { resolveBin } from './bins.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, getSetting, logActivity, metadataCooldownRemainingMs, raise, setSetting } from './jobs.ts';
@@ -104,9 +106,6 @@ export async function sendNotification(db: pg.Pool, e: NotifyPayload, f?: Fetch)
 }
 
 // ---------- Requests ----------
-const RATINGS = ['G', 'PG', 'PG-13', 'R', 'NC-17'];
-const TV_RATINGS = ['TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'];
-
 /** US certification from TMDB or canonical MuseID details (movies: release_dates, TV: content_ratings, MuseID: certification / muse.certification). */
 export function certification(payload: Record<string, unknown>): string | undefined {
   const rd = (payload.release_dates as { results?: { iso_3166_1: string; release_dates: { certification: string }[] }[] } | undefined)?.results;
@@ -117,26 +116,6 @@ export function certification(payload: Record<string, unknown>): string | undefi
   const fromMuse = typeof museObj?.certification === 'string' && museObj.certification.trim() ? museObj.certification.trim() : undefined;
   return movie || tv || direct || fromMuse || undefined;
 }
-
-export function overCap(cert: string | undefined, cap: string | null): boolean {
-  if (!cap || !cert) return false;
-  const scale = RATINGS.includes(cap) ? RATINGS : TV_RATINGS;
-  const capIdx = scale.indexOf(cap);
-  const i = scale.indexOf(cert);
-  // A TV cap against a movie rating (or the reverse) maps by position: PG-13 ≈ TV-14.
-  const other = scale === RATINGS ? TV_RATINGS : RATINGS;
-  const j = i >= 0 ? i : other.indexOf(cert) - (other === TV_RATINGS ? 1 : -1);
-  return capIdx >= 0 && j > capIdx;
-}
-
-/** The highest film and TV ratings within a cap (for asking TMDB for titles rated up to it). */
-export const capTop = (cap: string) => ({ movie: RATINGS.filter((r) => !overCap(r, cap)).at(-1), tv: TV_RATINGS.filter((r) => !overCap(r, cap)).at(-1) });
-
-/** Every rating someone with this cap may see (null without a cap: everything). */
-export const allowedRatings = (cap: string | null | undefined) => (cap ? [...RATINGS, ...TV_RATINGS].filter((r) => !overCap(r, cap)) : null);
-
-/** For browsing under a cap: only a real US rating within it counts (no rating, or "NR", is left out). */
-export const withinCap = (cert: string | undefined, cap: string) => !!cert && (RATINGS.includes(cert) || TV_RATINGS.includes(cert)) && !overCap(cert, cap);
 
 export async function quotaLeft(db: pg.Pool, u: User, type: TmdbType): Promise<{ left: number; limit: number; days: number } | undefined> {
   const q = u.quota?.[type];

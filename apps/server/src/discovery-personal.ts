@@ -8,6 +8,7 @@ import type pg from 'pg';
 import { metadataCooldownRemainingMs, publish } from './jobs.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
 import { allowedRatings, capTop, certification, withinCap } from './routes-people.ts';
+import { scopeFor } from './access.ts';
 
 async function playUrlForWork(db: pg.Pool, workId: string): Promise<string | null> {
   const { rows: [m] } = await db.query<{ kind: 'plex' | 'jellyfin' | 'emby' | 'subsonic'; settings: { url: string; token: string; machineId?: string }; key: string }>(
@@ -83,7 +84,7 @@ type LibraryPickRow = {
 export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db: pg.Pool; tmdb?: Tmdb }) {
   /** Personalized "For You" taste shelves based on the viewer's (or household's) actual watch history. */
   app.get('/api/discover/for-you', async (req) => {
-    const allowed = allowedRatings(req.user?.ratingCap);
+    const allowed = scopeFor(req.user);
     const userId = req.user?.id ?? null;
 
     // Resolve the user's linked media-server account IDs (Plex/Jellyfin) if signed in.

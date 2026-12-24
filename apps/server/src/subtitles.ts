@@ -17,8 +17,8 @@ import { getSetting, logActivity, setSetting } from './jobs.ts';
 import { entryById } from './library.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { refreshMediaServers } from './routes-mediaserver.ts';
-import { allowedRatings } from './routes-people.ts';
 import { unsealRecord } from './secrets.ts';
+import { scopeFor } from './access.ts';
 
 const execFileP = promisify(execFile);
 const OPENSUBTITLES = 'https://api.opensubtitles.com/api/v1';
@@ -584,7 +584,7 @@ export function subtitleRoutes(
   const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
   app.get<{ Params: { id: string } }>('/api/works/:id/subtitles', { schema: { params: uuidParam } }, async (req, reply) => {
-    const visible = await entryById(db, req.params.id, allowedRatings(req.user?.ratingCap));
+    const visible = await entryById(db, req.params.id, scopeFor(req.user));
     if (!visible) return reply.code(404).send({ error: 'Title not found' });
     const [policy, configured, { rows: files }] = await Promise.all([
       getSubtitlePolicy(db),
