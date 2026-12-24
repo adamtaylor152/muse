@@ -1,7 +1,7 @@
 // Each person's own playback choices: languages, subtitles, quality, what to skip. Theirs to set, on every client.
 //   - GET/PATCH /api/me/playback-preferences[?device=<id>]: the account's choices, and what one device overrides
 //   - preferencesFor(db, userId, device): the choices that apply (defaults, then the account's, then the device's)
-//   - pickTracks(streams, prefs): the audio and subtitle tracks those choices select in a file
+//   - pickAudio / pickSubtitle(streams, prefs, …): the tracks those choices select in a file
 // These are preferences, not limits: what an admin allows is playback-policy.ts, and it always wins.
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -11,7 +11,7 @@ const SEGMENT = ['off', 'ask', 'auto'] as const;
 export type Preferences = {
   /** Preferred audio language (ISO 639 code, as files carry it: "en", "eng", "fr"); null = the file's own default track. */
   audioLanguage: string | null;
-  /** Preferred subtitle language; null = the audio language chosen above, else the file's first. */
+  /** Preferred subtitle language; null = follow the audio (forced: the audio that plays; always: the preferred audio language, else any). */
   subtitleLanguage: string | null;
   /** off: none. forced: only the parts in another language. always: full subtitles whenever the file has them. */
   subtitleMode: 'off' | 'forced' | 'always';
@@ -42,7 +42,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
 
 const oneOf = (...values: readonly string[]) => (v: unknown) => typeof v === 'string' && values.includes(v);
 const whole = (min: number, max: number) => (v: unknown) => Number.isInteger(v) && (v as number) >= min && (v as number) <= max;
-const language = (v: unknown) => typeof v === 'string' && /^[a-z]{2,3}$/.test(v);
+const language = (v: unknown) => typeof v === 'string' && /^[a-z]{2,3}$/.test(v) && v !== 'und'; // "und" is how files say "unknown"
 // What each choice accepts. null is always accepted: it removes the choice (back to the account's, or the default).
 const VALID: Record<keyof Preferences, [(v: unknown) => boolean, string]> = {
   audioLanguage: [language, 'a language code such as "en" or "fra"'],
@@ -74,8 +74,8 @@ export function cleanPreferences(input: unknown): Record<string, unknown> | stri
   return input as Record<string, unknown>;
 }
 
-/** A device's own name for itself, as it sends with playback sessions. */
-export const DEVICE = { type: 'string', minLength: 1, maxLength: 80, pattern: '^[\\x20-\\x7E]+$' } as const;
+/** A device's own name for itself, as it sends with playback sessions (the same limits as there). */
+export const DEVICE = { type: 'string', minLength: 1, maxLength: 120, pattern: '^[^\\u0000-\\u001f\\u007f]+$' } as const; // no control characters; written out here because importing auth.ts's pattern makes an import cycle
 const MAX_DEVICES = 50;
 
 type Stored = Partial<Preferences>;
@@ -93,31 +93,37 @@ export async function preferencesFor(db: pg.Pool, userId: string | undefined, de
 }
 
 // "en" and "eng" are one language: compare the two-letter form where a three-letter code has one.
-const SHORT: Record<string, string> = { eng: 'en', fra: 'fr', fre: 'fr', deu: 'de', ger: 'de', spa: 'es', ita: 'it', por: 'pt', nld: 'nl', dut: 'nl', jpn: 'ja', kor: 'ko', zho: 'zh', chi: 'zh', rus: 'ru', swe: 'sv', nor: 'no', dan: 'da', fin: 'fi', pol: 'pl', tur: 'tr', ara: 'ar', hin: 'hi', heb: 'he', ell: 'el', gre: 'el', ces: 'cs', cze: 'cs', hun: 'hu', ukr: 'uk', tha: 'th', vie: 'vi', ind: 'id' };
+const SHORT: Record<string, string> = {
+  eng: 'en', fra: 'fr', fre: 'fr', deu: 'de', ger: 'de', spa: 'es', ita: 'it', por: 'pt', nld: 'nl', dut: 'nl', jpn: 'ja', kor: 'ko', zho: 'zh', chi: 'zh', rus: 'ru',
+  swe: 'sv', nor: 'no', nob: 'nb', nno: 'nn', dan: 'da', fin: 'fi', pol: 'pl', tur: 'tr', ara: 'ar', hin: 'hi', heb: 'he', ell: 'el', gre: 'el', ces: 'cs', cze: 'cs',
+  hun: 'hu', ukr: 'uk', tha: 'th', vie: 'vi', ind: 'id', ron: 'ro', rum: 'ro', fas: 'fa', per: 'fa', cat: 'ca', bul: 'bg', hrv: 'hr', srp: 'sr', slk: 'sk', slo: 'sk',
+  slv: 'sl', msa: 'ms', may: 'ms', isl: 'is', ice: 'is', est: 'et', lav: 'lv', lit: 'lt', ben: 'bn', tam: 'ta', tel: 'te', urd: 'ur', fil: 'tl', tgl: 'tl',
+};
+// A region is not told apart ("pt-BR" is "pt"). ponytail: one language per code; add regions when a file's tracks need them.
 const lang = (l: string | null | undefined) => { const x = (l ?? '').toLowerCase().split(/[-_]/)[0]!; return SHORT[x] ?? x; };
-const speaks = (s: FileStream, wanted: string | null) => !!wanted && lang(s.language) === lang(wanted);
+const speaks = (s: FileStream, wanted: string | null | undefined) => !!wanted && !!s.language && lang(s.language) === lang(wanted);
+
+/** The audio track the preferred language selects, or null (no preference, or the file has none in it). */
+export const pickAudio = (streams: FileStream[], prefs: Preferences): number | null =>
+  streams.find((s) => s.kind === 'audio' && speaks(s, prefs.audioLanguage))?.idx ?? null;
 
 /**
- * The tracks these choices select in a file: `audioStreamIndex` (null = leave it to the file's default) and
- * `subtitleStreamIndex` (null = none). A choice the file cannot meet selects nothing rather than something else.
+ * The subtitle track these choices select, given the audio that will play, or null for none. A choice the file
+ * cannot meet selects nothing rather than something else. Text tracks come first; a picture-based track (PGS,
+ * VobSub) is chosen only when burning in is allowed. Only tracks inside the file: subtitle files beside it are not looked at.
  */
-export function pickTracks(streams: FileStream[], prefs: Preferences): { audioStreamIndex: number | null; subtitleStreamIndex: number | null } {
-  const audios = streams.filter((s) => s.kind === 'audio');
-  const audio = audios.find((s) => speaks(s, prefs.audioLanguage)) ?? null;
-  const playing = audio ?? audios.find((s) => s.isDefault) ?? audios[0] ?? null;
-  const subs = streams.filter((s) => s.kind === 'subtitle');
-  let sub: FileStream | undefined;
+export function pickSubtitle(streams: FileStream[], prefs: Preferences, playingAudioIdx: number | null): number | null {
+  if (prefs.subtitleMode === 'off') return null;
+  const playing = streams.find((s) => s.kind === 'audio' && s.idx === playingAudioIdx);
+  const subs = streams.filter((s) => s.kind === 'subtitle' && (s.isText || prefs.subtitleBurnIn === 'auto')).sort((a, b) => Number(b.isText) - Number(a.isText));
   if (prefs.subtitleMode === 'forced') {
-    // Forced subtitles go with the audio being heard, unless a subtitle language was chosen.
-    const wanted = prefs.subtitleLanguage ?? playing?.language ?? null;
-    sub = subs.find((s) => s.isForced && speaks(s, wanted)) ?? (wanted ? undefined : subs.find((s) => s.isForced));
-  } else if (prefs.subtitleMode === 'always') {
-    const wanted = prefs.subtitleLanguage ?? prefs.audioLanguage;
-    const full = subs.filter((s) => !s.isForced);
-    const inLanguage = wanted ? full.filter((s) => speaks(s, wanted)) : full;
-    sub = inLanguage.find((s) => !s.isHearingImpaired) ?? inLanguage[0];
+    // Forced subtitles go with the audio being heard, unless a subtitle language was chosen. Audio in an unknown language: none.
+    const wanted = prefs.subtitleLanguage ?? playing?.language;
+    return subs.find((s) => s.isForced && speaks(s, wanted))?.idx ?? null;
   }
-  return { audioStreamIndex: audio?.idx ?? null, subtitleStreamIndex: sub?.idx ?? null };
+  const wanted = prefs.subtitleLanguage ?? prefs.audioLanguage;
+  const full = subs.filter((s) => !s.isForced && (!wanted || speaks(s, wanted)));
+  return (full.find((s) => !s.isHearingImpaired) ?? full[0])?.idx ?? null;
 }
 
 export function playbackPreferenceRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
@@ -140,6 +146,7 @@ export function playbackPreferenceRoutes(app: FastifyInstance, { db }: { db: pg.
     if (typeof change === 'string') return reply.code(400).send({ error: change });
     const device = req.query.device ?? '';
     if (device) {
+      // ponytail: counted, then written. Requests racing each other can overshoot by a few small rows; lock per person if that ever matters.
       const { rows: [n] } = await db.query<{ n: number }>(`select count(*)::int as n from playback_preference where user_id = $1 and device not in ('', $2)`, [req.user.id, device]);
       if (n!.n >= MAX_DEVICES) return reply.code(400).send({ error: `Choices can be kept for up to ${MAX_DEVICES} devices. Clear one first.` });
     }

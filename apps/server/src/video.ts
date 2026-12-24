@@ -9,7 +9,7 @@ import { getSetting } from './jobs.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
 import { decidePlayback, type CapabilityProfile } from './playback-decision.ts';
 import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
-import { DEVICE, pickTracks, preferencesFor } from './playback-preferences.ts';
+import { DEVICE, pickAudio, pickSubtitle, preferencesFor } from './playback-preferences.ts';
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { isSealed, seal, unseal } from './secrets.ts';
@@ -238,16 +238,21 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (wanted != null && !streams.some((x) => x.kind === 'audio' && x.idx === wanted)) return reply.code(400).send({ error: 'This file has no audio track with that index' });
     // The person's own choices (playback-preferences.ts): the tracks they prefer, and the quality they asked for.
     const preferences = await preferencesFor(db, req.user?.id, req.body.deviceId);
-    const picked = pickTracks(streams, preferences);
-    // A track asked for outright wins. A preferred language is used only where the client can switch to it without converting.
-    const audioStreamIndex = wanted ?? (req.body.profile.audioTrackSwitching ? picked.audioStreamIndex : null);
-    const decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex });
+    // A track asked for outright decides. Otherwise decide as the file stands, then move to the preferred language
+    // only if this client can play that track as it is and switch to it: a preference never makes a file need converting.
+    let decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted });
+    const preferred = wanted == null ? pickAudio(streams, preferences) : null;
+    if (preferred != null && preferred !== decision.audioStreamIndex && decision.audio.find((a) => a.index === preferred)?.selectable) {
+      const withPreferred = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: preferred });
+      if (withPreferred.reasons.length <= decision.reasons.length) decision = withPreferred;
+    }
+    const selected = { audioStreamIndex: decision.audioStreamIndex, subtitleStreamIndex: pickSubtitle(streams, preferences, decision.audioStreamIndex) };
     const [remote, kbps] = [isRemote(req), fileKbps(file)];
     const policed = applyPolicy(decision, policyOf(req.user), { remote, kbps });
     // The quality they chose for where they are. It never turns a file that plays into one that does not: a client
     // that can get a converted stream asks for one at or below `maxKbps` when `over` is true.
     const maxKbps = remote ? preferences.remoteQualityKbps : preferences.homeQualityKbps;
     const quality = { maxKbps, over: maxKbps != null && kbps != null && kbps > maxKbps };
-    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...policed, selected: { audioStreamIndex, subtitleStreamIndex: picked.subtitleStreamIndex }, quality, preferences };
+    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...policed, selected, quality, preferences };
   });
 }

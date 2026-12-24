@@ -5,7 +5,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
-import { cleanPreferences, DEFAULT_PREFERENCES, pickTracks } from '../src/playback-preferences.ts';
+import { cleanPreferences, DEFAULT_PREFERENCES, pickAudio, pickSubtitle } from '../src/playback-preferences.ts';
 import type { FileStream } from '../src/streams.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -31,15 +31,30 @@ test('choices are checked strictly and select tracks the file really has', () =>
     stream(0, 'video', null), stream(1, 'audio', 'eng', { isDefault: true }), stream(2, 'audio', 'fra'),
     stream(3, 'subtitle', 'eng', { isForced: true }), stream(4, 'subtitle', 'eng', { isHearingImpaired: true }), stream(5, 'subtitle', 'eng'), stream(6, 'subtitle', 'fre'),
   ];
-  const pick = (p: object) => pickTracks(streams, { ...DEFAULT_PREFERENCES, ...p });
-  assert.deepEqual(pick({}), { audioStreamIndex: null, subtitleStreamIndex: 3 }, 'by default: the file’s own audio, forced subtitles in its language');
-  assert.deepEqual(pick({ audioLanguage: 'fr' }), { audioStreamIndex: 2, subtitleStreamIndex: null }, '"fr" matches "fra"; no forced French subtitles exist');
-  assert.deepEqual(pick({ audioLanguage: 'de' }), { audioStreamIndex: null, subtitleStreamIndex: 3 }, 'a language the file lacks selects nothing');
-  assert.deepEqual(pick({ subtitleMode: 'off' }), { audioStreamIndex: null, subtitleStreamIndex: null });
-  assert.deepEqual(pick({ subtitleMode: 'always', subtitleLanguage: 'en' }), { audioStreamIndex: null, subtitleStreamIndex: 5 }, 'full subtitles, not the forced or hearing-impaired ones');
-  assert.deepEqual(pick({ subtitleMode: 'always', subtitleLanguage: 'fr' }), { audioStreamIndex: null, subtitleStreamIndex: 6 });
-  assert.deepEqual(pick({ subtitleMode: 'always', subtitleLanguage: 'ja' }), { audioStreamIndex: null, subtitleStreamIndex: null });
-  assert.deepEqual(pick({ subtitleMode: 'always' }), { audioStreamIndex: null, subtitleStreamIndex: 5 }, 'no language chosen: the first full track');
+  // The audio that plays: the one asked for, else the preferred language, else the file's default (track 1).
+  const pick = (p: object, playing?: number) => {
+    const prefs = { ...DEFAULT_PREFERENCES, ...p };
+    const audio = pickAudio(streams, prefs);
+    return [audio, pickSubtitle(streams, prefs, playing ?? audio ?? 1)];
+  };
+  assert.deepEqual(pick({}), [null, 3], 'by default: the file’s own audio, forced subtitles in its language');
+  assert.deepEqual(pick({ audioLanguage: 'fr' }), [2, null], '"fr" matches "fra"; no forced French subtitles exist');
+  assert.deepEqual(pick({ audioLanguage: 'fr' }, 1), [2, 3], 'forced subtitles follow the audio that plays, not the one preferred');
+  assert.deepEqual(pick({ audioLanguage: 'de' }), [null, 3], 'a language the file lacks selects nothing');
+  assert.deepEqual(pick({ subtitleMode: 'off' }), [null, null]);
+  assert.deepEqual(pick({ subtitleMode: 'always', subtitleLanguage: 'en' }), [null, 5], 'full subtitles, not the forced or hearing-impaired ones');
+  assert.deepEqual(pick({ subtitleMode: 'always', subtitleLanguage: 'fr' }), [null, 6]);
+  assert.deepEqual(pick({ subtitleMode: 'always', subtitleLanguage: 'ja' }), [null, null]);
+  assert.deepEqual(pick({ subtitleMode: 'always' }), [null, 5], 'no language chosen: the first full track');
+
+  assert.equal(typeof cleanPreferences({ audioLanguage: 'und' }), 'string', '"unknown" is not a language to prefer');
+  const more = [stream(1, 'audio', null), stream(2, 'audio', 'rum'), stream(3, 'subtitle', 'eng', { isForced: true }), stream(4, 'subtitle', 'rum', { isText: false }), stream(5, 'subtitle', 'rum', { isText: true })];
+  const ro = { ...DEFAULT_PREFERENCES, audioLanguage: 'ro', subtitleMode: 'always' as const };
+  assert.equal(pickAudio(more, ro), 2, '"ro" matches "rum"');
+  assert.equal(pickSubtitle(more, ro, 2), 5, 'a text track before a picture one');
+  assert.equal(pickSubtitle(more.slice(0, 4), { ...ro, subtitleBurnIn: 'never' }, 2), null, 'a picture track is not chosen when burning in is off');
+  assert.equal(pickSubtitle(more.slice(0, 4), ro, 2), 4);
+  assert.equal(pickSubtitle(more, DEFAULT_PREFERENCES, 1), null, 'audio in an unknown language: no forced track is guessed');
 });
 
 test('each person keeps their own choices, a device can override them, and the playback decision honours them', { skip }, async () => {
@@ -93,16 +108,34 @@ test('each person keeps their own choices, a device can override them, and the p
     return r.json() as { decision: string; quality: { maxKbps: number | null; over: boolean }; selected: { audioStreamIndex: number | null; subtitleStreamIndex: number | null }; preferences: { audioLanguage: string | null } };
   };
   const bobs = await decide(bob);
-  assert.deepEqual([bobs.decision, bobs.selected, bobs.quality, bobs.preferences.audioLanguage], ['direct play', { audioStreamIndex: null, subtitleStreamIndex: null }, { maxKbps: null, over: false }, null], 'no choices: the file as it is');
+  assert.deepEqual([bobs.decision, bobs.selected, bobs.quality, bobs.preferences.audioLanguage], ['direct play', { audioStreamIndex: 1, subtitleStreamIndex: null }, { maxKbps: null, over: false }, null], 'no choices: the file as it is');
   const anns = await decide(ann);
   assert.deepEqual(anns.selected, { audioStreamIndex: 2, subtitleStreamIndex: 3 }, 'her French audio and full subtitles');
   assert.equal(anns.preferences.audioLanguage, 'fr', 'the choices come back to every client');
   assert.deepEqual([anns.decision, anns.quality], ['direct play', { maxKbps: 4000, over: true }], 'over the quality she chose for home: said so, and still playable');
   assert.equal((await decide(ann, { audioStreamIndex: 1 })).selected.audioStreamIndex, 1, 'a track asked for outright wins over the preference');
-  assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile: { ...profile, audioTrackSwitching: false } })).json().selected.audioStreamIndex, null, 'a client that cannot switch tracks is not made to convert for a preference');
+  assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile: { ...profile, audioTrackSwitching: false } })).json().selected.audioStreamIndex, 1, 'a client that cannot switch tracks is not made to convert for a preference');
   await call('PATCH', `${P}?device=projector`, ann, { homeQualityKbps: 40000 });
   assert.deepEqual((await decide(ann, { deviceId: 'projector' })).quality, { maxKbps: 40000, over: false }, 'that device has its own quality');
   assert.equal((await decide(ann)).quality.over, true);
+
+
+  // A preferred language never makes a file need converting: German is DTS here, which this client cannot play.
+  await add(4, 'audio', 'dts', 'deu');
+  await call('PATCH', `${P}?device=den`, ann, { audioLanguage: 'de', subtitleMode: 'forced' });
+  const den = await decide(ann, { deviceId: 'den' });
+  assert.deepEqual([den.decision, den.selected.audioStreamIndex], ['direct play', 1], 'the file’s own audio, played as it is');
+  const dts = (await call('POST', '/api/playback/decision', ann, { fileId, deviceId: 'den', profile: { ...profile, audio: [{ codec: 'aac' }, { codec: 'dts' }] } })).json();
+  assert.deepEqual([dts.decision, dts.selected.audioStreamIndex], ['direct play', 4], 'a client that plays DTS gets the German');
+  assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile, audioStreamIndex: 99 })).statusCode, 400, 'an unknown track is still refused');
+  assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile, deviceId: 'bad\u0001id' })).statusCode, 400);
+
+  // Overrides are kept for a limited number of devices, and one person's device is not another's.
+  assert.deepEqual((await call('GET', `${P}?device=den`, bob)).json().device, {}, 'the same device name under another person is empty');
+  for (let i = 0; i < 48; i++) assert.equal((await call('PATCH', `${P}?device=d${i}`, ann, { autoPlayNext: false })).statusCode, 200);
+  assert.equal((await call('PATCH', `${P}?device=one-too-many`, ann, { autoPlayNext: false })).statusCode, 400, 'projector, den and 48 more: full');
+  assert.equal((await call('PATCH', `${P}?device=den`, ann, { autoPlayNext: false })).statusCode, 200, 'a device already kept can still change');
+  assert.equal((await call('PATCH', P, ann, [] as unknown as object)).statusCode, 400);
 
   await app.close();
 });
