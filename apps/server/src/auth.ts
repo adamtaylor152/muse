@@ -11,7 +11,7 @@ import { accountToken, plexClientId as installClientId, saveJellyfinToken, saveP
 import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
-import { canAccessFile, canAccessWork, canUseMusic, idCheckFor, isLibraryRestricted, restrictedMayCall, scopeFor } from './access.ts';
+import { canAccessFile, canAccessWork, canUseMusic, idCheckFor, isLibraryRestricted, overCap, restrictedMayCall, scopeFor } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** How invites are emailed (tests swap it). */
@@ -22,7 +22,9 @@ type Fetch = typeof fetch;
 
 export type User = { id: string; username: string; email: string | null; roles: string[]; avatar: string | null; ratingCap: string | null; quota: Record<string, { limit: number; days: number }>;
   /** The libraries this person is limited to; null = every library. See access.ts. */
-  libraryIds: string[] | null };
+  libraryIds: string[] | null;
+  /** For a managed profile: the account it lives under (profiles.ts). */
+  parentId?: string | null };
 
 /** Emits session/user authorization invalidations so long-lived SSE streams terminate immediately on logout or role changes. */
 export const authEvents = new EventEmitter();
@@ -55,7 +57,7 @@ const PLEX_PIN_COOKIE = 'muse_plex_pin';
 const OIDC_COOKIE = 'muse_oidc_nonce';
 const readCookie = (req: FastifyRequest, name: string) =>
   req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1);
-const sessionCookie = (req: FastifyRequest) => readCookie(req, COOKIE);
+export const sessionCookie = (req: FastifyRequest) => readCookie(req, COOKIE);
 export const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 
 function shouldSetSecureCookie(req?: FastifyRequest): boolean {
@@ -85,7 +87,7 @@ function hashEqual(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
-function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
+export function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
   const hits = new Map<string, number[]>();
   return {
     check(key: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
@@ -109,7 +111,7 @@ function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
   };
 }
 
-function authClientIp(req: FastifyRequest): string {
+export function authClientIp(req: FastifyRequest): string {
   const peer = (req.ip || '').trim();
   const isLocalPeer = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1'
     || peer.startsWith('10.') || peer.startsWith('192.168.') || /^::ffff:(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(peer)
@@ -131,9 +133,23 @@ function authClientIp(req: FastifyRequest): string {
   return peer || 'unknown';
 }
 
+/**
+ * Signs out an account everywhere but `keepTokenHash`: its browsers and apps, and those on the managed profiles under
+ * it (a lost tablet left on a child's profile must not outlive the account's password).
+ */
+async function revokeHousehold(db: pg.Pool, accountId: string, keepTokenHash: string) {
+  const { rows } = await db.query<{ id: string }>(`select id from app_user where id = $1 or parent_id = $1`, [accountId]);
+  const ids = rows.map((r) => r.id);
+  await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
+  await db.query(`update mobile_device set revoked_at = now() where user_id = any ($1::uuid[]) and revoked_at is null and access_token_hash <> $2`, [ids, keepTokenHash]);
+  for (const id of ids) authEvents.emit('user-revoked', id);
+}
+
 export async function startSession(db: pg.Pool, reply: FastifyReply, userId: string, req?: FastifyRequest) {
   const token = randomBytes(32).toString('base64url');
   await db.query(`insert into session (token, user_id, expires_at) values ($1, $2, now() + make_interval(days => $3))`, [hashToken(token), userId, SESSION_DAYS]);
+  // Signing in as someone proves who they are, so earlier wrong tries at their profile PIN are forgotten (profiles.ts).
+  await db.query(`update app_user set pin_failures = 0, pin_locked_until = null where id = $1 and pin_failures > 0`, [userId]);
   appendSetCookie(reply, `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${shouldSetSecureCookie(req) ? '; Secure' : ''}`);
 }
 
@@ -243,7 +259,11 @@ async function fetchJellyfinAvatarDataUrl(jf: JellyfinServer, userId: string): P
 }
 
 /** The libraries a 'selected' account may see ([] when none are granted), null for 'all'. `u` is the app_user alias, with its dot. */
-const libraryIdsSql = (u = '') => `(case when ${u}library_access = 'selected' then coalesce((select array_agg(ul.library_id::text) from user_library ul where ul.user_id = ${u}id), '{}') end) as "libraryIds"`;
+// A managed profile never sees more than its account: when either is limited, the result is the libraries both may see.
+const libraryIdsSql = (u = 'app_user.') => `(case when ${u}library_access = 'selected' or exists (select 1 from app_user pa where pa.id = ${u}parent_id and pa.library_access = 'selected')
+  then coalesce((select array_agg(l.id::text) from library l where not exists (
+    select 1 from app_user lim where lim.id in (${u}id, ${u}parent_id) and lim.library_access = 'selected'
+      and not exists (select 1 from user_library ul where ul.user_id = lim.id and ul.library_id = l.id))), '{}') end) as "libraryIds", ${u}parent_id as "parentId"`;
 export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota, ${libraryIdsSql()}`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
@@ -264,6 +284,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
       ratingCap: string | null;
       quota: Record<string, { limit: number; days: number }> | null;
       libraryIds: string[] | null;
+      parentId: string | null;
     }>(
       `select d.id as "deviceId", d.user_id as "userId",
               u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota, ${libraryIdsSql('u.')}
@@ -292,6 +313,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
       ratingCap: row.ratingCap,
       quota: row.quota ?? {},
       libraryIds: row.libraryIds,
+      parentId: row.parentId,
     };
   }
 
@@ -342,7 +364,7 @@ export async function setLibraryAccess(c: Q, userId: string, mode: 'all' | 'sele
 /** Paths reachable without signing in. */
 const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/(?:mobile\/)?discovery$/, /^\/api\/music\/spotify\/callback$/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/, /^\/api\/music\/alexa\/webhook\/[a-f0-9]{32,64}$/, /^\/api\/music\/alexa\/stream\/[A-Za-z0-9_.-]+$/, /^\/api\/video\/signed\/[0-9a-fA-F-]{36}$/];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/decision$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
+const MEMBER_WRITES = [/^\/api\/profiles(\/|$)/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/decision$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
@@ -691,6 +713,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   // ---------- Linking Plex to an existing account ----------
   app.post('/api/me/plex', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
     prunePins();
     const pin = await createPin({ clientId: await plexClientId(), product: 'MUSE', fetch: f });
     mePinOwners.set(pin.id, { userId: req.user.id, expiresAt: Date.now() + 10 * 60_000 });
@@ -698,6 +721,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   });
   app.post<{ Params: { id: string } }>('/api/me/plex/:id', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
     prunePins();
     const pinId = Number(req.params.id);
     const owner = Number.isInteger(pinId) ? mePinOwners.get(pinId) : undefined;
@@ -738,6 +762,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
     const { rows: [srv] } = await db.query<{ kind: 'jellyfin' | 'emby'; settings: { url: string } }>(
       `select kind, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`,
     );
@@ -827,6 +852,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     schema: { params: { type: 'object', properties: { id: { type: 'string', pattern: '^\\d{1,12}$' } } }, body: { type: ['object', 'null'], additionalProperties: false, properties: { pin: { type: 'string', pattern: '^\\d{4}$' } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
     const rate = pinLimiter.check(`plex-home:${req.user.id}:${authClientIp(req)}`);
     const userRate = pinLimiter.check(`plex-home-user:${req.user.id}`);
     if (!rate.allowed || !userRate.allowed) {
@@ -869,6 +895,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     schema: { body: { type: 'object', required: ['password'], properties: { password: { type: 'string', minLength: 8 }, current: { type: 'string' } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile has no password. Use a PIN.' });
     const rate = loginLimiter.check(`me-pw:${req.user.id}:${authClientIp(req)}`);
     if (!rate.allowed) {
       reply.header('retry-after', String(rate.retryAfterSec));
@@ -879,9 +906,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     await db.query(`update app_user set password_hash = $2 where id = $1`, [req.user.id, await hashPassword(req.body.password)]);
     // Revoke all other browser sessions and mobile device tokens on password change.
     const currentHash = req.sessionTokenHash ?? '';
-    await db.query(`delete from session where user_id = $1 and token <> $2`, [req.user.id, currentHash]);
-    await db.query(`update mobile_device set revoked_at = now() where user_id = $1 and revoked_at is null`, [req.user.id]);
-    authEvents.emit('user-revoked', req.user.id);
+    await revokeHousehold(db, req.user.id, currentHash);
     return { ok: true };
   });
 
@@ -917,7 +942,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       const avatarData = ju.hasAvatar ? await fetchJellyfinAvatarDataUrl(srv.client, ju.id) : null;
       const r = await db.query(
         `update app_user set jellyfin_id = $2, rating_cap = coalesce(rating_cap, $3), avatar = coalesce(avatar, $4)
-         where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null limit 1)`,
+         where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null and parent_id is null limit 1)`,
         [ju.name, ju.id, cap ?? null, avatarData],
       );
       if (r.rowCount) { linked++; continue; }
@@ -1241,12 +1266,20 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         [req.params.id, b.username ?? null, b.email !== undefined, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? null, b.ratingCap !== undefined, b.ratingCap ?? null, b.quota ?? null,
           b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null],
       );
+      // A managed profile's limit is never looser than its account's: tightening the account tightens them too.
+      const clamped: string[] = [];
+      if (b.ratingCap) {
+        for (const p of (await c.query<{ id: string; cap: string | null }>(`select id, rating_cap as cap from app_user where parent_id = $1`, [req.params.id])).rows) {
+          if (p.cap && !overCap(p.cap, b.ratingCap)) continue;
+          await c.query(`update app_user set rating_cap = $2 where id = $1`, [p.id, b.ratingCap]);
+          clamped.push(p.id);
+        }
+      }
       await c.query('commit');
+      for (const id of clamped) authEvents.emit('user-revoked', id);
       if (r.rowCount && b.password) {
         const keepHash = req.user?.id === req.params.id ? (req.sessionTokenHash ?? '') : '';
-        await db.query(`delete from session where user_id = $1 and token <> $2`, [req.params.id, keepHash]);
-        await db.query(`update mobile_device set revoked_at = now() where user_id = $1 and revoked_at is null`, [req.params.id]);
-        authEvents.emit('user-revoked', req.params.id);
+        await revokeHousehold(db, req.params.id, keepHash);
       } else if (r.rowCount && (b.roles !== undefined || accessChange)) {
         authEvents.emit('user-revoked', req.params.id); // open event streams reconnect under the new roles or access
       }
@@ -1254,6 +1287,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     } catch (e) {
       await c.query('rollback').catch(() => undefined);
       if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: (e as { constraint?: string }).constraint?.includes('username') ? 'That username is taken.' : 'That account is already linked to someone else.' });
+      if ((e as { constraint?: string }).constraint === 'app_user_managed') return reply.code(400).send({ error: 'A managed profile cannot be an admin' });
       throw e;
     } finally {
       c.release();
@@ -1277,8 +1311,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         throw e;
       }
     }
+    const profiles = (await db.query<{ id: string }>(`select id from app_user where parent_id = $1`, [req.params.id])).rows;
     const r = await db.query(`delete from app_user where id = $1`, [req.params.id]);
-    if (r.rowCount) authEvents.emit('user-revoked', req.params.id);
+    if (r.rowCount) for (const id of [req.params.id, ...profiles.map((p) => p.id)]) authEvents.emit('user-revoked', id);
     return r.rowCount ? reply.code(204).send() : reply.code(404).send({ error: 'User not found' });
   });
 

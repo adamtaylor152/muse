@@ -14,6 +14,7 @@ import { wantedRoutes } from './routes-wanted.ts';
 import { acquireRoutes } from './routes-acquire.ts';
 import { releaseDatesHook } from './acquire.ts';
 import { authRoutes, can } from './auth.ts';
+import { profileRoutes } from './profiles.ts';
 import { localTlsRoutes, type LocalTls } from './local-tls.ts';
 import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
@@ -254,6 +255,7 @@ export function buildApp({
   releaseDatesHook.lookup = agg ? (tmdbId) => agg.releaseDates(tmdbId, 'US') : undefined;
   const musicFetch = agg ? agg.musicFetch(fetchImpl ?? fetch) : fetchImpl;
   authRoutes(app, { db, fetch: fetchImpl, aggregatorUrl: agg?.url ?? null });
+  profileRoutes(app, { db });
   localTlsRoutes(app, { db, tls: localTls });
   libraryRoutes(app, { db });
   streamRoutes(app, { db });

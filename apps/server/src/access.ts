@@ -14,6 +14,9 @@ type Db = pg.Pool | pg.PoolClient;
 const RATINGS = ['G', 'PG', 'PG-13', 'R', 'NC-17'];
 const TV_RATINGS = ['TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'];
 
+/** Every rating a limit can be set to. */
+export const RATING_LIMITS = [...RATINGS, ...TV_RATINGS] as const;
+
 export function overCap(cert: string | undefined, cap: string | null): boolean {
   if (!cap || !cert) return false;
   const scale = RATINGS.includes(cap) ? RATINGS : TV_RATINGS;
@@ -118,20 +121,21 @@ export async function canUseMusic(db: Db, user: Viewer | undefined | null): Prom
 // Adding a route here is a security decision: read its handler first, and extend test/access.test.ts.
 const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
   GET: [
-    '/api/health', '/api/me', '/api/me/logins', '/api/me/views', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id',
+    '/api/health', '/api/me', '/api/profiles', '/api/me/logins', '/api/me/views', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id',
     '/api/library', '/api/library/index', '/api/library/search', '/api/library/page', '/api/library/ids',
     '/api/works/:id', '/api/works/:id/streams', '/api/works/:id/watch-state', '/api/works/:id/rating',
     '/api/files/:id/streams', '/api/files/:id/keyframes',
     '/api/playback/sessions', '/api/playback/sessions/:id', '/api/video/files/:id/stream',
+    '/api/video/files/:id/subtitles', '/api/video/files/:id/subtitles/:track',
   ],
   POST: [
-    '/api/me/password', '/api/me/api-key', '/api/library/lookup', '/api/playback/decision', '/api/video/files/:id/stream-url',
+    '/api/me/password', '/api/me/api-key', '/api/profiles', '/api/profiles/:id/switch', '/api/library/lookup', '/api/playback/decision', '/api/video/files/:id/stream-url',
     '/api/playback/sessions', '/api/playback/sessions/:id/progress', '/api/playback/sessions/:id/pause',
     '/api/playback/sessions/:id/stop', '/api/playback/sessions/:id/heartbeat',
   ],
   PUT: ['/api/me/views', '/api/works/:id/watched', '/api/works/:id/rating'],
-  PATCH: [],
-  DELETE: [],
+  PATCH: ['/api/profiles/:id'],
+  DELETE: ['/api/profiles/:id'],
 };
 const MUSIC_ROUTE = /^\/(api\/music|rest)(\/|$)/;
 const OWN_ACCOUNT = /^\/api\/auth\//; // sign-in, sign-out and the caller's own password and sessions
