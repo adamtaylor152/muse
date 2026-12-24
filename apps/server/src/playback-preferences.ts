@@ -126,7 +126,46 @@ export function pickSubtitle(streams: FileStream[], prefs: Preferences, playingA
   return (full.find((s) => !s.isHearingImpaired) ?? full[0])?.idx ?? null;
 }
 
+/**
+ * What a person picked in a player for one title (a show, or a film): the language to hear, and the subtitles to
+ * read ("off" for none). It stands for that title's other episodes, over their general choices.
+ * ponytail: by language, so a track with no language is not remembered; keep the track's title too if that matters.
+ */
+export type TitleChoice = { audioLanguage?: string; subtitleLanguage?: string };
+export async function titleChoice(db: pg.Pool, userId: string | undefined, workId: string | null | undefined): Promise<TitleChoice> {
+  if (!userId || !workId) return {};
+  return (await db.query<{ choice: TitleChoice }>(`select choice from title_playback_choice where user_id = $1 and work_id = $2`, [userId, workId])).rows[0]?.choice ?? {};
+}
+/** A person's choices as they stand for one title: what they picked there comes first. */
+export const withTitleChoice = (prefs: Preferences, c: TitleChoice): Preferences => ({
+  ...prefs,
+  // (Subtitles that are always on and follow the audio language go on following the general one: picking Japanese
+  // sound for a show is not asking for Japanese subtitles.)
+  ...(c.audioLanguage ? { audioLanguage: c.audioLanguage, ...(prefs.subtitleMode === 'always' ? { subtitleLanguage: prefs.subtitleLanguage ?? prefs.audioLanguage } : {}) } : {}),
+  ...(c.subtitleLanguage === 'off' ? { subtitleMode: 'off' as const } : c.subtitleLanguage ? { subtitleMode: 'always' as const, subtitleLanguage: c.subtitleLanguage } : {}),
+});
+
 export function playbackPreferenceRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  /**
+   * Remembers what the caller picked in a player for this title. null forgets one of the two, so their general
+   * choice applies again. (The guard has checked they may see the title.)
+   */
+  const picked = { type: ['string', 'null'], pattern: '^[a-z]{2,3}$' } as const;
+  app.put<{ Params: { id: string }; Body: { audioLanguage?: string | null; subtitleLanguage?: string | null } }>('/api/works/:id/playback-choice', {
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } },
+      body: { type: 'object', additionalProperties: false, properties: { audioLanguage: picked, subtitleLanguage: picked } }, // "off" is three letters too
+    },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    const { rows: [row] } = await db.query<{ choice: TitleChoice }>(
+      `insert into title_playback_choice (user_id, work_id, choice) select $1, id, jsonb_strip_nulls($3::jsonb) from work where id = $2
+       on conflict (user_id, work_id) do update set choice = jsonb_strip_nulls(title_playback_choice.choice || $3::jsonb), updated_at = now()
+       returning choice`, [req.user.id, req.params.id, JSON.stringify(req.body)]);
+    if (!row) return reply.code(404).send({ error: 'Title not found' });
+    return { choice: row.choice };
+  });
+
   const query = { type: 'object', additionalProperties: false, properties: { device: DEVICE } } as const;
   const answer = async (userId: string, device: string | undefined) => {
     const s = await stored(db, userId, device);

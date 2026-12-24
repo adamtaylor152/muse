@@ -181,10 +181,18 @@ test('leaving part way and coming back resumes there, natively', async ({ page }
   await expect.poll(() => time(page)).toBeLessThan(5);
 });
 
-test('subtitle tracks switch, and the choice carries to the next episode', async ({ page }) => {
+test('subtitle tracks switch and can be moved in time, and the choice carries to the next episode on any device', async ({ page, browser }) => {
   await open(page, show);
   await expect(page.locator('.pl-title')).toContainText('S1 · E1 — Part 1');
   await playing(page);
+  // Playback information: what is playing and how it is going, on a key.
+  await page.keyboard.press('i');
+  const info = page.getByLabel('Playback information', { exact: true });
+  await expect(info).toContainText(/The file as it is|as it plays/);
+  await expect(info).toContainText(/\d+ s loaded/);
+  await expect(info).toContainText(/\d+ × \d+ shown/);
+  await page.keyboard.press('i');
+  await expect(info).toBeHidden();
   await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
   const menu = page.getByRole('dialog', { name: 'Quality, audio, subtitles and speed' });
   // Two audio tracks. A browser that can neither switch between them nor play a converted stream says so instead of
@@ -199,6 +207,28 @@ test('subtitle tracks switch, and the choice carries to the next episode', async
   await menu.getByRole('radio', { name: /Spanish/ }).click();
   await page.keyboard.press('1'); // 3 seconds in: the first line is on screen
   await expect(page.locator('.pl-cues')).toContainText('Línea en español 1');
+  // Subtitles that run early are moved later: the first line (1 to 4 seconds) is not due at 2.5 once it is 2 seconds later.
+  await video(page).evaluate((v: HTMLVideoElement) => { v.pause(); v.currentTime = 2.5; });
+  await expect(page.locator('.pl-cues')).toContainText('Línea en español 1');
+  const timing = menu.getByRole('group', { name: 'Subtitle timing' });
+  for (let i = 0; i < 8; i++) await timing.getByRole('button', { name: 'Later' }).click();
+  await expect(timing).toContainText('2 s later');
+  await expect(page.locator('.pl-cues')).toBeEmpty();
+  await video(page).evaluate((v: HTMLVideoElement) => { v.currentTime = 4.5; });
+  await expect(page.locator('.pl-cues')).toContainText('Línea en español 1');
+  // A track turned on with a move already set gets all of it at once, more than the gap between two lines: every
+  // line still moves once.
+  for (let i = 0; i < 12; i++) await timing.getByRole('button', { name: 'Later' }).click();
+  await expect(timing).toContainText('5 s later');
+  await menu.getByRole('radio', { name: /English.*In the video/ }).click();
+  const starts = () => video(page).evaluate((v: HTMLVideoElement) => [...([...v.textTracks].find((t) => t.mode === 'hidden')?.cues ?? [])].map((c) => Math.round(c.startTime))); // whole seconds: ffmpeg builds differ by milliseconds on where an embedded track starts
+  await expect.poll(starts).toEqual([6, 10, 14, 18, 22, 26, 30]);
+  await menu.getByRole('radio', { name: /Spanish/ }).click();
+  await menu.getByRole('group', { name: 'Subtitle timing' }).getByRole('button', { name: 'Reset' }).click();
+  await expect(timing).toContainText('In time');
+  await expect.poll(starts).toEqual([1, 5, 9, 13, 17, 21, 25]);
+  await expect(page.locator('.pl-cues')).toBeEmpty(); // 4.5 is between the first line and the second
+  await video(page).evaluate((v: HTMLVideoElement) => { v.currentTime = 3; void v.play(); });
   await menu.getByRole('radio', { name: /English.*In the video/ }).click();
   await expect(page.locator('.pl-cues')).toContainText('English line');
   await expect(page.locator('.pl-cues')).not.toContainText('español');
@@ -216,6 +246,15 @@ test('subtitle tracks switch, and the choice carries to the next episode', async
   await playing(page);
   await page.keyboard.press('1');
   await expect(page.locator('.pl-cues')).toContainText('English line');
+  // It is kept for the show on the server, not in this tab: another browser signed in as the same person gets it too.
+  const elsewhere = await browser.newContext({ storageState: await page.context().storageState() });
+  const tv = await elsewhere.newPage();
+  await tv.goto(`/#/play/${show}`);
+  await playing(tv);
+  await tv.keyboard.press('1');
+  await expect(tv.locator('.pl-cues')).toContainText('English line');
+  await elsewhere.close();
+  await page.request.put(`/api/works/${show}/playback-choice`, { data: { audioLanguage: null, subtitleLanguage: null } }); // as it was, for the tests after this
   const state = await (await page.request.get(`/api/works/${show}/watch-state`)).json();
   expect(state.units.find((u: { episode: number }) => u.episode === 1)?.watched).toBe(true);
 });

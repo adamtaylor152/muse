@@ -45,7 +45,7 @@ export function AudioSubtitleSettings() {
   return (
     <>
       <Panel title="Audio and subtitles" bare>
-        {pick('audioLanguage', 'Audio language', LANGUAGES, 'Used when a film or show has it. Otherwise you hear the original.', 'The original')}
+        {pick('audioLanguage', 'Audio language', LANGUAGES, 'Used when a film or show has it. Otherwise you hear the original. A language you pick in the player is kept for that show.', 'The original')}
         {pick('subtitleMode', 'Subtitles', [['off', 'Off'], ['forced', 'Only for parts in another language'], ['always', 'Always on']])}
         {p.subtitleMode !== 'off' && pick('subtitleLanguage', 'Subtitle language', LANGUAGES, undefined, 'Same as the audio')}
         {p.subtitleMode !== 'off' && pick('subtitleBurnIn', 'Subtitles that are pictures', [['auto', 'Draw them into the video'], ['never', 'Leave them out']],

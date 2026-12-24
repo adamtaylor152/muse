@@ -9,7 +9,7 @@ import { getSetting } from './jobs.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
 import { capToQuality, decidePlayback, type CapabilityProfile } from './playback-decision.ts';
 import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
-import { DEVICE, pickAudio, pickSubtitle, preferencesFor } from './playback-preferences.ts';
+import { DEVICE, pickAudio, pickSubtitle, titleChoice, withTitleChoice, preferencesFor } from './playback-preferences.ts';
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { isSealed, seal, unseal } from './secrets.ts';
@@ -348,12 +348,16 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const burnSubtitleStreamIndex = req.body.burnSubtitleStreamIndex;
     if (burnSubtitleStreamIndex != null && !streams.some((x) => x.kind === 'subtitle' && x.idx === burnSubtitleStreamIndex && isImageSubtitle(x.codec))) return reply.code(400).send({ error: 'This file has no image subtitle track with that index' });
     let decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted, canCopyVideo, burnSubtitleStreamIndex });
-    const preferred = wanted == null ? pickAudio(streams, preferences) : null;
+    // What they picked in a player for this title before (its other episodes) comes before their general choices.
+    const remembered = await titleChoice(db, req.user?.id, file.workId);
+    const here = withTitleChoice(preferences, remembered);
+    // (A file that has nothing in the language picked there falls back to the general choice.)
+    const preferred = wanted == null ? pickAudio(streams, here) ?? pickAudio(streams, preferences) : null;
     if (preferred != null && preferred !== decision.audioStreamIndex && decision.audio.find((a) => a.index === preferred)?.selectable) {
       const withPreferred = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: preferred, canCopyVideo, burnSubtitleStreamIndex });
       if (withPreferred.reasons.length <= decision.reasons.length) decision = withPreferred;
     }
-    const selected = { audioStreamIndex: decision.audioStreamIndex, subtitleStreamIndex: pickSubtitle(streams, preferences, decision.audioStreamIndex) };
+    const selected = { audioStreamIndex: decision.audioStreamIndex, subtitleStreamIndex: remembered.subtitleLanguage === 'off' ? null : pickSubtitle(streams, here, decision.audioStreamIndex) ?? pickSubtitle(streams, preferences, decision.audioStreamIndex) };
     const [remote, kbps] = [isRemote(req), fileKbps(file)];
     const policy = policyOf(req.user);
     let policed = applyPolicy(decision, policy, { remote, kbps });
@@ -362,6 +366,6 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const maxKbps = remote ? preferences.remoteQualityKbps : preferences.homeQualityKbps;
     const quality = { maxKbps, over: maxKbps != null && kbps != null && kbps > maxKbps };
     if (quality.over && policy.transcode && !(remote && policy.maxRemoteBitrateKbps != null && policy.maxRemoteBitrateKbps <= maxKbps!)) policed = capToQuality(policed, maxKbps!, kbps);
-    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...policed, bitrateKbps: kbps, mayConvert: policy.transcode, selected, quality, preferences };
+    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...policed, bitrateKbps: kbps, mayConvert: policy.transcode, selected, remembered, quality, preferences };
   });
 }

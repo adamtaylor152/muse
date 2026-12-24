@@ -131,6 +131,37 @@ test('each person keeps their own choices, a device can override them, and the p
   assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile, audioStreamIndex: 99 })).statusCode, 400, 'an unknown track is still refused');
   assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile, deviceId: 'bad\u0001id' })).statusCode, 400);
 
+  // ----- what was picked in a player for one title stands for that title, over the general choices -----
+  const pick = (who: { cookie: string } | undefined, id: string, payload: object) => app.inject({ method: 'PUT', url: `/api/works/${id}/playback-choice`, headers: who, payload });
+  assert.equal((await pick(undefined, workId, { audioLanguage: 'fra' })).statusCode, 401);
+  assert.equal((await pick(bob, workId, { audioLanguage: 'French' })).statusCode, 400);
+  assert.equal((await pick(bob, crypto.randomUUID(), { audioLanguage: 'fra' })).statusCode, 404);
+  assert.deepEqual((await pick(bob, workId, { audioLanguage: 'fra', subtitleLanguage: 'fr' })).json(), { choice: { audioLanguage: 'fra', subtitleLanguage: 'fr' } });
+  const again = await decide(bob) as unknown as { selected: object; remembered: object; preferences: { audioLanguage: string | null } };
+  assert.deepEqual([again.selected, again.remembered, again.preferences.audioLanguage], [{ audioStreamIndex: 2, subtitleStreamIndex: 3 }, { audioLanguage: 'fra', subtitleLanguage: 'fr' }, null],
+    'bob, who has no general choices, hears and reads French here; his general choices are as they were');
+  await pick(ann, workId, { subtitleLanguage: 'off' });
+  assert.equal((await decide(ann)).selected.subtitleStreamIndex, null, 'ann, who has subtitles always on, turned them off for this title');
+  assert.deepEqual((await pick(ann, workId, { subtitleLanguage: null })).json(), { choice: {} }, 'null forgets it');
+  assert.equal((await decide(ann)).selected.subtitleStreamIndex, 3);
+  assert.deepEqual((await decide(bob)).selected, { audioStreamIndex: 2, subtitleStreamIndex: 3 }, 'each person’s own');
+  await pick(bob, workId, { audioLanguage: null, subtitleLanguage: null });
+  // Picking the sound for a title is not picking its subtitles: ann (French sound, subtitles always, in the audio
+  // language) picks English sound here and still reads French.
+  await pick(ann, workId, { audioLanguage: 'eng' });
+  assert.deepEqual((await decide(ann)).selected, { audioStreamIndex: 1, subtitleStreamIndex: 3 });
+  // A language picked there that this file does not have falls back to the general choices.
+  await pick(ann, workId, { audioLanguage: 'ita', subtitleLanguage: 'ita' });
+  assert.deepEqual((await decide(ann)).selected, { audioStreamIndex: 2, subtitleStreamIndex: 3 });
+  await pick(ann, workId, { audioLanguage: null, subtitleLanguage: null });
+  // A title above someone's rating limit is not there for them, here as everywhere.
+  await db.query(`update app_user set rating_cap = 'PG' where username = 'bob'`);
+  const { rows: [had] } = await db.query<{ metadata: object }>(`select metadata from work where id = $1`, [workId]);
+  await db.query(`update work set metadata = '{"certification":"R"}' where id = $1`, [workId]);
+  assert.equal((await pick(bob, workId, { audioLanguage: 'fra' })).statusCode, 404);
+  await db.query(`update work set metadata = $2 where id = $1`, [workId, JSON.stringify(had!.metadata)]);
+  await db.query(`update app_user set rating_cap = null where username = 'bob'`);
+
   // Overrides are kept for a limited number of devices, and one person's device is not another's.
   assert.deepEqual((await call('GET', `${P}?device=den`, bob)).json().device, {}, 'the same device name under another person is empty');
   for (let i = 0; i < 48; i++) assert.equal((await call('PATCH', `${P}?device=d${i}`, ann, { autoPlayNext: false })).statusCode, 200);
