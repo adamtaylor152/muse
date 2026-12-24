@@ -1,0 +1,76 @@
+// The play queue for Muse's own video player: what plays after the film or episode on screen. A collection's or a
+// playlist's Play fills it; the player moves through it and lets the person rearrange what is still to come.
+// ponytail: kept in this tab (sessionStorage), not on the server; a queue that follows a person across devices when someone asks.
+import { useSyncExternalStore } from 'react';
+
+export type QueueItem = { workId: string; unitId?: string | null; title: string; sub?: string | null };
+export type PlayQueue = { name: string; items: QueueItem[]; index: number };
+
+const KEY = 'muse.playQueue';
+function read(): PlayQueue | null {
+  try {
+    const q = JSON.parse(sessionStorage.getItem(KEY) ?? 'null') as PlayQueue | null;
+    return q && Array.isArray(q.items) ? q : null;
+  } catch {
+    return null;
+  }
+}
+let queue = read();
+const subs = new Set<() => void>();
+
+export function setQueue(q: PlayQueue | null) {
+  queue = q;
+  try {
+    if (q) sessionStorage.setItem(KEY, JSON.stringify(q));
+    else sessionStorage.removeItem(KEY);
+  } catch { /* private browsing: the queue lasts until the page reloads */ }
+  subs.forEach((s) => s());
+}
+export const useQueue = () => useSyncExternalStore((l) => (subs.add(l), () => subs.delete(l)), () => queue);
+
+export const playLink = (i: QueueItem) =>
+  (i.unitId ? { to: '/play/$id/$unit' as const, params: { id: i.workId, unit: i.unitId } } : { to: '/play/$id' as const, params: { id: i.workId } });
+export const queueLabel = (i: QueueItem) => (i.sub ? `${i.title}: ${i.sub}` : i.title);
+
+// A show queued without an episode plays whichever of its episodes is next, so any episode of it counts.
+const same = (i: QueueItem, workId: string, unitId?: string) => i.workId === workId && (!i.unitId || i.unitId === unitId);
+/** Where in the queue the title on screen is, or -1 when the person has opened something the queue does not hold. */
+export function placeOf(q: PlayQueue | null, workId: string, unitId?: string) {
+  if (!q) return -1;
+  const at = q.items[q.index];
+  return at && same(at, workId, unitId) ? q.index : q.items.findIndex((i) => same(i, workId, unitId));
+}
+
+/** The queue inside the player's menu: jump to an item, or move and remove the ones still to come. */
+export function QueueSection({ place, onJump }: { place: number; onJump: (index: number) => void }) {
+  const q = useQueue();
+  if (!q || place < 0 || q.items.length < 2) return null;
+  const swap = (i: number, j: number) => {
+    const items = [...q.items];
+    [items[i], items[j]] = [items[j]!, items[i]!];
+    setQueue({ ...q, items, index: place });
+  };
+  return (
+    <section className="pl-queue" aria-labelledby="pl-menu-queue">
+      <h2 id="pl-menu-queue">Queue: {q.name}</h2>
+      <ol>
+        {q.items.map((it, i) => (
+          <li key={`${it.workId}/${it.unitId ?? ''}/${i}`} aria-current={i === place ? 'true' : undefined}>
+            <button type="button" className="pl-queue-item" disabled={i === place} onClick={() => onJump(i)}>
+              <span>{it.title}</span>
+              {it.sub && <small>{it.sub}</small>}
+              {i === place && <small>Playing now</small>}
+            </button>
+            {i > place && (
+              <span className="pl-queue-tools">
+                <button type="button" aria-label={`Move ${queueLabel(it)} earlier`} disabled={i === place + 1} onClick={() => swap(i, i - 1)}>↑</button>
+                <button type="button" aria-label={`Move ${queueLabel(it)} later`} disabled={i === q.items.length - 1} onClick={() => swap(i, i + 1)}>↓</button>
+                <button type="button" aria-label={`Take ${queueLabel(it)} out of the queue`} onClick={() => setQueue({ ...q, items: q.items.filter((_, k) => k !== i), index: place })}>×</button>
+              </span>
+            )}
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}

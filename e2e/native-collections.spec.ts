@@ -1,0 +1,101 @@
+// Collections and playlists, as a person meets them: an admin makes a collection and puts it in order, it plays as a
+// queue, and an episode goes onto a playlist from its row. Real little films made with ffmpeg, like player.spec.ts.
+// Named to sort after muse.spec.ts, whose first-run test needs a database with no accounts in it.
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, test, type Page } from '@playwright/test';
+import { hashPassword } from '../apps/server/src/auth.ts';
+import { resolveBin } from '../apps/server/src/bins.ts';
+
+test.describe.configure({ mode: 'serial' });
+
+const username = 'e2e_curator';
+const password = `e2e-collections-${crypto.randomUUID()}`; // throwaway account in a throwaway database
+let dir: string;
+let show: string;
+
+test.beforeAll(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'muse-e2e-collections-'));
+  const make = (name: string) => {
+    execFileSync(resolveBin('ffmpeg'), ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=12:duration=20', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=20',
+      '-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-g', '12', '-b:v', '150k', '-c:a', 'libopus', join(dir, name)]);
+    return join(dir, name);
+  };
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  await db.query(`insert into app_user (username, password_hash, roles, onboarded_at) values ($1, $2, '{admin}', now())`, [username, await hashPassword(password)]);
+  const work = async (kind: string, title: string, year: number) => (await db.query(`insert into work (kind, title, year, added_at) values ($1, $2, $3, now()) returning id`, [kind, title, year])).rows[0].id as string;
+  const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
+  await add(await work('movie', 'Queue Alder', 2021), make('Alder.webm'));
+  await add(await work('movie', 'Queue Birch', 2019), make('Birch.webm'));
+  show = await work('series', 'Queue Cedar', 2022);
+  const { rows: [season] } = await db.query(`insert into unit (work_id, kind, title, numbering) values ($1, 'season', 'Season 1', '{"aired":{"season":1}}') returning id`, [show]);
+  const { rows: [ep] } = await db.query(`insert into unit (work_id, parent_id, kind, title, numbering) values ($1, $2, 'episode', 'Sapling', '{"aired":{"season":1,"episode":1}}') returning id`, [show, season.id]);
+  await add(show, make('Cedar S01E01.webm'), ep.id);
+  await db.end();
+});
+test.afterAll(async () => rm(dir, { recursive: true, force: true }));
+
+// One sign-in for the whole file: sign-ins are limited per address, and the other specs need theirs.
+let session: Awaited<ReturnType<Page['context']>['cookies']> | undefined;
+async function signIn(page: Page) {
+  if (session) return page.context().addCookies(session);
+  const res = await page.request.post('/api/auth/login', { data: { username, password } });
+  expect(res.ok(), `login failed with ${res.status()}`).toBeTruthy();
+  session = await page.context().cookies();
+}
+
+test('an admin makes a collection, orders it, and it plays as a queue', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/collections');
+  await page.getByRole('button', { name: 'New collection' }).click();
+  await page.getByLabel('Name', { exact: true }).fill('Tree films');
+  await page.getByRole('button', { name: 'Make collection' }).click();
+
+  // It opens ready to fill: titles are found in the library and added in the order they are picked.
+  const picker = page.getByLabel('Add a film or show');
+  for (const title of ['Queue Alder', 'Queue Birch']) {
+    await picker.fill(title);
+    await page.getByRole('button', { name: `Add ${title}` }).click();
+    await expect(page.locator('.col-order-row .row-title', { hasText: title })).toBeVisible();
+  }
+  await page.getByRole('button', { name: 'Move Queue Birch up' }).click();
+  await expect(page.locator('.col-order-row .row-title')).toHaveText(['Queue Birch', 'Queue Alder']);
+  await page.getByRole('button', { name: 'Done' }).click();
+  await expect(page.getByText('2 titles')).toBeVisible();
+
+  // The list of collections shows it, and playing it starts at the top with the rest queued behind.
+  await page.goto('/#/collections');
+  await expect(page.getByRole('link', { name: 'Tree films' })).toBeVisible();
+  await page.getByRole('button', { name: 'Play Tree films' }).click();
+  await expect(page.locator('.pl-title')).toContainText('Queue Birch');
+  await page.getByRole('button', { name: 'Audio, subtitles and speed' }).click();
+  await expect(page.getByRole('heading', { name: 'Queue: Tree films' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Next in the queue' }).click();
+  await expect(page.locator('.pl-title')).toContainText('Queue Alder');
+  await expect(page.getByRole('button', { name: 'Next in the queue' })).toHaveCount(0); // the last one
+});
+
+test('an episode goes onto a new playlist from its row, and the playlist is its owner’s alone', async ({ page, browser }) => {
+  await signIn(page);
+  await page.goto(`/#/work/${show}/season/1`);
+  await page.getByRole('button', { name: 'Add to' }).click();
+  await page.getByLabel('New playlist name').fill('Saturday');
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Added to Saturday')).toBeVisible();
+
+  await page.goto('/#/playlists');
+  await page.getByRole('link', { name: 'Saturday' }).click();
+  await expect(page.locator('.col-order-row .row-title')).toHaveText(['Queue Cedar']);
+  await expect(page.locator('.col-order-row .row-sub')).toContainText('Sapling');
+
+  // Nobody else can open it, signed in or not.
+  const other = await browser.newContext();
+  expect((await other.request.get(`http://127.0.0.1:4100/api/playlists/${page.url().split('/').pop()}`)).status()).toBeGreaterThanOrEqual(401);
+  await other.close();
+});

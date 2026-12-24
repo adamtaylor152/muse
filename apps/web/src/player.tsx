@@ -6,6 +6,7 @@ import { useNavigate, useParams } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api, ApiError } from './api.ts';
+import { placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue } from './play-queue.tsx';
 import { browserProfile } from './player-profile.ts';
 
 type Target = {
@@ -126,7 +127,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   if (!target) return <div className="pl" aria-busy="true"><p className="pl-loading">Opening…</p></div>;
   const name = target.unit ? `${target.title} — ${episodeLabel(target.unit)}` : target.title;
   if (!target.file || !decision) {
-    return <Blocked title={name} heading={`Muse has no file for this ${target.kind === 'movie' ? 'film' : 'episode'}`} lines={['Once it is in your library it can be played here.']} links={links} onClose={close} />;
+    return <Blocked title={name} heading={`Muse has no file for this ${target.kind === 'movie' ? 'film' : 'episode'}`} lines={['Once it is in your library it can be played here.']} links={links} onClose={close} at={{ workId: target.workId, unitId: target.unit?.id }} />;
   }
   if (decision.decision !== 'direct play') {
     return (
@@ -137,14 +138,19 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
         note="Muse plays files that a browser can play as they are. Converting a file while it plays (transcoding) comes in a later release."
         links={links}
         onClose={close}
+        at={{ workId: target.workId, unitId: target.unit?.id }}
       />
     );
   }
   return <Stage target={target as Target & { file: NonNullable<Target['file']> }} decision={decision} subs={subs} links={links} onClose={close} />;
 }
 
-/** Why there is nothing to watch, and where else it can be watched. */
-function Blocked({ title, heading, lines, note, links, onClose }: { title?: string; heading: string; lines: string[]; note?: string; links: PlayLink[]; onClose: () => void }) {
+/** Why there is nothing to watch, and where else it can be watched. From a queue, the next one in it is a button away. */
+function Blocked({ title, heading, lines, note, links, onClose, at }: { title?: string; heading: string; lines: string[]; note?: string; links: PlayLink[]; onClose: () => void; at?: { workId: string; unitId?: string } }) {
+  const navigate = useNavigate();
+  const queue = useQueue();
+  const place = at ? placeOf(queue, at.workId, at.unitId) : -1;
+  const queued = place >= 0 ? queue!.items[place + 1] : undefined;
   return (
     <div className="pl pl-blocked" role="alert">
       <div className="pl-blocked-body">
@@ -154,6 +160,7 @@ function Blocked({ title, heading, lines, note, links, onClose }: { title?: stri
         {note && <p className="pl-blocked-note">{note}</p>}
         <div className="pl-actions">
           {links.map((l) => <a key={l.url} className="pl-btn pl-btn-primary" href={l.url} target="_blank" rel="noreferrer">Play on {l.server}</a>)}
+          {queued && <button type="button" className="pl-btn" onClick={() => { setQueue({ ...queue!, index: place + 1 }); void navigate({ ...playLink(queued), replace: true }); }}>Skip to {queueLabel(queued)}</button>}
           <button type="button" className={`pl-btn${links.length ? '' : ' pl-btn-primary'}`} onClick={onClose}>Go back</button>
         </div>
       </div>
@@ -334,10 +341,21 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   };
   const canPip = typeof document !== 'undefined' && document.pictureInPictureEnabled;
   const pip = () => { const v = video.current; if (v && canPip) void (document.pictureInPictureElement ? document.exitPictureInPicture() : v.requestPictureInPicture()).catch(() => undefined); };
-  const next = target.next;
+  // Playing from a collection's or playlist's queue (play-queue.tsx), what follows is the queue's next item; otherwise the next episode.
+  const queue = useQueue();
+  const place = placeOf(queue, target.workId, target.unit?.id);
+  const queued = place >= 0 ? queue!.items[place + 1] : undefined;
+  const jumpTo = useCallback((index: number) => {
+    const item = queue?.items[index];
+    if (!item) return;
+    setQueue({ ...queue, index });
+    void navigate({ ...playLink(item), replace: true });
+  }, [navigate, queue]);
+  const next = place >= 0 ? (queued ? { label: queueLabel(queued) } : null) : target.next ? { label: episodeLabel(target.next) } : null;
   const goNext = useCallback(() => {
-    if (next) void navigate({ to: '/play/$id/$unit', params: { id: target.workId, unit: next.unitId }, replace: true });
-  }, [navigate, next, target.workId]);
+    if (place >= 0) jumpTo(place + 1);
+    else if (target.next) void navigate({ to: '/play/$id/$unit', params: { id: target.workId, unit: target.next.unitId }, replace: true });
+  }, [navigate, jumpTo, place, target.next, target.workId]);
   const chooseSub = (id: string | null) => { setSubId(id); setPref('sub', id ? subs.find((t) => t.id === id)?.language ?? 'und' : 'off'); };
   const chooseAudio = (t: AudioTrack) => {
     const list = (video.current as { audioTracks?: AudioTrackList } | null)?.audioTracks;
@@ -455,7 +473,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   };
 
   if (failed) {
-    return <Blocked title={target.title} heading="This browser could not play this file" lines={[failed]} note="The file looked playable but the browser gave up on it. It may be damaged, or use a variant of its format this browser does not handle." links={links} onClose={onClose} />;
+    return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading="This browser could not play this file" lines={[failed]} note="The file looked playable but the browser gave up on it. It may be damaged, or use a variant of its format this browser does not handle." links={links} onClose={onClose} />;
   }
 
   const audioLocked = decision.audio.some((t) => t.playable && !t.selectable);
@@ -515,7 +533,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
       {countdown !== null && next && (
         <aside className="pl-upnext" aria-live="polite">
           <p className="pl-eyebrow">Up next in {countdown}</p>
-          <p className="pl-upnext-title">{episodeLabel(next)}</p>
+          <p className="pl-upnext-title">{next.label}</p>
           <div className="pl-actions">
             <button type="button" className="pl-btn pl-btn-primary" onClick={goNext}>Play now</button>
             <button type="button" className="pl-btn" onClick={() => setCountdown(null)}>Cancel</button>
@@ -555,11 +573,12 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
               {SPEEDS.map((r) => <button key={r} type="button" role="radio" aria-checked={s.rate === r} onClick={() => setRate(r)}>{r}×</button>)}
             </div>
           </section>
+          <QueueSection place={place} onJump={jumpTo} />
           <section>
             {next && (
               <label className="pl-check">
                 <input type="checkbox" checked={autoNext} onChange={(e) => { setAutoNext(e.target.checked); setPref('autoNext', e.target.checked ? 'on' : 'off'); }} />
-                Play the next episode automatically
+                {place >= 0 ? 'Play the next in the queue automatically' : 'Play the next episode automatically'}
               </label>
             )}
             <button type="button" onClick={() => void toggleWatched()}><i>{watched && I.check}</i><span>{watched ? 'Watched' : 'Mark as watched'}</span></button>
@@ -574,7 +593,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           <button type="button" className="pl-icon" onClick={toggle} aria-label={s.paused ? 'Play' : 'Pause'} title={s.paused ? 'Play (Space)' : 'Pause (Space)'}>{s.paused ? I.play : I.pause}</button>
           <button type="button" className="pl-icon" onClick={() => skip(-10)} aria-label="Back 10 seconds" title="Back 10 seconds (←)">{I.back}</button>
           <button type="button" className="pl-icon" onClick={() => skip(10)} aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">{I.forward}</button>
-          {next && <button type="button" className="pl-icon" onClick={goNext} aria-label="Next episode" title={`Next: ${episodeLabel(next)} (N)`}>{I.next}</button>}
+          {next && <button type="button" className="pl-icon" onClick={goNext} aria-label={place >= 0 ? 'Next in the queue' : 'Next episode'} title={`Next: ${next.label} (N)`}>{I.next}</button>}
           <button type="button" className="pl-icon" onClick={mute} aria-label={s.muted ? 'Unmute' : 'Mute'} title="Mute (M)">{s.muted || s.volume === 0 ? I.muted : I.volume}</button>
           <input className="pl-volume" type="range" min={0} max={1} step={0.01} value={s.muted ? 0 : s.volume} onChange={(e) => setVolume(Number(e.target.value))} aria-label="Volume" />
           <p className="pl-time"><span>{clock(s.time)}</span> / {clock(s.duration)}</p>

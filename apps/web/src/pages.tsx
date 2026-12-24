@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { queueLabel, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
+import { AddToButton } from './collections.tsx';
 import { allItems, fromTmdb, img, nextImageFallback, STATUS_LABEL, tmdbImg, useCatalog, type Item, type Status } from './data.ts';
 import { entryOf, entryToItem, reloadLibrary, remember, removeFromLibrary, resolutionOf, statusOf, toast, useLibrary, type Entry } from './library.ts';
 import { LogoMark } from './logo.tsx';
@@ -1036,6 +1037,7 @@ export function Title() {
             {/* Play says "ready to watch" by itself; the plain label is for a title no media server has. */}
             {status === 'available' && entry ? play && !play.length && <PrimaryAction item={item} large /> : <PrimaryAction item={item} large />}
             <WatchlistButton item={item} />
+            {entry && <AddToButton workId={entry.id} />}
             {about?.trailer && <button className="pill pill-glass pill-lg" onClick={() => setWatching(true)}><Icon.play /> Watch trailer</button>}
             {(entry || validTmdb) && canDo(me, 'admin') && (
               <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>
