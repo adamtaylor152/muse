@@ -87,6 +87,7 @@ refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
 const workerOn = process.env.MUSE_WORKER !== 'off';
 const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, agg, { hasDirectTmdbKey }), [
   { kind: 'scan-all', everyMs: 12 * HOUR },
+  { kind: 'index-streams', everyMs: HOUR / 2 }, // stream rows and keyframes for files that lack them; keeps itself going while any wait
   { kind: 'check-queue', everyMs: 30_000 },
   { kind: 'check-pending', everyMs: 60_000 },
   { kind: 'rss-sync', everyMs: 60_000 }, // runs at the interval set in Settings → Release searching

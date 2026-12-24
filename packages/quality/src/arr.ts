@@ -106,7 +106,7 @@ function field(spec: ArrSpecification, name: string): unknown {
   return Array.isArray(spec.fields) ? spec.fields.find((f) => f.name === name)?.value : spec.fields[name];
 }
 
-/** Pulls names out of a plain alternation like `^(FLUX|NTb)$` or `-(A|B)$`; undefined if it's real regex. */
+/** Pulls names out of a plain alternation like `^(GroupA|GroupB)$` or `-(A|B)$`; undefined if it's real regex. */
 function literalNames(pattern: string): string[] | undefined {
   const inner = pattern.replace(/^\(\?i\)/, '').replace(/^\^|\$$/g, '').replace(/^(?:\\-|-)/, '').replace(/\\b/g, '')
     .replace(/^\((?:\?:)?(.*)\)$/, '$1');

@@ -145,6 +145,14 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     assert.equal(applyRes.statusCode, 200);
     const targetId = applyRes.json().targetId as string;
 
+    // An admin's own release groups survive a re-sync: packs carry none of their own.
+    await db.query(`update quality_target set config = jsonb_set(config::jsonb, '{groups}', '{"blocked":["ZQOWN"]}')::json where id = $1`, [targetId]);
+    const resyncPreview = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-4k-remux-hdr/preview', payload: { targetId } });
+    assert.ok(!resyncPreview.json().diffs.some((d: { field: string }) => d.field === 'groups'));
+    const resync = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-4k-remux-hdr/apply', payload: { targetId, expectedHash: resyncPreview.json().configHash } });
+    assert.equal(resync.statusCode, 200);
+    assert.deepEqual((await db.query(`select config->'groups' as g from quality_target where id = $1`, [targetId])).rows[0].g, { blocked: ['ZQOWN'] });
+
     // Duplicate create without targetId returns 409 instead of silently overwriting
     const dupApply = await app.inject({ method: 'POST', url: '/api/quality-packs/trash-4k-remux-hdr/apply', payload: {} });
     assert.equal(dupApply.statusCode, 409);
@@ -155,7 +163,7 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     const webdlDvOnly = await app.inject({
       method: 'POST',
       url: `/api/quality-targets/${webdlApply.json().targetId}/test-release`,
-      payload: { releaseTitle: 'Dune.Part.Two.2024.2160p.WEB-DL.DV.DDP5.1.H.265-FLUX' },
+      payload: { releaseTitle: 'Dune.Part.Two.2024.2160p.WEB-DL.DV.DDP5.1.H.265-ZQFA' },
     });
     assert.equal(webdlDvOnly.statusCode, 200);
     assert.equal(webdlDvOnly.json().evaluation.accepted, false);
@@ -174,9 +182,9 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
       method: 'POST',
       url: `/api/quality-targets/${targetId}/test-release`,
       payload: {
-        releaseTitle: 'Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos-FraMeSToR',
+        releaseTitle: 'Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos-ZqMiXeDa',
         sizeGb: 65,
-        currentTitle: 'Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1-FLUX',
+        currentTitle: 'Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1-ZQFA',
         currentSizeGb: 6,
       },
     });
@@ -187,7 +195,7 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     const testBad = await app.inject({
       method: 'POST',
       url: `/api/quality-targets/${targetId}/test-release`,
-      payload: { releaseTitle: 'Dune.Part.Two.2024.2160p.BluRay.BR-DISK-YTS' },
+      payload: { releaseTitle: 'Dune.Part.Two.2024.2160p.BluRay.BR-DISK-ZQLB' },
     });
     assert.equal(testBad.statusCode, 200);
     assert.equal(testBad.json().evaluation.accepted, false);
@@ -207,7 +215,7 @@ test('Power Intelligence Suite: TRaSH Packs, Queue Rescue, Storage Intel, XEM Nu
     await writeFile(rescueTxt, 'not a video');
 
     const { rows: [gFailed] } = await db.query<{ id: string }>(
-      `insert into grab (work_id, status, error, release) values ($1, 'failed', 'Ambiguous file match', '{"title":"Interstellar.2014.1080p.BluRay-SPARKS"}') returning id`,
+      `insert into grab (work_id, status, error, release) values ($1, 'failed', 'Ambiguous file match', '{"title":"Interstellar.2014.1080p.BluRay-ZQSA"}') returning id`,
       [m1!.id],
     );
     const inspectRes = await app.inject({ url: `/api/queue/rescue/${gFailed!.id}?path=${encodeURIComponent(dlDir)}` });

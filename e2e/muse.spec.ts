@@ -196,8 +196,8 @@ test('a 100k-episode library paints within a second and scrolls smoothly', async
 test('request routing rules, automatic subtitles, retention, and Tautulli import settings work', async ({ page }) => {
   await signIn(page);
 
-  // Request routing rules under Settings → People
-  await page.goto('/#/settings?s=people');
+  // Request routing rules under Settings → Requests
+  await page.goto('/#/settings?s=requests');
   await expect(page.getByRole('heading', { name: 'Request routing rules' })).toBeVisible();
   await page.getByRole('button', { name: 'Add a routing rule' }).click();
   await page.getByLabel('Rule name').fill('Anime 1080p');
@@ -205,9 +205,10 @@ test('request routing rules, automatic subtitles, retention, and Tautulli import
   await expect(page.getByText('Anime 1080p')).toBeVisible();
   await page.getByRole('button', { name: 'Remove' }).last().click();
 
-  // Automatic subtitles under Settings → Naming and files
-  await page.goto('/#/settings?s=files');
-  await expect(page.getByRole('heading', { name: 'Automatic subtitles' })).toBeVisible();
+  // Automatic subtitles under Settings → Subtitles
+  await page.goto('/#/settings?s=subtitles');
+  await expect(page.getByRole('heading', { name: 'Subtitles', exact: true })).toBeVisible();
+  await expect(page.getByText('Automatically fetch missing SRT subtitles')).toBeVisible();
 
   // Tautulli option under Settings → Move from another app
   await page.goto('/#/settings?s=import');

@@ -112,7 +112,6 @@ export type AttributePack = {
   version: number;
   streamingServices?: string[];
   hdrAliases?: Partial<Record<Hdr, string[]>>;
-  groupLists?: Record<string, { trusted?: string[]; blocked?: string[] }>;
 };
 const SAFE_TAG = /^[A-Za-z0-9+][A-Za-z0-9+ .-]{0,23}$/;
 

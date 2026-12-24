@@ -181,7 +181,7 @@ test('NewznabIndexer falls back to text query when ID search returns a param err
     }
     return new Response(FEED, { headers: { 'content-type': 'application/xml' } });
   });
-  const idx = new NewznabIndexer({ url: 'https://api.nzbgeek.info', apiKey: 'k', kind: 'newznab', fetch: stub.fetch });
+  const idx = new NewznabIndexer({ url: 'https://api.nzbexample.info', apiKey: 'k', kind: 'newznab', fetch: stub.fetch });
   const hits = await idx.search({ type: 'tvsearch', q: 'Severance', tvdbId: 371980, season: 2, categories: [5000] });
   assert.equal(hits.length, 1);
   assert.equal(seen.length, 3, 'caps + failed ID query + text fallback');
@@ -199,7 +199,7 @@ test('NewznabIndexer falls back to text query when ID search returns a param err
     }
     return new Response('Service Unavailable', { status: 503 });
   });
-  const failingIdx = new NewznabIndexer({ url: 'https://api.nzbgeek.info', apiKey: 'k', kind: 'newznab', fetch: bothFail.fetch });
+  const failingIdx = new NewznabIndexer({ url: 'https://api.nzbexample.info', apiKey: 'k', kind: 'newznab', fetch: bothFail.fetch });
   await assert.rejects(
     () => failingIdx.search({ type: 'tvsearch', q: 'Severance', tvdbId: 371980, season: 2, categories: [5000] }),
     /HTTP 503/,

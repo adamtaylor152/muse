@@ -5,7 +5,7 @@ import { absolute, announce, api, bytes, useApi } from './api.ts';
 import { canDo, plexPopup, signOut, useMe } from './auth.tsx';
 import { desktopBridge } from './desktop.ts';
 import { reloadLibrary, toast } from './library.ts';
-import { AddFromServers, clean, CopyBox, Form, fromForm, KindTag, Panel, SaveContext, slug, StatusPill, toForm, useRegisterSave, type Field, type Saver, type ServerCounts } from './settings-primitives.tsx';
+import { AddFromServers, clean, CopyBox, Form, fromForm, KindTag, PageActionsContext, Panel, SaveContext, slug, StatusPill, toForm, useRegisterSave, type Field, type Saver, type ServerCounts } from './settings-primitives.tsx';
 export { AddFromServers, CopyBox, Form, KindTag, Panel, StatusPill, useRegisterSave, type Field };
 import { Import } from './import.tsx';
 import { Face } from './history.tsx';
@@ -20,85 +20,68 @@ import { BacklogHunterPanel, Companion4kPanel, IndexerDiagnosticSearchPanel, Ind
 import { RequestRulesAndSeasonPackPanel, StorageAutopilotAndAlertsPanel } from './movies-tv-power.tsx';
 import { SmartHomePanel } from './smart-home-panel.tsx';
 import { AlexaSkillCard } from './music-alexa.tsx';
+import { GROUPS, isSection, PAGE, PAGES, type SectionId, type SettingsPage } from './settings/pages.ts';
 
-function QualitySection() {
+/** People for the request rules, which sit on their own page. */
+function Requests() {
+  const { data } = useApi<UserRow[]>('/users');
   return (
     <>
-      <QualityTargets />
-      <QualityPacksAndDebuggerPanel />
-      <Companion4kPanel />
+      <RequestRulesPanel people={data ?? []} />
+      <RequestRulesAndSeasonPackPanel />
+      <HouseholdVotingPanel />
     </>
   );
 }
 
-const GROUPS = [
-  ['Library', [['folders', 'Folders'], ['servers', 'Plex and Jellyfin'], ['quality', 'Quality'], ['files', 'Naming and files']]],
-  ['Downloads', [['indexers', 'Indexers'], ['clients', 'Download clients'], ['lists', 'Lists']]],
-  ['People', [['people', 'People'], ['signin', 'Sign-in'], ['notifications', 'Notifications']]],
-  ['System', [['integrations', 'External apps & smart home'], ['health', 'Health and tasks'], ['cleanup', 'Backup and clean-up'], ['keys', 'Metadata keys'], ['import', 'Move from another app']]],
-  ['You', [['account', 'Your account']]],
-] as const;
-type SectionId = (typeof GROUPS)[number][1][number][0];
-const SECTIONS = GROUPS.flatMap<readonly [SectionId, string]>(([, items]) => items);
-const SECTION_LABEL = Object.fromEntries(SECTIONS) as Record<SectionId, string>;
-const SECTION_ICON: Record<SectionId, ReactNode> = {
-  folders: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />,
-  servers: <><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" /></>,
-  quality: <><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3" /><path d="M1 14h6M9 8h6M17 16h6" /></>,
-  files: <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" /><path d="M14 2v6h6M8 13h8M8 17h5" /></>,
-  indexers: <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></>,
-  clients: <><path d="M12 4v11M7 10l5 5 5-5" /><path d="M5 20h14" /></>,
-  lists: <><path d="M8 6h13M8 12h13M8 18h13" /><path d="M3 6h.01M3 12h.01M3 18h.01" /></>,
-  people: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></>,
-  signin: <><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>,
-  notifications: <><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></>,
-  integrations: <><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" /></>,
-  health: <><path d="M22 12h-4l-3 9L9 3l-3 9H2" /></>,
-  cleanup: <><path d="M3 6h18M8 6V4h8v2" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></>,
-  keys: <><circle cx="7.5" cy="15.5" r="4.5" /><path d="m11 12 9-9M16 7l3 3M19 4l2 2" /></>,
-  import: <><path d="M4 12h12M12 8l4 4-4 4" /><path d="M20 5v14" /></>,
-  account: <><circle cx="12" cy="8" r="4" /><path d="M5 20a7 7 0 0 1 14 0" /></>,
+const BODY: Record<SectionId, () => ReactNode> = {
+  folders: Folders,
+  servers: Servers,
+  files: Files,
+  subtitles: SubtitlesPanel,
+  cleanup: Cleanup,
+  streams: PlaybackPolicies,
+  directplay: MediaOptimizerPanel,
+  quality: () => <><QualityTargets /><QualityPacksAndDebuggerPanel /><Companion4kPanel /></>,
+  indexers: Indexers,
+  searching: () => <><BacklogHunterPanel /><ConfigPanel section="indexing" /></>,
+  clients: Clients,
+  lists: ListSettings,
+  people: People,
+  requests: Requests,
+  signin: SignInSettings,
+  notifications: Notifications,
+  newsletter: NewsletterStudioPanel,
+  integrations: () => <><ExternalAppsBridgePanel /><ReleasePushPanel /><AutomationHooksPanel /></>,
+  smarthome: () => <><SmartHomePanel /><AlexaSkillCard /></>,
+  keys: MetadataKeys,
+  import: Import,
+  health: SystemHealthPanel,
+  backup: Backup,
+  account: Account,
 };
 
-function NavIcon({ id }: { id: SectionId }) {
-  return (
-    <svg className="settings-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      {SECTION_ICON[id]}
-    </svg>
-  );
-}
-
-/** Panels on pages that have more than one, for the jump chips. Each is a Panel title. */
-const PANELS: Partial<Record<SectionId, string[]>> = {
-  servers: ['Plex, Jellyfin & Navidrome', 'Poster overlays'],
-  files: ['Naming', 'Automatic subtitles', 'Importing files'],
-  indexers: ['Indexer managers', 'Synced indexers', 'Multi-indexer diagnostic search', 'Smart Backlog Hunter', 'Release searching'],
-  clients: ['Download clients', 'Folder names', 'Download handling'],
-  people: ['People', 'Invites', 'Request routing rules', 'Automated request rules & season-pack upgrades', 'Household request voting'],
-  notifications: ['Notifications', 'Household newsletter & digest studio', 'Automated stream policies'],
-  integrations: ['External app bridge (*arr v3)', 'Release push', 'Home Assistant, MQTT & Room Presets'],
-  health: ['Storage and system health', 'Hardlink and atomic-move check', 'Recycle bin', 'Background tasks', 'Live logs'],
-  cleanup: ['Clean-up & Leaving Soon', 'Storage intelligence & disk runway', 'Storage reclaim autopilot & 4K→1080p downgrade', 'Backup'],
-  quality: ['Quality targets', 'TRaSH Guides quality packs', 'Release decision debugger', 'Dual-version 4K + 1080p companion manager'],
-  lists: ['Your subscriptions', 'Excluded titles'],
-  account: ['Your account', 'Connected services', 'Sign-in & security'],
-};
-
-/** Scrolls to a panel or a setting once it has loaded, and flashes it. */
+/** Scrolls to a panel or a setting once it has loaded, opening any "Advanced" block around it, and flashes it. */
 function reveal(selector: string) {
   let tries = 0;
   const t = setInterval(() => {
     const el = document.querySelector(`.settings-body ${selector}`);
     if (!el && ++tries < 20) return;
     clearInterval(t);
-    el?.scrollIntoView({ block: selector.startsWith('#') ? 'start' : 'center', behavior: 'smooth' });
-    el?.classList.add('flash');
-    setTimeout(() => el?.classList.remove('flash'), 1600);
+    if (!el) return;
+    for (let d = el.closest('details'); d; d = d.parentElement?.closest('details') ?? null) d.open = true;
+    el.scrollIntoView({ block: selector.startsWith('#') ? 'start' : 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    el.classList.add('flash');
+    setTimeout(() => el.classList.remove('flash'), 1600);
+    // Focus follows: the setting's own control, or the panel itself.
+    const target = el.querySelector<HTMLElement>('input, select, textarea') ?? (el as HTMLElement);
+    if (target === el && !el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1');
+    target.focus({ preventScroll: true });
   }, 100);
 }
 
-type Status = { text?: string; tone?: 'available' | 'wanted' | 'problem'; dot?: 'warn' | 'bad' };
-/** The quiet status beside each section in the rail: tabular count, or a calm dot only when attention is needed. */
+type Status = { text: string; tone?: 'wanted' | 'problem' };
+/** What the list says beside a page: how many there are, or in a few words what needs attention. Never colour alone. */
 function useNavStatus(refresh: unknown): Partial<Record<SectionId, Status>> {
   const me = useMe();
   const admin = canDo(me, 'admin');
@@ -114,29 +97,29 @@ function useNavStatus(refresh: unknown): Partial<Record<SectionId, Status>> {
   // ponytail: counts refresh when you change section, not the moment you add something. Share the sections' own fetches if that lag matters.
   useEffect(() => { if (first.current) first.current = false; else reloads.forEach((r) => r()); }, [refresh]); // eslint-disable-line react-hooks/exhaustive-deps
   const count = (rows?: unknown[]): Status | undefined => (rows?.length ? { text: String(rows.length) } : undefined);
-  const needed = (rows?: unknown[]): Status | undefined => (rows && !rows.length ? { dot: 'warn' } : count(rows));
+  const needed = (rows?: unknown[]): Status | undefined => (rows && !rows.length ? { text: 'None yet', tone: 'wanted' } : count(rows));
   const indexerStatus = (): Status | undefined => {
     const s = indexersOverview.data?.summary;
     if (!s) return undefined;
-    if (!s.total) return { dot: 'warn' };
-    if (s.cooldown > 0) return { text: String(s.cooldown), tone: 'problem', dot: 'bad' };
-    if (s.budgetExceeded > 0) return { text: String(s.budgetExceeded), tone: 'wanted', dot: 'warn' };
+    if (!s.total) return { text: 'None yet', tone: 'wanted' };
+    if (s.cooldown > 0) return { text: `${s.cooldown} backing off`, tone: 'problem' };
+    if (s.budgetExceeded > 0) return { text: `${s.budgetExceeded} at limit`, tone: 'wanted' };
     return { text: String(s.enabled) };
   };
   const clientStatus = (): Status | undefined => {
     const list = downloadsOverview.data?.clients;
     if (!list) return undefined;
-    if (!list.length) return { dot: 'warn' };
+    if (!list.length) return { text: 'None yet', tone: 'wanted' };
     const offline = list.filter((c) => !c.reachable).length;
-    if (offline > 0) return { text: String(offline), tone: 'problem', dot: 'bad' };
+    if (offline > 0) return { text: `${offline} offline`, tone: 'problem' };
     const pathIssues = list.filter((c) => c.hasPathIssue).length;
-    if (pathIssues > 0) return { text: String(pathIssues), tone: 'wanted', dot: 'warn' };
+    if (pathIssues > 0) return { text: `${pathIssues} folder ${pathIssues === 1 ? 'problem' : 'problems'}`, tone: 'wanted' };
     return { text: String(list.length) };
   };
   const toAdd = (servers.data ?? []).reduce((n, s) => n + (s.unmatched?.movie ?? 0) + (s.unmatched?.show ?? 0), 0);
   return {
     folders: needed(folders.data),
-    servers: toAdd ? { text: toAdd.toLocaleString(), tone: 'wanted', dot: 'warn' } : count(servers.data),
+    servers: toAdd ? { text: `${toAdd.toLocaleString()} to add`, tone: 'wanted' } : count(servers.data),
     indexers: indexerStatus(),
     clients: clientStatus(),
     lists: count(subs.data),
@@ -145,21 +128,19 @@ function useNavStatus(refresh: unknown): Partial<Record<SectionId, Status>> {
   };
 }
 
-const MEMBER_SECTIONS = new Set<SectionId>(['account', 'lists', 'notifications']);
-
 export function Settings() {
   const me = useMe();
   const admin = canDo(me, 'admin');
-  const allowedSection = (s: SectionId | undefined): SectionId | undefined =>
-    s && s in SECTION_LABEL && (admin || MEMBER_SECTIONS.has(s)) ? s : undefined;
+  const allowedSection = (s: string | null | undefined): SectionId | undefined =>
+    isSection(s) && (admin || PAGE[s].member) ? s : undefined;
   const fromHash = () => {
     const query = location.hash.split('?')[1];
-    const s = (query ? new URLSearchParams(query).get('s') : null) as SectionId | null;
-    return allowedSection(s ?? undefined);
+    return allowedSection(query ? new URLSearchParams(query).get('s') : null);
   };
   // No section in the address: the first one on a wide screen, the list of sections on a phone.
   const [picked, setPicked] = useState<SectionId | undefined>(fromHash);
   const section = allowedSection(picked) ?? (admin ? 'folders' : 'account');
+  const page = PAGE[section];
   const [q, setQ] = useState('');
   const [savers, setSavers] = useState<Record<string, Saver>>({});
   const [saving, setSaving] = useState(false);
@@ -167,11 +148,16 @@ export function Settings() {
   const register = useCallback((id: string, s?: Saver) => setSavers(({ [id]: _old, ...rest }) => (s ? { ...rest, [id]: s } : rest)), []);
   const unsaved = Object.values(savers);
   const status = useNavStatus(picked);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const nav = useRef<HTMLElement>(null);
+  const [pageActions, setPageActions] = useState<HTMLElement | null>(null);
+  // The page you are on is always in view in the list, however far down it is.
+  useEffect(() => { nav.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' }); }, [section]);
   useEffect(() => {
     const on = () => setPicked(fromHash());
     window.addEventListener('hashchange', on);
     return () => window.removeEventListener('hashchange', on);
-  }, [admin]);
+  }, [admin]); // eslint-disable-line react-hooks/exhaustive-deps
   const go = (s?: SectionId, show?: string) => {
     const next = allowedSection(s);
     if (next !== picked && unsaved.length && !confirm('Leave without saving your changes?')) return;
@@ -180,6 +166,10 @@ export function Settings() {
     setQ('');
     history.replaceState(null, '', next ? `#/settings?s=${next}` : '#/settings');
     if (show) reveal(show);
+    // Keyboard and screen-reader users land on the page they chose, not back at the top of the list.
+    else if (next) requestAnimationFrame(() => heading.current?.focus({ preventScroll: true }));
+    // Back to the list on a phone: focus returns to the page you came from.
+    else requestAnimationFrame(() => nav.current?.querySelector<HTMLElement>('[aria-current]')?.focus());
   };
   const saveAll = async () => {
     setSaving(true);
@@ -187,53 +177,38 @@ export function Settings() {
     setSaveError(errors[0]);
     setSaving(false);
   };
-  const visibleGroups = admin
-    ? GROUPS
-    : GROUPS.map(([group, items]) => [group, items.filter(([id]) => MEMBER_SECTIONS.has(id))] as const).filter(([, items]) => items.length > 0);
-  const sectionPanels = section === 'notifications' && !admin ? undefined : PANELS[section];
-  const [activeJump, setActiveJump] = useState<string>('');
-  useEffect(() => {
-    setActiveJump(sectionPanels?.[0] ?? '');
-  }, [section, admin]);
+  const visibleGroups = GROUPS.map(([group, pages]) => [group, pages.filter((p: SettingsPage) => admin || p.member)] as const).filter(([, pages]) => pages.length > 0);
+  // Only the admin's Notifications page has more than the one panel, and members see no admin panels anywhere.
+  const jumps = admin && page.panels && page.panels.length > 2 ? page.panels : undefined;
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hits = words.length
-    ? searchIndex().filter((e) => (admin || MEMBER_SECTIONS.has(e.section)) && words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12)
+    ? searchIndex().filter((e) => (admin || PAGE[e.section].member) && words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12)
     : undefined;
-  const Body = { folders: Folders, servers: Servers, indexers: Indexers, clients: Clients, quality: QualitySection, files: Files, notifications: Notifications, people: People, signin: SignInSettings, integrations: ExternalIntegrations, health: SystemHealthPanel, cleanup: Cleanup, keys: MetadataKeys, import: Import, lists: ListSettings, account: Account }[section];
+  const Body = BODY[section];
   return (
     <div className="page settings" data-open={picked ? '' : undefined}>
-      <div className="page-title-block">
-        <h1 className="page-title">Settings</h1>
-      </div>
       <div className="settings-grid">
-        <nav aria-label="Settings sections" className="settings-nav">
-          <div className="settings-search-wrap">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-            <input type="search" className="settings-search" placeholder="Search settings" aria-label="Search settings" value={q} onChange={(e) => setQ(e.target.value)} />
-          </div>
+        <h1 className="settings-title">Settings</h1>
+        <nav ref={nav} aria-label="Settings sections" className="settings-nav">
+          <input type="search" className="settings-search" placeholder="Search settings" aria-label="Search settings" value={q} onChange={(e) => setQ(e.target.value)} />
+          <p className="settings-search-count" role="status">{hits ? (hits.length ? `${hits.length} ${hits.length === 1 ? 'match' : 'matches'}` : `Nothing in Settings matches “${q.trim()}”.`) : ''}</p>
           {hits ? (
-            <>
+            <div role="group" aria-label="Search results">
               {hits.map((h) => (
                 <button key={`${h.section}/${h.label}`} onClick={() => go(h.section, h.show)}>
-                  <span className="settings-nav-label"><NavIcon id={h.section} />{h.label}</span>{h.label !== SECTION_LABEL[h.section] && <small>{SECTION_LABEL[h.section]}</small>}
+                  <span>{h.label}</span>{h.label !== PAGE[h.section].label && <small>{PAGE[h.section].label}</small>}
                 </button>
               ))}
-              {!hits.length && <p className="muted">No setting matches “{q.trim()}”.</p>}
-            </>
-          ) : visibleGroups.map(([group, items]) => (
+            </div>
+          ) : visibleGroups.map(([group, pages]) => (
             <div key={group} role="group" aria-label={group}>
               <h2>{group}</h2>
-              {items.map(([id, label]) => {
+              {pages.map(({ id, label }) => {
                 const st = status[id];
                 return (
                   <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => go(id)}>
-                    <span className="settings-nav-label"><NavIcon id={id} />{label}</span>
-                    {st && (
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        {st.dot && <span className={`settings-nav-dot is-${st.dot}`} aria-hidden="true" />}
-                        {st.text && <small className={st.tone ? `s-${st.tone}` : undefined}>{st.text}</small>}
-                      </span>
-                    )}
+                    <span>{label}</span>
+                    {st && <small className={st.tone ? `s-${st.tone}` : undefined}>{st.text}</small>}
                   </button>
                 );
               })}
@@ -241,25 +216,23 @@ export function Settings() {
           ))}
         </nav>
         <div className="settings-body">
-          <button className="link-btn settings-back" onClick={() => go()}>‹ All settings</button>
-          {sectionPanels && (section !== 'account' || me) && (
-            <div className="settings-jumps" role="group" aria-label="Jump to">
-              {sectionPanels.map((p) => (
-                <button
-                  key={p}
-                  className={activeJump === p ? 'is-active' : undefined}
-                  onClick={() => { setActiveJump(p); reveal(`#${slug(p)}`); }}
-                >
-                  {p}
-                </button>
-              ))}
+          <button className="settings-back" onClick={() => go()}>All settings</button>
+          <header className="settings-head">
+            <div className="settings-head-top">
+              <h2 ref={heading} tabIndex={-1}>{page.label}</h2>
+              <div className="settings-head-actions" ref={setPageActions} />
             </div>
-          )}
-          <SaveContext.Provider value={register}><Body /></SaveContext.Provider>
+            <p>{!me && section === 'account' ? 'No accounts yet: Muse 360 is open to anyone on your network until you create one.' : (!admin && page.memberDescription) || page.description}</p>
+            {jumps && (
+              <nav className="settings-jumps" aria-label="On this page">
+                {jumps.map((p) => <button key={p} onClick={() => reveal(`#${slug(p)}`)}>{p}</button>)}
+              </nav>
+            )}
+          </header>
+          <SaveContext.Provider value={register}><PageActionsContext.Provider value={pageActions}><Body /></PageActionsContext.Provider></SaveContext.Provider>
           {unsaved.length > 0 && (
             <div className="save-bar" role="region" aria-label="Unsaved changes">
               <span className={saveError ? 'form-error' : undefined} role={saveError ? 'alert' : undefined}>
-                <i className={`save-dot${saveError ? ' is-error' : ''}`} aria-hidden="true" />
                 {saveError ? `Couldn’t save: ${saveError}` : 'Unsaved changes'}
               </span>
               <button className="pill pill-glass" disabled={saving} onClick={() => { setSaveError(undefined); unsaved.forEach((s) => s.reset()); }}>Discard</button>
@@ -352,7 +325,7 @@ function Folders() {
 
   return (
     <Panel
-      title="Library folders"
+      title="Library folders" bare
       lede="Where your movies, shows and music live. Muse 360 reads what’s there, watches for changes and never deletes your files."
       actions={
         <>
@@ -1426,19 +1399,6 @@ function Indexers() {
       </div>
     </Panel>
     <IndexerDiagnosticSearchPanel />
-    <BacklogHunterPanel />
-    <ConfigPanel section="indexing" />
-    </>
-  );
-}
-
-function ExternalIntegrations() {
-  return (
-    <>
-      <ExternalAppsBridgePanel />
-      <ReleasePushPanel />
-      <SmartHomePanel />
-      <AlexaSkillCard />
     </>
   );
 }
@@ -1492,6 +1452,7 @@ function Clients() {
     <>
     <Panel
       title="Download clients"
+      bare
       lede="Where downloads happen. Muse 360 sends torrents and NZBs to the matching client, checks for auto-remove and download folder visibility issues, auto-heals mismatched paths, and imports finished files."
       actions={
         <button className="pill pill-glass" onClick={() => void api('/system/integrations/health/run', { method: 'POST' }).then(() => { refreshHealthAndMappings(); toast('Checked download clients and folders.'); }).catch((e: Error) => toast(e.message))}>
@@ -1875,7 +1836,7 @@ function MetadataKeys() {
   const key = (set: boolean) => (set ? 'Yours is set (leave empty to keep it)' : undefined);
   const hasAnyCustom = data.tmdb || data.tvdb || data.omdb || data.opensubtitles;
   return (
-    <Panel title="Metadata keys" lede="Muse 360 comes with its own TMDB and TheTVDB keys. Add your own below to override them or unlock OMDb scores and OpenSubtitles SRT search.">
+    <Panel title="Metadata keys" bare lede="Muse 360 comes with its own TMDB and TheTVDB keys. Add your own below to override them or unlock OMDb scores and OpenSubtitles SRT search.">
       <div className="keys-strip">
         <div className="key-card"><span>TMDB</span><StatusPill tone={data.tmdb ? 'ok' : 'info'}>{data.tmdb ? 'Custom' : 'Built-in'}</StatusPill></div>
         <div className="key-card"><span>TheTVDB</span><StatusPill tone={data.tvdb ? 'ok' : 'info'}>{data.tvdb ? 'Custom' : 'Built-in'}</StatusPill></div>
@@ -1916,11 +1877,8 @@ function Files() {
   return (
     <>
       <NamingStudio />
-      <MediaOptimizerPanel />
-      <SubtitlesPanel />
       <ConfigPanel section="media" />
       <MusicPostProcessPanel />
-      <AutomationHooksPanel />
     </>
   );
 }
@@ -1964,7 +1922,7 @@ function SubtitlesPanel() {
   };
   return (
     <Panel
-      title="Automatic subtitles"
+      title="Automatic subtitles" bare
       lede="Fetch clean SRT sidecar subtitles through the Muse Aggregator (multi-provider, zero local keys required) or your own OpenSubtitles key after imports and on a 6-hour schedule."
       badge={<StatusPill tone={data.configured ? (data.enabled ? 'ok' : 'muted') : 'warn'}>{data.source === 'aggregator' ? (data.enabled ? 'Aggregator · Active' : 'Aggregator · Ready') : data.configured ? (data.enabled ? 'Active' : 'Off') : 'Key needed'}</StatusPill>}
       actions={
@@ -2033,21 +1991,27 @@ function searchIndex(): Found[] {
   const fields = (section: SectionId, list: Field[]) => list.map((f): Found => ({ section, label: f.label, show: `[data-setting="${f.name}"]` }));
   const extra = (section: SectionId, ...labels: string[]) => labels.map((label): Found => ({ section, label }));
   return found ??= [
-    ...SECTIONS.map(([section, label]): Found => ({ section, label })),
-    ...Object.entries(PANELS).flatMap(([section, panels]) => panels.map((label): Found => ({ section: section as SectionId, label, show: `#${slug(label)}` }))),
-    ...fields('files', NAMING), ...fields('files', CONFIG_FIELDS.media.fields), ...fields('clients', CONFIG_FIELDS.downloads.fields), ...fields('indexers', CONFIG_FIELDS.indexing.fields),
+    ...PAGES.map(({ id, label }): Found => ({ section: id, label })),
+    ...PAGES.flatMap(({ id, label: page, panels = [] }: SettingsPage & { id: SectionId }) => panels.filter((label) => label !== page).map((label): Found => ({ section: id, label, show: `#${slug(label)}` }))),
+    ...fields('files', NAMING), ...fields('files', CONFIG_FIELDS.media.fields), ...fields('clients', CONFIG_FIELDS.downloads.fields), ...fields('searching', CONFIG_FIELDS.indexing.fields),
     { section: 'files', label: 'Only hardlink, never copy', show: '[data-setting="hardlinkOnly"]' },
-    ...extra('files', 'Automatic subtitles', 'OpenSubtitles SRT'),
+    ...extra('subtitles', 'Automatic subtitles', 'OpenSubtitles SRT', 'Subtitle languages'),
+    ...extra('directplay', 'Direct-Play media optimizer', 'Compatibility audio track'),
+    ...extra('streams', 'Automated stream policies', 'Transcoding alerts', 'Concurrent stream limit'),
+    ...extra('newsletter', 'Household newsletter & digest studio'),
     ...extra('quality', 'Music quality (FLAC, MP3, Portable Music)', 'Audio format (MP3 320, FLAC, Lossless)', 'Video quality (4K, 1080p, Small & Fast)'),
     ...extra('keys', 'TMDB key', 'TheTVDB key', 'OMDb key (IMDb, Rotten Tomatoes scores)', 'OpenSubtitles key'),
     ...extra('servers', 'Emby', 'Webhook for instant updates', 'Import watch history', 'Unmatched titles', 'Server health'),
     ...extra('indexers', 'Prowlarr', 'Jackett', 'Torznab and Newznab', 'Minimum seeders'),
-    ...extra('integrations', 'External app bridge (*arr v3)', 'nzb360, LunaSea, Homarr, autobrr', 'Release push', 'Home Assistant & MQTT', 'Amazon Alexa skill'),
+    ...extra('integrations', 'nzb360, LunaSea, Homarr, autobrr', 'Webhooks and scripts'),
+    ...extra('smarthome', 'Home Assistant, MQTT & Room Presets', 'Amazon Alexa skill'),
     ...extra('clients', 'qBittorrent, Transmission, Deluge, rTorrent', 'SABnzbd, NZBGet', 'Remote path mappings (Docker)'),
-    ...extra('people', 'Invites', 'Plex libraries shared with each person', 'Roles and limits', 'Rating limit and request quota', 'Request routing rules', 'Season-pack upgrades'),
+    ...extra('people', 'Invites', 'Plex libraries shared with each person', 'Roles and limits', 'Rating limit and request quota'),
+    ...extra('requests', 'Season-pack upgrades', 'Auto-approve requests'),
     ...extra('signin', 'Single sign-on (OpenID Connect)', 'Muse 360’s address'),
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
-    ...extra('cleanup', 'Restore from a backup', 'Daily backups', 'Remove watched titles', 'Storage reclaim autopilot', '4K to 1080p downgrade'),
+    ...extra('backup', 'Restore from a backup', 'Daily backups', 'Download backup'),
+    ...extra('cleanup', 'Remove watched titles', 'Storage reclaim autopilot', '4K to 1080p downgrade'),
     ...extra('import', 'Sonarr', 'Radarr', 'Lidarr', 'Seerr and Overseerr', 'Tautulli'),
     ...extra('account', 'Password', 'API key', 'Trakt', 'ListenBrainz', 'Watchlist sync', 'Colour-blind friendly colours', 'Sign out', 'Link Plex account', 'Plex Home profiles', 'Switch profile'),
   ];
@@ -2099,7 +2063,7 @@ function PlaybackPolicies() {
   };
   return (
     <Panel
-      title="Automated stream policies"
+      title="Automated stream policies" bare
       lede="Automatically handle long-paused streams, 4K transcodes, or concurrent stream limits on Plex. Leave Dry run on to preview actions in Activity before stopping streams."
       badge={data.dryRun ? <StatusPill tone="warn">Dry run</StatusPill> : <StatusPill tone="ok">Enforcing</StatusPill>}
     >
@@ -2181,7 +2145,7 @@ function Notifications() {
   const toConfig = (v: Record<string, string>) => ({ type: kind, ...clean(v), ...(v.port ? { port: Number(v.port) } : {}), ...(kind === 'email' ? { to: v.to!.split(',').map((s) => s.trim()) } : {}) });
   return (
     <>
-    <Panel title="Notifications" lede={admin ? 'Tell people when something is ready on Plex, transcoding, failed or needs a decision. Muse 360 sends a test message before saving.' : 'Turn on browser notifications for your requests and ready titles.'}>
+    <Panel title="Notifications" bare lede={admin ? 'Tell people when something is ready on Plex, transcoding, failed or needs a decision. Muse 360 sends a test message before saving.' : 'Turn on browser notifications for your requests and ready titles.'}>
       {data && data.length > 0 ? (
         <ul className="rows">
           {data.map((c) => (
@@ -2251,8 +2215,6 @@ function Notifications() {
       </div>
       )}
     </Panel>
-    {admin && <NewsletterStudioPanel />}
-    {admin && <PlaybackPolicies />}
     </>
   );
 }
@@ -2331,7 +2293,7 @@ function People() {
   return (
     <>
     <Panel
-      title="People"
+      title="People" bare
       lede="Everyone who can use Muse 360. Link each person to their Plex, Jellyfin or Emby account so their watch history and sign-in follow them."
       actions={
         <>
@@ -2363,9 +2325,6 @@ function People() {
       <PlexLifecycle onChange={() => { reload(); reloadSharing(); }} />
     </Panel>
     <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
-    <RequestRulesPanel people={data ?? []} />
-    <RequestRulesAndSeasonPackPanel />
-    <HouseholdVotingPanel />
     </>
   );
 }
@@ -2807,7 +2766,7 @@ function SignInSettings() {
   if (!data) return null;
   return (
     <Panel
-      title="Sign-in"
+      title="Sign-in" bare
       lede="Local accounts and Plex always work. Add single sign-on (Authentik, Authelia, Keycloak, Google…) with OpenID Connect."
       badge={data.oidc?.issuer ? <StatusPill tone="ok">SSO enabled</StatusPill> : <StatusPill tone="muted">Local &amp; Plex</StatusPill>}
     >
@@ -2962,7 +2921,6 @@ function Cleanup() {
       </Panel>
       <StorageIntelPanel />
       <StorageAutopilotAndAlertsPanel />
-      <Backup />
     </>
   );
 }
@@ -2988,7 +2946,7 @@ function Backup() {
   if (!data) return null;
   return (
     <Panel
-      title="Backup"
+      title="Backup" bare
       lede="Everything Muse 360 knows (library, history, settings and people) in one file. Your media files aren’t included."
       actions={
         <>
@@ -3606,7 +3564,7 @@ function Account() {
   return (
     <>
       <Panel
-        title="Your account"
+        title="Your account" bare
         lede={me ? 'Personal preferences, display accessibility, and Plex Home profile switching.' : 'No accounts yet: Muse 360 is open to anyone on your network until you create one.'}
         actions={me && <button className="pill pill-glass pill-danger" onClick={() => void signOut()}>Sign out</button>}
       >

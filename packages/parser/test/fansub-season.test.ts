@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { parse } from '../src/index.ts';
 
 test('a fansub "S2 - 05" is one episode of season 2, not a season pack', () => {
-  const r = parse('[SubsPlease] Some Show S2 - 05 (1080p) [ABCD1234]');
+  const r = parse('[ZqSubsA] Some Show S2 - 05 (1080p) [ABCD1234]');
   assert.equal(r.seasonPack, false);
   assert.equal(r.season, 2);
   assert.deepEqual(r.episodes, [5]);

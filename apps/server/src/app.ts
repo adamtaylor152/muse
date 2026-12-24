@@ -5,6 +5,8 @@ import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import { addToLibrary, hydratePageArtwork, libraryIndex, libraryLookup, libraryMatchingIds, libraryPage, librarySearch, listLibrary, removeFromLibrary, type LibraryQuery, type TmdbType } from './library.ts';
 import { attentionActions, coreRoutes } from './routes-core.ts';
+import { libraryRoutes } from './libraries.ts';
+import { streamRoutes } from './streams.ts';
 import { importRoutes } from './routes-import.ts';
 import { libraryImportRoutes } from './routes-library-import.ts';
 import { wantedRoutes } from './routes-wanted.ts';
@@ -248,6 +250,8 @@ export function buildApp({
   const musicFetch = agg ? agg.musicFetch(fetchImpl ?? fetch) : fetchImpl;
   authRoutes(app, { db, fetch: fetchImpl, aggregatorUrl: agg?.url ?? null });
   localTlsRoutes(app, { db, tls: localTls });
+  libraryRoutes(app, { db });
+  streamRoutes(app, { db });
   coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });

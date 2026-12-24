@@ -10,13 +10,13 @@ const GB = 1e9;
 const cand = (title: string, extra: Partial<Candidate> = {}): Candidate => ({ release: parse(title), title, ...extra });
 const file = (title: string, extra: Partial<CurrentFile> = {}): CurrentFile => ({ release: parse(title), title, ...extra });
 
-const UHD_DV = 'Night.Harbor.S01E01.2160p.AMZN.WEB-DL.DV.HDR10.DDP5.1.Atmos.H.265-FLUX';
+const UHD_DV = 'Night.Harbor.S01E01.2160p.AMZN.WEB-DL.DV.HDR10.DDP5.1.Atmos.H.265-ZQFA';
 const UHD_SDR = 'Night.Harbor.S01E01.2160p.WEB-DL.DDP5.1.H.265-GRP';
 const FHD_DV = 'Night.Harbor.S01E01.1080p.WEB-DL.DV.DDP5.1.H.265-GRP';
-const FHD_WEB = 'Night.Harbor.S01E01.1080p.WEB-DL.DDP5.1.H.264-NTb';
+const FHD_WEB = 'Night.Harbor.S01E01.1080p.WEB-DL.DDP5.1.H.264-ZQb';
 const FHD_WEBRIP = 'Night.Harbor.S01E01.1080p.WEBRip.x264-GRP';
-const HD_HDTV = 'Night.Harbor.S01E01.720p.HDTV.x264-KILLERS';
-const REMUX = 'Night.Harbor.2019.2160p.BluRay.REMUX.DV.HDR10.TrueHD.7.1.Atmos-FraMeSToR';
+const HD_HDTV = 'Night.Harbor.S01E01.720p.HDTV.x264-ZQKA';
+const REMUX = 'Night.Harbor.2019.2160p.BluRay.REMUX.DV.HDR10.TrueHD.7.1.Atmos-ZqMiXeDa';
 
 const noScores = (s: string) => assert.doesNotMatch(s, /score|points?\b|\d+\s*pts/i, s);
 
@@ -44,7 +44,7 @@ test('video presets accept and reject what their names promise', () => {
     ['smallFast', UHD_SDR, false],
     ['archiveRemux', REMUX, true],
     ['archiveRemux', UHD_DV, false],
-    ['anime', '[SubsPlease] Frieren - 12 (1080p) [ABCD1234].mkv', true],
+    ['anime', '[ZqSubsA] Frieren - 12 (1080p) [ABCD1234].mkv', true],
     ['anime', 'Frieren.S01E12.480p.HDTV.x264-GRP', false],
   ];
   for (const [id, title, ok] of cases) assert.equal(evaluate(cand(title), preset(id)).accepted, ok, `${id}: ${title}`);
@@ -66,8 +66,8 @@ test('rejections are plain sentences', () => {
   const remux = evaluate(cand(UHD_DV), preset('archiveRemux'));
   assert.deepEqual(remux.rejections, ['Needs Remux (this release is WEB-DL)']);
 
-  const blocked = evaluate(cand(HD_HDTV), { name: 't', groups: { blocked: ['killers'] }, criteriaOrder: [] });
-  assert.deepEqual(blocked.rejections, ['From a blocked release group (KILLERS)']);
+  const blocked = evaluate(cand(HD_HDTV), { name: 't', groups: { blocked: ['zqka'] }, criteriaOrder: [] });
+  assert.deepEqual(blocked.rejections, ['From a blocked release group (ZQKA)']);
 
   const ix = evaluate(cand(FHD_WEB, { indexer: 'Shady' }), { name: 't', indexers: { allow: ['Good'] }, criteriaOrder: [] });
   assert.deepEqual(ix.rejections, ["From Shady, an indexer this target doesn't use"]);
@@ -76,7 +76,7 @@ test('rejections are plain sentences', () => {
 });
 
 test('verdict leads with the target priorities', () => {
-  const t = { ...preset('best4kHdr'), groups: { trusted: ['FLUX'] } };
+  const t = { ...preset('best4kHdr'), groups: { trusted: ['ZQFA'] } };
   const e = evaluate(cand(UHD_DV), t);
   assert.equal(e.accepted, true);
   assert.equal(e.verdict, 'Accepted: 2160p, Dolby Vision, WEB-DL');
@@ -137,13 +137,13 @@ test('size budget scales with runtime', () => {
 });
 
 test('custom rules: prefer, never, must and invalid patterns', () => {
-  const t: QualityTarget = { name: 't', criteriaOrder: ['customRules'], customRules: [{ pattern: '\\bNTb$', rule: 'prefer', label: 'NTb' }] };
+  const t: QualityTarget = { name: 't', criteriaOrder: ['customRules'], customRules: [{ pattern: '\\bZQb$', rule: 'prefer', label: 'ZQb' }] };
   const ranked = rank([cand(FHD_WEBRIP), cand(FHD_WEB)], t);
   assert.equal(ranked[0]!.candidate.title, FHD_WEB);
-  assert.ok(ranked[0]!.matches.includes('custom rule "NTb"'));
+  assert.ok(ranked[0]!.matches.includes('custom rule "ZQb"'));
 
-  const never = evaluate(cand(FHD_WEB), { name: 't', criteriaOrder: [], customRules: [{ pattern: 'ntb', rule: 'never' }] });
-  assert.deepEqual(never.rejections, ['Matches your custom rule "ntb", which is set to Never']);
+  const never = evaluate(cand(FHD_WEB), { name: 't', criteriaOrder: [], customRules: [{ pattern: 'zqb', rule: 'never' }] });
+  assert.deepEqual(never.rejections, ['Matches your custom rule "zqb", which is set to Never']);
   const must = evaluate(cand(FHD_WEBRIP), { name: 't', criteriaOrder: [], customRules: [{ pattern: 'AMZN', rule: 'must', label: 'Amazon' }] });
   assert.deepEqual(must.rejections, ['Doesn\'t match your custom rule "Amazon"']);
 
@@ -166,21 +166,21 @@ test('upgrades honour the goal, propers, stop-after and current file', () => {
   const t = preset('balanced1080p'); // until 1080p WEB-DL, stop after 30 days
   const hdtv = file(HD_HDTV, { firstImportedDaysAgo: 2 });
   assert.equal(isUpgrade(hdtv, cand(FHD_WEB), t), true);
-  assert.equal(isUpgrade(hdtv, cand(HD_HDTV.replace('KILLERS', 'OTHER')), t), false, 'same quality, not better');
+  assert.equal(isUpgrade(hdtv, cand(HD_HDTV.replace('ZQKA', 'OTHER')), t), false, 'same quality, not better');
 
   const atGoal = file(FHD_WEB, { firstImportedDaysAgo: 2 });
   assert.equal(isUpgrade(atGoal, cand('Night.Harbor.S01E01.1080p.BluRay.x264-GRP'), t), false, 'goal reached');
-  assert.equal(isUpgrade(atGoal, cand('Night.Harbor.S01E01.PROPER.1080p.WEB-DL.DDP5.1.H.264-NTb'), t), true, 'proper of same quality');
-  assert.equal(isUpgrade(atGoal, cand('Night.Harbor.S01E01.REPACK.720p.WEB-DL.H.264-NTb'), t), false, 'repack of a lower quality');
-  const proper = cand('Night.Harbor.S01E01.PROPER.1080p.WEB-DL.DDP5.1.H.264-NTb');
+  assert.equal(isUpgrade(atGoal, cand('Night.Harbor.S01E01.PROPER.1080p.WEB-DL.DDP5.1.H.264-ZQb'), t), true, 'proper of same quality');
+  assert.equal(isUpgrade(atGoal, cand('Night.Harbor.S01E01.REPACK.720p.WEB-DL.H.264-ZQb'), t), false, 'repack of a lower quality');
+  const proper = cand('Night.Harbor.S01E01.PROPER.1080p.WEB-DL.DDP5.1.H.264-ZQb');
   assert.equal(isUpgrade(atGoal, proper, t, { propers: 'doNotUpgrade' }), false, 'propers set not to upgrade');
-  assert.equal(isUpgrade(file(HD_HDTV, { firstImportedDaysAgo: 2 }), cand(HD_HDTV.replace('KILLERS', 'OTHER').replace('720p', 'PROPER.720p')), t, { propers: 'doNotUpgrade' }), false, 'a same-quality proper is not better on its own');
+  assert.equal(isUpgrade(file(HD_HDTV, { firstImportedDaysAgo: 2 }), cand(HD_HDTV.replace('ZQKA', 'OTHER').replace('720p', 'PROPER.720p')), t, { propers: 'doNotUpgrade' }), false, 'a same-quality proper is not better on its own');
   assert.equal(isUpgrade(atGoal, proper, t, { propers: 'doNotPrefer' }), false, 'propers ignored');
 
   assert.equal(isUpgrade(file(HD_HDTV, { firstImportedDaysAgo: 31 }), cand(FHD_WEB), t), false, 'stopped after 30 days');
   assert.equal(isUpgrade(hdtv, cand(FHD_WEB), { ...t, upgrade: { stopAfterDays: 0 } }), false, 'upgrades off');
 
-  const e = evaluate(cand(HD_HDTV.replace('KILLERS', 'OTHER')), t, { current: hdtv });
+  const e = evaluate(cand(HD_HDTV.replace('ZQKA', 'OTHER')), t, { current: hdtv });
   assert.deepEqual(e.rejections, ['Not better than the file you already have']);
   assert.deepEqual(evaluate(cand(FHD_WEBRIP), t, { current: atGoal }).rejections, ['The file you have already meets your upgrade goal']);
   assert.equal(evaluate(cand(FHD_WEB), t, { current: hdtv }).accepted, true);
@@ -189,16 +189,16 @@ test('upgrades honour the goal, propers, stop-after and current file', () => {
 test('upgrade goal with a trusted group', () => {
   const t: QualityTarget = {
     ...preset('balanced1080p'),
-    groups: { trusted: ['NTb'] },
+    groups: { trusted: ['ZQb'] },
     upgrade: { until: { resolution: '1080p', source: 'webdl', trustedGroup: true } },
   };
   const untrusted = file('Night.Harbor.S01E01.1080p.WEB-DL.H.264-GRP');
   assert.equal(isUpgrade(untrusted, cand(FHD_WEB), t), true);
-  assert.equal(isUpgrade(file(FHD_WEB), cand('Night.Harbor.S01E01.1080p.WEB-DL.H.264-FLUX'), t), false);
+  assert.equal(isUpgrade(file(FHD_WEB), cand('Night.Harbor.S01E01.1080p.WEB-DL.H.264-ZQFA'), t), false);
 });
 
 test('whatWouldBeatThis explains in words', () => {
-  const t = { ...preset('best4kHdr'), groups: { trusted: ['FLUX'] } };
+  const t = { ...preset('best4kHdr'), groups: { trusted: ['ZQFA'] } };
   assert.equal(
     whatWouldBeatThis(file(FHD_WEB), t),
     'What would replace it, most important first: 2160p (this is 1080p), Dolby Vision (this is SDR), Atmos (this is Dolby Digital Plus). '
@@ -293,7 +293,7 @@ test('a preferred size: the release closest to it ranks higher, per episode for 
   assert.ok(far.accepted, 'a preference, never a reason to reject');
   assert.ok(far.misses.includes('Larger than the size you prefer (3 GB an episode, you prefer about 1 GB)'), far.misses.join('; '));
 
-  const pack = evaluate(cand('Night.Harbor.S01.1080p.WEB-DL.DDP5.1.H.264-NTb', { sizeBytes: 10.5 * GB }), t, { episodes: 10 });
+  const pack = evaluate(cand('Night.Harbor.S01.1080p.WEB-DL.DDP5.1.H.264-ZQb', { sizeBytes: 10.5 * GB }), t, { episodes: 10 });
   assert.ok(pack.matches.some((m) => m.startsWith('about the size you prefer (1.1 GB an episode')), 'a season pack is divided by its episodes');
   const movie = (gb: number) => cand('Night.Harbor.2019.1080p.BluRay.x264-GRP', { sizeBytes: gb * GB, indexer: `${gb}` });
   assert.equal(rank([movie(8), movie(2.2), movie(1)], t)[0]!.candidate.indexer, '2.2');

@@ -103,6 +103,15 @@ test('parseNfoContent extracts Kodi/Plex/Jellyfin XML tags and bare provider URL
   ]);
 });
 
+test('extractFolderMeta drops a lone tag after the year without knowing any names', () => {
+  assert.deepEqual(extractFolderMeta('Big Buck Bunny (2008) ZQTAG', 'movie'), { title: 'Big Buck Bunny', year: 2008, country: null, altTitles: [] });
+  assert.equal(extractFolderMeta('Big Buck Bunny (2008) ZQ.TAG', 'movie').title, 'Big Buck Bunny');
+  assert.equal(extractFolderMeta('Big Buck Bunny (2008) -ZQTAG.mkv', 'movie').title, 'Big Buck Bunny');
+  assert.equal(extractFolderMeta('Big Buck Bunny (2008) -ZqTag', 'movie').title, 'Big Buck Bunny');
+  // Real words and multi-word tails after the year are kept for the normal cleaners.
+  assert.equal(extractFolderMeta('Sintel (2010) Second draft', 'movie').title, 'Sintel Second draft');
+});
+
 test('extractFolderMeta handles trailing articles, years in titles, editions, country tags, dual titles, and filename rescue', () => {
   assert.deepEqual(extractFolderMeta('Godfather, The (1972)', 'movie'), {
     title: 'The Godfather', year: 1972, country: null, altTitles: [],
@@ -116,7 +125,7 @@ test('extractFolderMeta handles trailing articles, years in titles, editions, co
   assert.deepEqual(extractFolderMeta("Blade Runner (1982) - Final Cut [1080p] [x265]", 'movie'), {
     title: 'Blade Runner', year: 1982, country: null, altTitles: [],
   });
-  assert.deepEqual(extractFolderMeta('[YTS.MX] Inception (2010) [4K]', 'movie'), {
+  assert.deepEqual(extractFolderMeta('[ZQLB.MX] Inception (2010) [4K]', 'movie'), {
     title: 'Inception', year: 2010, country: null, altTitles: [],
   });
 
@@ -614,9 +623,9 @@ test('analyzeEpisodeFiles classifies aired, anime absolute, daily, and unparsed 
   assert.equal(aired.parsedSamples[0]?.label, 'S01E01');
 
   const anime = analyzeEpisodeFiles([
-    '[SubsPlease] Frieren - 01 (1080p).mkv',
-    '[SubsPlease] Frieren - 02 (1080p).mkv',
-    '[SubsPlease] Frieren - 03 (1080p).mkv',
+    '[ZqSubsA] Frieren - 01 (1080p).mkv',
+    '[ZqSubsA] Frieren - 02 (1080p).mkv',
+    '[ZqSubsA] Frieren - 03 (1080p).mkv',
     'random_extra_clip.mkv',
   ]);
   assert.equal(anime.numberingStyle, 'absolute');
@@ -758,9 +767,9 @@ test('v3 integration: BDMV disc rips, wrong-type guard, server pagination, delta
 
   // 3. HTTP routes: /detect, paginated GET /:id, delta PATCH /:id/edits, POST /:id/apply-session, GET /:id/enrichment, and session pruning
   const animeRoot = join(dir, 'anime-v3');
-  await touch(join(animeRoot, 'Frieren', '[SubsPlease] Frieren - 01 (1080p).mkv'));
-  await touch(join(animeRoot, 'Frieren', '[SubsPlease] Frieren - 02 (1080p).mkv'));
-  await touch(join(animeRoot, 'Mob Psycho 100', '[SubsPlease] Mob Psycho 100 - 01 (1080p).mkv'));
+  await touch(join(animeRoot, 'Frieren', '[ZqSubsA] Frieren - 01 (1080p).mkv'));
+  await touch(join(animeRoot, 'Frieren', '[ZqSubsA] Frieren - 02 (1080p).mkv'));
+  await touch(join(animeRoot, 'Mob Psycho 100', '[ZqSubsA] Mob Psycho 100 - 01 (1080p).mkv'));
 
   const app = buildApp({ db });
   const detectRes = await app.inject({ method: 'GET', url: `/api/library-import/detect?path=${encodeURIComponent(dir)}` });
