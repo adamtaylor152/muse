@@ -1,0 +1,131 @@
+/* Muse's video player. The picture owns the window; the controls are two flat bands, top and bottom, that come and go.
+   No blur, no gradients: near-black bands with a hairline, square controls, timecodes in tabular figures. */
+.pl {
+  position: fixed; inset: 0; z-index: 400;
+  background: #000; color: var(--text);
+  font-variant-numeric: tabular-nums;
+  --pl-band: rgb(5 5 9 / 0.94);
+  --pl-line: rgb(255 255 255 / 0.14);
+  user-select: none;
+}
+.pl[data-hidden] { cursor: none; }
+.pl-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.pl-loading { position: absolute; inset: 0; margin: 0; display: grid; place-items: center; color: var(--muted); font-size: 0.95rem; letter-spacing: 0.02em; pointer-events: none; }
+
+/* Bands */
+.pl-top, .pl-bar { position: absolute; left: 0; right: 0; background: var(--pl-band); transition: transform 0.22s ease, opacity 0.22s ease; }
+.pl-top { top: 0; display: flex; align-items: center; gap: 0.75rem; padding: 0.6rem 1rem 0.6rem 0.6rem; border-bottom: 1px solid var(--pl-line); }
+.pl-bar { bottom: 0; border-top: 1px solid var(--pl-line); padding: 0 0.6rem 0.5rem; }
+.pl[data-hidden] .pl-top { transform: translateY(-100%); opacity: 0; }
+.pl[data-hidden] .pl-bar { transform: translateY(100%); opacity: 0; }
+@media (prefers-reduced-motion: reduce) { .pl-top, .pl-bar { transition: none; } }
+
+.pl-title { display: grid; min-width: 0; line-height: 1.25; }
+.pl-title strong { font-size: 1rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pl-title span { font-size: 0.82rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.pl-row { display: flex; align-items: center; gap: 0.15rem; }
+.pl-gap { flex: 1; }
+.pl-icon {
+  width: 40px; height: 40px; display: grid; place-items: center; flex: none;
+  background: none; border: 0; border-radius: 4px; color: var(--text); cursor: pointer;
+}
+.pl-icon:hover { background: rgb(255 255 255 / 0.1); }
+.pl-icon:focus-visible, .pl-btn:focus-visible, .pl-seek:focus-visible, .pl-menu button:focus-visible, .pl-start:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.pl-time { margin: 0 0 0 0.6rem; font-size: 0.86rem; color: var(--muted); white-space: nowrap; }
+.pl-time span { color: var(--text); }
+.pl-rate { font-size: 0.8rem; color: var(--muted); padding: 0 0.4rem; }
+
+.pl-volume { width: 84px; height: 20px; margin: 0 0.3rem 0 0.1rem; accent-color: var(--text); cursor: pointer; }
+@media (max-width: 640px) { .pl-volume { display: none; } }
+
+/* Seek bar: a line across the top edge of the bottom band; the playhead is a tick, as on an editing timeline. */
+.pl-seek { position: relative; height: 22px; margin: -11px 0.4rem 0; cursor: pointer; touch-action: none; }
+.pl-seek-track { position: absolute; left: 0; right: 0; top: 9px; height: 3px; background: rgb(255 255 255 / 0.22); transition: top 0.12s, height 0.12s; }
+.pl-seek:hover .pl-seek-track, .pl-seek:focus-visible .pl-seek-track { top: 8px; height: 5px; }
+.pl-seek-buffered, .pl-seek-played { position: absolute; left: 0; top: 0; bottom: 0; }
+.pl-seek-buffered { background: rgb(255 255 255 / 0.32); }
+.pl-seek-played { background: var(--accent); }
+.pl-seek-head { position: absolute; top: 3px; width: 3px; height: 15px; margin-left: -1.5px; background: #fff; }
+.pl-seek-tip {
+  position: absolute; bottom: 24px; transform: translateX(-50%);
+  padding: 0.15rem 0.4rem; background: #fff; color: #000; font-size: 0.78rem; font-weight: 600; border-radius: 2px; pointer-events: none; white-space: nowrap;
+}
+
+/* Subtitles: drawn by Muse, clear of the bottom band while it shows. */
+.pl-cues { position: absolute; left: 6%; right: 6%; bottom: 7%; display: grid; justify-items: center; gap: 0.2em; pointer-events: none; transition: bottom 0.22s ease; }
+.pl:not([data-hidden]) .pl-cues { bottom: calc(86px + 2%); }
+.pl-cues p {
+  margin: 0; max-width: 46em; text-align: center; white-space: pre-line;
+  font-size: clamp(1.05rem, 2.5vw, 2.3rem); line-height: 1.3; font-weight: 500; color: #fff;
+  text-shadow: 0 0 2px #000, 0 0 2px #000, 0 1px 3px #000, 0 0 6px rgb(0 0 0 / 0.8);
+}
+
+/* Waiting: a short bar that travels along the top edge. */
+.pl-wait { position: absolute; top: 0; left: 0; right: 0; height: 2px; overflow: hidden; z-index: 2; }
+.pl-wait::after { content: ''; position: absolute; top: 0; bottom: 0; width: 22%; background: var(--accent); animation: pl-travel 1.1s linear infinite; }
+@keyframes pl-travel { from { left: -22%; } to { left: 100%; } }
+@media (prefers-reduced-motion: reduce) { .pl-wait::after { animation: none; left: 39%; } }
+
+.pl-start {
+  position: absolute; left: 50%; top: 50%; width: 76px; height: 76px; margin: -38px 0 0 -38px;
+  display: grid; place-items: center; background: #fff; color: #000; border: 0; border-radius: 4px; cursor: pointer;
+}
+.pl-start svg { width: 34px; height: 34px; }
+
+.pl-notice {
+  position: absolute; left: 1rem; bottom: 104px; margin: 0; display: flex; align-items: center; gap: 0.9rem;
+  padding: 0.5rem 0.75rem; background: var(--pl-band); border: 1px solid var(--pl-line); border-radius: 4px; font-size: 0.88rem;
+}
+.pl-notice button { background: none; border: 0; padding: 0; color: var(--text); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+
+/* Buttons with words */
+.pl-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.pl-btn {
+  display: inline-flex; align-items: center; height: 38px; padding: 0 1rem;
+  background: none; color: var(--text); border: 1px solid rgb(255 255 255 / 0.3); border-radius: 4px;
+  font: inherit; font-size: 0.9rem; font-weight: 600; text-decoration: none; cursor: pointer;
+}
+.pl-btn:hover { border-color: #fff; }
+.pl-btn-primary { background: #fff; color: #000; border-color: #fff; }
+.pl-btn-primary:hover { background: #e4e4ea; }
+.pl-eyebrow { margin: 0; font-size: 0.72rem; letter-spacing: 0.09em; text-transform: uppercase; color: var(--muted); }
+
+.pl-upnext { position: absolute; right: 1rem; bottom: 104px; width: min(340px, calc(100% - 2rem)); padding: 0.9rem 1rem 1rem; background: var(--surface-1); border: 1px solid var(--pl-line); border-radius: 6px; display: grid; gap: 0.5rem; }
+.pl-upnext-title { margin: 0 0 0.3rem; font-size: 1.02rem; font-weight: 600; }
+
+/* Audio, subtitles and speed */
+.pl-menu {
+  position: absolute; right: 0.6rem; bottom: 96px; width: min(360px, calc(100% - 1.2rem)); max-height: calc(100% - 170px); overflow-y: auto;
+  background: var(--surface-1); border: 1px solid var(--pl-line); border-radius: 6px; user-select: none;
+}
+.pl-menu section { padding: 0.55rem 0 0.45rem; border-bottom: 1px solid var(--pl-line); }
+.pl-menu h2 { margin: 0; padding: 0.15rem 0.9rem 0.3rem; font-size: 0.7rem; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; color: var(--muted); }
+.pl-menu section > button {
+  width: 100%; display: grid; grid-template-columns: 22px 1fr auto; align-items: center; gap: 0.5rem; min-height: 36px; padding: 0.2rem 0.9rem;
+  background: none; border: 0; color: var(--text); font: inherit; font-size: 0.9rem; text-align: left; cursor: pointer;
+}
+.pl-menu section > button:hover:not(:disabled) { background: rgb(255 255 255 / 0.07); }
+.pl-menu section > button:disabled { color: var(--muted); cursor: default; }
+.pl-menu i { display: grid; place-items: center; color: var(--accent); }
+.pl-menu i svg { width: 18px; height: 18px; }
+.pl-menu small { font-size: 0.76rem; color: var(--muted); white-space: nowrap; }
+.pl-menu-note { margin: 0.25rem 0.9rem 0.2rem; font-size: 0.78rem; line-height: 1.4; color: var(--muted); }
+.pl-speeds { display: grid; grid-template-columns: repeat(6, 1fr); margin: 0 0.9rem 0.2rem; border: 1px solid var(--pl-line); border-radius: 4px; overflow: hidden; }
+.pl-speeds button { height: 32px; background: none; border: 0; border-left: 1px solid var(--pl-line); color: var(--muted); font: inherit; font-size: 0.82rem; cursor: pointer; }
+.pl-speeds button:first-child { border-left: 0; }
+.pl-speeds button[aria-checked='true'] { background: #fff; color: #000; font-weight: 600; }
+.pl-check { display: flex; align-items: center; gap: 0.6rem; min-height: 36px; padding: 0.2rem 0.9rem; font-size: 0.9rem; cursor: pointer; }
+.pl-check input { width: 16px; height: 16px; margin: 0 3px; accent-color: var(--accent); }
+.pl-keys { margin: 0; padding: 0.6rem 0.9rem 0.7rem; font-size: 0.74rem; line-height: 1.9; color: var(--muted); }
+.pl-keys kbd { display: inline-block; min-width: 1.5em; padding: 0 0.3em; margin: 0 0.1em; border: 1px solid var(--pl-line); border-radius: 3px; font: inherit; text-align: center; color: var(--text); line-height: 1.5; }
+
+/* When there is nothing to play */
+.pl-blocked { display: grid; align-items: center; overflow-y: auto; user-select: text; }
+.pl-blocked-body { width: min(620px, 100%); padding: 2rem clamp(1.25rem, 8vw, 6rem); display: grid; gap: 0.9rem; }
+.pl-blocked-title { margin: 0; font-size: 0.82rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.pl-blocked h1 { margin: 0; font-size: clamp(1.5rem, 3.2vw, 2.1rem); line-height: 1.15; font-weight: 650; letter-spacing: -0.01em; }
+.pl-blocked ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 0.4rem; }
+.pl-blocked li { padding-left: 0.9rem; border-left: 2px solid var(--wanted); font-size: 1rem; line-height: 1.45; }
+.pl-blocked-note { margin: 0; font-size: 0.9rem; line-height: 1.5; color: var(--muted); }
+.pl-blocked .pl-actions { margin-top: 0.6rem; }

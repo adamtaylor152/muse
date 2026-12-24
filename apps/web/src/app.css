@@ -2058,6 +2058,13 @@ span.row-poster { display: block; }
 .episodes.episode-cards li { grid-template-columns: 136px minmax(0, 1fr) auto auto auto auto; gap: 16px; padding: 10px; align-items: center; }
 .ep-still { width: 136px; aspect-ratio: 16 / 9; border-radius: 6px; object-fit: cover; background: var(--glass); }
 .ep-still-none { display: grid; place-items: center; color: var(--muted); font-size: 20px; font-weight: 700; }
+/* An episode that can be played: its picture is the button, marked with a small white play tile. */
+.ep-play { position: relative; display: block; border-radius: 6px; }
+.ep-play-mark, .wide-play { position: absolute; left: 8px; bottom: 8px; width: 30px; height: 30px; display: grid; place-items: center; background: #fff; color: #000; border-radius: 4px; }
+.ep-play-mark svg, .wide-play svg { width: 15px; height: 15px; }
+.ep-play:hover .ep-play-mark, .wide-card:hover .wide-play { background: var(--accent); color: #fff; }
+.ep-play:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wide-play { left: auto; right: 10px; top: 10px; bottom: auto; }
 .ep-main { display: grid; gap: 2px; min-width: 0; }
 .ep-main .ep-title { font-weight: 600; }
 .ep-main .ep-num { margin-right: 6px; }

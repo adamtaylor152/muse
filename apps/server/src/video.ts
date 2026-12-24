@@ -38,6 +38,73 @@ export async function playableFile(db: pg.Pool, user: Viewer | undefined, fileId
   )).rows[0];
 }
 
+type Episode = { id: string; title: string | null; season: number; episode: number; fileId: string; durationMs: number | null; watched: boolean; positionMs: number; updatedAt: string | null };
+export type PlayTarget = {
+  workId: string; kind: 'movie' | 'series'; title: string; year: number | null;
+  /** The episode to play, for a series. */
+  unit: { id: string; season: number; episode: number; title: string | null } | null;
+  /** Null when Muse has no file for it. */
+  file: { id: string; durationMs: number | null } | null;
+  /** Where this person left off, and whether they have already seen it. */
+  positionMs: number; watched: boolean;
+  /** The episode after this one that has a file. */
+  next: { unitId: string; season: number; episode: number; title: string | null } | null;
+};
+
+/**
+ * What pressing Play on a title should play for this person: the film, or for a series the episode asked for, else the
+ * one they are partway through, else the first they have not seen. Undefined when they may not see the title.
+ * ponytail: with several versions of a film or episode the largest file plays; a version picker when someone needs one.
+ */
+export async function playTarget(db: pg.Pool, user: (Viewer & { id?: string }) | undefined, workId: string, unitId?: string): Promise<PlayTarget | undefined> {
+  const { rows: [work] } = await db.query<{ id: string; kind: 'movie' | 'series'; title: string; year: number | null }>(
+    `select w.id, w.kind, w.title, w.year from work w
+      where w.id = $1 and w.kind in ('movie', 'series') and w.status = 'active' and ${withinScope('$2')}`,
+    [workId, scopeFor(user)],
+  );
+  if (!work) return undefined;
+  const base = { workId: work.id, kind: work.kind, title: work.title, year: work.year };
+  const me = user?.id ?? null;
+  if (work.kind === 'movie') {
+    const { rows: [f] } = await db.query<{ id: string; durationMs: number | null; watched: boolean | null; positionMs: number | null }>(
+      `select f.id, f.duration_ms::float8 as "durationMs", ws.watched, ws.position_ms::float8 as "positionMs"
+         from file f left join watch_state ws on ws.user_id = $2 and ws.work_id = f.work_id and ws.unit_id is null
+        where f.work_id = $1 order by f.size desc nulls last limit 1`, [work.id, me]);
+    return { ...base, unit: null, file: f ? { id: f.id, durationMs: f.durationMs } : null, positionMs: f?.positionMs ?? 0, watched: f?.watched ?? false, next: null };
+  }
+  // Every episode that has a file, in order, specials last.
+  const { rows: eps } = await db.query<Episode>(
+    `select u.id, u.title, (u.numbering->'aired'->>'season')::int as season, (u.numbering->'aired'->>'episode')::int as episode,
+            f.id as "fileId", f.duration_ms as "durationMs", coalesce(ws.watched, false) as watched, coalesce(ws.position_ms, 0)::float8 as "positionMs", ws.updated_at as "updatedAt"
+       from unit u
+       join lateral (select f.id, f.duration_ms::float8 as duration_ms from file f where u.id = any (f.unit_ids) order by f.size desc nulls last limit 1) f on true
+       left join watch_state ws on ws.user_id = $2 and ws.work_id = u.work_id and ws.unit_id = u.id
+      where u.work_id = $1 and u.kind = 'episode' and u.numbering->'aired'->>'season' is not null
+      order by (u.numbering->'aired'->>'season')::int = 0, 3, 4`, [work.id, me]);
+  // The episode touched last, if it was left part way: an older half-watched one does not hold the show back.
+  const when = (e: Episode) => (e.updatedAt ? new Date(e.updatedAt).getTime() : 0);
+  const latest = eps.filter((e) => e.updatedAt).sort((a, b) => when(b) - when(a))[0];
+  const inProgress = latest && latest.positionMs > 0 && !latest.watched ? latest : undefined;
+  const lastSeen = eps.findLastIndex((e) => e.watched && e.season > 0);
+  const ep = unitId ? eps.find((e) => e.id === unitId)
+    : inProgress ?? eps.slice(lastSeen + 1).find((e) => !e.watched && e.season > 0) ?? eps.find((e) => !e.watched) ?? eps[0];
+  if (!ep) {
+    if (!unitId) return { ...base, unit: null, file: null, positionMs: 0, watched: false, next: null };
+    // An episode Muse knows but has no file for: say which, so the player can say so.
+    const { rows: [u] } = await db.query<{ id: string; title: string | null; season: number; episode: number }>(
+      `select id, title, (numbering->'aired'->>'season')::int as season, (numbering->'aired'->>'episode')::int as episode from unit where id = $1 and work_id = $2 and kind = 'episode'`, [unitId, work.id]);
+    return u ? { ...base, unit: u, file: null, positionMs: 0, watched: false, next: null } : undefined;
+  }
+  const after = ep.season > 0 ? eps[eps.indexOf(ep) + 1] : undefined;
+  return {
+    ...base,
+    unit: { id: ep.id, season: ep.season, episode: ep.episode, title: ep.title },
+    file: { id: ep.fileId, durationMs: ep.durationMs },
+    positionMs: ep.positionMs, watched: ep.watched,
+    next: after && after.season > 0 ? { unitId: after.id, season: after.season, episode: after.episode, title: after.title } : null,
+  };
+}
+
 let secret: Promise<string> | undefined;
 /** The key signed URLs are made with: random, made on first use, kept sealed in settings. */
 const signingSecret = (db: pg.Pool) => (secret ??= (async () => {
@@ -110,6 +177,11 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const why = playbackRefusal(req, user, { file });
     return why ? reply.code(403).send({ error: why, code: 'playback-policy' }) : undefined;
   };
+
+  /** What to play for a title: the file, where this person left off, and the episode after it. */
+  app.get<{ Params: { id: string }; Querystring: { unit?: string } }>('/api/video/play/:id', {
+    schema: { params: idParam, querystring: { type: 'object', additionalProperties: false, properties: { unit: uuid } } },
+  }, async (req, reply) => (await playTarget(db, req.user, req.params.id, req.query.unit)) ?? reply.code(404).send({ error: 'Title not found' }));
 
   /** The file as it is, with Range, for a signed-in person (cookie, API key or Bearer). */
   app.get<{ Params: { id: string } }>('/api/video/files/:id/stream', { schema: { params: idParam } }, async (req, reply) => {
