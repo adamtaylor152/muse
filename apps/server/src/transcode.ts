@@ -13,6 +13,8 @@ import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
+import { createHardware, HARDWARE, type HardwareChoice, type HardwareId, type HardwareState } from './hwaccel.ts';
+import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
 import { AUDIO_KBPS, capToQuality, conversionKind, decidePlayback, type CapabilityProfile, type Conversion, type PlaybackDecision } from './playback-decision.ts';
 import { applyPolicy, fileKbps, isRemote, policyOf } from './playback-policy.ts';
@@ -85,21 +87,23 @@ export function playlist(s: Segments): string {
  * start would. A copied stream starts at the keyframe exactly: the seek lands on it or before it, and packets before
  * it are dropped.
  */
-export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Segments; dir: string }, from: number, run: number): string[] {
+export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Segments; dir: string }, from: number, run: number, hardware: HardwareId | null = null): string[] {
   const { plan, segments } = t;
   const at = segments.starts[from]!;
   const copy = plan.video === 'copy';
   const drop = from > 0 ? `noise=drop='lt(pts*tb,${(at - 0.002).toFixed(3)})'` : null;
+  const hw = !copy && hardware ? HARDWARE[hardware] : null;
   const video = copy
     ? ['-c:v', 'copy', ...(plan.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []), ...(drop ? ['-bsf:v', drop] : [])]
-    : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', `${plan.videoKbps}k`, '-bufsize', `${plan.videoKbps! * 2}k`,
-      '-vf', `scale=-2:${plan.height}`, '-pix_fmt', 'yuv420p', '-sc_threshold', '0', '-force_key_frames', `expr:gte(t,n_forced*${SEGMENT_SEC})`]; // t counts from where this run starts
+    : [...(hw ? [...hw.output(plan.videoKbps!), '-vf', `scale=-2:${plan.height},${hw.filter}`]
+      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', `${plan.videoKbps}k`, '-bufsize', `${plan.videoKbps! * 2}k`, '-vf', `scale=-2:${plan.height}`, '-pix_fmt', 'yuv420p', '-sc_threshold', '0']),
+      '-force_key_frames', `expr:gte(t,n_forced*${SEGMENT_SEC})`]; // t counts from where this run starts
   // AAC from a transport stream carries its header on every packet; MP4 wants it once.
   const audioFilters = [...(plan.audioCodec === 'aac' ? ['aac_adtstoasc'] : []), ...(drop ? [drop] : [])];
   const audio = plan.audio === 'copy' ? ['-c:a', 'copy', ...(audioFilters.length ? ['-bsf:a', audioFilters.join(',')] : [])]
     : plan.audio === 'aac' ? ['-c:a', 'aac', '-ac', '2', '-b:a', `${AUDIO_KBPS}k`] : [];
   return [
-    '-nostdin', '-v', 'error',
+    '-nostdin', '-v', 'error', ...(hw?.input() ?? []),
     ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-i', t.path,
     '-map', `0:${plan.videoStreamIndex}`, ...(plan.audioStreamIndex != null ? ['-map', `0:${plan.audioStreamIndex}`] : []),
     '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
@@ -121,6 +125,12 @@ type Transcode = {
   /** The playback session playing it, once one has started, and segments sent before then. */
   sessionId: string | null; served: Set<number>;
   proc: ChildProcess | null; stopped: boolean; run: number;
+  /** The hardware encoder its picture is made with; null is software, undefined not chosen yet. */
+  hardware: HardwareId | null | undefined;
+  /** Between a hardware encoder failing and the software run that takes over. */
+  restarting: boolean;
+  /** The hardware encoder that failed on this stream, until software shows the file was not the reason. */
+  blame: { id: HardwareId; why: string } | null;
   /** The segment the current run started at, and the next one it has not finished. */
   runFrom: number; next: number;
   /** The init segment of the latest run that has made a segment. */
@@ -135,6 +145,8 @@ export type TranscoderOptions = {
   root?: string;
   /** Most ffmpeg processes at once. */
   maxConcurrent?: () => number | Promise<number>;
+  /** The hardware encoder to use for a re-encoded picture (null: software), and where a failure of one is noted. */
+  hardware?: { pick: () => Promise<HardwareId | null>; fail: (id: HardwareId, why: string) => void };
   now?: () => number;
 };
 
@@ -185,10 +197,13 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   const signal = (t: Transcode, s: NodeJS.Signals) => { try { t.proc?.kill(s); } catch { /* already gone */ } };
   const halt = (t: Transcode) => { t.proc?.kill('SIGKILL'); t.proc = null; t.stopped = false; };
 
-  async function start(t: Transcode, from: number): Promise<'started' | 'busy'> {
+  /** `takeover`: only if run number `takeover` is still the latest and nothing runs (a seek that got in first wins). */
+  async function start(t: Transcode, from: number, takeover?: number): Promise<'started' | 'busy'> {
+    if (t.hardware === undefined) t.hardware = t.plan.video === 'h264' ? await opts.hardware?.pick().catch(() => null) ?? null : null;
     const max = Math.max(1, await (opts.maxConcurrent?.() ?? 3));
     // From here to the spawn nothing waits, so two starts cannot both take the last place.
     if (!all.has(t.id)) return 'busy'; // removed while the limit was read
+    if (takeover !== undefined && (t.run !== takeover || t.proc)) return 'started';
     halt(t);
     if ([...all.values()].filter((x) => x.proc).length >= max) return 'busy';
     // Segments of an earlier run go: what is on disk is then exactly what this run has made, and a re-encoded
@@ -197,7 +212,8 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     const run = ++t.run;
     t.runFrom = t.next = from;
     t.error = null;
-    const proc = spawn(resolveBin('ffmpeg'), ffmpegArgs(t, from, run), { stdio: ['ignore', 'ignore', 'pipe'] });
+    const hardware = t.hardware;
+    const proc = spawn(resolveBin('ffmpeg'), ffmpegArgs(t, from, run, hardware), { stdio: ['ignore', 'ignore', 'pipe'] });
     t.proc = proc;
     let stderr = '';
     proc.stderr!.on('data', (d: Buffer) => { stderr = (stderr + d.toString()).slice(-2000); });
@@ -205,7 +221,25 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
       if (t.proc !== proc) return; // a later run took over
       t.proc = null;
       t.stopped = false;
-      if (why) t.error = why;
+      if (!why) return;
+      // A hardware encoder that gave up (a driver, a full GPU, no encoding session left). Software takes over.
+      if (hardware && all.has(t.id)) {
+        advance(t);
+        // After it has made part of the stream, software cannot carry on in place: its segments do not play
+        // against the hardware encoder's init segment, which the player already holds. The stream ends, and the
+        // player starts another where it was. That one tries the encoder again and lands in the case below.
+        if (t.init) return void api.remove(t.id);
+        // Before it made anything: the same stream starts again in software, and the request waiting for its first
+        // segment is answered by that run. The encoder is struck off once software has made a segment, so a file
+        // that nothing can read does not count against it.
+        t.hardware = null;
+        t.blame = { id: hardware, why };
+        t.restarting = true;
+        // ponytail: another stream can take this one's place while it restarts; then this one fails and the player asks again.
+        void start(t, t.runFrom, run).then((r) => { if (r === 'busy') t.error = why; }, (e: Error) => { if (t.run === run) t.error = e.message; }).finally(() => { t.restarting = false; });
+        return;
+      }
+      t.error = why;
     };
     proc.on('error', (e) => ended(e.message));
     proc.on('close', (code) => ended(code === 0 ? null : stderr.trim() || `ffmpeg stopped with code ${code}`));
@@ -217,6 +251,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     while (t.next < t.segments.starts.length && made(t, t.next)) t.next++;
     const init = join(t.dir, `init.${t.run}.mp4`);
     if (!t.init && t.next > t.runFrom && wholeInit(init)) t.init = init;
+    if (t.blame && t.next > t.runFrom) { opts.hardware?.fail(t.blame.id, t.blame.why); t.blame = null; }
   }
 
   /**
@@ -235,7 +270,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
       if (!alive() || now() > deadline) return 'failed';
       const i = at();
       // Being made, or about to be. A segment behind the run that is no longer kept needs a new run.
-      const coming = t.proc && i >= t.next && i <= t.next + WAIT_AHEAD;
+      const coming = (t.proc || t.restarting) && i >= t.next && i <= t.next + WAIT_AHEAD;
       if (!coming) {
         if (started) return 'failed';
         if (await start(t, i) === 'busy') return 'busy';
@@ -265,7 +300,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
       const id = randomUUID();
       const t: Transcode = {
         id, userId: input.userId, file: input.file, path: input.file.path, plan: input.plan, segments: input.segments, dir: join(mine, id),
-        kbps: input.kbps ?? null, decision: input.decision ?? 'transcode', reasons: input.reasons ?? [], sessionId: null, served: new Set(), proc: null, stopped: false, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
+        kbps: input.kbps ?? null, decision: input.decision ?? 'transcode', reasons: input.reasons ?? [], sessionId: null, served: new Set(), proc: null, stopped: false, hardware: undefined, restarting: false, blame: null, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
       };
       const at = Math.max(0, input.segments.starts.findLastIndex((s) => s <= (input.startSec ?? 0)));
       t.want = at;
@@ -323,9 +358,41 @@ export type Transcoder = ReturnType<typeof createTranscoder>;
 const uuid = { type: 'string', format: 'uuid' } as const;
 const BUSY = { error: 'This server is already converting as many streams as it can. Try again in a moment.', code: 'transcode-busy' };
 
-export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
-  const transcoder = createTranscoder({ maxConcurrent: async () => (await getSetting<{ maxConcurrent?: number }>(db, 'transcoder'))?.maxConcurrent ?? 3 });
+type TranscoderConfig = { maxConcurrent: number; hardware: HardwareChoice };
+const HARDWARE_CHOICES: HardwareChoice[] = ['auto', 'off', 'videotoolbox', 'nvenc', 'qsv', 'vaapi'];
+/** The transcoder's settings, with a stored value that is not one of the choices read as the default. */
+export async function getTranscoderConfig(db: pg.Pool): Promise<TranscoderConfig> {
+  const saved = (await getSetting<Partial<TranscoderConfig>>(db, 'transcoder')) ?? {};
+  return {
+    maxConcurrent: Number.isInteger(saved.maxConcurrent) && saved.maxConcurrent! >= 1 ? saved.maxConcurrent! : 3,
+    hardware: HARDWARE_CHOICES.includes(saved.hardware!) ? saved.hardware! : 'auto',
+  };
+}
+
+export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHardware() }: { db: pg.Pool; hardware?: HardwareState }) {
+  const transcoder = createTranscoder({
+    maxConcurrent: async () => (await getTranscoderConfig(db)).maxConcurrent,
+    // Detection that is still running (or stuck in a driver) does not hold a stream up: that one is made in software.
+    hardware: { pick: async () => Promise.race([hardware.pick((await getTranscoderConfig(db)).hardware), new Promise<null>((r) => setTimeout(() => r(null), 3000).unref())]), fail: (id, why) => hardware.fail(id, why) },
+  });
   app.addHook('onClose', () => transcoder.close());
+  // Hardware is detected when the server starts listening, so the first stream does not wait for it.
+  app.addHook('onListen', async () => { void hardware.list(); });
+
+  // The transcoder's settings and what hardware this machine has. Admin only: the writes through the auth guard, the read here.
+  const settings = async () => {
+    const config = await getTranscoderConfig(db);
+    return { ...config, encoders: await hardware.list(), using: await hardware.pick(config.hardware) };
+  };
+  app.get('/api/settings/transcoder', async (req, reply) => (can(req.user, 'admin') ? settings() : reply.code(403).send({ error: 'Only an admin can see these settings' })));
+  app.put<{ Body: Partial<TranscoderConfig> }>('/api/settings/transcoder', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: { maxConcurrent: { type: 'integer', minimum: 1, maximum: 32 }, hardware: { enum: HARDWARE_CHOICES } } } },
+  }, async (req) => {
+    await db.query(`insert into setting (key, value) values ('transcoder', $1) on conflict (key) do update set value = case when jsonb_typeof(setting.value) = 'object' then setting.value || excluded.value else excluded.value end`, [JSON.stringify(req.body ?? {})]);
+    return settings();
+  });
+  /** Tries every encoder again: after a driver update, a new GPU, or an encoder that failed while converting. */
+  app.post('/api/settings/transcoder/detect', async () => { await hardware.refresh(); return settings(); });
 
   /**
    * Start converting a file for this client. The server decides how (playback-decision.ts): streams the client can

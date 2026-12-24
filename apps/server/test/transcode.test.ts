@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -11,11 +11,16 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
+import { createHardware, detectHardware, type Detected } from '../src/hwaccel.ts';
 import { heightFor, type CapabilityProfile } from '../src/playback-decision.ts';
 import { createTranscoder, evenSegments, ffmpegArgs, keyframeSegments, playlist, type TranscodePlan } from '../src/transcode.ts';
 import { skip as noDb, testDb } from './db.ts';
 
 const run = promisify(execFile);
+// What this machine really has, found before the app's own detection is turned off: the other tests are about
+// software converting and must come out the same on every machine.
+const realHardware = await detectHardware().catch(() => [] as Detected[]);
+process.env.MUSE_HARDWARE_ENCODERS = 'off';
 const hasFfmpeg = await run(resolveBin('ffmpeg'), ['-version']).then(() => true, () => false);
 const skip = noDb || (!hasFfmpeg && 'ffmpeg not installed');
 
@@ -44,6 +49,38 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   const encode = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
   assert.doesNotMatch(encode, /-ss |noise=/);
   assert.match(encode, /-c:v libx264 .*-maxrate 3808k .*scale=-2:720 .*-force_key_frames expr:gte\(t,n_forced\*6\) -c:a aac -ac 2 .*-hls_time 6 /);
+  // A hardware encoder: its own arguments before the input and in place of libx264, the same cuts; never for a copy.
+  const hard = (id: 'videotoolbox' | 'nvenc' | 'qsv' | 'vaapi', video: 'h264' | 'copy' = 'h264') =>
+    ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video, audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, id).join(' ');
+  assert.match(hard('videotoolbox'), /^-nostdin -v error -hwaccel videotoolbox .*-c:v h264_videotoolbox .*-b:v 3046k -maxrate 3808k -bufsize 7616k -g 600 -vf scale=-2:720,format=yuv420p -force_key_frames expr:gte\(t,n_forced\*6\) /);
+  assert.match(hard('nvenc'), /-c:v h264_nvenc .*-forced-idr 1 .*-vf scale=-2:720,format=yuv420p /);
+  assert.match(hard('qsv'), /-c:v h264_qsv .*-forced_idr 1 .*-vf scale=-2:720,format=nv12 /);
+  assert.match(hard('vaapi'), /-vaapi_device \S+ .*-c:v h264_vaapi .*-vf scale=-2:720,format=nv12,hwupload /);
+  for (const id of ['videotoolbox', 'nvenc', 'qsv', 'vaapi'] as const) assert.doesNotMatch(hard(id), /libx264|-crf|sc_threshold/);
+  assert.doesNotMatch(hard('videotoolbox', 'copy'), /videotoolbox/);
+});
+
+test('hardware: the choice picks from what was found, and an encoder that failed is left alone until detected again', async () => {
+  let runs = 0;
+  const found = (...ok: string[]): Detected[] => (['videotoolbox', 'nvenc', 'qsv', 'vaapi'] as const).map((id) => ({ id, name: id, ok: ok.includes(id), error: ok.includes(id) ? null : 'not here' }));
+  const hardware = createHardware(async () => { runs++; return found('nvenc', 'vaapi'); });
+  assert.equal(runs, 0, 'nothing is tried until it is asked for');
+  assert.deepEqual([await hardware.pick('auto'), await hardware.pick('off'), await hardware.pick('vaapi'), await hardware.pick('qsv')], ['nvenc', null, 'vaapi', null], 'one that is not there means software');
+  hardware.fail('nvenc', 'the driver gave up');
+  assert.deepEqual([await hardware.pick('auto'), await hardware.pick('nvenc')], ['vaapi', null]);
+  assert.deepEqual((await hardware.list()).find((d) => d.id === 'nvenc'), { id: 'nvenc', name: 'nvenc', ok: false, error: 'the driver gave up' });
+  assert.equal(runs, 1, 'found once');
+  await hardware.refresh();
+  assert.deepEqual([await hardware.pick('auto'), runs], ['nvenc', 2]);
+  // A list asked for while a detection runs, which a newer detection then replaces, answers with the newer one.
+  let release!: (d: Detected[]) => void;
+  const answers = [new Promise<Detected[]>((r) => { release = r; }), Promise.resolve(found('qsv'))];
+  const slow = createHardware(() => answers.shift()!);
+  const pending = slow.list();
+  await slow.refresh();
+  release(found('nvenc'));
+  assert.deepEqual((await pending).filter((d) => d.ok).map((d) => d.id), ['qsv']);
+  assert.equal(await createHardware(async () => { throw new Error('no ffmpeg'); }).pick('auto'), null, 'detection that fails means software');
 });
 
 let db: pg.Pool;
@@ -252,6 +289,81 @@ test('who may convert: the person it was started for, while their rules and acce
   assert.equal((await call('GET', `/api/video/transcodes/${t.id}/0.m4s`, 'ana')).statusCode, 404);
   await db.query(`update work set status = 'active' where id = (select work_id from file where id = $1)`, [copied]);
   assert.equal((await call('GET', t.playlist, 'ana')).statusCode, 404, 'and it does not come back');
+});
+
+test('a hardware encoder that fails hands the stream to software without ending it; one that works makes the same segments', { skip }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'muse-transcode-hw-'));
+  const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 1, video: 'h264', audio: 'aac', videoCodec: 'mpeg2video', audioCodec: 'ac3', height: 180, videoKbps: 500 };
+  const file = { id: encoded, path: join(dir, 'encoded.mkv'), workId: '', unitIds: [], durationMs: 26_000, size: 1000 };
+  const probe = async (t: { dir: string; init: string | null }, n: number) => {
+    const path = join(dir, `hw-${n}.mp4`);
+    await writeFile(path, Buffer.concat([await readFile(t.init!), await readFile(join(t.dir, `${n}.m4s`))]));
+    const { stdout } = await run(resolveBin('ffprobe'), ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,flags:stream=codec_name,height', '-of', 'json', path]);
+    const out = JSON.parse(stdout) as { packets: { pts_time: string; flags: string }[]; streams: { codec_name: string; height: number }[] };
+    // `key`: it starts on a keyframe and has no other, so it plays on its own and no bits go on extra ones.
+    return { codec: out.streams[0]!.codec_name, height: out.streams[0]!.height, packets: out.packets.length, first: Number(out.packets[0]!.pts_time), key: out.packets[0]!.flags.startsWith('K') && out.packets.filter((p) => p.flags.startsWith('K')).length === 1 };
+  };
+  // No machine has this encoder working here: ffmpeg was not built with it, or there is no such GPU.
+  const broken = realHardware.find((d) => !d.ok)?.id ?? (process.platform === 'darwin' ? 'nvenc' : 'videotoolbox');
+  const failures: string[] = [];
+  const failing = createTranscoder({ root, hardware: { pick: async () => broken, fail: (id, why) => { failures.push(`${id}: ${why}`); } } });
+  try {
+    const t = await failing.create({ userId: null, file, plan, segments: evenSegments(26), startSec: 7 });
+    assert.ok(t !== 'busy');
+    assert.equal(t.hardware, broken, 'tried first');
+    assert.ok(Array.isArray(await failing.segment(t, 1)), `the request that was waiting is answered: ${t.error}`);
+    assert.deepEqual([t.hardware, t.error, failures.length, failures[0]?.startsWith(`${broken}: `)], [null, null, 1, true], 'struck off once software had made a segment');
+    assert.equal(t.run, 2, 'one hardware run, one software run');
+    assert.equal(typeof await failing.init(t), 'string');
+    const second = await probe(t, 1);
+    assert.deepEqual([second.codec, second.height, second.packets, second.key], ['h264', 180, 6 * 24, true]);
+    near(second.first, 6, 0.05);
+  } finally { await failing.close(); }
+
+  // The real thing, where this machine has one (VideoToolbox on a Mac; nothing in CI).
+  const real = realHardware.find((d) => d.ok)?.id;
+  if (real) {
+    const working = createTranscoder({ root, hardware: { pick: async () => real, fail: (id, why) => assert.fail(`${id} failed: ${why}`) } });
+    try {
+      const t = await working.create({ userId: null, file, plan, segments: evenSegments(26), startSec: 13 });
+      assert.ok(t !== 'busy');
+      assert.ok(Array.isArray(await working.segment(t, 2)) && Array.isArray(await working.segment(t, 3)) && typeof await working.init(t) === 'string', String(t.error));
+      assert.equal(t.hardware, real);
+      for (const n of [2, 3]) {
+        const seg = await probe(t, n);
+        assert.deepEqual([seg.codec, seg.height, seg.packets, seg.key], ['h264', 180, 6 * 24, true], `segment ${n} with ${real}`);
+        near(seg.first, n * 6, 0.05);
+      }
+      // It dies part way through a longer file, after the player has its init segment: software's segments would
+      // not play against that, so the stream ends (the player starts another) and the encoder is not blamed.
+      const longer = await working.create({ userId: null, file: { ...file, id: long, path: join(dir, 'long.mkv'), durationMs: 90_000 }, plan: { ...plan, videoCodec: 'h264', audioCodec: 'aac' }, segments: evenSegments(90) });
+      assert.ok(longer !== 'busy');
+      assert.ok(Array.isArray(await working.segment(longer, 0)) && longer.proc, String(longer.error));
+      longer.proc.kill('SIGKILL');
+      for (let i = 0; i < 100 && working.get(longer.id); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual([working.get(longer.id), await working.segment(longer, 1)], [undefined, 'gone']);
+    } finally { await working.close(); }
+  }
+  await rm(root, { recursive: true, force: true });
+});
+
+test('transcoder settings: an admin sees what hardware there is and chooses; nobody else does', { skip }, async () => {
+  await db.query(`update app_user set roles = '{admin}' where username = 'ben'`);
+  try {
+    assert.equal((await call('GET', '/api/settings/transcoder', 'ana')).statusCode, 403);
+    assert.equal((await app.inject({ method: 'PUT', url: '/api/settings/transcoder', headers: users.ana!.headers, payload: { hardware: 'off' } })).statusCode, 403);
+    const put = (payload: object) => app.inject({ method: 'PUT', url: '/api/settings/transcoder', headers: users.ben!.headers, payload });
+    await db.query(`delete from setting where key = 'transcoder'`);
+    assert.deepEqual((await call('GET', '/api/settings/transcoder', 'ben')).json(), { maxConcurrent: 3, hardware: 'auto', encoders: [], using: null }, 'detection is off in these tests');
+    assert.deepEqual((await put({ hardware: 'qsv' })).json(), { maxConcurrent: 3, hardware: 'qsv', encoders: [], using: null });
+    assert.deepEqual((await put({ maxConcurrent: 5 })).json().hardware, 'qsv', 'one setting changed keeps the other');
+    for (const bad of [{ hardware: 'cuda' }, { maxConcurrent: 0 }, { maxConcurrent: 1.5 }]) assert.equal((await put(bad)).statusCode, 400, JSON.stringify(bad));
+    assert.equal((await call('POST', '/api/settings/transcoder/detect', 'ana')).statusCode, 403);
+    assert.deepEqual((await call('POST', '/api/settings/transcoder/detect', 'ben')).json().encoders, []);
+  } finally {
+    await db.query(`delete from setting where key = 'transcoder'`);
+    await db.query(`update app_user set roles = '{request}' where username = 'ben'`);
+  }
 });
 
 test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later, a crashed server’s folders go at the next start', { skip }, async () => {
