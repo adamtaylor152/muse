@@ -222,6 +222,8 @@ Rather than relying on a single brittle upstream ID, Muse 360 assigns every work
 >
 > **Tip for instant hardlinks:** Mount your media library and download paths under the same container path (e.g., `/media`) so imports complete instantaneously with zero extra disk usage.
 >
+> **Reverse proxy and "at home only" playback:** if you limit someone to playing at home, or cap their bitrate away from home, and Muse sits behind a reverse proxy, set `MUSE_TRUSTED_PROXIES` to the proxy's address (or a CIDR range, comma-separated) and have the proxy set `X-Forwarded-For`. Until the proxy is named there: a request that carries a forwarding header counts as away from home, and a proxy on a private address that adds no such header makes everyone look at home. Once it is named, a request from it without `X-Forwarded-For` counts as away. So name the proxy either way.
+>
 > **Reverse proxy subpath support:** Muse 360 uses hash-based client routing and relative API paths, so hosting under a subpath like `/muse` works cleanly behind Caddy, Nginx, Traefik, or Cloudflare Tunnel.
 
 ### Unraid

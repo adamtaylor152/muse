@@ -11,6 +11,7 @@ import { accountToken, plexClientId as installClientId, saveJellyfinToken, saveP
 import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
+import { cleanPolicy, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
 import { canAccessFile, canAccessWork, canUseMusic, idCheckFor, isLibraryRestricted, overCap, restrictedMayCall, scopeFor } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
@@ -24,7 +25,9 @@ export type User = { id: string; username: string; email: string | null; roles: 
   /** The libraries this person is limited to; null = every library. See access.ts. */
   libraryIds: string[] | null;
   /** For a managed profile: the account it lives under (profiles.ts). */
-  parentId?: string | null };
+  parentId?: string | null;
+  /** Playback rules as stored for this person, and for a managed profile its account's. Read them through policyOf (playback-policy.ts). */
+  playback?: StoredPolicy; accountPlayback?: StoredPolicy | null };
 
 /** Emits session/user authorization invalidations so long-lived SSE streams terminate immediately on logout or role changes. */
 export const authEvents = new EventEmitter();
@@ -187,8 +190,9 @@ async function redeemInvite(db: pg.Pool, token: string, create: (c: Q, inv: { em
     const { rows: [inv] } = await c.query<{
       id: string; email: string | null; roles: string[]; accessDays: number | null;
       plexLibraries: string[]; plexAccessExpiresAt: Date | null; plexAccessRevokedAt: Date | null; note: string | null;
+      libraryIds: string[] | null; playback: StoredPolicy;
     }>(
-      `select id, email, roles, access_days as "accessDays", plex_libraries as "plexLibraries",
+      `select id, email, roles, access_days as "accessDays", plex_libraries as "plexLibraries", library_ids as "libraryIds", playback,
               plex_access_expires_at as "plexAccessExpiresAt", plex_access_revoked_at as "plexAccessRevokedAt", note
        from invite where token_hash = $1 and used_at is null and expires_at > now() for update`,
       [hashToken(token)],
@@ -196,6 +200,15 @@ async function redeemInvite(db: pg.Pool, token: string, create: (c: Q, inv: { em
     if (!inv) { await c.query('rollback'); return undefined; }
     const id = await create(c, inv);
     await c.query(`update invite set used_at = now(), used_by = $2 where id = $1`, [inv.id, id]);
+    // The invitation's libraries and playback rules go to the account it made. An account that was already here
+    // (the invite only linked a sign-in to it) keeps what it had: `created_at = now()` is true only inside this transaction.
+    const { rowCount: isNew } = await c.query(`update app_user set playback = $2 where id = $1 and created_at = now() and not ('admin' = any (roles))`, [id, JSON.stringify(inv.playback ?? {})]);
+    if (isNew && inv.libraryIds) {
+      // Libraries removed since the invitation was written are skipped: fewer libraries, never more.
+      const { rows } = await c.query<{ id: string }>(`select id from library where id = any ($1::uuid[])`, [inv.libraryIds]);
+      const saved = await setLibraryAccess(c, id, 'selected', rows.map((r) => r.id));
+      if (saved !== 'ok') throw new Error(`The invitation's libraries could not be applied: ${saved}`); // rolls back: never an account with more than it was invited to
+    }
     if ((inv.accessDays && inv.accessDays > 0) || inv.plexAccessExpiresAt) {
       const targetEmail = inv.plexLibraries.length > 0 ? inv.email : null;
       await c.query(
@@ -260,11 +273,12 @@ async function fetchJellyfinAvatarDataUrl(jf: JellyfinServer, userId: string): P
 
 /** The libraries a 'selected' account may see ([] when none are granted), null for 'all'. `u` is the app_user alias, with its dot. */
 // A managed profile never sees more than its account: when either is limited, the result is the libraries both may see.
-const libraryIdsSql = (u = 'app_user.') => `(case when ${u}library_access = 'selected' or exists (select 1 from app_user pa where pa.id = ${u}parent_id and pa.library_access = 'selected')
+const limitsSql = (u = 'app_user.') => `(case when ${u}library_access = 'selected' or exists (select 1 from app_user pa where pa.id = ${u}parent_id and pa.library_access = 'selected')
   then coalesce((select array_agg(l.id::text) from library l where not exists (
     select 1 from app_user lim where lim.id in (${u}id, ${u}parent_id) and lim.library_access = 'selected'
-      and not exists (select 1 from user_library ul where ul.user_id = lim.id and ul.library_id = l.id))), '{}') end) as "libraryIds", ${u}parent_id as "parentId"`;
-export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota, ${libraryIdsSql()}`;
+      and not exists (select 1 from user_library ul where ul.user_id = lim.id and ul.library_id = l.id))), '{}') end) as "libraryIds", ${u}parent_id as "parentId",
+  ${u}playback, (select pa.playback from app_user pa where pa.id = ${u}parent_id and not ('admin' = any (pa.roles))) as "accountPlayback"`;
+export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota, ${limitsSql()}`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
   // 1. Mobile Bearer device token (`Authorization: Bearer <accessToken>`).
@@ -285,9 +299,11 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
       quota: Record<string, { limit: number; days: number }> | null;
       libraryIds: string[] | null;
       parentId: string | null;
+      playback: StoredPolicy | null;
+      accountPlayback: StoredPolicy | null;
     }>(
       `select d.id as "deviceId", d.user_id as "userId",
-              u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota, ${libraryIdsSql('u.')}
+              u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota, ${limitsSql('u.')}
          from mobile_device d
          left join app_user u on u.id = d.user_id
         where d.access_token_hash = $1
@@ -314,6 +330,8 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
       quota: row.quota ?? {},
       libraryIds: row.libraryIds,
       parentId: row.parentId,
+      playback: row.playback ?? {},
+      accountPlayback: row.accountPlayback,
     };
   }
 
@@ -336,7 +354,7 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
   const cookie = sessionCookie(req);
   if (!cookie) return undefined;
   const tokenHash = hashToken(cookie);
-  const u = (await db.query<User>(`select u.id, u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota, ${libraryIdsSql('u.')} from session s join app_user u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`, [tokenHash])).rows[0];
+  const u = (await db.query<User>(`select u.id, u.username, u.email, u.roles, u.avatar, u.rating_cap as "ratingCap", u.quota, ${limitsSql('u.')} from session s join app_user u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`, [tokenHash])).rows[0];
   if (u) req.sessionTokenHash = tokenHash;
   return u;
 }
@@ -388,7 +406,8 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
         || (/^\/api\/music\/playlists(\/|$)/.test(path) && path !== '/api/music/playlists/import')
         || (req.method === 'POST' && /^\/api\/music\/albums\/[^/]+\/upgrade-lossless$/.test(path) && can(req.user, 'request'))
         || (req.method === 'POST' && path === '/api/music/playlists/import' && can(req.user, 'request'))
-        || (req.method === 'POST' && /^\/api\/music\/(autoplay\/next|dj\/(session|smart-shuffle)|sonic\/(adventure|vibe))$/.test(path));
+        || (req.method === 'POST' && /^\/api\/music\/(autoplay\/next|dj\/(session|smart-shuffle)|sonic\/(adventure|vibe))$/.test(path))
+        || (req.method === 'DELETE' && req.routeOptions.url === '/api/library/:id' && can(req.user, 'delete')); // the handler checks they may see the title
       if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
     }
     // Someone limited to chosen libraries reaches only the routes access.ts lists.
@@ -399,6 +418,10 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
         return reply.code(403).send({ error: 'Your account does not have access to this' });
       }
     }
+    // Playback rules (playback-policy.ts): every route that plays or downloads is held to them here.
+    const kind = policyKindOf(req.method, req.routeOptions.url ?? path);
+    const refusal = kind && playbackRefusal(req, req.user, { kind });
+    if (refusal) return reply.code(403).send({ error: refusal, code: 'playback-policy' });
     // A title or file named in the path is checked here for anyone with a limit (libraries or rating), before any
     // handler runs. Unknown and forbidden ids answer alike (404).
     if (scopeFor(req.user)) {
@@ -633,15 +656,17 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   // ---------- Invites ----------
   const adminOnly = (req: FastifyRequest, reply: FastifyReply) => (can(req.user, 'admin') ? undefined : reply.code(403).send({ error: 'Only an admin can change this' }));
   app.get('/api/invites', async (req, reply) => adminOnly(req, reply) ?? (await db.query(
-    `select i.id, i.email, i.note, i.roles, i.plex_libraries as "plexLibraries", i.access_days as "accessDays", i.expires_at as "expiresAt", i.used_at as "usedAt", u.username as "usedBy", i.created_at as "createdAt"
+    `select i.id, i.email, i.note, i.roles, i.library_ids as "libraryIds", i.playback, i.plex_libraries as "plexLibraries", i.access_days as "accessDays", i.expires_at as "expiresAt", i.used_at as "usedAt", u.username as "usedBy", i.created_at as "createdAt"
        from invite i left join app_user u on u.id = i.used_by order by i.created_at desc`,
   )).rows);
-  app.post<{ Body: { email?: string; note?: string; roles?: string[]; days?: number; accessDays?: number; send?: boolean; baseUrl?: string; plexLibraries?: string[] } }>('/api/invites', {
+  app.post<{ Body: { email?: string; note?: string; roles?: string[]; days?: number; accessDays?: number; send?: boolean; baseUrl?: string; plexLibraries?: string[]; libraryIds?: string[]; playback?: StoredPolicy } }>('/api/invites', {
     schema: { body: { type: 'object', additionalProperties: false, properties: {
       email: { type: 'string', maxLength: 200 }, note: { type: 'string', maxLength: 200 }, roles: { type: 'array', items: { type: 'string' } }, days: { type: 'integer', minimum: 1, maximum: 90 },
       accessDays: { type: 'integer', minimum: 1, maximum: 365 },
       send: { type: 'boolean' }, baseUrl: { type: 'string', maxLength: 500, pattern: '^https?://' },
       plexLibraries: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 20 } },
+      // What the new account starts with: the libraries it may see (left out = every library) and its playback rules.
+      libraryIds: { type: 'array', maxItems: 500, uniqueItems: true, items: { type: 'string', format: 'uuid' } }, playback: policySchema,
     } } },
   }, async (req, reply) => {
     // Emailing it goes through an email channel set up under Notifications.
@@ -650,14 +675,21 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     if (req.body.send && !mailer) return reply.code(400).send({ error: 'Set up an email channel under Notifications first, so MUSE can send email.' });
     const plexLibraries = [...new Set(req.body.plexLibraries ?? [])];
     if (plexLibraries.length && !req.body.email) return reply.code(400).send({ error: 'Add their email address: Plex sends its invite there.' });
+    const libraryIds = req.body.libraryIds ?? null;
+    const rules = cleanPolicy(req.body.playback ?? {});
+    if (typeof rules === 'string') return reply.code(400).send({ error: rules });
+    if (libraryIds && (req.body.roles ?? []).includes('admin')) return reply.code(400).send({ error: 'Admins always see every library' });
+    if (libraryIds?.length && (await db.query(`select 1 from library where id = any ($1::uuid[])`, [libraryIds])).rowCount !== libraryIds.length) {
+      return reply.code(400).send({ error: 'One of those libraries does not exist' });
+    }
     const token = randomBytes(24).toString('base64url');
     const accessDays = req.body.accessDays ?? null;
     const grantExpiryDays = plexLibraries.length > 0 && accessDays && accessDays > 0 ? accessDays : null;
     const { rows: [inv] } = await db.query<{ id: string; expiresAt: string }>(
-      `insert into invite (token_hash, email, note, roles, plex_libraries, access_days, plex_access_expires_at, created_by, expires_at)
-       values ($1, $2, $3, $4, $5, $6, case when $9::int is not null then now() + make_interval(days => $9) else null end, $7, now() + make_interval(days => $8))
+      `insert into invite (token_hash, email, note, roles, plex_libraries, access_days, plex_access_expires_at, created_by, expires_at, library_ids, playback)
+       values ($1, $2, $3, $4, $5, $6, case when $9::int is not null then now() + make_interval(days => $9) else null end, $7, now() + make_interval(days => $8), $10, jsonb_strip_nulls($11::jsonb))
        returning id, expires_at as "expiresAt"`,
-      [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], plexLibraries, accessDays, req.user?.id ?? null, req.body.days ?? 7, grantExpiryDays],
+      [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], plexLibraries, accessDays, req.user?.id ?? null, req.body.days ?? 7, grantExpiryDays, libraryIds, JSON.stringify(rules)],
     );
     // Plex access with the invite: plex.tv emails them its own invite to the server, for these libraries.
     if (plexLibraries.length) {
@@ -853,6 +885,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
     if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
+    // A Plex Home profile is a separate account here, without this person's playback rules: not a way around them.
+    if (Object.keys(req.user.playback ?? {}).length) return reply.code(403).send({ error: 'Your account has playback limits, so it cannot switch to a Plex Home profile here.' });
     const rate = pinLimiter.check(`plex-home:${req.user.id}:${authClientIp(req)}`);
     const userRate = pinLimiter.check(`plex-home-user:${req.user.id}`);
     if (!rate.allowed || !userRate.allowed) {
@@ -1198,7 +1232,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   });
 
   // ---------- Profile and users ----------
-  app.get('/api/me', async (req) => req.user ?? null);
+  // `playback` here is what applies to them now (a managed profile's is already merged with its account's).
+  app.get('/api/me', async (req) => (req.user ? { ...req.user, playback: policyOf(req.user), accountPlayback: undefined } : null));
   /** A fresh personal API key, shown once. */
   app.post('/api/me/api-key', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
@@ -1219,26 +1254,30 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
             (select count(*) from request r where r.user_id = app_user.id)::int as requests from app_user order by created_at`,
   )).rows);
 
-  const userBody = { type: 'object', additionalProperties: false, properties: { username: { type: 'string', minLength: 1 }, email: { type: ['string', 'null'] }, password: { type: 'string', minLength: 8 }, roles: { type: 'array', items: { type: 'string' } }, ratingCap: { type: ['string', 'null'] }, quota: { type: 'object' } } } as const;
+  const userBody = { type: 'object', additionalProperties: false, properties: { username: { type: 'string', minLength: 1 }, email: { type: ['string', 'null'] }, password: { type: 'string', minLength: 8 }, roles: { type: 'array', items: { type: 'string' } }, ratingCap: { type: ['string', 'null'] }, quota: { type: 'object' }, playback: policySchema } } as const;
   // Profile pictures: an image the browser has already shrunk (a data URL), or a web address. Linked accounts: their ID there, or null to unlink.
   const avatar = { type: ['string', 'null'], maxLength: 200_000, pattern: '^(data:image/(png|jpeg|webp);base64,|https://)' } as const;
   // Library access: 'all' (every library, including ones added later) or 'selected' with the list in libraryIds.
   const libraryAccess = { libraryAccess: { enum: ['all', 'selected'] }, libraryIds: { type: 'array', maxItems: 500, uniqueItems: true, items: { type: 'string', format: 'uuid' } } } as const;
   const patchBody = { ...userBody, properties: { ...userBody.properties, ...libraryAccess, avatar, plexId: { type: ['string', 'null'], maxLength: 40 }, jellyfinId: { type: ['string', 'null'], maxLength: 64 } } } as const;
-  app.post<{ Body: { username: string; email?: string; password?: string; roles?: string[]; ratingCap?: string; quota?: object } }>('/api/users', { schema: { body: { ...userBody, required: ['username'] } } }, async (req, reply) => {
+  app.post<{ Body: { username: string; email?: string; password?: string; roles?: string[]; ratingCap?: string; quota?: object; playback?: StoredPolicy } }>('/api/users', { schema: { body: { ...userBody, required: ['username'] } } }, async (req, reply) => {
     const b = req.body;
+    const rules = cleanPolicy(b.playback ?? {});
+    if (typeof rules === 'string') return reply.code(400).send({ error: rules });
     try {
-      const { rows: [u] } = await db.query(`insert into app_user (username, email, password_hash, roles, rating_cap, quota) values ($1, $2, $3, $4, $5, $6) returning id`,
-        [b.username, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? ['request', 'create_issues'], b.ratingCap ?? null, b.quota ?? {}]);
+      const { rows: [u] } = await db.query(`insert into app_user (username, email, password_hash, roles, rating_cap, quota, playback) values ($1, $2, $3, $4, $5, $6, jsonb_strip_nulls($7::jsonb)) returning id`,
+        [b.username, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? ['request', 'create_issues'], b.ratingCap ?? null, b.quota ?? {}, JSON.stringify(rules)]);
       return reply.code(201).send(u);
     } catch (e) {
       if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: 'That username is taken.' });
       throw e;
     }
   });
-  type UserPatch = { libraryAccess?: 'all' | 'selected'; libraryIds?: string[]; username?: string; email?: string | null; password?: string; roles?: string[]; ratingCap?: string | null; quota?: object; avatar?: string | null; plexId?: string | null; jellyfinId?: string | null };
+  type UserPatch = { playback?: StoredPolicy; libraryAccess?: 'all' | 'selected'; libraryIds?: string[]; username?: string; email?: string | null; password?: string; roles?: string[]; ratingCap?: string | null; quota?: object; avatar?: string | null; plexId?: string | null; jellyfinId?: string | null };
   app.patch<{ Params: { id: string }; Body: UserPatch }>('/api/users/:id', { schema: { body: patchBody } }, async (req, reply) => {
     const b = req.body;
+    const rules = b.playback === undefined ? null : cleanPolicy(b.playback);
+    if (typeof rules === 'string') return reply.code(400).send({ error: rules });
     if (b.roles && !b.roles.includes('admin') && req.user?.id === req.params.id) return reply.code(400).send({ error: 'You can’t remove your own admin role' });
     if (b.plexId === null || b.jellyfinId === null) {
       const { rows: [u] } = await db.query<{ n: number }>(
@@ -1261,10 +1300,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       const r = await c.query(
         `update app_user set username = coalesce($2, username), email = case when $3 then $4 else email end, password_hash = coalesce($5, password_hash),
            roles = coalesce($6, roles), rating_cap = case when $7 then $8 else rating_cap end, quota = coalesce($9, quota),
-           avatar = case when $10 then $11 else avatar end, plex_id = case when $12 then $13 else plex_id end, jellyfin_id = case when $14 then $15 else jellyfin_id end
+           avatar = case when $10 then $11 else avatar end, plex_id = case when $12 then $13 else plex_id end, jellyfin_id = case when $14 then $15 else jellyfin_id end,
+           playback = case when $16::jsonb is null then playback else jsonb_strip_nulls(playback || $16::jsonb) end
          where id = $1`,
         [req.params.id, b.username ?? null, b.email !== undefined, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? null, b.ratingCap !== undefined, b.ratingCap ?? null, b.quota ?? null,
-          b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null],
+          b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null, rules ? JSON.stringify(rules) : null],
       );
       // A managed profile's limit is never looser than its account's: tightening the account tightens them too.
       const clamped: string[] = [];

@@ -19,7 +19,7 @@ export type CapabilityProfile = {
  * `remux` (new container, streams copied), `audio` (re-encode sound only) or `video` (re-encode the picture).
  */
 export type DecisionReason = {
-  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track';
+  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'bitrate-limit';
   needs: 'remux' | 'audio' | 'video';
   streamIndex?: number;
   message: string;

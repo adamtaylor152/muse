@@ -1,6 +1,7 @@
 // Music Power Suite: Release Radar, Music Health Audit, Auto-Tag/Cover/Lyrics Post-Processing,
 // Smart Single→Album Folding, Playlist Import (M3U/Text/URL), ListenBrainz Scrobbling,
 // Media Server Playlist Sync (Plex/Jellyfin/Navidrome), and Music Stats.
+import { policyOf } from './playback-policy.ts';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
@@ -1682,6 +1683,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
       format: req.query.format,
       bitrate: req.query.bitrate,
       offsetSec: req.query.offset,
+      noConvert: !policyOf(req.user).transcode,
     });
   });
 

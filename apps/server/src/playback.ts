@@ -9,6 +9,7 @@ import { enqueue } from './jobs.ts';
 import { refreshPlaysSoon } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
+import { streamLimitRefusal } from './playback-policy.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
 export type PlaybackSession = {
@@ -102,7 +103,7 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
 }
 
 /** Ends the open sessions matching `where` (over `s`), each with its stopped event as of `at`. */
-async function endSessions(db: pg.Pool, where: string, args: unknown[], at: 'now()' | 's.updated_at'): Promise<number> {
+async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unknown[], at: 'now()' | 's.updated_at'): Promise<number> {
   const { rowCount } = await db.query(
     `with upd as (
        update playback_session s set state = 'stopped', stopped_at = ${at}, event_at = now()
@@ -111,7 +112,7 @@ async function endSessions(db: pg.Pool, where: string, args: unknown[], at: 'now
      select 1 from upd`,
     args,
   );
-  if (rowCount) await refreshPlaysSoon(db);
+  if (rowCount) await refreshPlaysSoon(db as pg.Pool); // only queries; inside a transaction it is queued with it
   return rowCount ?? 0;
 }
 
@@ -119,7 +120,7 @@ async function endSessions(db: pg.Pool, where: string, args: unknown[], at: 'now
  * Ends sessions whose player went quiet, as of its last report, so they do not sit in Now Playing or count as watching.
  * Also drops sessions that ended over 30 days ago: their plays live on in play_event.
  */
-export async function reapStalePlayback(db: pg.Pool): Promise<number> {
+export async function reapStalePlayback(db: pg.Pool | pg.PoolClient): Promise<number> {
   await db.query(`delete from playback_session where stopped_at < now() - interval '30 days'`);
   return endSessions(db, `s.updated_at < now() - make_interval(secs => $1)`, [STALE_AFTER_SEC], 's.updated_at');
 }
@@ -162,22 +163,43 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (b.unitId && !file.unitId) return reply.code(400).send({ error: 'That episode or track is not in this file' });
     const duration = file.durationMs && file.durationMs < 2_000_000_000 ? Math.round(file.durationMs) : b.durationMs ?? null;
     const d = b.device ?? {};
-    // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
-    if (d.id) await endSessions(db, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, d.id], 'now()');
-    await reapStalePlayback(db);
-    const { rows: [open] } = await db.query<{ n: number }>(`select count(*)::int as n from playback_session where user_id = $1 and stopped_at is null`, [req.user.id]);
-    if (open!.n >= MAX_OPEN_SESSIONS) return reply.code(429).send({ error: 'Too many playback sessions are open. Stop one first.' });
-    const player = { id: d.id, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip };
-    const { rows: [s] } = await db.query<PlaybackSession>(
-      `with ins as (
-         insert into playback_session (user_id, file_id, work_id, unit_id, state, position_ms, duration_ms, decision, audio_stream_idx, subtitle_stream_idx, player)
-         values ($1, $2, $3, $4, $5, least($6::int, coalesce($7::int, 2147483647)), $7, $8, $9, $10, $11)
-         returning *
-       ), ev as (${eventInsert('ins', 'true', 'now()')})
-       select ${cols('')} from ins`,
-      [req.user.id, b.fileId, file.workId, file.unitId, b.state ?? 'playing', b.positionMs ?? 0, duration, b.decision ?? 'direct play',
-        b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player)],
-    );
+    const deviceId = d.id || undefined; // an empty id is no id
+    const player = { id: deviceId, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip };
+    // Counting, replacing the player's earlier session and adding the new one happen under one lock per household,
+    // so two starts in the same instant cannot both slip under a limit on streams at once.
+    const c = await db.connect();
+    let s: PlaybackSession | undefined;
+    try {
+      await c.query('begin');
+      await c.query(`select pg_advisory_xact_lock(hashtext('streams:' || $1))`, [req.user.parentId ?? req.user.id]);
+      await reapStalePlayback(c);
+      // The person's limit (playback-policy.ts), checked before anything is ended: a refused start changes nothing.
+      const limit = await streamLimitRefusal(c, req.user, deviceId);
+      // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
+      if (!limit && deviceId) await endSessions(c, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, deviceId], 'now()');
+      const { rows: [open] } = await c.query<{ n: number }>(`select count(*)::int as n from playback_session where user_id = $1 and stopped_at is null`, [req.user.id]);
+      const refusal = limit ? { error: limit, code: 'stream-limit' } : open!.n >= MAX_OPEN_SESSIONS ? { error: 'Too many playback sessions are open. Stop one first.' } : undefined;
+      if (refusal) {
+        await c.query('commit'); // keeps the reaping
+        return reply.code(429).send(refusal);
+      }
+      ({ rows: [s] } = await c.query<PlaybackSession>(
+        `with ins as (
+           insert into playback_session (user_id, file_id, work_id, unit_id, state, position_ms, duration_ms, decision, audio_stream_idx, subtitle_stream_idx, player)
+           values ($1, $2, $3, $4, $5, least($6::int, coalesce($7::int, 2147483647)), $7, $8, $9, $10, $11)
+           returning *
+         ), ev as (${eventInsert('ins', 'true', 'now()')})
+         select ${cols('')} from ins`,
+        [req.user.id, b.fileId, file.workId, file.unitId, b.state ?? 'playing', b.positionMs ?? 0, duration, b.decision ?? 'direct play',
+          b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player)],
+      ));
+      await c.query('commit');
+    } catch (e) {
+      await c.query('rollback').catch(() => undefined);
+      throw e;
+    } finally {
+      c.release();
+    }
     return reply.code(201).send(s);
   });
 
