@@ -1,5 +1,6 @@
 // Settings: one list of pages on the left, one page on the right. Each page's body lives in ./settings/.
 import { Dashboard } from './settings/dashboard.tsx';
+import { HomeRows } from './settings/home.tsx';
 import { PlayerSettings } from './settings/player.tsx';
 import { AudioSubtitleSettings } from './settings/audio-subtitles.tsx';
 import { TranscoderSettings } from './settings/transcoder.tsx';
@@ -93,6 +94,7 @@ const BODY: Record<SectionId, () => ReactNode> = {
   health: SystemHealthPanel,
   backup: Backup,
   network: Network,
+  home: HomeRows,
   profiles: Profiles,
   account: Account,
 };

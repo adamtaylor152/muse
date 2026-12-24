@@ -15,6 +15,9 @@ import { canAccessFile, canAccessWork, canUseMusic, capLabel, cleanParental, idC
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** How invites are emailed (tests swap it). */
+/** The rows of Home a person can reorder or turn off. What each one shows is the web app's business. */
+export const HOME_SECTIONS = ['continue', 'upnext', 'foryou', 'downloading', 'watchlist', 'recommended', 'collections', 'recent', 'films', 'shows', 'discover'] as const;
+
 export const mail = { send: (o: MailOptions) => sendMail(o) };
 
 const scrypt = promisify(scryptCb) as (pw: string, salt: Buffer, len: number) => Promise<Buffer>;
@@ -1558,6 +1561,20 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   app.get('/api/me/views', async (req) => (await getSetting(db, `views:${req.user?.id ?? 'setup'}`)) ?? []);
   app.put<{ Body: unknown[] }>('/api/me/views', { schema: { body: { type: 'array', maxItems: 50, items: { type: 'object', required: ['name', 'filters'], properties: { name: { type: 'string', minLength: 1, maxLength: 60 }, type: { type: 'string' }, filters: { type: 'object' } } } } } }, async (req) => {
     await setSetting(db, `views:${req.user?.id ?? 'setup'}`, req.body);
+    return { ok: true };
+  });
+
+  /** This person's Home: the rows in their order, and the ones they turned off. Null until they change something, so Home is the usual one. */
+  app.get('/api/me/home', async (req) => (await getSetting(db, `home:${req.user?.id ?? 'setup'}`)) ?? null);
+  app.put<{ Body: { order: string[]; hidden: string[] } }>('/api/me/home', { schema: { body: { type: 'object', required: ['order', 'hidden'], additionalProperties: false, properties: {
+    order: { type: 'array', maxItems: HOME_SECTIONS.length, uniqueItems: true, items: { enum: [...HOME_SECTIONS] } },
+    hidden: { type: 'array', maxItems: HOME_SECTIONS.length, uniqueItems: true, items: { enum: [...HOME_SECTIONS] } },
+  } } } }, async (req) => {
+    await setSetting(db, `home:${req.user?.id ?? 'setup'}`, req.body);
+    return req.body;
+  });
+  app.delete('/api/me/home', async (req) => {
+    await db.query(`delete from setting where key = $1`, [`home:${req.user?.id ?? 'setup'}`]);
     return { ok: true };
   });
 
