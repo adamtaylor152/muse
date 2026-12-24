@@ -263,29 +263,36 @@ export async function streamLimitRefusal(db: pg.Pool | pg.PoolClient, user: (Hol
 export const hasStreamLimit = (user: Holder | undefined | null): boolean =>
   !!user && !user.roles.includes('admin') && (user.playback?.maxStreams ?? user.accountPlayback?.maxStreams ?? null) != null;
 
-/** How long a file may be read before a playback session has to be playing it: a player fills its buffer before the viewer presses play. */
+/** How long a title may be read before a playback session has to be playing it: a player fills its buffer before the viewer presses play. */
 export const UNCOUNTED_MS = 5 * 60_000;
+/** After this long with nothing read, the next reading is a new one. */
 const FORGET_MS = 30 * 60_000;
-const firstRead = new Map<string, number>(); // person and file -> when they first read it without a session
+const MOST_READINGS = 10_000;
+const readings = new Map<string, { first: number; last: number }>(); // household and title -> the reading under way without a session
 
 /**
- * The limit on streams at once is counted in playback sessions, so for a person who has one, a file's bytes are for
- * a session: without one playing it they stop after UNCOUNTED_MS. A player that never reports is then not a way round
- * the limit. Undefined when the bytes may go out; otherwise the answer to send.
+ * The limit on streams at once is counted in playback sessions, so for a person who has one, a title's bytes (the
+ * file, or a converted stream of it) are for a session: without one playing the file they stop after UNCOUNTED_MS.
+ * A player that never reports is then not a way round the limit. The time is kept for the household and the title,
+ * so another profile, another version of the film or another converted stream does not start it again.
+ * Undefined when the bytes may go out; otherwise the answer to send.
  */
-export async function uncountedStreamRefusal(db: pg.Pool, user: (Holder & Pick<User, 'id'>) | undefined | null, fileId: string, now = Date.now()): Promise<{ error: string; code: 'no-session' } | undefined> {
+export async function uncountedStreamRefusal(
+  db: pg.Pool, user: (Holder & Pick<User, 'id'> & { parentId?: string | null }) | undefined | null, file: { id: string; workId: string }, now = Date.now(),
+): Promise<{ error: string; code: 'no-session' } | undefined> {
   if (!hasStreamLimit(user)) return undefined;
-  const key = `${user!.id}:${fileId}`;
-  const first = firstRead.get(key);
-  if (first == null || now - first > FORGET_MS) {
+  const key = `${user!.parentId ?? user!.id}:${file.workId}`;
+  let reading = readings.get(key);
+  if (!reading || now - reading.last > FORGET_MS) {
     // ponytail: one map in memory, forgotten on restart (a restart gives everyone the buffering time again).
-    if (firstRead.size >= 10_000) for (const [k, at] of firstRead) if (now - at > FORGET_MS || firstRead.size >= 10_000) firstRead.delete(k);
-    firstRead.delete(key);
-    firstRead.set(key, now);
-    return undefined;
+    if (readings.size >= MOST_READINGS) for (const [k, r] of readings) if (now - r.last > FORGET_MS) readings.delete(k);
+    reading = { first: now, last: now };
+    // Full of readings still under way: no time without a session for this one, rather than forgetting someone else's.
+    if (readings.size < MOST_READINGS) readings.set(key, reading); else reading.first = -Infinity;
   }
-  if (now - first <= UNCOUNTED_MS) return undefined;
-  const playing = () => db.query(`select 1 from playback_session where user_id = $1 and file_id = $2 and stopped_at is null limit 1`, [user!.id, fileId]).then((r) => !!r.rowCount);
+  reading.last = Math.max(reading.last, now);
+  if (now - reading.first <= UNCOUNTED_MS) return undefined;
+  const playing = () => db.query(`select 1 from playback_session where user_id = $1 and file_id = $2 and stopped_at is null limit 1`, [user!.id, file.id]).then((r) => !!r.rowCount);
   // A player asks for more of the file in the same instant it starts its session: give the session a moment to land.
   for (let i = 0; i < 3; i++) {
     if (await playing()) return undefined;
@@ -293,6 +300,9 @@ export async function uncountedStreamRefusal(db: pg.Pool, user: (Holder & Pick<U
   }
   return { error: 'Start a playback session for this file to keep playing it.', code: 'no-session' };
 }
+
+/** How often a response already being sent is checked against the rule above. */
+export const UNCOUNTED_CHECK_MS = 60_000;
 
 export type PolicedDecision = PlaybackDecision & {
   /** Null when this person may play it this way; otherwise why not, in words for them. */
