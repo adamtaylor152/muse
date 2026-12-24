@@ -58,6 +58,22 @@ function probe(ffmpeg: string, h: Hardware): Promise<string | null> {
   });
 }
 
+/**
+ * Two seconds of a 720p test pattern through one encoder (null: software, with the arguments given), timed. For the
+ * self-test on Settings, Transcoder: the same encoder arguments as a real stream.
+ */
+export function testEncode(id: HardwareId | null, software: string[], ffmpeg = resolveBin('ffmpeg')): Promise<{ error: string | null; fps: number | null }> {
+  const h = id ? HARDWARE[id] : null;
+  const args = ['-nostdin', '-v', 'error', ...(h?.input() ?? []), '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24:duration=2', '-vf', h?.filter ?? 'format=yuv420p', ...(h ? h.output(4000) : software), '-f', 'null', '-'];
+  const began = performance.now();
+  return new Promise((done) => {
+    // The speed counts starting ffmpeg and the encoder too, so it is a floor, not a benchmark.
+    execFile(ffmpeg, args, { timeout: 30_000, killSignal: 'SIGKILL' }, (err, _out, stderr) => done(err
+      ? { error: (stderr.trim().split('\n').pop() || err.message).slice(0, 300), fps: null }
+      : { error: null, fps: Math.round(48_000 / (performance.now() - began)) }));
+  });
+}
+
 /** Every encoder this platform could have, tried once. MUSE_HARDWARE_ENCODERS=off skips the lot (software only). */
 export async function detectHardware(ffmpeg = resolveBin('ffmpeg')): Promise<Detected[]> {
   const found: Detected[] = [];

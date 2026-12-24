@@ -1,6 +1,6 @@
 // The Settings map: every page, grouped by what an admin is doing. The shell, the search box and the phone list all read this.
 // A new page is one entry here plus its body in settings.tsx. Pages planned next and where they go:
-// Transcoder, Playback defaults → Playback.
+// Playback defaults → Playback.
 
 export type SettingsPage = {
   id: string;
@@ -28,6 +28,7 @@ export const GROUPS = [
     { id: 'player', label: 'Player', description: 'How Muse 360 plays films and shows for you.', member: true },
     { id: 'audio', label: 'Audio and subtitles', description: 'Your own choices for sound, subtitles and quality. Every device you sign in on follows them.', panels: ['Audio and subtitles', 'Quality', 'Next episode and skipping'], member: true },
     { id: 'watching', label: 'Watched and resume', description: 'When a film or episode Muse 360 plays counts as watched, and when it joins and leaves Continue watching.' },
+    { id: 'transcoder', label: 'Transcoder', description: 'How Muse 360 converts a film or show for a device that cannot play it as it is.', panels: ['Converting', 'Temporary files'] },
     { id: 'streams', label: 'Stream rules', description: 'Limits and alerts for what people play on your media servers.' },
     { id: 'directplay', label: 'Direct play', description: 'Find files that force your media server to transcode, and fix them.' },
   ]],
