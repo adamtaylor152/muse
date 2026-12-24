@@ -8,8 +8,10 @@ import { canDo, useMe } from './auth.tsx';
 import { img, useImageFailed } from './data.ts';
 import { toast } from './library.ts';
 import { Logo } from './logo.tsx';
+import { formatTrackContext } from './music-player-helpers.ts';
 import {
   addToMusicQueue,
+  ArtistCreditsLinks,
   formatQualityLabel,
   isTrackLiked,
   PlayerLyricsDrawer,
@@ -1506,9 +1508,7 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
                   cur.artist
                 ) : (
                   <>
-                    <button type="button" className="player-meta-link" title={`Go to artist: ${cur.artist}`} onClick={() => void goTo(cur, 'artist')}>
-                      {cur.artist}
-                    </button>
+                    <ArtistCreditsLinks track={cur} />
                     {cur.album && (
                       <>
                         {' · '}
@@ -1517,6 +1517,7 @@ function StudioRightPanel({ onClose }: { onClose: () => void }) {
                         </button>
                       </>
                     )}
+                    {formatTrackContext(cur) ? ` · ${formatTrackContext(cur)}` : ''}
                   </>
                 )}
               </small>
