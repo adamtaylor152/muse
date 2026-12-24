@@ -9,7 +9,7 @@ import { enqueue, logActivity } from './jobs.ts';
 import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, refreshPlaysSoon } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
-import { streamLimitRefusal } from './playback-policy.ts';
+import { HOURS_OVER, streamLimitRefusal, withinHours } from './playback-policy.ts';
 import type { Transcoder } from './transcode.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
@@ -311,8 +311,16 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     }
     r = { ...r, ...(stream ? recorded(stream) : r.decision === 'direct play' ? { decisionReasons: [] } : {}) };
     // An admin ending someone else's playback can say why; the viewer's player gets it with its next report.
-    const s = await reportPlayback(db, req.params.id, admin ? null : req.user.id, r, admin && message ? { message, by: req.user.id } : undefined);
+    let s = await reportPlayback(db, req.params.id, admin ? null : req.user.id, r, admin && message ? { message, by: req.user.id } : undefined);
     if (!s) return reply.code(404).send({ error: 'Playback session not found' });
+    // Hours are looked at on every report, not only when a stream is asked for: something started inside the hours
+    // ends when they do. The report is taken first, so where they got to is kept; then the session and its converted
+    // stream end, and the player hears why with this answer (409, session-ended) and stops.
+    if (!s.ended && r.state !== 'stopped' && !withinHours(req.user)) {
+      await endSessions(db, `s.id = $1 and s.user_id = $2`, [req.params.id, req.user.id], 'now()', HOURS_OVER);
+      await transcoder?.endSession(req.params.id);
+      s = (await reportPlayback(db, req.params.id, req.user.id, {})) ?? s;
+    }
     if (s.ended) {
       const { ended: _ended, ...session } = s;
       // Stopping twice is fine; anything else on a finished session tells the player to start a new one.

@@ -88,7 +88,8 @@ function SeeRows({ cap, parental, account, save }: {
 }
 
 const DAYS: [number, string, string][] = [[1, 'M', 'Monday'], [2, 'T', 'Tuesday'], [3, 'W', 'Wednesday'], [4, 'T', 'Thursday'], [5, 'F', 'Friday'], [6, 'S', 'Saturday'], [0, 'S', 'Sunday']];
-const hoursOk = (w: Hours) => w.days.length > 0 && !!w.from && !!w.to && w.from < w.to;
+// An end before the start runs past midnight into the next day (the server reads it the same way).
+const hoursOk = (w: Hours) => w.days.length > 0 && !!w.from && !!w.to && w.from !== w.to;
 
 /** The hours someone may play in. Saved as soon as every row makes sense; a half-edited row waits. */
 function HoursEditor({ who, value, save }: { who: string; value: Hours[] | null | undefined; save: (schedule: Hours[] | null) => void }) {
@@ -106,7 +107,7 @@ function HoursEditor({ who, value, save }: { who: string; value: Hours[] | null 
   const typing = (i: number, part: Partial<Hours>) => setRows(withPart(i, part));
   return (
     <>
-      <SettingRow label="Hours" hint={rows ? 'Nothing plays outside these hours, by this server’s clock. An end of 00:00 means midnight; for hours that run past midnight, add a second row.' : undefined}
+      <SettingRow label="Hours" hint={rows ? 'Nothing plays outside these hours, by this server’s clock. An end earlier than the start runs past midnight into the next morning.' : undefined}
         control={(ids) => (
           <select {...ids} value={rows ? 'set' : 'any'} onChange={(e) => change(e.target.value === 'any' ? null : [{ days: [0, 1, 2, 3, 4, 5, 6], from: '07:00', to: '20:00' }])}>
             <option value="any">Any time</option>
@@ -125,11 +126,11 @@ function HoursEditor({ who, value, save }: { who: string; value: Hours[] | null 
               </div>
               <input type="time" aria-label="From" value={w.from} onChange={(e) => typing(i, { from: e.target.value })} onBlur={() => change(rows)} />
               <span className="muted">to</span>
-              <input type="time" aria-label="Until" value={w.to === '24:00' ? '00:00' : w.to} onChange={(e) => typing(i, { to: e.target.value === '00:00' ? '24:00' : e.target.value })} onBlur={() => change(rows)} />
+              <input type="time" aria-label="Until" value={w.to === '24:00' ? '00:00' : w.to} onChange={(e) => typing(i, { to: e.target.value })} onBlur={() => change(rows)} />
               <button type="button" className="pill pill-glass pill-sm" aria-label="Remove these hours" onClick={() => change(rows.filter((_, n) => n !== i))}>Remove</button>
             </div>
           ))}
-          {!rows.every(hoursOk) && <p className="settings-note" role="status">Pick at least one day, and an end later than the start. Not saved yet.</p>}
+          {!rows.every(hoursOk) && <p className="settings-note" role="status">Pick at least one day, and an end that is not the same as the start. Not saved yet.</p>}
           {rows.length < 14 && <div><button type="button" className="pill pill-glass pill-sm" onClick={() => change([...rows, { days: [6, 0], from: '08:00', to: '21:00' }])}>Add more hours</button></div>}
         </div>
       )}
