@@ -1782,6 +1782,21 @@ span.row-poster { display: block; }
 .disk-table .disk-folder > :first-child { flex: none; }
 .disk-table code { min-width: 0; overflow-wrap: anywhere; }
 .data-page .cell-sub { display: block; font-size: 12px; color: var(--muted); }
+/* Settings → Dashboard: plain tables whose rows turn into labelled lines on a phone. */
+.dash-scroll { overflow-x: auto; }
+.dash-table td { vertical-align: top; }
+.dash-table td:first-child { min-width: 160px; overflow-wrap: anywhere; }
+.dash-table a:hover { text-decoration: underline; }
+.dash-table .nowrap, .dash-table th { white-space: nowrap; }
+.dash-table .dash-sub { white-space: normal; }
+.dash-sub { display: block; font-size: 12px; color: var(--muted); }
+.dash-act { text-align: right; white-space: nowrap; }
+.dash-folder { display: flex; align-items: baseline; gap: 8px; }
+.dash-folder code { min-width: 0; overflow-wrap: anywhere; }
+.dash-stop { margin-top: 12px; align-items: end; }
+.dash-stop label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.dash-lines .row { gap: 12px; flex-wrap: wrap; }
+.dash-lines code { overflow-wrap: anywhere; }
 @media (hover: hover) {
   .data-page tbody tr:not(:hover):not(:focus-within) .col-actions > * { opacity: 0; }
 }
@@ -1789,6 +1804,16 @@ span.row-poster { display: block; }
   .data-page th { position: static; }
   .data .col-extra { display: none; }
   .disk-table thead { display: none; }
+  .dash-table thead { display: none; }
+  .dash-table tr { display: block; padding: 10px 0; border-bottom: 1px solid var(--hairline); }
+  .dash-table tr:last-child { border-bottom: 0; }
+  .dash-table td { display: grid; grid-template-columns: 8.5em minmax(0, 1fr); gap: 0 12px; padding: 2px 0; border: 0; text-align: left; }
+  .dash-table td.num { text-align: left; }
+  .dash-table td > * { grid-column: 2; }
+  .dash-table td:first-child { display: block; min-width: 0; font-weight: 500; padding-bottom: 4px; }
+  .dash-table td[data-label]:not(:first-child)::before { content: attr(data-label); grid-column: 1; grid-row: 1 / span 3; color: var(--muted); }
+  .dash-table td:empty { display: none; }
+  .dash-table .dash-act { display: block; text-align: left; padding-top: 6px; }
   .disk-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px 12px; padding: 10px 0; border-bottom: 1px solid var(--hairline); }
   .disk-table td { padding: 0; border: 0; }
   .disk-table td:first-child { grid-column: 1 / -1; }

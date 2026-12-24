@@ -285,6 +285,16 @@ test('Settings, Transcoder: an admin runs the self-test and sees what converted 
     await expect(page.getByRole('combobox', { name: 'Keep behind the viewer' })).toHaveValue('300');
     await page.getByRole('combobox', { name: 'Keep behind the viewer' }).selectOption('60');
     await expect(page.getByRole('combobox', { name: 'Keep behind the viewer' })).toHaveValue('60');
+    // The Dashboard shows the admin a stream that is playing now, how it plays, and lets them end it with a message.
+    const fileId = (await db.query(`select f.id from file f join work w on w.id = f.work_id where w.kind = 'movie' order by w.title limit 1`)).rows[0].id as string;
+    expect((await page.request.post('/api/playback/sessions', { data: { fileId, positionMs: 5000, state: 'playing', decision: 'direct play', device: { id: 'e2e-dashboard', name: 'Front room TV' } } })).status()).toBe(201);
+    await page.goto('/#/settings?s=dashboard');
+    const row = page.locator('#streams').getByRole('row').filter({ hasText: 'Front room TV' });
+    await expect(row).toContainText('Plays as it is');
+    await expect(page.locator('#recent-sign-ins').getByRole('cell', { name: 'Signed in' }).first()).toBeVisible();
+    await row.getByRole('button', { name: /^Stop / }).click();
+    await page.getByRole('button', { name: 'Stop the stream' }).click();
+    await expect(row).toHaveCount(0);
   } finally {
     await db.query(`update app_user set roles = '{request}' where username = $1`, [username]);
     await db.end();

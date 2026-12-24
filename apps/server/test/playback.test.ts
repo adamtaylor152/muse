@@ -153,6 +153,8 @@ test('sessions belong to their user; admins can see and stop them; rating caps a
   assert.equal((await app.inject({ url: `/api/playback/sessions/${s.id}`, headers: users.ben!.headers })).statusCode, 404);
   assert.deepEqual((await app.inject({ url: '/api/playback/sessions?all=true', headers: users.ben!.headers })).json(), [], 'all is for admins');
   assert.deepEqual((await app.inject({ url: '/api/playback/sessions?all=true', headers: users.owner!.headers })).json().map((x: { id: string }) => x.id), [s.id]);
+  // Each carries the file's own bitrate, for the dashboard.
+  assert.ok('kbps' in (await app.inject({ url: '/api/playback/sessions?all=true', headers: users.owner!.headers })).json()[0]);
   assert.equal((await app.inject({ url: `/api/playback/sessions/${s.id}`, headers: users.owner!.headers })).json().id, s.id);
   assert.equal((await post(`/${s.id}/progress`, 'owner', { positionMs: 5 })).statusCode, 404, 'an admin cannot report for someone else');
   assert.equal((await post(`/${s.id}/stop`, 'owner')).json().state, 'stopped');

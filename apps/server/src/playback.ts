@@ -279,8 +279,10 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     await reapStalePlayback(db);
     const everyone = Boolean(req.query.all) && can(req.user, 'admin');
-    return (await db.query<PlaybackSession>(
-      `select ${COLS} from playback_session s where s.stopped_at is null and ($1::uuid is null or s.user_id = $1) order by s.started_at desc`,
+    // `kbps` is the file's own bitrate (its size over its length): what a stream that plays as it is uses.
+    return (await db.query<PlaybackSession & { kbps: number | null }>(
+      `select ${COLS}, (select round(f.size * 8.0 / nullif(s.duration_ms, 0))::int from file f where f.id = s.file_id) as kbps
+         from playback_session s where s.stopped_at is null and ($1::uuid is null or s.user_id = $1) order by s.started_at desc`,
       [everyone ? null : req.user.id],
     )).rows;
   });

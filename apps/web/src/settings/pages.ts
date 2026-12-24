@@ -56,6 +56,7 @@ export const GROUPS = [
     { id: 'import', label: 'Move from another app', description: 'Bring your library, people, history and requests over from the servers and apps you use now.', panels: ['Move from Plex, Jellyfin or Emby', 'Move from Sonarr, Radarr, Lidarr, Seerr or Tautulli'] },
   ]],
   ['System', [
+    { id: 'dashboard', label: 'Dashboard', description: 'What this server is doing now: streams, conversions, scans and tasks, disk space and recent sign-ins.', panels: ['Streams', 'Converting now', 'Scans and background tasks', 'Disk space', 'Recent sign-ins'] },
     { id: 'health', label: 'Health and tasks', description: 'Whether everything Muse 360 depends on is working, and what it is doing in the background.', panels: ['System health', 'Hardlinks and instant moves', 'Recycle bin', 'Background tasks', 'Live logs'] },
     { id: 'network', label: 'Network', description: 'Whether Muse 360 can be reached from outside your home, and how.', panels: ['Remote access', 'Finding this server away from home'] },
     { id: 'backup', label: 'Backup', description: 'Everything Muse 360 knows (library, history, settings and people) in one file. Your media files are not included.' },
