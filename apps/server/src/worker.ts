@@ -46,6 +46,7 @@ import { pruneLibraryImportSessions } from './library-import.ts';
 import { pruneOrphanStagedImports } from './import-queue.ts';
 import { ffprobeAvailable, mediaInfoPatch } from './mediainfo.ts';
 import { indexStreamsJob, probeFileStreams } from './streams.ts';
+import { sweepTrickplay, trickplayEnabled } from './trickplay.ts';
 import { enforcePlaybackPolicy, reapStalePlayback } from './playback.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
@@ -494,7 +495,13 @@ export function coreHandlers(
       await mapFileUnits(db, String(workId));
       if (searchAfter) await enqueue(db, 'search-work', { workId: String(workId) }, { dedupeKey: `search-work:${workId}`, priority: 10 });
     },
-    'index-streams': async () => indexStreamsJob(db),
+    // Scrub previews go after the stream facts they depend on, and only once those are all in.
+    'index-streams': async () => {
+      const more = await indexStreamsJob(db);
+      if (more || !trickplayEnabled() || !(await ffprobeAvailable())) return more;
+      const previews = await sweepTrickplay(db);
+      if (previews.remaining && previews.made > 0) return { rescheduleAfterMs: 1000 };
+    },
     'reap-playback': async () => { await reapStalePlayback(db); await enforcePlaybackPolicy(db); },
     'push-watched': async (payload, meta) => pushWatchedJob(db, f, payload, meta),
     'probe-work': async ({ workId }) => {

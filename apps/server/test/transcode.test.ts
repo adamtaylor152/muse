@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -14,6 +14,8 @@ import { resolveBin } from '../src/bins.ts';
 import { createHardware, detectHardware, testEncode, type Detected } from '../src/hwaccel.ts';
 import { heightFor, type CapabilityProfile } from '../src/playback-decision.ts';
 import { canTonemap, createTranscoder, evenSegments, ffmpegArgs, keyframeSegments, playlist, transcodeRoot, type TranscodePlan } from '../src/transcode.ts';
+import { probeFileStreams } from '../src/streams.ts';
+import { sweepTrickplay, trickplayOf } from '../src/trickplay.ts';
 import { pgsTrack } from '../../../scripts/preview/pgs.ts';
 import { skip as noDb, testDb } from './db.ts';
 
@@ -118,6 +120,7 @@ const users: Record<string, { id: string; headers: { cookie: string } }> = {};
 before(async () => {
   if (skip) return;
   process.env.MUSE_TRANSCODE_DIR = dir = await mkdtemp(join(tmpdir(), 'muse-transcode-test-'));
+  process.env.MUSE_CACHE_DIR = join(dir, 'cache');
   ({ db, drop } = await testDb('transcode'));
   app = buildApp({ db });
   // Test patterns made here. One a browser could play but for its container and sound; one whose picture it cannot play.
@@ -426,6 +429,62 @@ test('HDR is tone-mapped to SDR when the picture is re-encoded, where this ffmpe
   const { stdout } = await run(resolveBin('ffprobe'), ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=pix_fmt,color_transfer,color_primaries', '-of', 'csv=p=0', join(dir, `probe-${t.id}-0.mp4`)]);
   assert.equal(stdout.trim(), 'yuv420p,bt709,bt709');
   await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
+});
+
+test('scrub previews: asking for them makes them, the background pass makes the rest and clears what is left of files that are gone', { skip }, async () => {
+  const ask = async () => (await call('GET', `/api/video/files/${long}/trickplay`, 'ana')).json() as { ready: boolean; height?: number; sheetUrl?: string };
+  assert.deepEqual(await ask(), { ready: false, pending: true });
+  let previews = await ask();
+  for (let i = 0; i < 150 && !previews.ready; i++) { await new Promise((r) => setTimeout(r, 100)); previews = await ask(); }
+  // A picture every ten seconds on one sheet of ten by ten: nine for the ninety seconds, and one for the moment past them that the file runs on.
+  assert.deepEqual(previews, { ready: true, intervalSec: 10, width: 240, height: previews.height, cols: 10, rows: 10, sheets: 1, count: 10, sheetUrl: previews.sheetUrl });
+  assert.match(previews.sheetUrl!, new RegExp(`^/api/video/files/${long}/trickplay/\\{n\\}\\.jpg\\?v=\\d+$`));
+  assert.ok(previews.height! >= 134 && previews.height! <= 136, `a 16:9 picture: ${previews.height}`);
+  const sheet = await call('GET', `/api/video/files/${long}/trickplay/0.jpg`, 'ana');
+  assert.deepEqual([sheet.statusCode, sheet.headers['content-type'], sheet.rawPayload.subarray(0, 2).toString('hex')], [200, 'image/jpeg', 'ffd8']);
+  // The last picture is there (the one before it again, as no keyframe is that late) and the place after it is empty: read the middle of each.
+  await writeFile(join(dir, 'sheet.jpg'), sheet.rawPayload);
+  const grey = async (col: number) => (await promisify(execFile)(resolveBin('ffmpeg'), ['-v', 'error', '-i', join(dir, 'sheet.jpg'), '-vf', `crop=40:40:${(col % 10) * 240 + 100}:${Math.floor(col / 10) * previews.height! + 48},scale=1:1,format=gray`, '-frames:v', '1', '-f', 'rawvideo', '-'], { encoding: 'buffer' })).stdout[0]!;
+  assert.ok((await grey(9)) > 40 && (await grey(10)) < 12, `picture ten ${await grey(9)}, place eleven ${await grey(10)}`);
+  assert.equal((await call('GET', `/api/video/files/${long}/trickplay/1.jpg`, 'ana')).statusCode, 404);
+  assert.equal((await call('GET', `/api/video/files/${crypto.randomUUID()}/trickplay`, 'ana')).statusCode, 404);
+  assert.equal((await call('GET', `/api/video/files/${long}/trickplay`)).statusCode, 401);
+
+  // The background pass: a file nobody has played gets them too, and a folder whose file is gone is removed.
+  await probeFileStreams(db, { id: encoded, path: join(dir, 'encoded.mkv') });
+  const orphan = join(dir, 'cache', 'trickplay', crypto.randomUUID());
+  await mkdir(orphan, { recursive: true });
+  const swept = await sweepTrickplay(db);
+  assert.ok(swept.made >= 1 && !swept.remaining, JSON.stringify(swept));
+  // Twenty-six seconds: a third picture for the last six, though the keyframes may stop before them.
+  assert.deepEqual([(await trickplayOf({ id: encoded, size: 1000 }))?.sheets, (await trickplayOf({ id: encoded, size: 1000 }))?.count], [1, 3]);
+  assert.equal(await trickplayOf({ id: encoded, size: 2000 }), null, 'made from the file as it was: not used once the file has changed');
+  assert.equal(existsSync(orphan), false);
+  assert.deepEqual(await sweepTrickplay(db), { made: 0, remaining: false }, 'nothing is made twice');
+
+  // A file that cannot be read is marked, so it is not tried on every play (nor by the next pass), and says that none are coming.
+  await copyFile(join(dir, 'copied.mkv'), join(dir, 'broken.mkv'));
+  const { rows: [b] } = await db.query<{ id: string }>(`with w as (insert into work (kind, title, added_at) values ('movie', 'A broken file', now()) returning id) insert into file (work_id, path, size) select id, $1, 1000 from w returning id`, [join(dir, 'broken.mkv')]);
+  await probeFileStreams(db, { id: b!.id, path: join(dir, 'broken.mkv') });
+  await writeFile(join(dir, 'broken.mkv'), 'not a video any more');
+  assert.deepEqual(await sweepTrickplay(db), { made: 0, remaining: false });
+  assert.equal(existsSync(join(dir, 'cache', 'trickplay', `${b!.id}.failed`)), true);
+  assert.deepEqual((await call('GET', `/api/video/files/${b!.id}/trickplay`, 'ana')).json(), { ready: false, pending: false });
+  // A file that is not there at all (a library that is unplugged) is not marked: it is tried again.
+  await rm(join(dir, 'cache', 'trickplay', `${b!.id}.failed`));
+  await rm(join(dir, 'broken.mkv'));
+  await sweepTrickplay(db);
+  assert.equal(existsSync(join(dir, 'cache', 'trickplay', `${b!.id}.failed`)), false);
+  await db.query(`delete from work where title = 'A broken file'`);
+
+  // Someone whose rules do not let them play gets no pictures either.
+  await db.query(`update app_user set playback = '{"play": false}' where username = 'ana'`);
+  try {
+    assert.equal((await call('GET', `/api/video/files/${long}/trickplay`, 'ana')).statusCode, 403);
+    assert.equal((await call('GET', `/api/video/files/${long}/trickplay/0.jpg`, 'ana')).statusCode, 403);
+  } finally {
+    await db.query(`update app_user set playback = '{}' where username = 'ana'`);
+  }
 });
 
 test('transcoder settings: an admin sees what hardware there is and chooses; nobody else does', { skip }, async () => {

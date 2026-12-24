@@ -53,6 +53,12 @@
   padding: 0.15rem 0.4rem; background: #fff; color: #000; font-size: 0.78rem; font-weight: 600; border-radius: 2px; pointer-events: none; white-space: nowrap;
 }
 
+/* A picture of the film at the time under the pointer, above the time itself. */
+.pl-seek-preview {
+  position: absolute; bottom: 54px; transform: translateX(-50%); pointer-events: none;
+  background-color: #000; background-repeat: no-repeat; border: 1px solid rgb(255 255 255 / 0.35); border-radius: 4px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.6);
+}
+
 /* Subtitles: drawn by Muse, clear of the bottom band while it shows. */
 .pl-cues { position: absolute; left: 6%; right: 6%; bottom: 7%; display: grid; justify-items: center; gap: 0.2em; pointer-events: none; transition: bottom 0.22s ease; }
 .pl:not([data-hidden]) .pl-cues { bottom: calc(86px + 2%); }

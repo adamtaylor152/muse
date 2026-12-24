@@ -37,7 +37,7 @@ export type TranscodePlan = Conversion & {
 /** HDR to SDR in software (zimg's zscale and tonemap): to linear light, to BT.709 primaries, tone-mapped, back to BT.709 video. */
 // HDR is BT.2020 whatever else the file says or leaves out, so that is given rather than read from each frame (a
 // file with only its transfer marked would otherwise not convert at all).
-const TONEMAP = 'zscale=pin=bt2020:min=bt2020nc:p=bt2020:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
+export const TONEMAP = 'zscale=pin=bt2020:min=bt2020nc:p=bt2020:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
 let zscale: Promise<boolean> | undefined;
 /** Whether this ffmpeg can tone-map. Muse's own build can; a system ffmpeg built without zimg cannot, and HDR then looks washed out. */
 export const canTonemap = () => (zscale ??= new Promise((done) => execFile(resolveBin('ffmpeg'), ['-hide_banner', '-filters'], (err, out) => {

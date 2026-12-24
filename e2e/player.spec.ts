@@ -113,6 +113,18 @@ test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ p
   await page.keyboard.press(' ');
   await expect(video(page)).toHaveJSProperty('paused', true);
   await expect(page.getByRole('button', { name: 'Play' })).toBeVisible();
+  // (Paused first, so the film does not end while the pictures are waited for.) With the pointer on the bar, a small picture of that moment shows over it, once Muse has made them (it starts when
+  // the film is first opened). Four fifths of the way through thirty seconds is the third picture on the sheet.
+  const preview = page.locator('.pl-seek-preview');
+  await expect.poll(async () => {
+    const at = (await bar.boundingBox())!;
+    await page.mouse.move(at.x + at.width * 0.8 + Math.random(), at.y + at.height / 2);
+    return preview.count();
+  }, { timeout: 50_000 }).toBe(1); // the player asks again at 4, 8, 12 and then 42 seconds
+  await expect(preview).toHaveCSS('background-position', '-480px 0px');
+  const sheet = (await preview.evaluate((el) => getComputedStyle(el).backgroundImage)).match(/url\("(.+\/trickplay\/0\.jpg\?v=\d+)"\)/)?.[1];
+  const got = await page.request.get(sheet!);
+  expect([got.status(), got.headers()['content-type']]).toEqual([200, 'image/jpeg']);
 });
 
 test('Back while it plays stops the session and keeps the place', async ({ page }) => {

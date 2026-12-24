@@ -188,8 +188,38 @@ function Blocked({ title, heading, lines, note, links, onClose, at }: { title?: 
 }
 
 // ---------- The seek bar ----------
-function Seek({ time, duration, buffered, onSeek }: { time: number; duration: number; buffered: number; onSeek: (sec: number) => void }) {
+type Previews = { ready: boolean; pending?: boolean; intervalSec: number; width: number; height: number; cols: number; rows: number; sheets: number; count: number; sheetUrl: string };
+
+function Seek({ fileId, time, duration, buffered, onSeek }: { fileId: string; time: number; duration: number; buffered: number; onSeek: (sec: number) => void }) {
   const bar = useRef<HTMLDivElement>(null);
+  // Small pictures of the film, shown over the bar where the pointer is. A file that has none yet gets them made by
+  // asking, so ask again now and then while it plays.
+  const [previews, setPreviews] = useState<Previews | null>(null);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined, gone = false, asked = 0;
+    const ask = async () => {
+      const p = await api<Previews>(`/video/files/${fileId}/trickplay`).catch(() => null);
+      if (gone) return;
+      if (p?.ready) return setPreviews(p);
+      // An episode's are made in seconds, a long film's in a minute or two. None are coming (turned off, or the file
+      // cannot be read), or twenty minutes have gone by: stop asking.
+      if (p?.pending !== false && asked++ < 40) timer = setTimeout(() => void ask(), asked <= 3 ? 4000 : 30_000);
+    };
+    setPreviews(null);
+    void ask();
+    return () => { gone = true; clearTimeout(timer); };
+  }, [fileId]);
+  const preview = (sec: number) => {
+    if (!previews) return null;
+    const per = previews.cols * previews.rows;
+    const i = Math.min(previews.count - 1, Math.floor(sec / previews.intervalSec));
+    const [col, row] = [(i % per) % previews.cols, Math.floor((i % per) / previews.cols)];
+    return {
+      width: previews.width, height: previews.height, // Without its first slash: Muse may be served under a path (https://host/muse/), as the `api` helper allows for.
+      backgroundImage: `url(${previews.sheetUrl.slice(1).replace('{n}', String(Math.floor(i / per)))})`,
+      backgroundPosition: `-${col * previews.width}px -${row * previews.height}px`,
+    };
+  };
   const [hover, setHover] = useState<number | null>(null);
   const [drag, setDrag] = useState<number | null>(null);
   // A ref, not the state: a quick tap lifts before React has drawn the press, and must still seek.
@@ -215,6 +245,7 @@ function Seek({ time, duration, buffered, onSeek }: { time: number; duration: nu
         <div className="pl-seek-played" style={{ width: pct(shown) }} />
       </div>
       <div className="pl-seek-head" style={{ left: pct(shown) }} />
+      {hover !== null && previews && <div className="pl-seek-preview" style={{ left: `clamp(${previews.width / 2}px, ${pct(hover)}, calc(100% - ${previews.width / 2}px))`, ...preview(hover) }} />}
       {hover !== null && <output className="pl-seek-tip" style={{ left: pct(hover) }}>{clock(hover)}</output>}
     </div>
   );
@@ -777,7 +808,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
       )}
 
       <footer className="pl-bar">
-        <Seek time={s.time} duration={s.duration} buffered={s.buffered} onSeek={seekTo} />
+        <Seek fileId={target.file.id} time={s.time} duration={s.duration} buffered={s.buffered} onSeek={seekTo} />
         <div className="pl-row">
           <button type="button" className="pl-icon" onClick={toggle} aria-label={s.paused ? 'Play' : 'Pause'} title={s.paused ? 'Play (Space)' : 'Pause (Space)'}>{s.paused ? I.play : I.pause}</button>
           <button type="button" className="pl-icon" onClick={() => skip(-prefs.skipBackSeconds)} aria-label={`Back ${prefs.skipBackSeconds} seconds`} title={`Back ${prefs.skipBackSeconds} seconds (←)`}>{I.back(prefs.skipBackSeconds)}</button>
