@@ -532,6 +532,76 @@ export async function verifyIdToken(token: string, cfg: OidcConfig, d: Discovery
   return claims;
 }
 
+/** Everyone the owner shares Plex with: friends and Plex Home, managed users too. */
+const plexPeopleOf = async (ownerToken: string, f: Fetch) => {
+  const [friends, home] = await Promise.all([plexFriends(ownerToken, { fetch: f }), plexHomeUsers(ownerToken, { fetch: f })]);
+  return [...friends, ...home.filter((h) => !friends.some((fr) => fr.id === h.id))];
+};
+
+/** What bringing a person in did, or with `dryRun` would do: a new account, a link to one that is already here, or nothing. */
+export type PersonImport = { name: string; action: 'add' | 'link' | 'keep' };
+
+/**
+ * Adds everyone the owner shares Plex with. Matching emails link to existing accounts. With `dryRun` nothing is
+ * written and `people` says what would happen. Undefined when Plex is not connected.
+ */
+export async function importPlexPeople(db: pg.Pool, f: Fetch, dryRun = false): Promise<{ added: number; linked: number; people: PersonImport[] } | undefined> {
+  const ownerToken = await accountToken(db);
+  if (!ownerToken) return undefined;
+  const owner = await plexUser(ownerToken, { fetch: f });
+  const people: PersonImport[] = [];
+  for (const p of await plexPeopleOf(ownerToken, f)) {
+    if (p.id === owner.id) continue;
+    const act = (action: PersonImport['action']) => people.push({ name: p.username, action });
+    if ((await db.query(`select 1 from app_user where plex_id = $1`, [String(p.id)])).rowCount) { act('keep'); continue; }
+    if (dryRun) {
+      const byEmail = p.email ? (await db.query(`select 1 from app_user where lower(email) = lower($1) and plex_id is null limit 1`, [p.email])).rowCount : 0;
+      act(byEmail ? 'link' : 'add');
+      continue;
+    }
+    if (await linkByEmail(db, p)) { act('link'); continue; }
+    await addUser(db, { username: p.username, email: p.email ?? null, plexId: String(p.id), avatar: p.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: plexRatingCap(p) });
+    act('add');
+  }
+  return { added: people.filter((x) => x.action === 'add').length, linked: people.filter((x) => x.action === 'link').length, people };
+}
+
+/** A connected Jellyfin or Emby server (the first, or the one named), as a client that can list its users. */
+const jellyfinServerOf = async (db: pg.Pool, f: Fetch, serverId?: string) => {
+  const { rows: [srv] } = await db.query<Parameters<typeof connect>[0]>(
+    `select id, kind, name, settings from media_server where kind in ('jellyfin', 'emby') and ($1::uuid is null or id = $1) order by created_at limit 1`, [serverId ?? null]);
+  return srv ? { kind: srv.kind as 'jellyfin' | 'emby', client: connect(srv, f) as JellyfinServer } : undefined;
+};
+
+/**
+ * Adds everyone with an account on the Jellyfin or Emby server. A MUSE account with the same username and no link gets
+ * linked instead. With `dryRun` nothing is written. Undefined when there is no such server.
+ */
+export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: boolean; serverId?: string } = {}): Promise<{ added: number; linked: number; kind: 'jellyfin' | 'emby'; people: PersonImport[] } | undefined> {
+  const srv = await jellyfinServerOf(db, f, o.serverId);
+  if (!srv) return undefined;
+  const people: PersonImport[] = [];
+  for (const ju of await srv.client.users()) {
+    const act = (action: PersonImport['action']) => people.push({ name: ju.name, action });
+    if ((await db.query(`select 1 from app_user where jellyfin_id = $1`, [ju.id])).rowCount) { act('keep'); continue; }
+    if (o.dryRun) {
+      act((await db.query(`select 1 from app_user where lower(username) = lower($1) and jellyfin_id is null and parent_id is null limit 1`, [ju.name])).rowCount ? 'link' : 'add');
+      continue;
+    }
+    const cap = jellyfinRatingCap(ju.maxParentalRating);
+    const avatarData = ju.hasAvatar ? await fetchJellyfinAvatarDataUrl(srv.client, ju.id) : null;
+    const r = await db.query(
+      `update app_user set jellyfin_id = $2, rating_cap = coalesce(rating_cap, $3), avatar = coalesce(avatar, $4)
+       where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null and parent_id is null limit 1)`,
+      [ju.name, ju.id, cap ?? null, avatarData],
+    );
+    if (r.rowCount) { act('link'); continue; }
+    await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap });
+    act('add');
+  }
+  return { added: people.filter((x) => x.action === 'add').length, linked: people.filter((x) => x.action === 'link').length, kind: srv.kind, people };
+}
+
 export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl }: { db: pg.Pool; fetch?: Fetch; aggregatorUrl?: string | null }) {
   const f = fx ?? fetch;
   authGuard(app, db);
@@ -648,10 +718,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     return { id: pin.id, authUrl: pin.authUrl };
   });
   /** People the owner shares Plex with: friends plus Plex Home members. */
-  const plexPeople = async (ownerToken: string) => {
-    const [friends, home] = await Promise.all([plexFriends(ownerToken, { fetch: f }), plexHomeUsers(ownerToken, { fetch: f })]);
-    return [...friends, ...home.filter((h) => !friends.some((fr) => fr.id === h.id))];
-  };
+  const plexPeople = (ownerToken: string) => plexPeopleOf(ownerToken, f);
   app.post<{ Params: { id: string }; Querystring: { invite?: string } }>('/api/auth/plex/:id', async (req, reply) => {
     prunePins();
     const pinId = Number(req.params.id);
@@ -1004,44 +1071,16 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
 
   /** Adds everyone the owner shares Plex with (friends and Plex Home, managed users too). Matching emails link to existing accounts. */
   app.post('/api/users/import-plex', async (_req, reply) => {
-    const ownerToken = await accountToken(db);
-    if (!ownerToken) return reply.code(400).send({ error: 'Connect Plex first (Settings → Servers).' });
-    const owner = await plexUser(ownerToken, { fetch: f });
-    let added = 0, linked = 0;
-    for (const p of await plexPeople(ownerToken)) {
-      if (p.id === owner.id || (await db.query(`select 1 from app_user where plex_id = $1`, [String(p.id)])).rowCount) continue;
-      if (await linkByEmail(db, p)) { linked++; continue; }
-      await addUser(db, { username: p.username, email: p.email ?? null, plexId: String(p.id), avatar: p.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: plexRatingCap(p) });
-      added++;
-    }
-    return { added, linked };
+    const done = await importPlexPeople(db, f);
+    return done ? { added: done.added, linked: done.linked } : reply.code(400).send({ error: 'Connect Plex first (Settings → Servers).' });
   });
 
-  /** The connected Jellyfin or Emby server, as a client that can list its users. */
-  const jellyfinServer = async () => {
-    const { rows: [srv] } = await db.query<Parameters<typeof connect>[0]>(`select id, kind, name, settings from media_server where kind in ('jellyfin', 'emby') order by created_at limit 1`);
-    return srv ? { kind: srv.kind as 'jellyfin' | 'emby', client: connect(srv, f) as JellyfinServer } : undefined;
-  };
+  const jellyfinServer = () => jellyfinServerOf(db, f);
 
   /** Adds everyone with an account on the Jellyfin or Emby server. A MUSE account with the same username and no link gets linked instead. */
   app.post('/api/users/import-jellyfin', async (_req, reply) => {
-    const srv = await jellyfinServer();
-    if (!srv) return reply.code(400).send({ error: 'Connect Jellyfin or Emby first (Settings → Plex and Jellyfin).' });
-    let added = 0, linked = 0;
-    for (const ju of await srv.client.users()) {
-      const cap = jellyfinRatingCap(ju.maxParentalRating);
-      if ((await db.query(`select 1 from app_user where jellyfin_id = $1`, [ju.id])).rowCount) continue;
-      const avatarData = ju.hasAvatar ? await fetchJellyfinAvatarDataUrl(srv.client, ju.id) : null;
-      const r = await db.query(
-        `update app_user set jellyfin_id = $2, rating_cap = coalesce(rating_cap, $3), avatar = coalesce(avatar, $4)
-         where id = (select id from app_user where lower(username) = lower($1) and jellyfin_id is null and parent_id is null limit 1)`,
-        [ju.name, ju.id, cap ?? null, avatarData],
-      );
-      if (r.rowCount) { linked++; continue; }
-      await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap });
-      added++;
-    }
-    return { added, linked, kind: srv.kind };
+    const done = await importJellyfinPeople(db, f);
+    return done ? { added: done.added, linked: done.linked, kind: done.kind } : reply.code(400).send({ error: 'Connect Jellyfin or Emby first (Settings → Plex and Jellyfin).' });
   });
 
   /** Accounts on Plex and on Jellyfin or Emby that a MUSE account can be linked to, for the People page. */
