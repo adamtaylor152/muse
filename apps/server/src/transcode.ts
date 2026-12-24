@@ -14,7 +14,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { resolveBin } from './bins.ts';
 import { getSetting } from './jobs.ts';
-import { AUDIO_KBPS, capToQuality, decidePlayback, type CapabilityProfile, type Conversion, type PlaybackDecision } from './playback-decision.ts';
+import { AUDIO_KBPS, capToQuality, conversionKind, decidePlayback, type CapabilityProfile, type Conversion, type PlaybackDecision } from './playback-decision.ts';
 import { applyPolicy, fileKbps, isRemote, policyOf } from './playback-policy.ts';
 import { keyframesOf, type FileStream } from './streams.ts';
 import { playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
@@ -119,7 +119,7 @@ type Transcode = {
   /** How it is converted and why, for the playback session that plays it. */
   decision: PlaybackDecision['decision']; reasons: string[];
   /** The playback session playing it, once one has started, and segments sent before then. */
-  sessionId: string | null; served: number;
+  sessionId: string | null; served: Set<number>;
   proc: ChildProcess | null; stopped: boolean; run: number;
   /** The segment the current run started at, and the next one it has not finished. */
   runFrom: number; next: number;
@@ -250,6 +250,11 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   const api = {
     root: mine,
     get: (id: string) => all.get(id),
+    /** Ties a stream to the playback session playing it. A session plays one stream: the one it had before ends. */
+    async attach(t: Transcode, sessionId: string) {
+      t.sessionId = sessionId;
+      for (const other of [...all.values()]) if (other !== t && other.sessionId === sessionId) await api.remove(other.id);
+    },
     count: () => all.size,
     running: () => [...all.values()].filter((t) => t.proc).length,
 
@@ -260,7 +265,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
       const id = randomUUID();
       const t: Transcode = {
         id, userId: input.userId, file: input.file, path: input.file.path, plan: input.plan, segments: input.segments, dir: join(mine, id),
-        kbps: input.kbps ?? null, decision: input.decision ?? 'transcode', reasons: input.reasons ?? [], sessionId: null, served: 0, proc: null, stopped: false, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
+        kbps: input.kbps ?? null, decision: input.decision ?? 'transcode', reasons: input.reasons ?? [], sessionId: null, served: new Set(), proc: null, stopped: false, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
       };
       const at = Math.max(0, input.segments.starts.findLastIndex((s) => s <= (input.startSec ?? 0)));
       t.want = at;
@@ -362,9 +367,10 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const segments = plan.video === 'copy' ? keyframeSegments(keyframes!.ptsMs, durationSec) : evenSegments(durationSec);
     const t = await transcoder.create({
       userId: req.user?.id ?? null, file, plan, segments, startSec: (req.body.startMs ?? 0) / 1000,
-      kbps: plan.videoKbps ? plan.videoKbps + AUDIO_KBPS : kbps,
-      // A file that would direct play, converted because the client asked, is a remux.
-      decision: decision.decision === 'direct play' ? 'remux' : decision.decision, reasons: decision.reasons.map((r) => r.code),
+      // (A stream made under a limit is as low as Muse goes: it is not then ended for being over that limit.)
+      kbps: plan.videoKbps ? Math.min(plan.videoKbps + AUDIO_KBPS, (remote ? policy.maxRemoteBitrateKbps : null) ?? Infinity) : kbps,
+      // A file that would direct play, converted because the client asked (another audio track, say).
+      decision: conversionKind(decision.convert!), reasons: decision.reasons.map((r) => r.code),
     });
     if (t === 'busy') return reply.code(503).send(BUSY);
     return reply.code(201).send({
@@ -382,7 +388,9 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     // A stream made at home at the file's own bitrate does not follow the person out past their limit away from home.
     const over = isRemote(req) && policy.maxRemoteBitrateKbps != null && (t.kbps == null || t.kbps > policy.maxRemoteBitrateKbps);
     // Tied to a playback session, it ends with it: stopped by the viewer, by an admin, by a rule, or gone quiet.
-    const ended = t.sessionId != null && !(await db.query(`select 1 from playback_session where id = $1 and stopped_at is null`, [t.sessionId])).rowCount;
+    const session = t.sessionId;
+    // (Read again after the query: a new session may have taken the stream over while it ran.)
+    const ended = session != null && !(await db.query(`select 1 from playback_session where id = $1 and stopped_at is null`, [session])).rowCount && t.sessionId === session;
     if (policy.transcode && !over && !ended && await playableFile(db, req.user, t.file.id)) return t;
     await transcoder.remove(id); // their access or rules changed while it played
     return undefined;
@@ -400,7 +408,7 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const i = name === 'init.mp4' ? null : Number.parseInt(name, 10);
     if (i != null && i >= t.segments.starts.length) return reply.code(404).send({ error: 'No such segment' });
     // The limit on streams at once is counted in playback sessions, so a stream cannot go far without one.
-    if (i != null && req.user && !t.sessionId && t.served >= FREE_SEGMENTS) {
+    if (i != null && req.user && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS) {
       return reply.code(409).send({ error: 'Start a playback session for this stream to keep playing it.', code: 'no-session' });
     }
     let open = true;
@@ -413,7 +421,7 @@ export function transcodeRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       return reply.code(t.error ? 500 : 503).send({ error: 'Muse could not convert this part of the file.', code: 'transcode-failed' });
     }
     const files = typeof got === 'string' ? [got] : got;
-    if (i != null) t.served++;
+    if (i != null) t.served.add(i);
     let length = 0;
     try { for (const f of files) length += statSync(f).size; } catch { return reply.code(404).send({ error: 'This part is no longer kept. Ask for it again.' }); }
     const body = Readable.from((async function* () { for (const f of files) yield* createReadStream(f); })());

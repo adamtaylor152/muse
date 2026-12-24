@@ -10,7 +10,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
-import { capToQuality, decidePlayback, hdrPlayable, type CapabilityProfile } from '../src/playback-decision.ts';
+import { capToQuality, decidePlayback, hdrPlayable, playsAsItIs, type CapabilityProfile } from '../src/playback-decision.ts';
 import type { FileStream } from '../src/streams.ts';
 import { signedStreamUrl, SIGNED_URL_TTL_SEC } from '../src/video.ts';
 import { skip as noDb, testDb, url } from './db.ts';
@@ -67,7 +67,17 @@ test('the decision: direct play, or what stands in the way and what would fix it
   assert.equal(convert('/m/Film.mkv', []), null);
   // No keyframe index to cut a copied picture by: the picture is re-encoded, and the decision says so.
   const unindexed = decidePlayback({ path: '/m/Film.avi' }, [h264, aac], chrome, { canCopyVideo: false });
-  assert.deepEqual([unindexed.decision, unindexed.convert?.video], ['transcode', 'h264']);
+  assert.deepEqual([unindexed.decision, unindexed.needs, unindexed.reasons.map((r) => r.code), unindexed.convert?.video], ['transcode', 'video', ['container', 'video-copy'], 'h264']);
+  // The decision, what it needs and its reasons always agree with what converting does, also for streams this client
+  // plays but the converted stream cannot carry.
+  const webm = { ...chrome, video: [...chrome.video, { codec: 'vp9' }], audio: [...chrome.audio, { codec: 'opus' }] };
+  const kinds = (path: string, streams: FileStream[], opts = {}) => { const d = decidePlayback({ path }, streams, webm, opts); return [d.decision, d.needs, d.reasons.map((r) => r.code)]; };
+  assert.deepEqual(kinds('/m/Film.avi', [{ ...h264, codec: 'vp9' }, aac]), ['transcode', 'video', ['container', 'video-copy']]);
+  assert.deepEqual(kinds('/m/Film.avi', [h264, { ...aac, codec: 'opus' }]), ['transcode audio', 'audio', ['container', 'audio-copy']]);
+  assert.deepEqual(kinds('/m/Film.mkv', [h264, { ...aac, codec: 'dts' }], { canCopyVideo: false }), ['transcode', 'video', ['audio-codec', 'video-copy']]);
+  assert.deepEqual(kinds('/m/Film.mkv', [{ ...h264, codec: 'vp9' }, { ...aac, codec: 'opus' }]), ['direct play', null, []], 'a file that plays as it is has no reasons');
+  assert.ok(playsAsItIs(capToQuality(decidePlayback({ path: '/m/Film.mkv' }, [h264, aac], chrome), 4000, 20_000)), 'only the chosen quality stands in the way');
+  assert.ok(!playsAsItIs(unindexed));
   // A bitrate to stay under: a file above it is re-encoded to fit, for the reason given; one below it is left alone.
   const direct = decidePlayback({ path: '/m/Film.mkv' }, [h264, aac], chrome);
   const capped = capToQuality(direct, 4000, 20_000);

@@ -158,6 +158,15 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   const decided = (await call('POST', '/api/playback/decision', ann, { fileId, profile: chrome }, AWAY)).json();
   assert.deepEqual([decided.decision, decided.needs, decided.reasons.map((r: { code: string }) => r.code), decided.refusal], ['transcode', 'video', ['bitrate-limit'], null]);
   assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile: chrome })).json().decision, 'direct play');
+  // With a quality of her own for away from home, the lower of the two holds: her choice under the limit, the limit under her choice.
+  const chosen = async (kbps: number | null) => {
+    assert.equal((await call('PATCH', '/api/me/playback-preferences', ann, { remoteQualityKbps: kbps })).statusCode, 200);
+    const d = (await call('POST', '/api/playback/decision', ann, { fileId, profile: chrome }, AWAY)).json();
+    return [d.reasons.map((r: { code: string }) => r.code), d.convert.videoKbps];
+  };
+  assert.deepEqual(await chosen(2000), [['bitrate-limit', 'quality'], 1808]);
+  assert.deepEqual(await chosen(6000), [['bitrate-limit'], 3808]);
+  assert.deepEqual(await chosen(null), [['bitrate-limit'], 3808]);
   // A file Muse has not measured cannot pass a limit it cannot check.
   const unmeasured = (await db.query(`insert into file (work_id, path, size) values ($1, $2, 10000000) returning id`, [workId, join(dir, 'Unmeasured.mp4')])).rows[0].id as string;
   const unknown = await call('GET', `/api/video/files/${unmeasured}/stream`, ann, undefined, AWAY);

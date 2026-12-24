@@ -262,7 +262,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
           b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player), stream ? stream.reasons : []],
       ));
       await c.query('commit');
-      if (stream && s) stream.sessionId = s.id;
+      if (stream && s) await transcoder!.attach(stream, s.id);
     } catch (e) {
       await c.query('rollback').catch(() => undefined);
       throw e;
@@ -298,12 +298,14 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     const admin = anyOwner && can(req.user, 'admin');
     // A report that names a converted stream moves the session to it; one that reports direct play clears the reasons.
-    const stream = streamOf(req, r.transcodeId);
-    if (stream === false) return reply.code(404).send(GONE);
-    if (stream) {
-      const { rows: [own] } = await db.query(`select 1 from playback_session where id = $1 and user_id = $2 and file_id = $3 and stopped_at is null`, [req.params.id, req.user.id, stream.file.id]);
-      if (!own) return reply.code(404).send(GONE);
-      stream.sessionId = req.params.id;
+    // A stop never needs its stream, and a session that has ended answers for itself below (409 with why), whatever
+    // became of the stream.
+    let stream = r.state === 'stopped' ? undefined : streamOf(req, r.transcodeId);
+    if (stream !== undefined) {
+      const { rows: [open] } = await db.query<{ fileId: string }>(`select file_id as "fileId" from playback_session where id = $1 and user_id = $2 and stopped_at is null`, [req.params.id, req.user.id]);
+      if (!open) stream = undefined;
+      else if (!stream || stream.file.id !== open.fileId) return reply.code(404).send(GONE);
+      else await transcoder!.attach(stream, req.params.id);
     }
     r = { ...r, ...(stream ? recorded(stream) : r.decision === 'direct play' ? { decisionReasons: [] } : {}) };
     // An admin ending someone else's playback can say why; the viewer's player gets it with its next report.

@@ -19,7 +19,7 @@ export type CapabilityProfile = {
  * `remux` (new container, streams copied), `audio` (re-encode sound only) or `video` (re-encode the picture).
  */
 export type DecisionReason = {
-  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'bitrate-limit' | 'quality';
+  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'video-copy' | 'audio-copy' | 'bitrate-limit' | 'quality';
   needs: 'remux' | 'audio' | 'video';
   streamIndex?: number;
   message: string;
@@ -98,7 +98,10 @@ const encodeAt = (sourceHeight: number | null, maxKbps: number | null) => {
   const height = Math.min(sourceHeight ?? 1080, heightFor(maxKbps ?? 12_000));
   return { video: 'h264' as const, height: height - (height % 2), videoKbps: Math.max(300, (maxKbps ?? 12_000) - AUDIO_KBPS) };
 };
-const named = (c: Conversion): PlaybackDecision['decision'] => (c.video === 'h264' ? 'transcode' : c.audio === 'aac' ? 'transcode audio' : 'remux');
+/** What a conversion is called: by the most it does. */
+export const conversionKind = (c: Conversion): Exclude<PlaybackDecision['decision'], 'direct play'> => (c.video === 'h264' ? 'transcode' : c.audio === 'aac' ? 'transcode audio' : 'remux');
+/** May a client that cannot play converted streams play the file as it is? Yes when only the person's chosen quality asks for converting. */
+export const playsAsItIs = (d: Pick<PlaybackDecision, 'reasons'>) => d.reasons.every((r) => r.code === 'quality');
 
 /**
  * Holds a decision to a bitrate: a file above `maxKbps` (or of unknown bitrate) has its picture re-encoded to fit,
@@ -166,15 +169,29 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
     }
   }
 
-  const needs = reasons.reduce<PlaybackDecision['needs']>((worst, r) => (!worst || RANK[r.needs] > RANK[worst] ? r.needs : worst), null);
   // What converting does: copy what this client can play and the stream can carry, re-encode the rest.
-  const copyVideo = video && needs !== 'video' && opts.canCopyVideo !== false && COPY_VIDEO.includes(video.codec ?? '');
-  const copyAudio = audio && !reasons.some((r) => r.needs === 'audio') && COPY_AUDIO.includes(audio.codec ?? '') && audioOk(audio);
+  const playable = (kind: 'video' | 'audio') => !reasons.some((r) => r.needs === kind);
+  const copyVideo = video && playable('video') && opts.canCopyVideo !== false && COPY_VIDEO.includes(video.codec ?? '');
+  const copyAudio = audio && playable('audio') && COPY_AUDIO.includes(audio.codec ?? '') && audioOk(audio);
   const convert: Conversion | null = video
     ? { ...(copyVideo ? { video: 'copy', height: null, videoKbps: null } : encodeAt(video.height, null)), audio: audio ? (copyAudio ? 'copy' : 'aac') : null }
     : null;
+  // A file that has to be converted anyway, with a stream this client plays but the converted stream cannot carry as it
+  // is: say so, so the reasons account for everything the decision does.
+  if (reasons.length && video && playable('video') && !copyVideo) {
+    reasons.push({
+      code: 'video-copy', needs: 'video', streamIndex: video.idx,
+      message: opts.canCopyVideo === false && COPY_VIDEO.includes(video.codec ?? '')
+        ? 'Muse has not indexed this file’s picture yet, so it is converted rather than repackaged.'
+        : `The picture is ${name(video.codec)}, which Muse converts for streaming rather than repackaging.`,
+    });
+  }
+  if (reasons.length && audio && playable('audio') && !copyAudio) {
+    reasons.push({ code: 'audio-copy', needs: 'audio', streamIndex: audio.idx, message: `The sound is ${name(audio.codec)}, which Muse converts for streaming rather than repackaging.` });
+  }
+  const needs = reasons.reduce<PlaybackDecision['needs']>((worst, r) => (!worst || RANK[r.needs] > RANK[worst] ? r.needs : worst), null);
   return {
-    decision: !reasons.length ? 'direct play' : convert ? named(convert) : 'transcode',
+    decision: !reasons.length ? 'direct play' : convert ? conversionKind(convert) : 'transcode',
     reasons,
     needs,
     convert,
