@@ -60,6 +60,8 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   await touch(join(movies, 'Fight Club (1999) {tmdb-550}', 'sample.mkv'));
   await touch(join(movies, 'Arrival (2016)', 'movie.mkv'));
   await touch(join(movies, 'Arrival (2016)', 'notes.txt'));
+  await touch(join(movies, 'Arrival (2016)', 'Trailers', 'Teaser.mkv'));
+  await touch(join(tv, 'Night Harbor (2024) {tvdb-1001}', 'Featurettes', 'The cast.mkv'));
   await touch(join(movies, 'Unknowable Film (2003)', 'x.mkv'));
   await touch(join(tv, 'Night Harbor (2024) {tvdb-1001}', 'Season 01', 'Night.Harbor.S01E01.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv'));
 
@@ -67,7 +69,7 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   const { rows: [t] } = await db.query<RootFolder>(`insert into root_folder (path, kind) values ($1, 'series') returning id, path, kind`, [tv]);
 
   const r = await scanRoot(db, tmdb, m!);
-  assert.equal(r.added, 3, 'three movie files, sample and txt skipped; the film nothing matched is kept under its folder name');
+  assert.equal(r.added, 4, 'three movie files and a trailer, sample and txt skipped; the film nothing matched is kept under its folder name');
 
   // Series with two aired episode units; one has a file.
   await scanRoot(db, tmdb, t!);
@@ -84,6 +86,10 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   assert.deepEqual(byTitle['Night Harbor']?.episodes, { have: 1, total: 2 });
   assert.equal(byTitle['Night Harbor']?.status, 'wanted');
 
+  // Files in a Trailers or Featurettes folder are the title's extras, not more copies of it and not episodes to match.
+  const { rows: extras } = await db.query(`select extra, cardinality(unit_ids) as units from file where extra is not null order by extra`);
+  assert.deepEqual(extras, [{ extra: 'featurette', units: 0 }, { extra: 'trailer', units: 0 }]);
+  assert.equal((await db.query(`select count(*)::int as n from file where extra is null`)).rows[0].n, 4);
   const { rows: facts } = await db.query(`select facts from file where path like '%Fight.Club%'`);
   assert.equal(facts[0].facts.resolution, '1080p');
   assert.equal(facts[0].facts.source, 'bluray');

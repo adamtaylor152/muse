@@ -1091,7 +1091,7 @@ export function coreRoutes(
       db.query(`select w.id, w.title, w.year, w.kind, w.path from work w where w.added_at is not null and w.status = 'active'
                 and not exists (select 1 from external_id e where e.work_id = w.id and e.status = 'current' and e.provider in ('tmdb', 'tvdb', 'musicbrainz')) order by w.title limit 200`),
       db.query(`select f.id, f.path, w.id as "workId", w.title from file f join work w on w.id = f.work_id
-                where w.kind in ('series', 'album') and cardinality(f.unit_ids) = 0 order by w.title, f.path limit 200`),
+                where w.kind in ('series', 'album') and cardinality(f.unit_ids) = 0 and f.extra is null order by w.title, f.path limit 200`),
       db.query(`select u.id, u.title, u.numbering, w.id as "workId", w.title as "workTitle" from unit u join work w on w.id = u.work_id
                 where u.status = 'orphaned' and exists (select 1 from file f where u.id = any (f.unit_ids)) order by w.title limit 200`),
       db.query<{ id: string; title: string; path: string }>(`select id, title, path from work where added_at is not null and path is not null order by title`),

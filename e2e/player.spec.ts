@@ -2,6 +2,7 @@
 // for a file the browser cannot play. The clips are made here (a test pattern and a tone), in formats the test browser
 // plays without licensed codecs: VP9 and Opus.
 import { execFileSync } from 'node:child_process';
+import { copyFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -55,6 +56,9 @@ test.beforeAll(async () => {
   const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
   film = await work('movie', 'Test Pattern');
   await add(film, files.film);
+  // An extra of the film, larger than the film itself: it must be listed as an extra and never be what Play starts.
+  copyFileSync(files.film, join(dir, 'Making of-featurette.mkv'));
+  await db.query(`insert into file (work_id, path, size, extra) values ($1, $2, 5000, 'featurette')`, [film, join(dir, 'Making of-featurette.mkv')]);
   surround = await work('movie', 'Surround Test');
   await add(surround, files.surround);
   show = await work('series', 'Colour Bars');
@@ -172,6 +176,12 @@ test('leaving part way and coming back resumes there, natively', async ({ page }
   await expect(before).toContainText(/Resumes\s*from 0:1\d/);
   await expect(before).toContainText('Plays as it is');
   await expect(before).toContainText('Audio');
+
+  // Its extra plays in the same player, from the start, and leaves the film's own place alone.
+  await page.getByRole('link', { name: 'Making of' }).click();
+  await expect(page.getByText('Test Pattern: Making of')).toBeVisible();
+  await playing(page);
+  await page.keyboard.press('k');
 
   await page.goto(`/#/play/${film}`);
   await page.reload();
