@@ -4314,10 +4314,8 @@ span.row-poster { display: block; }
   .panel-head-actions { width: 100%; }
   .panel-head-actions .pill { height: 34px; padding: 0 13px; font-size: 13px; }
   .panel .row, .panel .member { padding: 12px 14px; }
-  .settings .row-actions {
-    width: 100%; justify-content: flex-start; padding-top: 8px; margin-top: 2px;
-    border-top: 1px solid var(--hairline);
-  }
+  /* No rule between a row's words and its actions: the rule between rows is the only one, so a row reads as one thing. */
+  .settings .row-actions { width: 100%; justify-content: flex-start; margin: 0 0 0 -8px; padding-top: 0; border-top: 0; }
   .settings-subcard { padding: 14px; }
   .settings-empty { padding: 14px 16px; }
   .setting { padding: 10px 14px; gap: 10px; font-size: 14px; }

@@ -457,7 +457,7 @@ export function Profiles() {
 
       {holder && (
         <Panel title="Manage profiles" bare={data.length === 1} lede="Add a profile for each person in your home. A profile signs in through your account, so it needs no password of its own."
-          actions={!adding && <button className="pill pill-glass" onClick={() => setAdding(true)}>Add a profile</button>}>
+          actions={!adding && <button className="pill pill-white" onClick={() => setAdding(true)}>Add a profile</button>}>
           {adding && (
             <div className="settings-subcard">
               <form className="settings-stack" onSubmit={async (e) => {

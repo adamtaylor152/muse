@@ -97,7 +97,8 @@ export function Libraries() {
         const libs = data.filter((l) => l.kind === kind);
         return (
           <div key={kind} className="settings-stack">
-            <h4 className="settings-subhead">{label}</h4>
+            {/* A heading only where it groups something: not above a lone library that already has that name. */}
+            {(libs.length > 1 || (libs.length === 1 && libs[0]!.name !== label)) && <h4 className="settings-subhead">{label}</h4>}
             {libs.length === 0 ? <Empty>No {NOUN[kind]} library yet. One is made when you add a folder of this kind.</Empty> : (
               <ul className="rows">
                 {libs.map((l) => {
@@ -189,11 +190,13 @@ export function HomeScreen() {
   return (
     <Panel title="Home screen">
       {!data ? (error ? <LoadError what="the Home screen setting" error={error} retry={reload} /> : null) : (
-        <SettingSwitch
-          name="homeLibraryOnly" label="Build Home from your libraries"
-          hint="The featured titles and the rows on Home come from films and shows you have. When off, Home also shows what is trending, popular and coming soon elsewhere."
-          checked={data.libraryOnly} disabled={saving} onChange={(on) => void set(on)}
-        />
+        <div className="settings-list">
+          <SettingSwitch
+            name="homeLibraryOnly" label="Build Home from your libraries"
+            hint="The featured titles and the rows on Home come from films and shows you have. When off, Home also shows what is trending, popular and coming soon elsewhere."
+            checked={data.libraryOnly} disabled={saving} onChange={(on) => void set(on)}
+          />
+        </div>
       )}
     </Panel>
   );
