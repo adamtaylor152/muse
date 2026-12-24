@@ -4,11 +4,10 @@
 //   - streamLimitRefusal(db, user): why another stream may not start (the limit on streams at once)
 //   - applyPolicy(decision, …): the playback decision with the person's rules laid over it
 // The auth guard (auth.ts) runs playbackRefusal on every route in PLAY_ROUTES, so a play route cannot forget it.
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import type { FastifyRequest } from 'fastify';
 import type pg from 'pg';
-import { authClientIp, type User } from './auth.ts';
-import { isPrivateIpv4 } from './local-tls.ts';
+import type { User } from './auth.ts';
 import type { PlaybackDecision } from './playback-decision.ts';
 
 export type PlaybackPolicy = {
@@ -27,14 +26,31 @@ export type PlaybackPolicy = {
 };
 export type StoredPolicy = Partial<PlaybackPolicy>;
 
-export const policySchema = {
-  type: 'object', additionalProperties: false,
-  properties: {
-    play: { type: 'boolean' }, remote: { type: 'boolean' }, transcode: { type: 'boolean' }, download: { type: 'boolean' },
-    maxStreams: { type: ['integer', 'null'], minimum: 1, maximum: 10 },
-    maxRemoteBitrateKbps: { type: ['integer', 'null'], minimum: 200, maximum: 1_000_000 },
-  },
-} as const;
+/** The request schema only says "an object": cleanPolicy checks it, so nothing is coerced or dropped on the way in. */
+export const policySchema = { type: 'object' } as const;
+
+const FLAGS = ['play', 'remote', 'transcode', 'download'];
+const LIMITS: Record<string, [number, number]> = { maxStreams: [1, 10], maxRemoteBitrateKbps: [200, 1_000_000] };
+
+/**
+ * Checks playback rules sent by an admin. Returns them (null = remove that rule), or the reason they were refused.
+ * Strict on purpose: an unknown key or a wrong type is an error, never dropped or converted, so a rule an admin
+ * thinks they set is a rule that is stored.
+ */
+export function cleanPolicy(input: unknown): Record<string, boolean | number | null> | string {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return 'playback must be an object';
+  const out: Record<string, boolean | number | null> = {};
+  for (const [k, v] of Object.entries(input)) {
+    const range = LIMITS[k];
+    if (FLAGS.includes(k)) {
+      if (v !== null && typeof v !== 'boolean') return `playback.${k} must be true or false`;
+    } else if (range) {
+      if (v !== null && !(Number.isInteger(v) && v >= range[0] && v <= range[1])) return `playback.${k} must be a whole number from ${range[0]} to ${range[1]}, or null for no limit`;
+    } else return `Unknown playback rule: ${k}`;
+    out[k] = v;
+  }
+  return out;
+}
 
 const OPEN: PlaybackPolicy = { play: true, remote: true, transcode: true, download: true, maxStreams: null, maxRemoteBitrateKbps: null };
 const least = (a: number | null | undefined, b: number | null | undefined) => (a == null ? b ?? null : b == null ? a : Math.min(a, b));
@@ -54,23 +70,69 @@ export function policyOf(user: Holder | undefined | null): PlaybackPolicy {
   };
 }
 
+// Home is this machine and private networks. Carrier and overlay ranges (100.64.0.0/10: CGNAT, Tailscale) are not home.
+const HOME = new BlockList();
+for (const [net, bits] of [['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16], ['127.0.0.0', 8], ['169.254.0.0', 16]] as const) HOME.addSubnet(net, bits);
+HOME.addAddress('::1', 'ipv6');
+HOME.addSubnet('fc00::', 7, 'ipv6');
+HOME.addSubnet('fe80::', 10, 'ipv6');
+const inList = (list: BlockList, ip: string) => {
+  const a = ip.trim().replace(/^::ffff:/i, '');
+  const family = isIP(a);
+  return family !== 0 && list.check(a, family === 4 ? 'ipv4' : 'ipv6');
+};
+
+let proxies: { from: string; list: BlockList | null } = { from: '', list: null };
+/** Reverse proxies Muse sits behind, from MUSE_TRUSTED_PROXIES: addresses or CIDR ranges, comma-separated. */
+function trustedProxies(): BlockList | null {
+  const from = process.env.MUSE_TRUSTED_PROXIES ?? '';
+  if (from === proxies.from) return proxies.list;
+  const list = new BlockList();
+  let any = false;
+  for (const entry of from.split(',').map((s) => s.trim()).filter(Boolean)) {
+    const [addr, bits] = entry.split('/') as [string, string | undefined];
+    const family = isIP(addr);
+    if (!family) continue;
+    const type = family === 4 ? 'ipv4' : 'ipv6';
+    if (bits === undefined) list.addAddress(addr, type);
+    else list.addSubnet(addr, Number(bits), type);
+    any = true;
+  }
+  proxies = { from, list: any ? list : null };
+  return proxies.list;
+}
+
+const FORWARDING_HEADERS = ['x-forwarded-for', 'forwarded', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
+
 /**
- * Is this request from outside the home network? Home is this machine and private addresses. Behind a reverse proxy
- * the proxy must pass the viewer's address on (X-Forwarded-For), or everyone looks like they are at home.
+ * Is this request from outside the home network? When unsure, yes: a rule that says "at home only" must not be
+ * talked out of it by a header anyone can send.
+ *   - The connection comes from a public address: away.
+ *   - It comes from a private address with no forwarding header: at home (a direct connection on the home network).
+ *   - It was forwarded: at home only if it came from a proxy named in MUSE_TRUSTED_PROXIES, and the last address in
+ *     X-Forwarded-For that is not one of those proxies is private. The proxy must set that header itself.
+ * Not detectable here: a NAT that hides the viewer's address with no header (Docker Desktop's port forwarding, say)
+ * makes everyone look at home; name it in MUSE_TRUSTED_PROXIES and it counts as a proxy that said nothing: away.
  */
 export function isRemote(req: FastifyRequest): boolean {
-  const ip = authClientIp(req).replace(/^::ffff:/i, '');
-  if (isIP(ip) === 4) return !(ip.startsWith('127.') || isPrivateIpv4(ip));
-  if (isIP(ip) === 6) return !(ip === '::1' || /^f[cd]/i.test(ip) || /^fe[89ab]/i.test(ip)); // loopback, unique local, link-local
-  return true; // an address we cannot read is not known to be at home
+  const peer = req.ip ?? '';
+  if (!inList(HOME, peer)) return true;
+  const trusted = trustedProxies();
+  if (!trusted || !inList(trusted, peer)) return FORWARDING_HEADERS.some((h) => req.headers[h] !== undefined);
+  const chain = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  for (let n = chain.length - 1; n >= 0; n--) {
+    if (!inList(trusted, chain[n]!)) return !inList(HOME, chain[n]!);
+  }
+  return true;
 }
 
 /** Route templates that play something, and those that download. The guard refuses them by policy before any handler runs. */
 const PLAY_ROUTES = new Set([
   'GET /api/video/files/:id/stream', 'POST /api/video/files/:id/stream-url', 'GET /api/video/files/:id/subtitles', 'GET /api/video/files/:id/subtitles/:track',
   'POST /api/playback/decision', 'POST /api/playback/sessions', 'GET /api/music/stream/:fileId',
+  'POST /api/music/players/:id/command', 'POST /api/music/players/:id/announce', // playing on a speaker or other hardware player
 ]);
-const DOWNLOAD_ROUTES = new Set(['POST /api/music/offline/manifest/batch']);
+const DOWNLOAD_ROUTES = new Set(['POST /api/music/offline/manifest/batch', 'GET /api/music/offline/manifest']);
 export const policyKindOf = (method: string, route: string): 'play' | 'download' | null => {
   const key = `${method === 'HEAD' ? 'GET' : method} ${route}`;
   return PLAY_ROUTES.has(key) ? 'play' : DOWNLOAD_ROUTES.has(key) ? 'download' : null;
@@ -80,6 +142,7 @@ export const policyKindOf = (method: string, route: string): 'play' | 'download'
 export const fileKbps = (file: { size?: number | null; durationMs?: number | null }) =>
   file.size && file.durationMs && file.durationMs > 0 ? Math.round((file.size * 8) / file.durationMs) : null;
 
+const UNKNOWN_BITRATE = 'Muse has not measured this file yet, so it cannot be played away from home under the bitrate limit on your account. Try again shortly.';
 const mbps = (kbps: number) => `${(kbps / 1000).toFixed(kbps < 10_000 ? 1 : 0)} Mbps`;
 
 /**
@@ -94,9 +157,10 @@ export function playbackRefusal(req: FastifyRequest, user: Holder | undefined | 
   if (!p.remote || p.maxRemoteBitrateKbps != null) {
     const away = isRemote(req);
     if (away && !p.remote) return 'Your account can only play at home, on the same network as this server.';
-    const kbps = away && opts.file ? fileKbps(opts.file) : null;
-    if (kbps != null && p.maxRemoteBitrateKbps != null && kbps > p.maxRemoteBitrateKbps) {
-      return `This plays at about ${mbps(kbps)}, over the ${mbps(p.maxRemoteBitrateKbps)} limit on your account for watching away from home.`;
+    if (away && opts.file && p.maxRemoteBitrateKbps != null) {
+      const kbps = fileKbps(opts.file);
+      if (kbps == null) return UNKNOWN_BITRATE; // a limit that cannot be checked is not passed
+      if (kbps > p.maxRemoteBitrateKbps) return `This plays at about ${mbps(kbps)}, over the ${mbps(p.maxRemoteBitrateKbps)} limit on your account for watching away from home.`;
     }
   }
   return undefined;
@@ -104,9 +168,10 @@ export function playbackRefusal(req: FastifyRequest, user: Holder | undefined | 
 
 /**
  * Why this person may not start another stream, or undefined. Their own limit counts their own open sessions; their
- * account's limit counts the whole household's (the account and its managed profiles).
+ * account's limit counts the whole household's (the account and its managed profiles). A session this person already
+ * has open on `deviceId` is not counted: starting again there replaces it.
  */
-export async function streamLimitRefusal(db: pg.Pool, user: (Holder & Pick<User, 'id' | 'parentId'>) | undefined | null): Promise<string | undefined> {
+export async function streamLimitRefusal(db: pg.Pool, user: (Holder & Pick<User, 'id' | 'parentId'>) | undefined | null, deviceId?: string): Promise<string | undefined> {
   if (!user || user.roles.includes('admin')) return undefined;
   const own = user.parentId ? user.playback?.maxStreams ?? null : null;
   const household = (user.parentId ? user.accountPlayback : user.playback)?.maxStreams ?? null;
@@ -115,8 +180,8 @@ export async function streamLimitRefusal(db: pg.Pool, user: (Holder & Pick<User,
   const { rows: [n] } = await db.query<{ own: number; household: number }>(
     `select count(*) filter (where s.user_id = $1)::int as own, count(*)::int as household
        from playback_session s join app_user u on u.id = s.user_id
-      where s.stopped_at is null and (u.id = $2 or u.parent_id = $2)`,
-    [user.id, user.parentId ?? user.id],
+      where s.stopped_at is null and (u.id = $2 or u.parent_id = $2) and not (s.user_id = $1 and s.player->>'id' is not distinct from $3::text and $3::text is not null)`,
+    [user.id, user.parentId ?? user.id, deviceId ?? null],
   );
   const full = (count: number, limit: number | null) => limit != null && count >= limit;
   if (full(n!.own, own)) return `You are already playing on ${n!.own} ${n!.own === 1 ? 'device' : 'devices'}, the most this profile allows. Stop one to play here.`;
@@ -135,12 +200,13 @@ export type PolicedDecision = PlaybackDecision & {
  */
 export function applyPolicy(decision: PlaybackDecision, policy: PlaybackPolicy, ctx: { remote: boolean; kbps: number | null }): PolicedDecision {
   let d = decision;
-  if (ctx.remote && policy.maxRemoteBitrateKbps != null && ctx.kbps != null && ctx.kbps > policy.maxRemoteBitrateKbps) {
+  if (ctx.remote && policy.maxRemoteBitrateKbps != null && (ctx.kbps == null || ctx.kbps > policy.maxRemoteBitrateKbps)) {
     d = {
       ...d, decision: 'transcode', needs: 'video',
       reasons: [...d.reasons, {
         code: 'bitrate-limit', needs: 'video',
-        message: `This plays at about ${mbps(ctx.kbps)}, over the ${mbps(policy.maxRemoteBitrateKbps)} limit on your account for watching away from home.`,
+        message: ctx.kbps == null ? UNKNOWN_BITRATE
+          : `This plays at about ${mbps(ctx.kbps)}, over the ${mbps(policy.maxRemoteBitrateKbps)} limit on your account for watching away from home.`,
       }],
     };
   }

@@ -163,13 +163,15 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (b.unitId && !file.unitId) return reply.code(400).send({ error: 'That episode or track is not in this file' });
     const duration = file.durationMs && file.durationMs < 2_000_000_000 ? Math.round(file.durationMs) : b.durationMs ?? null;
     const d = b.device ?? {};
+    // The person's limit on streams at once (playback-policy.ts), checked before anything is ended: a refused start changes nothing.
+    await reapStalePlayback(db);
+    const limit = await streamLimitRefusal(db, req.user, d.id);
+    if (limit) return reply.code(429).send({ error: limit, code: 'stream-limit' });
     // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
     if (d.id) await endSessions(db, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, d.id], 'now()');
     await reapStalePlayback(db);
     const { rows: [open] } = await db.query<{ n: number }>(`select count(*)::int as n from playback_session where user_id = $1 and stopped_at is null`, [req.user.id]);
     if (open!.n >= MAX_OPEN_SESSIONS) return reply.code(429).send({ error: 'Too many playback sessions are open. Stop one first.' });
-    const limit = await streamLimitRefusal(db, req.user); // the person's own limit on streams at once (playback-policy.ts)
-    if (limit) return reply.code(429).send({ error: limit, code: 'stream-limit' });
     const player = { id: d.id, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip };
     const { rows: [s] } = await db.query<PlaybackSession>(
       `with ins as (

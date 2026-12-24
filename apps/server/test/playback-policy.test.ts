@@ -27,6 +27,7 @@ before(async () => {
   pw = await hashPassword('a password');
   dir = await mkdtemp(join(tmpdir(), 'muse-policy-'));
   await writeFile(join(dir, 'Film.mp4'), Buffer.alloc(1000));
+  await writeFile(join(dir, 'Unmeasured.mp4'), Buffer.alloc(1000));
   workId = (await db.query(`insert into work (kind, title, added_at) values ('movie', 'Film', now()) returning id`)).rows[0].id;
   // 10 MB over 10 seconds: about 8 Mbps.
   fileId = (await db.query(`insert into file (work_id, path, size, duration_ms) values ($1, $2, 10000000, 10000) returning id`, [workId, join(dir, 'Film.mp4')])).rows[0].id;
@@ -89,7 +90,11 @@ test('each rule is enforced on every play route, with a reason the viewer can re
 
   // Only an admin sets them, and only with known keys and sane values.
   assert.equal((await call('PATCH', `/api/users/${annId}`, ann, { playback: { play: true } })).statusCode, 403);
-  assert.equal((await set(annId, { maxStreams: 0 })).statusCode, 400);
+  for (const bad of [{ maxStreams: 0 }, { maxStreams: '' }, { maxStreams: 2.5 }, { Play: false }, { play: 'no' }, { maxRemoteBitrateKbps: 5 }]) {
+    assert.equal((await set(annId, bad)).statusCode, 400, `${JSON.stringify(bad)} is refused, not dropped or converted`);
+  }
+  assert.equal((await call('POST', '/api/users', root, { username: 'typo', playback: { remot: false } })).statusCode, 400);
+  assert.deepEqual((await db.query(`select playback from app_user where id = $1`, [annId])).rows[0].playback, {});
 
   // Playback off: every play route, and a link made earlier.
   assert.equal((await set(annId, { play: false })).statusCode, 200);
@@ -98,6 +103,9 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   assert.deepEqual([off.json().code, /turned off for your account/.test(off.json().error)], ['playback-policy', true]);
   assert.equal((await call('GET', signed, {})).statusCode, 403, 'a signed link follows the rules as they are now');
   assert.equal((await call('GET', '/api/library', ann)).statusCode, 200, 'browsing is not playback');
+  // Speakers and other hardware players, OpenSubsonic apps, and no way around through a Plex Home profile.
+  assert.equal((await call('POST', '/api/music/players/any/command', ann, { action: 'play' })).json().code, 'playback-policy');
+  assert.equal((await call('POST', '/api/me/plex-home/1', ann)).statusCode, 403);
   // The same for a signed-in app and for an API key, not only a browser.
   await db.query(
     `insert into mobile_device (user_id, client_device_id, device_name, platform, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at)
@@ -105,6 +113,10 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   const key = (await call('POST', '/api/me/api-key', ann)).json().apiKey as string;
   assert.deepEqual(await playRoutes({ authorization: 'Bearer app-token' }), [403, 403, 403, 403, 403, 403]);
   assert.deepEqual(await playRoutes({ 'x-api-key': key }), [403, 403, 403, 403, 403, 403]);
+  for (const op of ['stream', 'download']) {
+    const sub = (await call('GET', `/rest/${op}.view?f=json&apiKey=${key}&id=${fileId}`, {})).json()['subsonic-response'];
+    assert.deepEqual([sub.status, sub.error.code, /turned off/.test(sub.error.message)], ['failed', 50, true], `OpenSubsonic ${op}`);
+  }
   assert.deepEqual(await playRoutes(root), [200, 200, 200, 200, 200, 201], 'admins are not limited');
 
   // At home only.
@@ -114,9 +126,26 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   assert.match((await call('GET', `/api/video/files/${fileId}/stream`, ann, undefined, AWAY)).json().error, /only play at home/);
   assert.equal((await call('GET', signed, {}, undefined, AWAY)).statusCode, 403);
   assert.equal((await call('GET', signed, {})).statusCode, 200);
-  // A forwarded address counts when it comes from a proxy on the home network, and cannot be used to look like home from outside.
-  assert.equal((await call('GET', `/api/video/files/${fileId}/stream`, { ...ann, 'x-forwarded-for': AWAY })).statusCode, 403);
-  assert.equal((await call('GET', `/api/video/files/${fileId}/stream`, { ...ann, 'x-forwarded-for': '192.168.1.20' }, undefined, AWAY)).statusCode, 403);
+  // No header a viewer can send makes them look at home. Without a trusted proxy, anything forwarded counts as away.
+  const from = async (headers: Headers, peer?: string) => (await call('GET', `/api/video/files/${fileId}/stream`, { ...ann, ...headers }, undefined, peer)).statusCode;
+  assert.deepEqual([
+    await from({ 'x-forwarded-for': AWAY }), await from({ 'x-forwarded-for': '192.168.1.20' }), await from({ 'x-forwarded-for': '192.168.1.20' }, AWAY),
+    await from({ 'cf-ray': 'x', 'cf-connecting-ip': '192.168.1.10' }), await from({ 'cf-ray': 'x', 'cf-connecting-ip': '192.168.1.10' }, AWAY), await from({ 'x-real-ip': '10.0.0.5' }),
+  ], [403, 403, 403, 403, 403, 403]);
+  // Which addresses are home: private networks and this machine; not carrier or overlay ranges, not public IPv6.
+  assert.deepEqual([await from({}, '192.168.1.20'), await from({}, '10.1.2.3'), await from({}, 'fd00::1'), await from({}, '::ffff:192.168.1.20')], [200, 200, 200, 200]);
+  assert.deepEqual([await from({}, '100.64.1.2'), await from({}, '2001:db8::1'), await from({}, '::ffff:203.0.113.9'), await from({}, 'fc::1')], [403, 403, 403, 403]);
+  // Behind a reverse proxy named in MUSE_TRUSTED_PROXIES: the viewer is the last forwarded address that is not the proxy.
+  process.env.MUSE_TRUSTED_PROXIES = '127.0.0.1, 172.18.0.0/16';
+  try {
+    assert.deepEqual([
+      await from({ 'x-forwarded-for': '192.168.1.20' }), await from({ 'x-forwarded-for': '192.168.1.20, 172.18.0.5' }),
+      await from({ 'x-forwarded-for': `192.168.1.20, ${AWAY}` }), await from({ 'x-forwarded-for': AWAY }, '172.18.0.5'),
+      await from({}), await from({ 'x-forwarded-for': '192.168.1.20' }, '192.168.1.99'),
+    ], [200, 200, 403, 403, 403, 403], 'a made-up first hop, a proxy that says nothing, and a forwarder we were not told about all count as away');
+  } finally {
+    delete process.env.MUSE_TRUSTED_PROXIES;
+  }
 
   // A bitrate limit away from home: the file is about 8 Mbps.
   await set(annId, { remote: true, maxRemoteBitrateKbps: 4000 });
@@ -128,6 +157,12 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   const decided = (await call('POST', '/api/playback/decision', ann, { fileId, profile: chrome }, AWAY)).json();
   assert.deepEqual([decided.decision, decided.needs, decided.reasons.map((r: { code: string }) => r.code), decided.refusal], ['transcode', 'video', ['bitrate-limit'], null]);
   assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile: chrome })).json().decision, 'direct play');
+  // A file Muse has not measured cannot pass a limit it cannot check.
+  const unmeasured = (await db.query(`insert into file (work_id, path, size) values ($1, $2, 10000000) returning id`, [workId, join(dir, 'Unmeasured.mp4')])).rows[0].id as string;
+  const unknown = await call('GET', `/api/video/files/${unmeasured}/stream`, ann, undefined, AWAY);
+  assert.deepEqual([unknown.statusCode, /not measured/.test(unknown.json().error)], [403, true]);
+  assert.equal((await call('GET', `/api/video/files/${unmeasured}/stream`, ann)).statusCode, 200);
+  await db.query(`delete from file where id = $1`, [unmeasured]);
   await set(annId, { maxRemoteBitrateKbps: 20000 });
   assert.equal((await call('GET', `/api/video/files/${fileId}/stream`, ann, undefined, AWAY)).statusCode, 200);
 
@@ -137,6 +172,8 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   const needsWork = (await call('POST', '/api/playback/decision', ann, { fileId, profile: { ...chrome, containers: ['webm'] } })).json();
   assert.deepEqual([needsWork.decision, /converting is turned off/.test(needsWork.refusal)], ['transcode', true]);
   assert.deepEqual((await db.query(`select playback from app_user where id = $1`, [annId])).rows[0].playback, { play: true, remote: true, transcode: false }, 'a null limit is removed, not stored');
+  await set(annId, { transcode: null });
+  assert.deepEqual((await db.query(`select playback from app_user where id = $1`, [annId])).rows[0].playback, { play: true, remote: true }, 'null puts a rule back to its default');
 });
 
 test('streams at once: a person’s own limit, and an account’s limit across its profiles', { skip }, async () => {
@@ -152,7 +189,10 @@ test('streams at once: a person’s own limit, and an account’s limit across i
   const third = await start(ben, 'tablet');
   assert.deepEqual([third.statusCode, third.json().code], [429, 'stream-limit']);
   assert.match(third.json().error, /2 streams are already playing on this account/);
-  assert.equal((await call('POST', `/api/playback/sessions/${second.json().id}/stop`, ben)).statusCode, 200);
+  assert.equal((await start(ben, 'phone')).statusCode, 201, 'a player already counted may start again at the limit');
+  assert.equal((await call('GET', '/api/playback/sessions', ben)).json().length, 2, 'the refused start ended nothing');
+  const phone = (await call('GET', '/api/playback/sessions', ben)).json().find((s: { device: { id: string } }) => s.device.id === 'phone');
+  assert.equal((await call('POST', `/api/playback/sessions/${phone.id}/stop`, ben)).statusCode, 200);
   assert.equal((await start(ben, 'tablet')).statusCode, 201, 'stopping one frees a place');
 
   // A managed profile's streams count against the account, and the profile can have a lower limit of its own.
@@ -172,6 +212,9 @@ test('streams at once: a person’s own limit, and an account’s limit across i
   await call('PATCH', `/api/users/${benId}`, boss, { playback: { play: false } });
   assert.equal((await call('POST', '/api/playback/decision', kid, { fileId, profile: chrome })).statusCode, 403);
   assert.equal((await call('GET', '/api/me', kid)).json().playback.play, false);
+  // Rules stored on an account that is later made an admin stop binding its profiles: admins are not limited.
+  await call('PATCH', `/api/users/${benId}`, boss, { roles: ['admin'] });
+  assert.equal((await call('GET', '/api/me', kid)).json().playback.play, true);
 });
 
 test('an invitation carries libraries and playback rules to the account it makes, once', { skip }, async () => {
@@ -183,6 +226,7 @@ test('an invitation carries libraries and playback rules to the account it makes
   assert.equal((await call('POST', '/api/invites', host, { libraryIds: ['7b1f4b0e-0000-4000-8000-000000000000'] })).statusCode, 400, 'only libraries that exist');
   assert.equal((await call('POST', '/api/invites', host, { libraryIds: [films], roles: ['admin'] })).statusCode, 400);
   assert.equal((await call('POST', '/api/invites', host, { playback: { maxStreams: 99 } })).statusCode, 400);
+  assert.equal((await call('POST', '/api/invites', host, { playback: { downlaod: false } })).statusCode, 400, 'a misspelt rule is refused, not dropped');
   const inv = (await call('POST', '/api/invites', host, { libraryIds: [films, other], playback: { maxStreams: 1, download: false } })).json();
   const listed = (await call('GET', '/api/invites', host)).json()[0];
   assert.deepEqual([listed.libraryIds.sort(), listed.playback], [[films, other].sort(), { maxStreams: 1, download: false }]);

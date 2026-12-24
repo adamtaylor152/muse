@@ -11,7 +11,7 @@ import { accountToken, plexClientId as installClientId, saveJellyfinToken, saveP
 import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
-import { playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
+import { cleanPolicy, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
 import { canAccessFile, canAccessWork, canUseMusic, idCheckFor, isLibraryRestricted, overCap, restrictedMayCall, scopeFor } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
@@ -206,7 +206,8 @@ async function redeemInvite(db: pg.Pool, token: string, create: (c: Q, inv: { em
     if (isNew && inv.libraryIds) {
       // Libraries removed since the invitation was written are skipped: fewer libraries, never more.
       const { rows } = await c.query<{ id: string }>(`select id from library where id = any ($1::uuid[])`, [inv.libraryIds]);
-      await setLibraryAccess(c, id, 'selected', rows.map((r) => r.id));
+      const saved = await setLibraryAccess(c, id, 'selected', rows.map((r) => r.id));
+      if (saved !== 'ok') throw new Error(`The invitation's libraries could not be applied: ${saved}`); // rolls back: never an account with more than it was invited to
     }
     if ((inv.accessDays && inv.accessDays > 0) || inv.plexAccessExpiresAt) {
       const targetEmail = inv.plexLibraries.length > 0 ? inv.email : null;
@@ -276,7 +277,7 @@ const limitsSql = (u = 'app_user.') => `(case when ${u}library_access = 'selecte
   then coalesce((select array_agg(l.id::text) from library l where not exists (
     select 1 from app_user lim where lim.id in (${u}id, ${u}parent_id) and lim.library_access = 'selected'
       and not exists (select 1 from user_library ul where ul.user_id = lim.id and ul.library_id = l.id))), '{}') end) as "libraryIds", ${u}parent_id as "parentId",
-  ${u}playback, (select pa.playback from app_user pa where pa.id = ${u}parent_id) as "accountPlayback"`;
+  ${u}playback, (select pa.playback from app_user pa where pa.id = ${u}parent_id and not ('admin' = any (pa.roles))) as "accountPlayback"`;
 export const USER_COLS =`id, username, email, roles, avatar, rating_cap as "ratingCap", quota, ${limitsSql()}`;
 
 async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefined> {
@@ -675,6 +676,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const plexLibraries = [...new Set(req.body.plexLibraries ?? [])];
     if (plexLibraries.length && !req.body.email) return reply.code(400).send({ error: 'Add their email address: Plex sends its invite there.' });
     const libraryIds = req.body.libraryIds ?? null;
+    const rules = cleanPolicy(req.body.playback ?? {});
+    if (typeof rules === 'string') return reply.code(400).send({ error: rules });
     if (libraryIds && (req.body.roles ?? []).includes('admin')) return reply.code(400).send({ error: 'Admins always see every library' });
     if (libraryIds?.length && (await db.query(`select 1 from library where id = any ($1::uuid[])`, [libraryIds])).rowCount !== libraryIds.length) {
       return reply.code(400).send({ error: 'One of those libraries does not exist' });
@@ -684,9 +687,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const grantExpiryDays = plexLibraries.length > 0 && accessDays && accessDays > 0 ? accessDays : null;
     const { rows: [inv] } = await db.query<{ id: string; expiresAt: string }>(
       `insert into invite (token_hash, email, note, roles, plex_libraries, access_days, plex_access_expires_at, created_by, expires_at, library_ids, playback)
-       values ($1, $2, $3, $4, $5, $6, case when $9::int is not null then now() + make_interval(days => $9) else null end, $7, now() + make_interval(days => $8), $10, $11)
+       values ($1, $2, $3, $4, $5, $6, case when $9::int is not null then now() + make_interval(days => $9) else null end, $7, now() + make_interval(days => $8), $10, jsonb_strip_nulls($11::jsonb))
        returning id, expires_at as "expiresAt"`,
-      [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], plexLibraries, accessDays, req.user?.id ?? null, req.body.days ?? 7, grantExpiryDays, libraryIds, JSON.stringify(req.body.playback ?? {})],
+      [hashToken(token), req.body.email || null, req.body.note || null, req.body.roles ?? ['request', 'create_issues'], plexLibraries, accessDays, req.user?.id ?? null, req.body.days ?? 7, grantExpiryDays, libraryIds, JSON.stringify(rules)],
     );
     // Plex access with the invite: plex.tv emails them its own invite to the server, for these libraries.
     if (plexLibraries.length) {
@@ -882,6 +885,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
     if (req.user.parentId) return reply.code(403).send({ error: 'A managed profile cannot be linked to another account' });
+    // A Plex Home profile is a separate account here, without this person's playback rules: not a way around them.
+    if (Object.keys(req.user.playback ?? {}).length) return reply.code(403).send({ error: 'Your account has playback limits, so it cannot switch to a Plex Home profile here.' });
     const rate = pinLimiter.check(`plex-home:${req.user.id}:${authClientIp(req)}`);
     const userRate = pinLimiter.check(`plex-home-user:${req.user.id}`);
     if (!rate.allowed || !userRate.allowed) {
@@ -1257,9 +1262,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   const patchBody = { ...userBody, properties: { ...userBody.properties, ...libraryAccess, avatar, plexId: { type: ['string', 'null'], maxLength: 40 }, jellyfinId: { type: ['string', 'null'], maxLength: 64 } } } as const;
   app.post<{ Body: { username: string; email?: string; password?: string; roles?: string[]; ratingCap?: string; quota?: object; playback?: StoredPolicy } }>('/api/users', { schema: { body: { ...userBody, required: ['username'] } } }, async (req, reply) => {
     const b = req.body;
+    const rules = cleanPolicy(b.playback ?? {});
+    if (typeof rules === 'string') return reply.code(400).send({ error: rules });
     try {
-      const { rows: [u] } = await db.query(`insert into app_user (username, email, password_hash, roles, rating_cap, quota, playback) values ($1, $2, $3, $4, $5, $6, $7) returning id`,
-        [b.username, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? ['request', 'create_issues'], b.ratingCap ?? null, b.quota ?? {}, b.playback ?? {}]);
+      const { rows: [u] } = await db.query(`insert into app_user (username, email, password_hash, roles, rating_cap, quota, playback) values ($1, $2, $3, $4, $5, $6, jsonb_strip_nulls($7::jsonb)) returning id`,
+        [b.username, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? ['request', 'create_issues'], b.ratingCap ?? null, b.quota ?? {}, JSON.stringify(rules)]);
       return reply.code(201).send(u);
     } catch (e) {
       if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: 'That username is taken.' });
@@ -1269,6 +1276,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
   type UserPatch = { playback?: StoredPolicy; libraryAccess?: 'all' | 'selected'; libraryIds?: string[]; username?: string; email?: string | null; password?: string; roles?: string[]; ratingCap?: string | null; quota?: object; avatar?: string | null; plexId?: string | null; jellyfinId?: string | null };
   app.patch<{ Params: { id: string }; Body: UserPatch }>('/api/users/:id', { schema: { body: patchBody } }, async (req, reply) => {
     const b = req.body;
+    const rules = b.playback === undefined ? null : cleanPolicy(b.playback);
+    if (typeof rules === 'string') return reply.code(400).send({ error: rules });
     if (b.roles && !b.roles.includes('admin') && req.user?.id === req.params.id) return reply.code(400).send({ error: 'You can’t remove your own admin role' });
     if (b.plexId === null || b.jellyfinId === null) {
       const { rows: [u] } = await db.query<{ n: number }>(
@@ -1295,7 +1304,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
            playback = case when $16::jsonb is null then playback else jsonb_strip_nulls(playback || $16::jsonb) end
          where id = $1`,
         [req.params.id, b.username ?? null, b.email !== undefined, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? null, b.ratingCap !== undefined, b.ratingCap ?? null, b.quota ?? null,
-          b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null, b.playback ? JSON.stringify(b.playback) : null],
+          b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null, rules ? JSON.stringify(rules) : null],
       );
       // A managed profile's limit is never looser than its account's: tightening the account tightens them too.
       const clamped: string[] = [];
