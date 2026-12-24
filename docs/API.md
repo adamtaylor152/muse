@@ -649,6 +649,7 @@ A 404 or 409 on a report means the session has ended (the owner may have stopped
 | POST | `/api/retention/:workId/keep`, `/unkeep`, `/recycle` | Protect a title from clean-up, allow clean-up again, or recycle immediately and sync Plex collections. |
 | POST | `/api/retention/sync` | Run the retention pass and sync the `Leaving Soon` Plex collection now. |
 | GET, PUT | `/api/settings/backup` | `{ dir, keep }`. |
+| GET, PUT | `/api/settings/sign-in-defaults` | Admin. `{ libraryIds: [uuid] \| null, playback: {...} }`: what an account starts with when nobody invited it (someone the Plex owner shares with, a Plex Home profile, or a Jellyfin, Emby or single sign-on account signing in for the first time). `libraryIds: null` is every library and `[]` is none; `playback` takes the same rules as a person's (`PATCH /api/users/:id`). PUT replaces the whole choice, so both are sent every time (400 otherwise). It also applies to people an admin brings in with `POST /api/users/import-plex` and `import-jellyfin`. An invitation carries its own libraries and rules instead; admins, people already here (a Plex sign-in matched to an existing account by email included) and people brought in from a request manager (`/api/migration`) are not changed; someone Jellyfin or Emby limits to chosen folders still starts with no libraries. 400 for a library that does not exist or a rule out of range. |
 | GET | `/api/backup` | Download a backup now. |
 | POST | `/api/backup/restore` | Restore from an uploaded backup. |
 
