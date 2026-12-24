@@ -8,7 +8,7 @@ import { canDo, useMe } from './auth.tsx';
 import { tmdbImg, type Item } from './data.ts';
 import { toast, type Entry } from './library.ts';
 import { playLink, setQueue, type QueueItem } from './play-queue.tsx';
-import { Icon, PosterCard } from './ui.tsx';
+import { Icon, PosterCard, useFocusBack } from './ui.tsx';
 
 type Member = { id: string; kind: 'movie' | 'series'; title: string; year: number | null; posterPath: string | null; tmdbId: string | null; playable: boolean };
 type Summary = { id: string; source: 'manual' | 'rules' | 'list'; name: string; description: string | null; count: number; posters: string[]; editable: boolean; sort: string };
@@ -88,6 +88,7 @@ export function CollectionsPage({ tab }: { tab: 'collections' | 'playlists' }) {
   const cols = useApi<Summary[]>(tab === 'collections' ? '/collections' : null);
   const lists = useApi<PlaylistSummary[]>(tab === 'playlists' ? '/playlists' : null);
   const [adding, setAdding] = useState(false);
+  useFocusBack(adding);
   const playAll = usePlayAll();
   const one = tab === 'collections' ? 'collection' : 'playlist';
   const { data, error } = tab === 'collections' ? cols : lists;
@@ -111,7 +112,7 @@ export function CollectionsPage({ tab }: { tab: 'collections' | 'playlists' }) {
       </div>
       <Tabs />
       {adding && <NewForm kind={one} onDone={() => setAdding(false)} />}
-      {error ? <p className="callout callout-bad">{error}</p>
+      {error ? <p className="callout callout-bad" role="alert">{error}</p>
         : !data ? <p className="empty">Loading…</p>
         : !data.length ? (
           <p className="empty">
@@ -155,12 +156,17 @@ function TitlePicker({ has, onPick, hint }: { has: (workId: string) => boolean; 
     <div className="col-picker">
       <label className="field">Add a film or show<input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search your library" /></label>
       {hint && <p className="muted">{hint}</p>}
+      <p className="sr-only" role="status">{found ? (found.length ? `${found.length} ${found.length === 1 ? 'title' : 'titles'} found` : 'Nothing found') : ''}</p>
       {found && (found.length ? (
-        <ul className="col-found">
+        <ul className="col-found" tabIndex={-1}>
           {found.map((e) => (
             <li key={e.id}>
               <span>{e.title}{e.year ? <small className="muted"> {e.year}</small> : null}</span>
-              {has(e.id) ? <small className="muted">Already here</small> : <button className="link-btn" onClick={() => void onPick(e)}>Add<span className="sr-only"> {e.title}</span></button>}
+              {has(e.id) ? <small className="muted">Already here</small> : <button className="link-btn" onClick={(ev) => {
+                const b = ev.currentTarget, list = b.closest<HTMLElement>('.col-found');
+                // On a collection the button gives way to "Already here": focus stays on the list, not lost and not on the search field (which would bring a phone's keyboard back).
+                void Promise.resolve(onPick(e)).then(() => { if (!b.isConnected) list?.focus(); });
+              }}>Add<span className="sr-only"> {e.title}</span></button>}
             </li>
           ))}
         </ul>
@@ -188,6 +194,17 @@ function OrderRow({ title, sub, poster, index, last, movable, busy = false, onMo
   title: string; sub?: string | null; poster: string | null; index: number; last: boolean; movable: boolean; busy?: boolean;
   onMove: (by: -1 | 1) => void; onRemove: () => void; children?: ReactNode;
 }) {
+  // The row is drawn in its new place once the move is saved: focus goes back to the button that moved it, or to the
+  // other one when that button has reached the end of the list.
+  const moved = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    const b = moved.current;
+    moved.current = null;
+    if (!b) return;
+    // Only while focus is still here or was dropped by the redraw: a move that failed must not pull focus back later.
+    if (document.activeElement !== document.body && !b.parentElement?.contains(document.activeElement)) return;
+    (b.disabled ? b.parentElement?.querySelector<HTMLButtonElement>('button[aria-label^="Move"]:not(:disabled)') : b)?.focus();
+  }, [index]);
   return (
     <li className="row col-order-row">
       <span className="col-order-n" aria-hidden="true">{index + 1}</span>
@@ -199,8 +216,8 @@ function OrderRow({ title, sub, poster, index, last, movable, busy = false, onMo
       <div className="row-actions">
         {children}
         {movable && <>
-          <button className="pill pill-glass" aria-label={`Move ${title} up`} disabled={busy || index === 0} onClick={() => onMove(-1)}>↑</button>
-          <button className="pill pill-glass" aria-label={`Move ${title} down`} disabled={busy || last} onClick={() => onMove(1)}>↓</button>
+          <button className="pill pill-glass" aria-label={`Move ${title} up`} disabled={index === 0} onClick={(ev) => { moved.current = ev.currentTarget; onMove(-1); }}>↑</button>
+          <button className="pill pill-glass" aria-label={`Move ${title} down`} disabled={last} onClick={(ev) => { moved.current = ev.currentTarget; onMove(1); }}>↓</button>
         </>}
         <button className="pill pill-glass" disabled={busy} onClick={onRemove}>Remove<span className="sr-only"> {title}</span></button>
       </div>
@@ -264,7 +281,7 @@ export function CollectionPage() {
           {c.items.some((m) => m.playable) && (
             <button className="pill pill-white" onClick={() => playAll(c.name, c.items.map((m) => ({ workId: m.id, title: m.title, playable: m.playable })))}><Icon.play /> Play all</button>
           )}
-          {c.editable && <button className="pill pill-glass" aria-pressed={editingNow} onClick={toggleEdit}>{editingNow ? 'Done' : 'Edit'}</button>}
+          {c.editable && <button className="pill pill-glass" onClick={toggleEdit}>{editingNow ? 'Done' : 'Edit'}</button>}
         </div>
       </div>
 
@@ -304,6 +321,7 @@ export function PlaylistPage() {
   const navigate = useNavigate();
   const playAll = usePlayAll();
   const [name, setName] = useState<string>();
+  useFocusBack(name !== undefined);
   const [busy, setBusy] = useState(false);
   if (error) return <NotThere what="playlist" error={error} />;
   if (!p) return <div className="page"><p className="empty">Loading…</p></div>;

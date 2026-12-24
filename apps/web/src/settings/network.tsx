@@ -54,10 +54,10 @@ export function Network() {
           state={<StatusPill tone={tone}>{word}</StatusPill>}
           hint={<>
             {data.message}{data.help && <> {data.help}</>}
-            {test && test.reachable !== true && test.reason && <><br />Last test, {when(test.at)}: {test.reason}</>}
+            <span role="status">{test && test.reachable !== true && test.reason && <><br />Last test, {when(test.at)}: {test.reason}</>}</span>
           </>}
           control={(ids) => (
-            <button {...ids} type="button" className="pill pill-glass" disabled={busy !== null || !data.cloud || data.state === 'local-only'} onClick={() => void run('test', () => api('/network/remote-access/test', { method: 'POST' }))}>
+            <button {...ids} type="button" className="pill pill-glass" aria-label={busy === 'test' ? 'Testing from outside' : 'Test from outside'} disabled={busy !== null || !data.cloud || data.state === 'local-only'} onClick={() => void run('test', () => api('/network/remote-access/test', { method: 'POST' }))}>
               {busy === 'test' ? 'Testing…' : 'Test from outside'}
             </button>
           )}

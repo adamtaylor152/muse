@@ -295,7 +295,7 @@ export function Settings() {
           <SaveContext.Provider value={register}><PageActionsContext.Provider value={pageActions}><Body /></PageActionsContext.Provider></SaveContext.Provider>
           {unsaved.length > 0 && (
             <div className="save-bar" role="region" aria-label="Unsaved changes">
-              <span className={saveError ? 'form-error' : undefined} role={saveError ? 'alert' : undefined}>
+              <span className={saveError ? 'form-error' : undefined} role={saveError ? 'alert' : 'status'}>
                 {saveError ? `Couldn’t save: ${saveError}` : 'Unsaved changes'}
               </span>
               <button className="pill pill-glass" disabled={saving} onClick={() => { setSaveError(undefined); unsaved.forEach((s) => s.reset()); }}>Discard</button>

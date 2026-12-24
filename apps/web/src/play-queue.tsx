@@ -58,10 +58,16 @@ export function useQueueEndsWithPlayer() {
 export function QueueSection({ place, onJump }: { place: number; onJump: (index: number) => void }) {
   const q = useQueue();
   if (!q || place < 0 || q.items.length < 2) return null;
+  // After a move or a removal the rows are drawn again, so focus is put back on the same control of the row it belongs to.
+  const refocus = (row: number, control: string) => requestAnimationFrame(() => {
+    const tools = document.querySelectorAll<HTMLElement>('.pl-queue li')[row];
+    (tools?.querySelector<HTMLButtonElement>(`[data-q="${control}"]:not(:disabled)`) ?? tools?.querySelector<HTMLButtonElement>('.pl-queue-tools button:not(:disabled)'))?.focus();
+  });
   const swap = (i: number, j: number) => {
     const items = [...q.items];
     [items[i], items[j]] = [items[j]!, items[i]!];
     setQueue({ ...q, items, index: place });
+    refocus(j, j < i ? 'up' : 'down');
   };
   return (
     <section className="pl-queue" aria-labelledby="pl-menu-queue">
@@ -76,9 +82,9 @@ export function QueueSection({ place, onJump }: { place: number; onJump: (index:
             </button>
             {i > place && (
               <span className="pl-queue-tools">
-                <button type="button" aria-label={`Move ${queueLabel(it)} earlier`} disabled={i === place + 1} onClick={() => swap(i, i - 1)}>↑</button>
-                <button type="button" aria-label={`Move ${queueLabel(it)} later`} disabled={i === q.items.length - 1} onClick={() => swap(i, i + 1)}>↓</button>
-                <button type="button" aria-label={`Take ${queueLabel(it)} out of the queue`} onClick={() => setQueue({ ...q, items: q.items.filter((_, k) => k !== i), index: place })}>×</button>
+                <button type="button" aria-label={`Move ${queueLabel(it)} earlier`} data-q="up" disabled={i === place + 1} onClick={() => swap(i, i - 1)}>↑</button>
+                <button type="button" aria-label={`Move ${queueLabel(it)} later`} data-q="down" disabled={i === q.items.length - 1} onClick={() => swap(i, i + 1)}>↓</button>
+                <button type="button" aria-label={`Take ${queueLabel(it)} out of the queue`} data-q="out" onClick={() => { setQueue({ ...q, items: q.items.filter((_, k) => k !== i), index: place }); refocus(Math.min(i, q.items.length - 2), 'out'); }}>×</button>
               </span>
             )}
           </li>

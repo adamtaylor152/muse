@@ -252,9 +252,9 @@ export function WatchHistory({ workId, embedded = false }: { workId: string; emb
 }
 
 const STOP_PRESETS = [
-  ['4K transcode', '4K HDR is transcoding on your TV — grabbing a 1080p copy for you now!'],
+  ['4K transcode', '4K HDR has to be converted for your TV, which this server cannot keep up with. Please choose 1080p quality and play it again.'],
   ['Paused too long', 'Your stream has been paused for a while, freeing up the server.'],
-  ['Maintenance', 'Server restarting for maintenance — back in a couple of minutes.'],
+  ['Maintenance', 'The server is restarting for maintenance. It will be back in a couple of minutes.'],
 ] as const;
 
 function NowPlaying() {
