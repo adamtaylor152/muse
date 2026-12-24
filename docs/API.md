@@ -120,6 +120,21 @@ The server makes one long-lived key and a self-signed certificate (20 years; ren
 |---|---|---|
 | GET | `/api/auth/server-certificate` | Public. `{ sha256, spkiSha256, notAfter, pem }`: the certificate's SHA-256 (hex), its public key's SHA-256 (base64), when it ends, and the certificate itself. |
 
+### Network and remote access (`remote-access.ts`, `port-mapping.ts`)
+
+Muse can be reached from outside the home by a direct connection: it asks the router for a port (PCP, then NAT-PMP, then UPnP; standard library only, no dependency), renews it every 30 minutes, notices a public IPv6 address and asks a UPnP router to let connections in on it, and can be tested from outside. Nothing is relayed. Both switches are off until an admin turns them on: opening a port puts the sign-in page on the internet. Shown on Settings, Network.
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/network/remote-access` | Admin. `{ settings: { portMapping, externalPort, register }, cloud, state, message, help, port, lan, checkedAt, mapping, ipv6: { addresses, firewallOpened }, test, tests: { tests, failed, lastFailure }, registered }`. `state`: `off`; `open` (the router passes the port, or one was forwarded by hand, but nothing outside has tried it); `reachable` (the last test from outside got through); `no-public-address` (the router's outside address is private or shared by the provider, 100.64.0.0/10: a direct connection cannot work; `help` points to Tailscale or a reverse proxy); `no-router` (nothing answered PCP, NAT-PMP or UPnP); `local-only` (`HOST` is this computer only). `message` and `help` are sentences to show as they are. `mapping` is `{ protocol: "pcp" | "nat-pmp" | "upnp", externalPort, externalAddress }` or null. `tests` counts tests from outside and how many failed, kept on this server only. `cloud` is false when the aggregator is off. |
+| PUT | `/api/network/remote-access` | Admin. Any of `{ portMapping, externalPort, register }`. `portMapping`: ask the router for the port and keep it (turning it off gives the port back). `externalPort` (1 to 65535, or null): the outside port when it was forwarded by hand. `register`: send this server's address to Muse's cloud so paired apps can find it away from home (turning it off removes it). Answers the new status. |
+| POST | `/api/network/remote-access/test` | Admin. Asks Muse's cloud to connect back to this server on its outside port, and answers the new status with `test: { at, reachable, address, reason }`. `reachable: null` means the test could not be run (cloud off, or it does not offer the test yet) and is not counted as a failure. Up to 20 seconds. |
+| GET | `/api/auth/reachability/:nonce` | Public. `{ muse: true }` only while a test is waiting and only for that test's value; otherwise 404. What the cloud asks for to prove it reached this server and not something else on the port. |
+
+**What Muse's cloud is asked** (the receiving side is not in this repository): `POST /v1/remote/reachability` `{ port, nonce, ipv6: [addresses] }` → `{ reachable, address?, reason? }`; `POST /v1/remote/address` `{ serverId, port, ipv6, reachable }` or `{ serverId, remove: true }`. The IPv4 address is never sent: the cloud uses the address the request comes from. Only addresses are stored; no media passes through it.
+
+**Docker.** A router is found by multicast and maps a port to the address that asked, so automatic port opening needs the container on the host's network (`network_mode: host`). With the default bridge network, publish the port (`ports: ["4000:4000"]`), forward the same port on the router by hand, and enter it as `externalPort`; the test from outside then works the same way. `MUSE_GATEWAY` names the router when it is not the default route.
+
 ### Library (`app.ts`, `routes-core.ts`)
 | Method | Path | What it does |
 |---|---|---|

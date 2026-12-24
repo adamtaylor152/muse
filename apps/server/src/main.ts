@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { markLiveFetch } from '@muse/acquire';
 import { Tmdb } from '@muse/metadata';
 import { existsSync } from 'node:fs';
@@ -7,6 +8,7 @@ import pg from 'pg';
 import { buildApp } from './app.ts';
 import { acceptTlsOnSamePort, localTls } from './local-tls.ts';
 import { serverCert } from './server-cert.ts';
+import { remoteAccess } from './remote-access.ts';
 import { startImportQueueWorker } from './import-queue.ts';
 import { startWorker } from './jobs.ts';
 import { migrate } from './migrate.ts';
@@ -81,7 +83,21 @@ const outbound: typeof fetch = markLiveFetch(
 // Local HTTPS on the LAN (<id>.lan.muse360.tv, certificates through the aggregator). MUSE_LOCAL_HTTPS=off turns it off.
 const lanTls = agg && process.env.MUSE_LOCAL_HTTPS !== 'off' ? localTls(db, agg) : undefined;
 const ownCert = await serverCert(db);
-const app = buildApp({ db, tmdb, hasDirectTmdbKey, aggregator: agg, fetch: outbound, probeFetch: fetch, localTls: lanTls, serverCert: ownCert });
+const port = Number(process.env.PORT ?? 4000);
+const host = process.env.HOST ?? '127.0.0.1';
+// Reaching Muse from outside the home: the router's port is kept open (once the owner turns that on) and the address
+// sent to Muse's cloud (once the owner turns that on). The server's id is the one apps learn when they pair.
+const reach = remoteAccess(db, {
+  agg, port, host, background: true,
+  serverId: async () => {
+    const saved = (await getSetting<string>(db, 'music.mobile.serverId'))?.trim();
+    if (saved) return saved;
+    const fresh = `muse-srv-${randomBytes(8).toString('hex')}`;
+    await setSetting(db, 'music.mobile.serverId', fresh);
+    return fresh;
+  },
+});
+const app = buildApp({ db, tmdb, hasDirectTmdbKey, aggregator: agg, fetch: outbound, probeFetch: fetch, localTls: lanTls, serverCert: ownCert, remoteAccess: reach });
 
 const HOUR = 3_600_000;
 refreshHook.refresh = async (d, paths) => queueRefresh(d, paths);
@@ -159,8 +175,6 @@ const web = resolve(
 );
 if (existsSync(join(web, 'index.html'))) app.register(async (scope) => serveWeb(scope, web));
 
-const port = Number(process.env.PORT ?? 4000);
-const host = process.env.HOST ?? '127.0.0.1';
 await app.listen({ port, host });
 // TLS on the same port: the local HTTPS name for browsers, and the server's own certificate for apps that pinned it at pairing.
 acceptTlsOnSamePort(app.server, () => lanTls?.secureContext(), ownCert, () => lanTls?.status().host);

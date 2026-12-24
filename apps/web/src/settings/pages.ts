@@ -1,6 +1,6 @@
 // The Settings map: every page, grouped by what an admin is doing. The shell, the search box and the phone list all read this.
 // A new page is one entry here plus its body in settings.tsx. Pages planned next and where they go:
-// Transcoder, Playback defaults → Playback; Network → System.
+// Transcoder, Playback defaults → Playback.
 
 export type SettingsPage = {
   id: string;
@@ -54,6 +54,7 @@ export const GROUPS = [
   ]],
   ['System', [
     { id: 'health', label: 'Health and tasks', description: 'Whether everything Muse 360 depends on is working, and what it is doing in the background.', panels: ['System health', 'Hardlinks and instant moves', 'Recycle bin', 'Background tasks', 'Live logs'] },
+    { id: 'network', label: 'Network', description: 'Whether Muse 360 can be reached from outside your home, and how.', panels: ['Remote access', 'Finding this server away from home'] },
     { id: 'backup', label: 'Backup', description: 'Everything Muse 360 knows (library, history, settings and people) in one file. Your media files are not included.' },
   ]],
   ['You', [

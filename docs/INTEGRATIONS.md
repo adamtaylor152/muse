@@ -29,6 +29,8 @@ MUSE's shared cloud cache. Every install asks it before TMDB, TVDB, OMDb, music 
 - **Local HTTPS** (`apps/server/src/local-tls.ts`). When a signed-in browser opens MUSE at `http://<private IPv4>:<port>`, the install sends that address to `POST /v1/local-tls/address` `{ ip }` and gets back its own name, `{ host }` (`<20 random chars>.lan.muse360.tv`, an A record to the LAN address, DNS only). It then sends a CSR for exactly that name to `POST /v1/local-tls/cert` `{ csr }` and gets `{ host, cert, expiresAt }` (Let's Encrypt, 90 days). The EC P-256 private key is made and kept on the install (sealed in the `localTls` setting) and never sent. Renewal is checked twice a day and happens with 30 days left. The server answers TLS and plain HTTP on the same port (first byte `0x16` = TLS), so nothing extra needs publishing. The web app checks `https://<host>:<port>/api/auth/local-https/ping` and moves over with a one-time session hand-off; if the name doesn't resolve (router DNS rebinding protection) it stays on HTTP and retries after a day. Only private IPv4 addresses (RFC 1918, 100.64/10) are accepted. Browser traffic never goes through the aggregator. `409` from `/cert` means no address was reported yet; `429` means the weekly budget of new names is spent.
 - Licence rule: provider data and images are **kept for good, never pruned**, and every upstream call goes through one pacer.
 
+For remote access (Settings, Network; off until an admin turns it on) the server also asks the aggregator to test whether it can be reached from outside (`POST /v1/remote/reachability`) and, separately, to keep its current address so paired apps can find it away from home (`POST /v1/remote/address`). Only the address and port are sent. See [API.md](API.md#network-and-remote-access-remote-accessts-port-mappingts).
+
 ### Change feed
 Upstream edits, merged IDs and deletions, so every install follows them from one place. Served by the aggregator at `/v1` unless `FEED_URL` points elsewhere.
 
@@ -195,6 +197,7 @@ Not brought in: which libraries each person may see on the other server, ratings
 | `ACOUSTID_KEY`, `FPCALC` | Audio fingerprinting |
 | `SPOTIFY_CLIENT_ID`, `SPOTIFY_REDIRECT_URI` | Optional default Spotify OAuth PKCE Client ID & Redirect URI for the Spotify library/playlist importer (Settings override; never use `http://localhost`, use `127.0.0.1` or `https://`) |
 | `MUSE_AGGREGATOR_URL`, `MUSE_AGGREGATOR_TOKEN` | Shared cache (`off` to skip); the token replaces the registered one |
+| `MUSE_GATEWAY` | The home router's IPv4 address, for automatic port opening (Settings, Network), when it is not the default route. Normally found by itself |
 | `MUSE_LOCAL_HTTPS` | `off` turns off local HTTPS (the `<id>.lan.muse360.tv` name and certificate); on by default with the aggregator |
 | `MUSE_AGGREGATOR_ADMIN_TOKEN` | Optional operator admin token for triggering Aggregator refreshes, managing installs, and sending digests from System Health |
 | `MUSE_DIRECT_IMAGES` | Set to `1` to default Direct Edge CDN image URLs (`img.ajtaylor.net`) on; can also be toggled in System Health settings |
