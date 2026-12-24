@@ -1,5 +1,6 @@
 // Shared settings UI primitives (extracted from settings.tsx to eliminate circular imports).
 import { createContext, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { api, useApi } from './api.ts';
 import { toast } from './library.ts';
 
@@ -7,6 +8,9 @@ export const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
 export type Saver = { save: () => Promise<string | undefined>; reset: () => void };
 export const SaveContext = createContext<((id: string, s?: Saver) => void) | null>(null);
+
+/** Where a page's own actions go: beside its title. Set by the Settings shell; absent anywhere else a Panel is used. */
+export const PageActionsContext = createContext<HTMLElement | null>(null);
 
 export function useRegisterSave(dirty: boolean, save: () => Promise<string | undefined>, reset: () => void) {
   const register = useContext(SaveContext);
@@ -21,21 +25,81 @@ export function useRegisterSave(dirty: boolean, save: () => Promise<string | und
   return Boolean(register);
 }
 
-export function Panel({ title, lede, actions, badge, id, children }: { title: string; lede?: string; actions?: ReactNode; badge?: ReactNode; id?: string; children: ReactNode }) {
+/**
+ * A titled group of settings. In Settings its title sits one level under the page title.
+ * `bare` is for the panel a page is about: the page header already names and describes it,
+ * so only its status and actions are kept, and they move up beside the page title.
+ */
+export function Panel({ title, lede, actions, badge, id, bare, children }: { title: string; lede?: string; actions?: ReactNode; badge?: ReactNode; id?: string; bare?: boolean; children: ReactNode }) {
+  const inSettings = useContext(SaveContext) !== null;
+  const pageActions = useContext(PageActionsContext);
+  const Title = inSettings ? 'h3' : 'h2';
   return (
     <section className="panel" id={id ?? slug(title)}>
-      <div className="panel-head">
-        <div className="panel-head-main">
-          <div className="panel-head-title">
-            <h2>{title}</h2>
-            {badge}
+      {bare && pageActions ? createPortal(<>{badge}{actions}</>, pageActions) : (
+        <div className="panel-head">
+          <div className="panel-head-main">
+            <div className="panel-head-title">
+              <Title>{title}</Title>
+              {badge}
+            </div>
+            {lede && <p className="muted">{lede}</p>}
           </div>
-          {lede && <p className="muted">{lede}</p>}
+          {actions && <div className="panel-head-actions">{actions}</div>}
         </div>
-        {actions && <div className="panel-head-actions">{actions}</div>}
-      </div>
+      )}
       {children}
     </section>
+  );
+}
+
+/**
+ * One setting: what it is and one plain line about it on the left, its control on the right.
+ * `control` gets the ids that tie the label and help to it. `state` is a short word on how it stands ("On", "Not set").
+ */
+export function SettingRow({ label, hint, state, name, control }: { label: ReactNode; hint?: ReactNode; state?: ReactNode; name?: string; control: (ids: { id: string; 'aria-describedby'?: string }) => ReactNode }) {
+  const id = useId();
+  return (
+    <div className="setting-row" data-setting={name}>
+      <div className="setting-row-main">
+        <label className="setting-row-title" htmlFor={id}>{label}</label>
+        {hint && <small id={`${id}-hint`}>{hint}</small>}
+      </div>
+      <div className="setting-row-control">
+        {state && <span className="setting-row-state">{state}</span>}
+        {control({ id, 'aria-describedby': hint ? `${id}-hint` : undefined })}
+      </div>
+    </div>
+  );
+}
+
+/** A setting that is only on or off. */
+export function SettingSwitch({ label, hint, name, checked, disabled, onChange }: { label: ReactNode; hint?: ReactNode; name?: string; checked: boolean; disabled?: boolean; onChange: (on: boolean) => void }) {
+  return <SettingRow label={label} hint={hint} name={name} control={(ids) => <span className="switch"><input type="checkbox" role="switch" {...ids} checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} /></span>} />;
+}
+
+/** Settings most people never change, closed until asked for. Search opens it when it finds something inside. */
+export function Advanced({ label = 'Advanced', children }: { label?: string; children: ReactNode }) {
+  return (
+    <details className="settings-advanced">
+      <summary>{label}</summary>
+      <div className="settings-advanced-body">{children}</div>
+    </details>
+  );
+}
+
+/** Nothing here yet: say so, and say what to do about it. */
+export function Empty({ children, action }: { children: ReactNode; action?: ReactNode }) {
+  return <div className="settings-empty"><p>{children}</p>{action}</div>;
+}
+
+/** A panel that could not load says what failed and offers another go, instead of showing nothing. */
+export function LoadError({ what, error, retry }: { what: string; error: string; retry: () => void }) {
+  return (
+    <div className="settings-error" role="alert">
+      <p><strong>Couldn’t load {what}.</strong> {error}</p>
+      <button type="button" className="pill pill-glass pill-sm" onClick={retry}>Try again</button>
+    </div>
   );
 }
 
@@ -74,7 +138,7 @@ export function CopyBox({ value, label }: { value: string; label?: string }) {
 }
 
 /** `size` is a number of MB shown with an MB/GB picker. `zero` is what an empty number box means (0 is saved). `unit` follows the box. `example` shows what the value gives. */
-export type Field = { name: string; label: string; type?: 'text' | 'password' | 'number' | 'url' | 'select' | 'checkbox' | 'size'; options?: [string, string][]; datalist?: string[]; placeholder?: string; required?: boolean; hint?: string; unit?: string; zero?: string; group?: string; mono?: boolean; example?: (value: string) => string };
+export type Field = { name: string; label: string; type?: 'text' | 'password' | 'number' | 'url' | 'select' | 'checkbox' | 'size'; options?: [string, string][]; datalist?: string[]; placeholder?: string; required?: boolean; hint?: string; unit?: string; zero?: string; group?: string; mono?: boolean; example?: (value: string) => string; /** Tucked under "Advanced" at the end of the form. */ advanced?: boolean };
 
 function SizeInput({ mb, zero, onChange }: { mb: string; zero?: string; onChange: (mb: string) => void }) {
   const [gb, setGb] = useState(() => Number(mb) >= 1024 && Number(mb) % 1024 === 0);
@@ -169,9 +233,7 @@ export function Form({
   }, [register, id, dirty]);
   const set = (name: string, value: string) => setV((old) => ({ ...old, [name]: value }));
   let lastGroup: string | undefined;
-  return (
-    <form className="form settings-form" onSubmit={send}>
-      {fields.map((f) => {
+  const row = (f: Field) => {
         const showGroup = f.group && f.group !== lastGroup;
         if (f.group) lastGroup = f.group;
         return (
@@ -194,7 +256,20 @@ export function Form({
             </label>
           </FragmentGroup>
         );
-      })}
+      };
+  const tucked = fields.filter((f) => f.advanced);
+  // A required box inside a closed "Advanced" can't take focus, so the browser would refuse to save and show nothing: open it.
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    const form = formRef.current;
+    const open = (e: Event) => { (e.target as Element).closest('details')?.setAttribute('open', ''); };
+    form?.addEventListener('invalid', open, true);
+    return () => form?.removeEventListener('invalid', open, true);
+  }, []);
+  return (
+    <form ref={formRef} className="form settings-form" onSubmit={send}>
+      {fields.filter((f) => !f.advanced).map(row)}
+      {tucked.length > 0 && <Advanced>{(lastGroup = undefined, tucked.map(row))}</Advanced>}
       {error && <p className="form-error" role="alert">{error}</p>}
       {(submit || onCancel || extraAction) && (
         <div className="form-actions">
