@@ -27,30 +27,34 @@ export const STALE_AFTER_SEC = 180;
 /** While nothing changes, a session still writes a play_event this often, so Now Playing and watch time stay current. */
 const EVENT_EVERY_SEC = 30;
 
-const COLS = `s.id, s.user_id as "userId", s.file_id as "fileId", s.work_id as "workId", s.unit_id as "unitId", s.state,
-  s.position_ms as "positionMs", s.duration_ms as "durationMs", s.decision,
-  s.audio_stream_idx as "audioStreamIndex", s.subtitle_stream_idx as "subtitleStreamIndex",
-  jsonb_strip_nulls(jsonb_build_object('id', s.player->'id', 'name', s.player->'title', 'platform', s.player->'platform', 'app', s.player->'product', 'version', s.player->'version')) as device,
-  s.started_at as "startedAt", s.updated_at as "updatedAt", s.stopped_at as "stoppedAt"`;
+/** Most sessions one person may have open at once (several devices, not a runaway client). */
+export const MAX_OPEN_SESSIONS = 10;
 
-/** Writes the session's current state as a play_event; titles are read from the library at that moment. */
-async function recordEvent(db: pg.Pool, sessionId: string, at?: Date) {
-  await db.query(
-    `insert into play_event (server_id, session, item_key, account, account_name, account_thumb, media_type, title, show_title, album_title, season, episode,
-       work_id, unit_id, state, position_ms, duration_ms, decision, player, source, at)
-     select null, s.id::text, coalesce(s.unit_id, s.work_id, s.file_id, s.id)::text, 'muse:' || s.user_id::text, au.username, au.avatar,
-       case w.kind when 'movie' then 'movie' when 'series' then 'episode' else 'track' end,
-       coalesce(case when w.kind <> 'movie' then u.title end, w.title, 'Unknown title'),
-       case when w.kind = 'series' then w.title end, case when w.kind = 'album' then w.title end,
-       case when w.kind = 'series' then (u.numbering->'aired'->>'season')::int end,
-       case when w.kind = 'series' then (u.numbering->'aired'->>'episode')::int end,
-       s.work_id, s.unit_id, s.state, s.position_ms, s.duration_ms, s.decision, s.player, 'live', coalesce($2, now())
-     from playback_session s join app_user au on au.id = s.user_id
-       left join work w on w.id = s.work_id left join unit u on u.id = s.unit_id
-     where s.id = $1`,
-    [sessionId, at ?? null],
-  );
-}
+// The same row shape under two names: `s.` columns for a plain read, and bare columns from a CTE of playback_session rows.
+const cols = (t: string) => `${t}id, ${t}user_id as "userId", ${t}file_id as "fileId", ${t}work_id as "workId", ${t}unit_id as "unitId", ${t}state,
+  ${t}position_ms as "positionMs", ${t}duration_ms as "durationMs", ${t}decision,
+  ${t}audio_stream_idx as "audioStreamIndex", ${t}subtitle_stream_idx as "subtitleStreamIndex",
+  jsonb_strip_nulls(jsonb_build_object('id', ${t}player->'id', 'name', ${t}player->'title', 'platform', ${t}player->'platform', 'app', ${t}player->'product', 'version', ${t}player->'version')) as device,
+  ${t}started_at as "startedAt", ${t}updated_at as "updatedAt", ${t}stopped_at as "stoppedAt"`;
+const COLS = cols('s.');
+
+/**
+ * Writes the state of the sessions in CTE `from` as play_event rows, in the same statement that changed them, so a
+ * session and its events never disagree. Titles are read from the library at that moment. `at` is the event's time.
+ */
+const eventInsert = (from: string, where: string, at: string) => `
+  insert into play_event (server_id, session, item_key, account, account_name, account_thumb, media_type, title, show_title, album_title, season, episode,
+    work_id, unit_id, state, position_ms, duration_ms, decision, player, source, at)
+  select null, s.id::text, coalesce(s.unit_id, s.work_id, s.file_id, s.id)::text, 'muse:' || s.user_id::text, au.username, au.avatar,
+    case w.kind when 'movie' then 'movie' when 'series' then 'episode' else 'track' end,
+    coalesce(case when w.kind <> 'movie' then u.title end, w.title, 'Unknown title'),
+    case when w.kind = 'series' then w.title end, case when w.kind = 'album' then w.title end,
+    case when w.kind = 'series' then (u.numbering->'aired'->>'season')::int end,
+    case when w.kind = 'series' then (u.numbering->'aired'->>'episode')::int end,
+    s.work_id, s.unit_id, s.state, s.position_ms, s.duration_ms, s.decision, s.player, 'live', ${at}
+  from ${from} s join app_user au on au.id = s.user_id
+    left join work w on w.id = s.work_id left join unit u on u.id = s.unit_id
+  where ${where}`;
 
 /**
  * Applies one client report. A play_event is written when the state changes or every EVENT_EVERY_SEC, not per report,
@@ -58,49 +62,57 @@ async function recordEvent(db: pg.Pool, sessionId: string, at?: Date) {
  * stopped session untouched when it has already ended.
  */
 export async function reportPlayback(db: pg.Pool, sessionId: string, userId: string | null, r: Report): Promise<(PlaybackSession & { ended?: true }) | undefined> {
-  const { rows: [row] } = await db.query<PlaybackSession & { emit: boolean }>(
-    `with prev as (
-       select id, state, event_at from playback_session where id = $1 and ($2::uuid is null or user_id = $2) and stopped_at is null for update
-     ), upd as (
+  const { rows: [session] } = await db.query<PlaybackSession>(
+    `with upd as (
        update playback_session s set
          state = coalesce($3, s.state),
-         position_ms = least(coalesce($4, s.position_ms), coalesce($5, s.duration_ms, 2147483647)),
-         duration_ms = coalesce($5, s.duration_ms),
+         -- The scanned length wins; a client's own figure only fills in when the file has none.
+         position_ms = least(coalesce($4, s.position_ms), coalesce(s.duration_ms, $5, 2147483647)),
+         duration_ms = coalesce(s.duration_ms, $5),
          decision = coalesce($6, s.decision),
          audio_stream_idx = case when $7 then $8 else s.audio_stream_idx end,
          subtitle_stream_idx = case when $9 then $10 else s.subtitle_stream_idx end,
          updated_at = now(),
          stopped_at = case when $3 = 'stopped' then now() end,
          event_at = case when coalesce($3, s.state) <> s.state or s.event_at < now() - make_interval(secs => $11) then now() else s.event_at end
-       from prev where s.id = prev.id
-       returning ${COLS}, s.event_at = now() as emit
-     ) select * from upd`,
+       where s.id = $1 and ($2::uuid is null or s.user_id = $2) and s.stopped_at is null
+       returning s.*
+     ), ev as (${eventInsert('upd', 's.event_at = now()', 'now()')})
+     select ${cols('')} from upd`,
     [sessionId, userId, r.state ?? null, r.positionMs ?? null, r.durationMs ?? null, r.decision ?? null,
       r.audioStreamIndex !== undefined, r.audioStreamIndex ?? null, r.subtitleStreamIndex !== undefined, r.subtitleStreamIndex ?? null, EVENT_EVERY_SEC],
   );
-  if (!row) {
+  if (!session) {
     const { rows: [ended] } = await db.query<PlaybackSession>(
       `select ${COLS} from playback_session s where s.id = $1 and ($2::uuid is null or s.user_id = $2)`, [sessionId, userId],
     );
     return ended && { ...ended, ended: true };
   }
-  const { emit, ...session } = row;
-  if (emit) await recordEvent(db, session.id);
   if (session.state === 'stopped') await refreshPlaysSoon(db);
   return session;
 }
 
-/** Ends sessions whose player went quiet, as of its last report, so they do not sit in Now Playing or count as watching. */
-export async function reapStalePlayback(db: pg.Pool): Promise<number> {
-  const { rows } = await db.query<{ id: string; at: Date }>(
-    `update playback_session set state = 'stopped', stopped_at = updated_at, event_at = now()
-      where stopped_at is null and updated_at < now() - make_interval(secs => $1)
-      returning id, updated_at as at`,
-    [STALE_AFTER_SEC],
+/** Ends the open sessions matching `where` (over `s`), each with its stopped event as of `at`. */
+async function endSessions(db: pg.Pool, where: string, args: unknown[], at: 'now()' | 's.updated_at'): Promise<number> {
+  const { rowCount } = await db.query(
+    `with upd as (
+       update playback_session s set state = 'stopped', stopped_at = ${at}, event_at = now()
+        where s.stopped_at is null and ${where} returning s.*
+     ), ev as (${eventInsert('upd', 'true', at === 'now()' ? 'now()' : 's.stopped_at')})
+     select 1 from upd`,
+    args,
   );
-  for (const s of rows) await recordEvent(db, s.id, s.at);
-  if (rows.length) await refreshPlaysSoon(db);
-  return rows.length;
+  if (rowCount) await refreshPlaysSoon(db);
+  return rowCount ?? 0;
+}
+
+/**
+ * Ends sessions whose player went quiet, as of its last report, so they do not sit in Now Playing or count as watching.
+ * Also drops sessions that ended over 30 days ago: their plays live on in play_event.
+ */
+export async function reapStalePlayback(db: pg.Pool): Promise<number> {
+  await db.query(`delete from playback_session where stopped_at < now() - interval '30 days'`);
+  return endSessions(db, `s.updated_at < now() - make_interval(secs => $1)`, [STALE_AFTER_SEC], 's.updated_at');
 }
 
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
@@ -139,17 +151,24 @@ export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     );
     if (!file) return reply.code(404).send({ error: 'File not found' });
     if (b.unitId && !file.unitId) return reply.code(400).send({ error: 'That episode or track is not in this file' });
-    const duration = b.durationMs ?? (file.durationMs && file.durationMs < 2_000_000_000 ? Math.round(file.durationMs) : null);
+    const duration = file.durationMs && file.durationMs < 2_000_000_000 ? Math.round(file.durationMs) : b.durationMs ?? null;
     const d = b.device ?? {};
+    // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
+    if (d.id) await endSessions(db, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, d.id], 'now()');
+    await reapStalePlayback(db);
+    const { rows: [open] } = await db.query<{ n: number }>(`select count(*)::int as n from playback_session where user_id = $1 and stopped_at is null`, [req.user.id]);
+    if (open!.n >= MAX_OPEN_SESSIONS) return reply.code(429).send({ error: 'Too many playback sessions are open. Stop one first.' });
     const player = { id: d.id, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip };
     const { rows: [s] } = await db.query<PlaybackSession>(
-      `insert into playback_session as s (user_id, file_id, work_id, unit_id, state, position_ms, duration_ms, decision, audio_stream_idx, subtitle_stream_idx, player)
-       values ($1, $2, $3, $4, $5, least($6::int, coalesce($7::int, 2147483647)), $7, $8, $9, $10, $11)
-       returning ${COLS}`,
+      `with ins as (
+         insert into playback_session (user_id, file_id, work_id, unit_id, state, position_ms, duration_ms, decision, audio_stream_idx, subtitle_stream_idx, player)
+         values ($1, $2, $3, $4, $5, least($6::int, coalesce($7::int, 2147483647)), $7, $8, $9, $10, $11)
+         returning *
+       ), ev as (${eventInsert('ins', 'true', 'now()')})
+       select ${cols('')} from ins`,
       [req.user.id, b.fileId, file.workId, file.unitId, b.state ?? 'playing', b.positionMs ?? 0, duration, b.decision ?? 'direct play',
         b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player)],
     );
-    await recordEvent(db, s!.id);
     return reply.code(201).send(s);
   });
 

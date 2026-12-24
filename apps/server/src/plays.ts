@@ -981,7 +981,7 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     return (await db.query(
       `with mine as (
-         select h.* from play_history h join app_user me on me.id = $1 and h.account in (me.plex_id, me.jellyfin_id) where h.work_id is not null
+         select h.* from play_history h join app_user me on me.id = $1 and h.account in (me.plex_id, me.jellyfin_id, 'muse:' || me.id::text) where h.work_id is not null
        ), last as (
          select distinct on (work_id) * from mine where stopped_at > now() - interval '60 days' order by work_id, stopped_at desc
        )

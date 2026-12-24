@@ -1510,7 +1510,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
       db.query<{ type: 'movie' | 'tv'; tmdbId: number }>(`select type, tmdb_id as "tmdbId" from watchlist_item where user_id = $1 and removed_at is null`, [userId]),
       db.query<{ workId: string }>(
         `select distinct h.work_id as "workId" from play_history h join app_user u on u.id = $1
-         where h.work_id is not null and h.account in (u.plex_id, u.jellyfin_id)`, [userId]),
+         where h.work_id is not null and h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)`, [userId]),
     ]);
     const wlMovies = new Set(wl.filter((w) => w.type === 'movie').map((w) => String(w.tmdbId)));
     const wlTv = new Set(wl.filter((w) => w.type === 'tv').map((w) => String(w.tmdbId)));

@@ -5,7 +5,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
-import { reapStalePlayback, STALE_AFTER_SEC } from '../src/playback.ts';
+import { MAX_OPEN_SESSIONS, reapStalePlayback, STALE_AFTER_SEC } from '../src/playback.ts';
 import { refreshPlays } from '../src/plays.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -101,8 +101,8 @@ test('start, progress, pause, resume, heartbeat, stop: one session, visible in N
   // History: the same views Plex and Jellyfin plays go through.
   await refreshPlays(db);
   const history = (await app.inject({ url: `/api/history?workId=${movieId}`, headers: users.ana!.headers })).json();
-  assert.deepEqual(history.map((h: Record<string, unknown>) => [h.userId, h.username, h.title, h.mediaType, h.complete, h.positionMs, h.durationMs, h.decision, h.serverId]),
-    [[users.ana!.id, 'ana', 'Sintel', 'movie', true, 870000, 888000, 'transcode', null]]);
+  assert.deepEqual(history.map((h: Record<string, unknown>) => [h.userId, h.username, h.title, h.mediaType, h.complete, h.positionMs, h.durationMs, h.decision, h.serverId, Number(h.watchedMs) > 0]),
+    [[users.ana!.id, 'ana', 'Sintel', 'movie', true, 870000, 888000, 'transcode', null, true]]);
   const watchers = (await app.inject({ url: `/api/works/${movieId}/watchers`, headers: users.owner!.headers })).json();
   assert.deepEqual(watchers.map((w: Record<string, unknown>) => [w.userId, w.plays, w.finished]), [[users.ana!.id, 1, 1]]);
 });
@@ -115,7 +115,34 @@ test('an episode session carries show, season and episode; a multi-episode file 
   const [e] = await events(second.id);
   assert.deepEqual([e.media_type, e.title, e.show_title, e.season, e.episode, e.item_key], ['episode', 'Episode 2', 'Pioneer One', 1, 2, ep2]);
   assert.equal((await post('', 'ben', { fileId: episodeFile, unitId: crypto.randomUUID() })).statusCode, 400);
-  for (const id of [first.id, second.id]) await post(`/${id}/stop`, 'ben');
+  await post(`/${first.id}/stop`, 'ben');
+  // Stopped part-way through: it is ben's to resume, with no Plex or Jellyfin account linked.
+  await post(`/${second.id}/stop`, 'ben', { positionMs: 400_000, durationMs: 1_500_000 });
+  await refreshPlays(db);
+  const resume = (await app.inject({ url: '/api/me/continue', headers: users.ben!.headers })).json();
+  assert.deepEqual(resume.map((c: Record<string, unknown>) => [c.workId, c.kind, c.unitId, c.episode, c.positionMs]), [[showId, 'resume', ep2, 2, 400_000]]);
+  assert.deepEqual((await app.inject({ url: '/api/me/continue', headers: users.ana!.headers })).json().filter((c: { workId: string }) => c.workId === showId), []);
+});
+
+test('a player that starts again replaces its own session; open sessions are capped; the scanned length wins', { skip }, async () => {
+  const device = { id: 'phone-1', name: 'Phone' };
+  const a = (await post('', 'ben', { fileId: movieFile, device, durationMs: 5 })).json();
+  assert.equal(a.durationMs, 888000, 'a client cannot shorten a film it knows the length of');
+  assert.equal((await post(`/${a.id}/progress`, 'ben', { positionMs: 500_000, durationMs: 5 })).json().positionMs, 500_000);
+  const b = (await post('', 'ben', { fileId: movieFile, device })).json();
+  assert.deepEqual((await app.inject({ url: '/api/playback/sessions', headers: users.ben!.headers })).json().map((x: { id: string }) => x.id), [b.id]);
+  assert.deepEqual((await events(a.id)).map((e) => e.state), ['playing', 'stopped']);
+
+  const ids = [b.id];
+  while (ids.length < MAX_OPEN_SESSIONS) ids.push((await post('', 'ben', { fileId: movieFile, device: { id: `d${ids.length}` } })).json().id);
+  assert.equal((await post('', 'ben', { fileId: movieFile })).statusCode, 429);
+  const anas = await post('', 'ana', { fileId: movieFile, device: { id: 'phone-1' } });
+  assert.equal(anas.statusCode, 201, 'the cap and the device are per person');
+  for (const id of ids) await post(`/${id}/stop`, 'ben');
+  const again = await post('', 'ben', { fileId: movieFile });
+  assert.equal(again.statusCode, 201);
+  await post(`/${again.json().id}/stop`, 'ben');
+  await post(`/${anas.json().id}/stop`, 'ana');
 });
 
 test('sessions belong to their user; admins can see and stop them; rating caps and sign-in apply', { skip }, async () => {
