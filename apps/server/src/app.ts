@@ -22,12 +22,13 @@ import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
 import { capTop, certification, peopleRoutes, withinCap } from './routes-people.ts';
 import { watchlistRoutes } from './watchlist.ts';
-import { listsRoutes } from './lists.ts';
+import { getList, listsRoutes, matches as matchesList } from './lists.ts';
 import { trakt, traktRoutes } from './trakt.ts';
 import { plexSharingRoutes } from './plex-sharing.ts';
 import { plexOpsRoutes } from './plex-ops.ts';
 import { subtitleRoutes, type SubtitleToolRunner } from './subtitles.ts';
 import { collectionRoutes } from './smart-collections.ts';
+import { nativeCollectionRoutes } from './native-collections.ts';
 import { videoSubtitleRoutes } from './video-subtitles.ts';
 import { videoRoutes } from './video.ts';
 import { watchStateRoutes } from './watch-state.ts';
@@ -283,6 +284,12 @@ export function buildApp({
   plexOpsRoutes(app, { db, tmdb, fetch: fetchImpl });
   subtitleRoutes(app, { db, fetch: fetchImpl, agg, runner: subtitleRunner });
   collectionRoutes(app, { db, fetch: fetchImpl });
+  nativeCollectionRoutes(app, {
+    db, log: app.log,
+    // The same titles the list's collection on Plex holds: the list, through the subscription's filters (lists.ts).
+    listKeys: async (sub) => (await getList({ db, tmdb, agg, fetch: fetchImpl, t }, sub.userId, sub.listId)).items
+      .filter((i) => matchesList(i, sub.options)).map((i) => `${i.media_type}:${i.id}`),
+  });
   watchedRoutes(app, { db, fetch: fetchImpl });
   watchStateRoutes(app, { db });
   videoRoutes(app, { db });
