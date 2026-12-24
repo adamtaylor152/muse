@@ -33,14 +33,14 @@ after(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-type Lib = { id: string; name: string; kind: string; options: Record<string, unknown>; works: number; folders?: { id: string; path: string }[] };
+type Lib = { id: string; name: string; kind: string; isDefault: boolean; options: Record<string, unknown>; works: number; folders?: { id: string; path: string }[] };
 const list = async (headers?: Record<string, string>) => (await app.inject({ url: '/api/libraries', headers })).json() as Lib[];
 
 test('existing root folders are backfilled into one library per kind', { skip }, async () => {
   const libs = await list();
-  assert.deepEqual(libs.map((l) => [l.kind, l.name, l.folders!.map((f) => f.path)]), [
-    ['movie', 'Movies', ['/media/more-movies', '/media/movies']],
-    ['series', 'TV shows', ['/media/tv']],
+  assert.deepEqual(libs.map((l) => [l.kind, l.name, l.isDefault, l.folders!.map((f) => f.path)]), [
+    ['movie', 'Movies', true, ['/media/more-movies', '/media/movies']],
+    ['series', 'TV shows', true, ['/media/tv']],
   ]);
   assert.equal((await db.query(`select count(*)::int as n from root_folder where library_id is null`)).rows[0].n, 0);
 });
@@ -54,6 +54,22 @@ test('a folder added without a library joins the default one, creating it on fir
   await db.query(`update root_folder set kind = 'series' where path = '/media/movies-3'`);
   assert.deepEqual((await list()).map((l) => [l.name, l.folders!.length]), [['Movies', 2], ['Music', 1], ['TV shows', 2]]);
   await db.query(`delete from root_folder where path in ('/media/music', '/media/movies-3')`);
+});
+
+test('the default library is explicit: it is recreated, never inherited by another library', { skip }, async () => {
+  // "Music" is taken by a library of another kind, and the music default from the test above is deleted.
+  await db.query(`delete from library where kind = 'music'`);
+  const squatter = (await app.inject({ method: 'POST', url: '/api/libraries', payload: { name: 'Music', kind: 'movie' } })).json() as Lib;
+  const other = (await app.inject({ method: 'POST', url: '/api/libraries', payload: { name: 'Live sets', kind: 'music' } })).json() as Lib;
+  assert.equal(other.isDefault, false);
+  await db.query(`insert into root_folder (path, kind) values ('/media/albums', 'music')`);
+  const music = (await list()).filter((l) => l.kind === 'music');
+  const fallback = music.find((l) => l.isDefault)!;
+  assert.match(fallback.name, /^Music \([0-9a-f]{8}\)$/, 'a new default, named around the taken label');
+  assert.deepEqual(fallback.folders!.map((f) => f.path), ['/media/albums']);
+  assert.deepEqual(music.find((l) => l.id === other.id)!.folders, [], 'the older library did not become the default');
+  await db.query(`delete from root_folder where path = '/media/albums'`);
+  await db.query(`delete from library where id = any ($1::uuid[])`, [[squatter.id, other.id, fallback.id]]);
 });
 
 test('create, rename, set options, move folders between libraries, delete', { skip }, async () => {
@@ -84,6 +100,11 @@ test('create, rename, set options, move folders between libraries, delete', { sk
   const folderId = added.json().id as string;
   // Re-adding the same folder without a library keeps it where it is.
   assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', payload: { path: dir, kind: 'movie' } })).json().libraryId, lib.id);
+  // Re-adding it as another kind moves it to that kind's default library.
+  assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', payload: { path: dir, kind: 'series' } })).json().libraryId, tv.id);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', payload: { path: dir, kind: 'movie', libraryId: lib.id } })).json().libraryId, lib.id);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/root-folders', payload: { path: dir, kind: 'movie', libraryId: crypto.randomUUID() } })).statusCode, 404);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/libraries', payload: { name: 'Big', kind: 'movie', options: { blob: 'x'.repeat(20_000) } } })).statusCode, 400);
   const roots = (await app.inject({ url: '/api/root-folders' })).json() as { id: string; libraryId: string }[];
   assert.equal(roots.find((r) => r.id === folderId)!.libraryId, lib.id);
 
@@ -98,18 +119,22 @@ test('create, rename, set options, move folders between libraries, delete', { sk
   const moved = await app.inject({ method: 'PATCH', url: `/api/root-folders/${folderId}`, payload: { libraryId: movies.id } });
   assert.equal(moved.json().libraryId, movies.id);
   assert.equal((await app.inject({ method: 'PATCH', url: `/api/root-folders/${crypto.randomUUID()}`, payload: { libraryId: movies.id } })).statusCode, 404);
+  assert.equal((await app.inject({ method: 'PATCH', url: `/api/root-folders/${folderId}`, payload: { libraryId: crypto.randomUUID() } })).statusCode, 404);
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/libraries/${lib.id}` })).statusCode, 204);
   assert.equal((await app.inject({ url: `/api/libraries/${lib.id}` })).statusCode, 404);
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/libraries/${lib.id}` })).statusCode, 404);
 });
 
-test('members can list libraries but see no disk paths and cannot change them', { skip }, async () => {
+test('members can list libraries but see no options or disk paths and cannot change them', { skip }, async () => {
   await db.query(`insert into app_user (username, password_hash, roles) values ('viewer', $1, '{request}')`, [await hashPassword('a password')]);
   const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'viewer', password: 'a password' } });
   const headers = { cookie: String(login.headers['set-cookie']).split(';')[0]! };
   const libs = await list(headers);
   assert.ok(libs.length >= 2);
-  assert.ok(libs.every((l) => !('folders' in l)));
+  assert.ok(libs.every((l) => !Object.hasOwn(l, 'folders') && !Object.hasOwn(l, 'options')));
+  const folder = (await db.query<{ id: string }>(`select id from root_folder limit 1`)).rows[0]!.id;
+  assert.equal((await app.inject({ method: 'PATCH', url: `/api/libraries/${libs[0]!.id}`, headers, payload: { name: 'Mine' } })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'PATCH', url: `/api/root-folders/${folder}`, headers, payload: { libraryId: libs[0]!.id } })).statusCode, 403);
   assert.equal((await app.inject({ method: 'POST', url: '/api/libraries', headers, payload: { name: 'Mine', kind: 'movie' } })).statusCode, 403);
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/libraries/${libs[0]!.id}`, headers })).statusCode, 403);
   assert.equal((await app.inject({ url: '/api/libraries' })).statusCode, 401);

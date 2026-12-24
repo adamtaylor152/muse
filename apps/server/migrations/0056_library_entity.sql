@@ -5,32 +5,41 @@ create table library (
   name       text not null check (btrim(name) <> ''),
   kind       text not null check (kind in ('movie', 'series', 'music')),
   options    jsonb not null default '{}' check (jsonb_typeof(options) = 'object'),
+  is_default boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (id, kind) -- target of root_folder's composite key, so a folder can only sit in a library of its own kind
 );
 create unique index library_name on library (lower(name));
+-- One default library per kind: where folders added without a library land. It is explicit, not "the oldest", so
+-- deleting or emptying a library never silently turns another one into the default.
+create unique index library_default on library (kind) where is_default;
+create index if not exists work_root_folder on work (root_folder_id); -- per-library work counts
 
 alter table root_folder add column library_id uuid;
 
--- The first library of a kind is its default: folders added without a library land there, and it is created on demand.
+/** The default library of a kind, created on first use. */
 create function default_library_id(k text) returns uuid language plpgsql as $$
 declare
   found uuid;
   label text := case k when 'movie' then 'Movies' when 'series' then 'TV shows' else 'Music' end;
 begin
-  -- Serialise per kind so two concurrent first folders cannot create two default libraries.
-  perform pg_advisory_xact_lock(hashtext('muse.default_library.' || k));
-  select id into found from library where kind = k order by created_at, id limit 1;
+  select id into found from library where kind = k and is_default;
   if found is not null then return found; end if;
-  insert into library (name, kind) values (label, k) on conflict do nothing returning id into found;
-  if found is null then -- the plain name is taken by a library of another kind
-    insert into library (name, kind) values (label || ' (' || gen_random_uuid()::text || ')', k) returning id into found;
+  -- Only the first folder of a kind gets here; serialise so two of them cannot both create the default.
+  perform pg_advisory_xact_lock(hashtext('muse.default_library.' || k));
+  select id into found from library where kind = k and is_default;
+  if found is not null then return found; end if;
+  insert into library (name, kind, is_default) values (label, k, true) on conflict do nothing returning id into found;
+  if found is null then -- the plain name is taken by another library
+    insert into library (name, kind, is_default) values (label || ' (' || left(gen_random_uuid()::text, 8) || ')', k, true) returning id into found;
   end if;
   return found;
 end $$;
 
 -- Every existing writer inserts (path, kind) only; this keeps them valid and keeps kind and library in step.
+-- It runs before ON CONFLICT is resolved, so an insert that ends up updating an existing path can still create the
+-- (empty) default library of the kind it named; that is harmless and keeps the rule in one place.
 create function root_folder_assign_library() returns trigger language plpgsql as $$
 begin
   if new.library_id is null

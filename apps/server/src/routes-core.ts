@@ -11,6 +11,7 @@ import { authEvents, can } from './auth.ts';
 import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
+import { libraryMismatch } from './libraries.ts';
 import { entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, removeFromLibrary, runMuseIdLinkTick, upsertWork } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch, probeFile } from './mediainfo.ts';
 import { exportLibraryNfoSidecars, writeWorkNfoSidecars } from './nfo.ts';
@@ -142,7 +143,7 @@ export function coreRoutes(
         [path, req.body.kind, req.body.libraryId ?? null],
       )).rows[0]!;
     } catch (err) {
-      if ((err as { code?: string }).code === '23503') return reply.code(400).send({ error: 'Pick a library of the same kind as the folder' });
+      if ((err as { code?: string }).code === '23503' && req.body.libraryId) return libraryMismatch(db, req.body.libraryId, reply);
       throw err;
     }
     await enqueue(db, 'scan-root', { rootId: row.id }, { dedupeKey: `scan-root:${row.id}` });

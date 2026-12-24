@@ -1,53 +1,60 @@
 // Libraries: named groups of root folders of one kind. Per-library options, and later per-user access, hang off library.id.
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
 
 export type LibraryKind = 'movie' | 'series' | 'music';
 export type Library = {
-  id: string; name: string; kind: LibraryKind; options: Record<string, unknown>;
+  id: string; name: string; kind: LibraryKind;
+  /** Where folders added without a library land. One per kind. */
+  isDefault: boolean;
   works: number; createdAt: string; updatedAt: string;
-  /** Admins only: where the library lives on disk. */
+  /** Admins only: settings, and where the library lives on disk. */
+  options?: Record<string, unknown>;
   folders?: { id: string; path: string }[];
 };
 
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 const nameProp = { type: 'string', minLength: 1, maxLength: 120, pattern: '\\S' } as const;
 const optionsProp = { type: 'object' } as const;
+const MAX_OPTIONS_BYTES = 16 * 1024;
+const optionsTooBig = (o?: Record<string, unknown>) => o !== undefined && Buffer.byteLength(JSON.stringify(o)) > MAX_OPTIONS_BYTES;
 
 const SELECT = `
-  select l.id, l.name, l.kind, l.options, l.created_at as "createdAt", l.updated_at as "updatedAt",
+  select l.id, l.name, l.kind, l.is_default as "isDefault", l.options, l.created_at as "createdAt", l.updated_at as "updatedAt",
          (select count(*) from work w join root_folder r on r.id = w.root_folder_id where r.library_id = l.id)::int as works,
          coalesce((select json_agg(json_build_object('id', r.id, 'path', r.path) order by r.path) from root_folder r where r.library_id = l.id), '[]') as folders
     from library l`;
 
 const pgCode = (err: unknown) => (err as { code?: string }).code;
 
-export async function listLibraries(db: pg.Pool, opts: { id?: string; withFolders?: boolean } = {}): Promise<Library[]> {
+/** `admin` adds what members must not see: options and disk paths. */
+export async function listLibraries(db: pg.Pool, opts: { id?: string; admin?: boolean } = {}): Promise<Library[]> {
   const { rows } = await db.query<Library>(
     `${SELECT} ${opts.id ? 'where l.id = $1' : ''} order by l.kind, l.created_at, l.id`, opts.id ? [opts.id] : [],
   );
-  return opts.withFolders ? rows : rows.map(({ folders: _folders, ...rest }) => rest);
+  return opts.admin ? rows : rows.map(({ folders: _folders, options: _options, ...rest }) => rest);
 }
 
 export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
-  // Writes are admin-only through the auth guard (anything outside MEMBER_WRITES); reads hide disk paths from members.
-  app.get('/api/libraries', async (req) => listLibraries(db, { withFolders: can(req.user, 'admin') }));
+  // Writes are admin-only through the auth guard (anything outside MEMBER_WRITES); reads hide options and disk paths from members.
+  app.get('/api/libraries', async (req) => listLibraries(db, { admin: can(req.user, 'admin') }));
 
   app.get<{ Params: { id: string } }>('/api/libraries/:id', { schema: { params: uuidParam } }, async (req, reply) => {
-    const [library] = await listLibraries(db, { id: req.params.id, withFolders: can(req.user, 'admin') });
+    const [library] = await listLibraries(db, { id: req.params.id, admin: can(req.user, 'admin') });
     return library ?? reply.code(404).send({ error: 'Library not found' });
   });
 
   app.post<{ Body: { name: string; kind: LibraryKind; options?: Record<string, unknown> } }>('/api/libraries', {
     schema: { body: { type: 'object', required: ['name', 'kind'], additionalProperties: false, properties: { name: nameProp, kind: { enum: ['movie', 'series', 'music'] }, options: optionsProp } } },
   }, async (req, reply) => {
+    if (optionsTooBig(req.body.options)) return reply.code(400).send({ error: 'Library options are too large' });
     try {
       const { rows: [row] } = await db.query<{ id: string }>(
         `insert into library (name, kind, options) values ($1, $2, $3) returning id`,
         [req.body.name.trim(), req.body.kind, JSON.stringify(req.body.options ?? {})],
       );
-      return reply.code(201).send((await listLibraries(db, { id: row!.id, withFolders: true }))[0]);
+      return reply.code(201).send((await listLibraries(db, { id: row!.id, admin: true }))[0]);
     } catch (err) {
       if (pgCode(err) === '23505') return reply.code(409).send({ error: 'A library with that name already exists' });
       throw err;
@@ -60,13 +67,14 @@ export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   }, async (req, reply) => {
     // Unknown properties (such as `kind`) are stripped by the schema, so an empty change is checked here.
     if (req.body.name === undefined && req.body.options === undefined) return reply.code(400).send({ error: 'Send a name or options to change' });
+    if (optionsTooBig(req.body.options)) return reply.code(400).send({ error: 'Library options are too large' });
     try {
       const r = await db.query(
         `update library set name = coalesce($2, name), options = coalesce($3, options), updated_at = now() where id = $1`,
         [req.params.id, req.body.name?.trim() ?? null, req.body.options ? JSON.stringify(req.body.options) : null],
       );
       if (!r.rowCount) return reply.code(404).send({ error: 'Library not found' });
-      return (await listLibraries(db, { id: req.params.id, withFolders: true }))[0];
+      return (await listLibraries(db, { id: req.params.id, admin: true }))[0];
     } catch (err) {
       if (pgCode(err) === '23505') return reply.code(409).send({ error: 'A library with that name already exists' });
       throw err;
@@ -87,6 +95,7 @@ export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   app.patch<{ Params: { id: string }; Body: { libraryId: string } }>('/api/root-folders/:id', {
     schema: { params: uuidParam, body: { type: 'object', required: ['libraryId'], additionalProperties: false, properties: { libraryId: { type: 'string', format: 'uuid' } } } },
   }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can move root folders' });
     try {
       const { rows: [row] } = await db.query(
         `update root_folder set library_id = $2 where id = $1 returning id, path, kind, library_id as "libraryId"`,
@@ -94,8 +103,16 @@ export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       );
       return row ?? reply.code(404).send({ error: 'Folder not found' });
     } catch (err) {
-      if (pgCode(err) === '23503') return reply.code(400).send({ error: 'Pick a library of the same kind as the folder' });
+      if (pgCode(err) === '23503') return libraryMismatch(db, req.body.libraryId, reply);
       throw err;
     }
   });
+}
+
+/** Answers a root_folder → library key violation: the library is gone (404) or is of another kind (400). */
+export async function libraryMismatch(db: pg.Pool, libraryId: string, reply: FastifyReply) {
+  const { rowCount } = await db.query(`select 1 from library where id = $1`, [libraryId]);
+  return rowCount
+    ? reply.code(400).send({ error: 'Pick a library of the same kind as the folder' })
+    : reply.code(404).send({ error: 'Library not found' });
 }
