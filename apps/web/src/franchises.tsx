@@ -36,7 +36,7 @@ export function FranchisesView() {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const canRequest = admin || canDo(me, 'request');
-  const { data, reload } = useApi<FranchiseSummary[]>('/franchises', ['activity']);
+  const { data, error, reload } = useApi<FranchiseSummary[]>('/franchises', ['activity']);
   const [filter, setFilter] = useState<'all' | 'incomplete' | 'complete'>('all');
   const [busyId, setBusyId] = useState<number | null>(null);
 
@@ -77,7 +77,7 @@ export function FranchisesView() {
     }
   };
 
-  if (!data) return <p className="empty">Loading franchises…</p>;
+  if (!data) return <p className="empty">{error ?? 'Loading franchises…'}</p>;
   const shown = data.filter((f) => filter === 'all' || (filter === 'incomplete' ? f.missingCount > 0 : f.missingCount === 0));
   const incompleteCount = data.filter((f) => f.missingCount > 0).length;
 

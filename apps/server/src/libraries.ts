@@ -1,7 +1,7 @@
 // Libraries: named groups of root folders of one kind. Per-library options, and later per-user access, hang off library.id.
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type pg from 'pg';
-import { scopeFor } from './access.ts';
+import { scopeFor, withinScope, type Scope } from './access.ts';
 import { can } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 
@@ -22,20 +22,21 @@ const optionsProp = { type: 'object' } as const;
 const MAX_OPTIONS_BYTES = 16 * 1024;
 const optionsTooBig = (o?: Record<string, unknown>) => o !== undefined && Buffer.byteLength(JSON.stringify(o)) > MAX_OPTIONS_BYTES;
 
+// `works` counts what the caller may see ($3 is their scope): a count over hidden titles says how many are hidden.
 const SELECT = `
   select l.id, l.name, l.kind, l.is_default as "isDefault", l.options, l.created_at as "createdAt", l.updated_at as "updatedAt",
-         (select count(*) from work w join root_folder r on r.id = w.root_folder_id where r.library_id = l.id and w.added_at is not null and w.status = 'active')::int as works,
+         (select count(*) from work w join root_folder r on r.id = w.root_folder_id where r.library_id = l.id and w.added_at is not null and w.status = 'active' and ${withinScope('$3')})::int as works,
          coalesce((select json_agg(json_build_object('id', r.id, 'path', r.path) order by r.path) from root_folder r where r.library_id = l.id), '[]') as folders
     from library l`;
 
 const pgCode = (err: unknown) => (err as { code?: string }).code;
 
 /** `admin` adds what members must not see: options and disk paths. */
-export async function listLibraries(db: pg.Pool, opts: { id?: string; admin?: boolean; only?: string[] | null } = {}): Promise<Library[]> {
+export async function listLibraries(db: pg.Pool, opts: { id?: string; admin?: boolean; only?: string[] | null; scope?: Scope } = {}): Promise<Library[]> {
   // `only`: the libraries the caller is limited to (access.ts); null or absent = all.
   const { rows } = await db.query<Library>(
     `${SELECT} where ($1::uuid is null or l.id = $1) and ($2::text[] is null or l.id::text = any ($2)) order by l.kind, l.created_at, l.id`,
-    [opts.id ?? null, opts.only ?? null],
+    [opts.id ?? null, opts.only ?? null, opts.scope ?? null],
   );
   return opts.admin ? rows : rows.map(({ folders: _folders, options: _options, ...rest }) => rest);
 }
@@ -58,10 +59,10 @@ export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return { libraryOnly: req.body.libraryOnly };
   });
 
-  app.get('/api/libraries', async (req) => listLibraries(db, { admin: can(req.user, 'admin'), only: scopeFor(req.user)?.libraries }));
+  app.get('/api/libraries', async (req) => listLibraries(db, { admin: can(req.user, 'admin'), only: scopeFor(req.user)?.libraries, scope: scopeFor(req.user) }));
 
   app.get<{ Params: { id: string } }>('/api/libraries/:id', { schema: { params: uuidParam } }, async (req, reply) => {
-    const [library] = await listLibraries(db, { id: req.params.id, admin: can(req.user, 'admin'), only: scopeFor(req.user)?.libraries });
+    const [library] = await listLibraries(db, { id: req.params.id, admin: can(req.user, 'admin'), only: scopeFor(req.user)?.libraries, scope: scopeFor(req.user) });
     return library ?? reply.code(404).send({ error: 'Library not found' });
   });
 

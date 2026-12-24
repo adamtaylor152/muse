@@ -291,6 +291,22 @@ export function restrictedMayCall(method: string, route: string): RouteVerdict {
   return RESTRICTED_ROUTES[m]?.includes(route) ? 'allow' : 'deny';
 }
 
+// ---------- Routes closed to anyone with any limit ----------
+// A rating limit alone does not put a person on the list above (they still request, vote and browse discovery), so
+// each route they reach must apply the limit itself. These do not: they answer from the whole library. Closed to
+// everyone with a limit until they do. `/api/issues`, `/api/history` and movie night apply the limits in their handlers.
+const UNSCOPED_ROUTES: Record<string, readonly string[]> = {
+  GET: [
+    '/api/franchises', '/api/household/dropping-today', '/api/tv/season-pack-candidates', '/api/tags',
+    '/api/now-playing', '/api/stats', '/api/stats/wrapped', '/api/stats/music', // other people's plays, and whole-library counts
+    '/api/quality/targets', // counts titles per target over the whole library
+    '/api/smart-collections', '/api/smart-collections/:id/items', // the rules name titles; /api/collections is the scoped way in
+  ],
+  POST: ['/api/franchises/:collectionId/request-missing'],
+};
+/** False for a route that takes no account of a person's limits: nobody with a limit may call it. */
+export const limitedMayCall = (method: string, route: string): boolean => !UNSCOPED_ROUTES[method === 'HEAD' ? 'GET' : method]?.includes(route);
+
 /** Routes the guard checks by id before the handler runs, whoever wrote the handler. */
 export const idCheckFor = (route: string): 'work' | 'file' | null =>
   /^\/api\/works\/:id(\/|$)/.test(route) ? 'work' : /^\/api\/files\/:id(\/|$)/.test(route) ? 'file' : null;
