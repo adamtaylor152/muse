@@ -1,0 +1,130 @@
+// Video for Muse's own players: the file itself over HTTP with Range (so a browser can seek in a large file), short-lived
+// signed URLs for clients that cannot send a cookie or API key with a media request, and the playback decision.
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { stat } from 'node:fs/promises';
+import { extname } from 'node:path';
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { getSetting, setSetting } from './jobs.ts';
+import { withinAllowed } from './library.ts';
+import { sendAudioFileWithRange } from './music-audio.ts';
+import { decidePlayback, type CapabilityProfile } from './playback-decision.ts';
+import { allowedRatings } from './routes-people.ts';
+import { isSealed, seal, unseal } from './secrets.ts';
+import { probeFileStreams, STREAM_COLS, type FileStream } from './streams.ts';
+
+const VIDEO_MIME: Record<string, string> = {
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.mkv': 'video/x-matroska', '.webm': 'video/webm',
+  '.avi': 'video/x-msvideo', '.ts': 'video/mp2t', '.m2ts': 'video/mp2t', '.mpg': 'video/mpeg', '.mpeg': 'video/mpeg', '.wmv': 'video/x-ms-wmv', '.ogv': 'video/ogg',
+};
+
+/** How long a signed stream URL works. A player asks for a new one when it needs to. */
+export const SIGNED_URL_TTL_SEC = 6 * 3600;
+
+export type PlayableFile = { id: string; path: string; workId: string; unitIds: string[]; durationMs: number | null };
+
+/**
+ * The one place that says whether a person may play a file: a film or episode file of a title in the library, within
+ * their rating cap. Everything that serves video (the stream, signed URLs, the decision, subtitles) asks here.
+ * ponytail: per-library access is being built elsewhere; its check slots in here when it lands.
+ */
+export async function playableFile(db: pg.Pool, user: { ratingCap: string | null } | undefined, fileId: string): Promise<PlayableFile | undefined> {
+  return (await db.query<PlayableFile>(
+    `select f.id, f.path, f.work_id as "workId", f.unit_ids as "unitIds", f.duration_ms::float8 as "durationMs"
+       from file f join work w on w.id = f.work_id
+      where f.id = $1 and w.kind in ('movie', 'series') and w.status = 'active' and ${withinAllowed('$2')}`,
+    [fileId, allowedRatings(user?.ratingCap)],
+  )).rows[0];
+}
+
+let secret: Promise<string> | undefined;
+/** The key signed URLs are made with: random, made on first use, kept sealed in settings. */
+const signingSecret = (db: pg.Pool) => (secret ??= (async () => {
+  const saved = await getSetting<string>(db, 'video.streamSecret');
+  if (saved && isSealed(saved)) return unseal(saved);
+  const made = randomBytes(32).toString('hex');
+  await setSetting(db, 'video.streamSecret', seal(made));
+  // Two servers starting together: whoever wrote last wins, and both read that one.
+  return unseal((await getSetting<string>(db, 'video.streamSecret'))!);
+})().catch((err) => { secret = undefined; throw err; }));
+
+const sign = (key: string, fileId: string, userId: string, exp: number) =>
+  createHmac('sha256', key).update(`${fileId}:${userId}:${exp}`).digest('base64url');
+
+/** A URL that plays this file for this person until it expires, with no cookie or key. */
+export async function signedStreamUrl(db: pg.Pool, fileId: string, userId: string, nowSec = Math.floor(Date.now() / 1000)) {
+  const exp = nowSec + SIGNED_URL_TTL_SEC;
+  const q = new URLSearchParams({ u: userId, e: String(exp), s: sign(await signingSecret(db), fileId, userId, exp) });
+  return { url: `/api/video/signed/${fileId}?${q}`, expiresAt: new Date(exp * 1000).toISOString() };
+}
+
+const uuid = { type: 'string', format: 'uuid' } as const;
+const idParam = { type: 'object', properties: { id: uuid } } as const;
+const short = { type: 'string', minLength: 1, maxLength: 24 } as const;
+const dim = { type: 'integer', minimum: 1, maximum: 100_000 } as const;
+const profileSchema = {
+  type: 'object', required: ['containers', 'video', 'audio'], additionalProperties: false,
+  properties: {
+    containers: { type: 'array', maxItems: 32, items: short },
+    video: { type: 'array', maxItems: 64, items: { type: 'object', required: ['codec'], additionalProperties: false, properties: {
+      codec: short, maxWidth: dim, maxHeight: dim, maxBitDepth: { type: 'integer', minimum: 8, maximum: 16 }, hdr: { type: 'array', maxItems: 8, items: short },
+    } } },
+    audio: { type: 'array', maxItems: 64, items: { type: 'object', required: ['codec'], additionalProperties: false, properties: { codec: short, maxChannels: { type: 'integer', minimum: 1, maximum: 64 } } } },
+    audioTrackSwitching: { type: 'boolean' },
+  },
+} as const;
+
+export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  const send = async (req: Parameters<typeof sendAudioFileWithRange>[0], reply: Parameters<typeof sendAudioFileWithRange>[1], file: PlayableFile) => {
+    const st = await stat(file.path).catch(() => null);
+    if (!st?.isFile()) return reply.code(404).send({ error: 'The file is missing on disk' });
+    return sendAudioFileWithRange(req, reply, file.path, VIDEO_MIME[extname(file.path).toLowerCase()] ?? 'application/octet-stream', { cacheControl: 'private, no-store' });
+  };
+
+  /** The file as it is, with Range, for a signed-in person (cookie, API key or Bearer). */
+  app.get<{ Params: { id: string } }>('/api/video/files/:id/stream', { schema: { params: idParam } }, async (req, reply) => {
+    const file = await playableFile(db, req.user, req.params.id);
+    return file ? send(req, reply, file) : reply.code(404).send({ error: 'File not found' });
+  });
+
+  /** A signed URL for the same stream, for a player that cannot send a cookie or key with its media requests. */
+  app.post<{ Params: { id: string } }>('/api/video/files/:id/stream-url', { schema: { params: idParam } }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    const file = await playableFile(db, req.user, req.params.id);
+    return file ? signedStreamUrl(db, file.id, req.user.id) : reply.code(404).send({ error: 'File not found' });
+  });
+
+  /** The stream by signed URL: no sign-in, but only until it expires, and only while that person may still play the file. */
+  app.get<{ Params: { id: string }; Querystring: { u: string; e: number; s: string } }>('/api/video/signed/:id', {
+    schema: { params: idParam, querystring: { type: 'object', required: ['u', 'e', 's'], properties: { u: uuid, e: { type: 'integer', minimum: 0 }, s: { type: 'string', minLength: 20, maxLength: 64 } } } },
+  }, async (req, reply) => {
+    const refused = () => reply.code(403).send({ error: 'This link is not valid or has expired' });
+    const { u, e, s } = req.query;
+    const given = Buffer.from(s);
+    const expected = Buffer.from(sign(await signingSecret(db), req.params.id, u, e));
+    if (given.length !== expected.length || !timingSafeEqual(given, expected) || e < Date.now() / 1000) return refused();
+    const { rows: [user] } = await db.query<{ ratingCap: string | null }>(`select rating_cap as "ratingCap" from app_user where id = $1`, [u]);
+    const file = user && await playableFile(db, user, req.params.id);
+    return file ? send(req, reply, file) : refused();
+  });
+
+  /**
+   * Can this client play this file as it is? The client sends what it can play; the answer is direct play, or what
+   * stands in the way, in words a viewer can read. A file not read yet is read now.
+   */
+  app.post<{ Body: { fileId: string; profile: CapabilityProfile; audioStreamIndex?: number | null } }>('/api/playback/decision', {
+    schema: { body: { type: 'object', required: ['fileId', 'profile'], additionalProperties: false, properties: {
+      fileId: uuid, profile: profileSchema, audioStreamIndex: { type: ['integer', 'null'], minimum: 0, maximum: 9999 },
+    } } },
+  }, async (req, reply) => {
+    const file = await playableFile(db, req.user, req.body.fileId);
+    if (!file) return reply.code(404).send({ error: 'File not found' });
+    const read = async () => (await db.query<FileStream>(`select ${STREAM_COLS} from file_stream where file_id = $1 order by idx`, [file.id])).rows;
+    let streams = await read();
+    if (!streams.length) {
+      await probeFileStreams(db, file).catch(() => null);
+      streams = await read();
+    }
+    return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...decidePlayback(file, streams, req.body.profile, { audioStreamIndex: req.body.audioStreamIndex }) };
+  });
+}

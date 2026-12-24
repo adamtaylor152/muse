@@ -1,0 +1,121 @@
+// The playback decision: can this client play this file as it is (direct play), or does something have to be changed
+// first? One capability profile format for every Muse client (web, mobile, TV); the server compares it with the file's
+// stream rows. Pure: no database, no ffmpeg.
+import type { FileStream } from './streams.ts';
+
+/** What a client can play. Codec and container names are ffmpeg's (h264, hevc, av1, aac, eac3, mkv, mp4, …). */
+export type CapabilityProfile = {
+  /** Containers the client can open, by file extension: mp4, mkv, webm, mov, … */
+  containers: string[];
+  video: { codec: string; maxWidth?: number; maxHeight?: number; maxBitDepth?: number; hdr?: string[] }[];
+  audio: { codec: string; maxChannels?: number }[];
+  /** True when the client can switch between a file's audio tracks itself. Without it only the first track plays. */
+  audioTrackSwitching?: boolean;
+};
+
+/**
+ * Why a file cannot direct play. `needs` says what would fix it, so the transcoder can pick the cheapest path:
+ * `remux` (new container, streams copied), `audio` (re-encode sound only) or `video` (re-encode the picture).
+ */
+export type DecisionReason = {
+  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track';
+  needs: 'remux' | 'audio' | 'video';
+  streamIndex?: number;
+  message: string;
+};
+
+export type PlaybackDecision = {
+  decision: 'direct play' | 'transcode';
+  /** Empty for direct play. */
+  reasons: DecisionReason[];
+  /** The cheapest change that would make it playable: null for direct play. */
+  needs: 'remux' | 'audio' | 'video' | null;
+  container: string;
+  videoStreamIndex: number | null;
+  audioStreamIndex: number | null;
+  /** Each audio track, and whether this client could play it as the file stands. */
+  audio: { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean }[];
+  /** Each subtitle track. Text tracks are served as WebVTT; image tracks (PGS, VobSub) need the picture re-encoded. */
+  subtitles: { index: number; codec: string | null; language: string | null; title: string | null; isDefault: boolean; isForced: boolean; isHearingImpaired: boolean; isText: boolean }[];
+};
+
+const NAMES: Record<string, string> = {
+  h264: 'H.264', hevc: 'HEVC (H.265)', av1: 'AV1', vp9: 'VP9', vp8: 'VP8', mpeg2video: 'MPEG-2', mpeg4: 'MPEG-4', vc1: 'VC-1',
+  aac: 'AAC', ac3: 'Dolby Digital', eac3: 'Dolby Digital Plus', truehd: 'Dolby TrueHD', dts: 'DTS', flac: 'FLAC', opus: 'Opus', mp3: 'MP3', vorbis: 'Vorbis',
+  mkv: 'MKV', mp4: 'MP4', webm: 'WebM', mov: 'QuickTime', avi: 'AVI', ts: 'MPEG-TS',
+};
+const name = (c: string | null) => (c ? NAMES[c] ?? c.toUpperCase() : 'an unknown format');
+const HDR_NAMES: Record<string, string> = { hdr10: 'HDR10', 'hdr10+': 'HDR10+', hlg: 'HLG', dv: 'Dolby Vision' };
+
+/** The same container under its other extensions. */
+export function containerOf(path: string): string {
+  const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
+  return ({ m4v: 'mp4', mk3d: 'mkv', m2ts: 'ts', mts: 'ts', qt: 'mov' } as Record<string, string>)[ext] ?? ext;
+}
+
+const RANK = { remux: 1, audio: 2, video: 3 } as const;
+
+/**
+ * Decides for one file. `audioStreamIndex` is the track the viewer asked for; without it, the track the client would
+ * play on its own (the default one if it can switch tracks, else the first). With no stream rows the file could not be read, and the honest answer is that Muse does not know.
+ */
+export function decidePlayback(file: { path: string }, streams: FileStream[], profile: CapabilityProfile, opts: { audioStreamIndex?: number | null } = {}): PlaybackDecision {
+  const container = containerOf(file.path);
+  const reasons: DecisionReason[] = [];
+  const video = streams.find((s) => s.kind === 'video') ?? null;
+  const audios = streams.filter((s) => s.kind === 'audio');
+  const firstAudio = audios[0] ?? null;
+  // A client that cannot switch tracks plays the first one, whatever the file marks as default.
+  const audio = audios.find((s) => s.idx === opts.audioStreamIndex) ?? (profile.audioTrackSwitching ? audios.find((s) => s.isDefault) : undefined) ?? firstAudio;
+
+  const audioOk = (s: FileStream) => {
+    const can = profile.audio.find((a) => a.codec === s.codec);
+    return Boolean(can) && !(can!.maxChannels && s.channels && s.channels > can!.maxChannels);
+  };
+
+  if (!streams.length) {
+    reasons.push({ code: 'unreadable', needs: 'video', message: 'Muse has not been able to read what is inside this file yet.' });
+  } else {
+    if (!profile.containers.includes(container)) {
+      reasons.push({ code: 'container', needs: 'remux', message: `This browser cannot open ${name(container)} files.` });
+    }
+    if (video) {
+      const can = profile.video.filter((v) => v.codec === video.codec);
+      const fits = (v: CapabilityProfile['video'][number]) =>
+        !(v.maxWidth && video.width && video.width > v.maxWidth) && !(v.maxHeight && video.height && video.height > v.maxHeight);
+      const deep = (v: CapabilityProfile['video'][number]) => !(video.bitDepth && video.bitDepth > (v.maxBitDepth ?? 8));
+      const hdrOk = (v: CapabilityProfile['video'][number]) => video.hdr.every((h) => v.hdr?.includes(h));
+      const reason = (code: DecisionReason['code'], message: string) => reasons.push({ code, needs: 'video', streamIndex: video.idx, message });
+      if (!can.length) reason('video-codec', `The picture is ${name(video.codec)}, which this browser cannot play.`);
+      else if (!can.some(fits)) reason('video-resolution', `The picture is ${video.width}×${video.height}, more than this browser can play in ${name(video.codec)}.`);
+      else if (!can.some((v) => fits(v) && deep(v))) reason('video-bit-depth', `The picture is ${video.bitDepth}-bit ${name(video.codec)}, which this browser cannot play.`);
+      else if (!can.some((v) => fits(v) && deep(v) && hdrOk(v))) reason('hdr', `The picture is ${video.hdr.map((h) => HDR_NAMES[h] ?? h).join(' and ')}, which this browser or screen cannot show.`);
+    }
+    if (audio) {
+      const can = profile.audio.find((a) => a.codec === audio.codec);
+      if (!can) reasons.push({ code: 'audio-codec', needs: 'audio', streamIndex: audio.idx, message: `The sound is ${name(audio.codec)}, which this browser cannot play.` });
+      else if (!audioOk(audio)) reasons.push({ code: 'audio-channels', needs: 'audio', streamIndex: audio.idx, message: `The sound has ${audio.channels} channels, more than this browser can play in ${name(audio.codec)}.` });
+      else if (audio !== firstAudio && !profile.audioTrackSwitching) {
+        reasons.push({ code: 'audio-track', needs: 'remux', streamIndex: audio.idx, message: 'This browser can only play a file’s first audio track.' });
+      }
+    }
+  }
+
+  const needs = reasons.reduce<PlaybackDecision['needs']>((worst, r) => (!worst || RANK[r.needs] > RANK[worst] ? r.needs : worst), null);
+  return {
+    decision: reasons.length ? 'transcode' : 'direct play',
+    reasons,
+    needs,
+    container,
+    videoStreamIndex: video?.idx ?? null,
+    audioStreamIndex: audio?.idx ?? null,
+    audio: audios.map((s) => ({
+      index: s.idx, codec: s.codec, language: s.language, title: s.title, channels: s.channels, isDefault: s.isDefault,
+      playable: audioOk(s), selectable: audioOk(s) && (s === firstAudio || Boolean(profile.audioTrackSwitching)),
+    })),
+    subtitles: streams.filter((s) => s.kind === 'subtitle').map((s) => ({
+      index: s.idx, codec: s.codec, language: s.language, title: s.title, isDefault: s.isDefault, isForced: s.isForced,
+      isHearingImpaired: s.isHearingImpaired, isText: s.isText === true,
+    })),
+  };
+}

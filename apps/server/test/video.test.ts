@@ -1,0 +1,170 @@
+// The video stream (Range, signed URLs, who may play what) and the playback decision.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { promisify } from 'node:util';
+import type pg from 'pg';
+import { buildApp } from '../src/app.ts';
+import { hashPassword } from '../src/auth.ts';
+import { resolveBin } from '../src/bins.ts';
+import { decidePlayback, type CapabilityProfile } from '../src/playback-decision.ts';
+import type { FileStream } from '../src/streams.ts';
+import { signedStreamUrl, SIGNED_URL_TTL_SEC } from '../src/video.ts';
+import { skip, testDb, url } from './db.ts';
+
+const stream = (s: Partial<FileStream> & Pick<FileStream, 'idx' | 'kind'>): FileStream => ({
+  codec: null, profile: null, level: null, language: null, title: null, isDefault: false, isForced: false, bitRate: null,
+  width: null, height: null, bitDepth: null, frameRate: null, pixFmt: null, colorTransfer: null, colorPrimaries: null,
+  hdr: [], dvProfile: null, channels: null, channelLayout: null, sampleRate: null, atmos: false, isText: null, isHearingImpaired: false, ...s,
+});
+const h264 = stream({ idx: 0, kind: 'video', codec: 'h264', width: 1920, height: 1080, bitDepth: 8 });
+const aac = stream({ idx: 1, kind: 'audio', codec: 'aac', channels: 2, isDefault: true, language: 'eng' });
+/** Roughly a desktop Chrome: H.264 and AV1 in MP4, MKV and WebM, stereo-or-more AAC and Opus, no HEVC, no track switching. */
+const chrome: CapabilityProfile = {
+  containers: ['mp4', 'mkv', 'webm'],
+  video: [{ codec: 'h264', maxWidth: 4096, maxHeight: 2304, maxBitDepth: 8 }, { codec: 'av1', maxBitDepth: 10, hdr: ['hdr10'] }, { codec: 'vp9', maxBitDepth: 8 }],
+  audio: [{ codec: 'aac', maxChannels: 6 }, { codec: 'opus' }, { codec: 'mp3', maxChannels: 2 }, { codec: 'flac' }],
+};
+
+test('the decision: direct play, or what stands in the way and what would fix it', () => {
+  const verdict = (path: string, streams: FileStream[], profile = chrome, audioStreamIndex?: number) => {
+    const d = decidePlayback({ path }, streams, profile, { audioStreamIndex });
+    return [d.decision, d.needs, d.reasons.map((r) => r.code)];
+  };
+  assert.deepEqual(verdict('/m/Film.mp4', [h264, aac]), ['direct play', null, []]);
+  assert.deepEqual(verdict('/m/Film.M4V', [h264, aac]), ['direct play', null, []], 'm4v is mp4');
+  assert.deepEqual(verdict('/m/Film.mkv', [h264, aac]), ['direct play', null, []]);
+  assert.deepEqual(verdict('/m/Film.avi', [h264, aac]), ['transcode', 'remux', ['container']]);
+  assert.deepEqual(verdict('/m/Film.mkv', [{ ...h264, codec: 'hevc' }, aac]), ['transcode', 'video', ['video-codec']]);
+  assert.deepEqual(verdict('/m/Film.mkv', [{ ...h264, width: 7680, height: 4320 }, aac]), ['transcode', 'video', ['video-resolution']]);
+  assert.deepEqual(verdict('/m/Film.mkv', [{ ...h264, bitDepth: 10 }, aac]), ['transcode', 'video', ['video-bit-depth']]);
+  const av1 = { ...h264, codec: 'av1', bitDepth: 10 };
+  assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['hdr10'] }, aac]), ['direct play', null, []]);
+  assert.deepEqual(verdict('/m/Film.mkv', [{ ...av1, hdr: ['dv', 'hdr10'] }, aac]), ['transcode', 'video', ['hdr']]);
+  assert.deepEqual(verdict('/m/Film.mkv', [h264, { ...aac, codec: 'truehd', channels: 8 }]), ['transcode', 'audio', ['audio-codec']]);
+  assert.deepEqual(verdict('/m/Film.mkv', [h264, { ...aac, channels: 8 }]), ['transcode', 'audio', ['audio-channels']]);
+  assert.deepEqual(verdict('/m/Film.avi', [{ ...h264, codec: 'mpeg4' }, { ...aac, codec: 'dts' }]), ['transcode', 'video', ['container', 'video-codec', 'audio-codec']], 'every reason, and the costliest fix');
+  assert.deepEqual(verdict('/m/Film.mkv', []), ['transcode', 'video', ['unreadable']]);
+  assert.deepEqual(verdict('/m/Clip.mp4', [h264]), ['direct play', null, []], 'no sound is fine');
+
+  // Two audio tracks: a client that cannot switch plays the first; asking for the second needs help.
+  const commentary = stream({ idx: 2, kind: 'audio', codec: 'aac', channels: 2, language: 'eng', title: 'Commentary' });
+  const french = stream({ idx: 1, kind: 'audio', codec: 'aac', channels: 2, language: 'fra' });
+  const two = [h264, french, { ...commentary, isDefault: true }];
+  assert.equal(decidePlayback({ path: '/m/Film.mkv' }, two, chrome).audioStreamIndex, 1, 'the first track is what will play');
+  assert.deepEqual(verdict('/m/Film.mkv', two, chrome, 2), ['transcode', 'remux', ['audio-track']]);
+  const switching = { ...chrome, audioTrackSwitching: true };
+  assert.equal(decidePlayback({ path: '/m/Film.mkv' }, two, switching).audioStreamIndex, 2, 'the default track when the client can switch');
+  assert.deepEqual(verdict('/m/Film.mkv', two, switching, 1), ['direct play', null, []]);
+  const d = decidePlayback({ path: '/m/Film.mkv' }, [h264, french, { ...commentary, codec: 'dts' },
+    stream({ idx: 3, kind: 'subtitle', codec: 'subrip', isText: true, language: 'eng' }), stream({ idx: 4, kind: 'subtitle', codec: 'hdmv_pgs_subtitle', isText: false, isForced: true })], chrome);
+  assert.deepEqual(d.audio.map((a) => [a.index, a.playable, a.selectable]), [[1, true, true], [2, false, false]]);
+  assert.deepEqual(d.subtitles.map((s) => [s.index, s.isText, s.isForced]), [[3, true, false], [4, false, true]]);
+  assert.match(decidePlayback({ path: '/m/Film.mkv' }, [{ ...h264, codec: 'hevc' }, aac], chrome).reasons[0]!.message, /HEVC \(H\.265\), which this browser cannot play/);
+});
+
+let db: pg.Pool;
+let drop: () => Promise<void>;
+let app: ReturnType<typeof buildApp>;
+let dir: string;
+let film: string;
+let adult: string;
+let song: string;
+let clip: string;
+const bytes = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 251));
+const users: Record<string, { id: string; headers: { cookie: string } }> = {};
+
+before(async () => {
+  if (!url) return;
+  ({ db, drop } = await testDb('video'));
+  app = buildApp({ db });
+  dir = await mkdtemp(join(tmpdir(), 'muse-video-'));
+  await writeFile(join(dir, 'film.mkv'), bytes);
+  await writeFile(join(dir, 'adult.mp4'), bytes);
+  await writeFile(join(dir, 'song.flac'), bytes);
+  // A real clip (made here, not anyone's film) for the decision to read.
+  await promisify(execFile)(resolveBin('ffmpeg'), ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=24:duration=1', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', join(dir, 'clip.mp4')]);
+  for (const [name, cap] of [['ana', null], ['kid', 'PG']] as const) {
+    const { rows: [u] } = await db.query(`insert into app_user (username, password_hash, roles, rating_cap) values ($1, $2, '{request}', $3) returning id`, [name, await hashPassword('a password'), cap]);
+    const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: name, password: 'a password' } });
+    users[name] = { id: u.id, headers: { cookie: String(login.headers['set-cookie']).split(';')[0]! } };
+  }
+  const file = async (kind: string, title: string, name: string, metadata = '{}') => (await db.query<{ id: string }>(
+    `with w as (insert into work (kind, title, metadata, added_at) values ($1, $2, $3, now()) returning id)
+     insert into file (work_id, path, size) select id, $4, 1000 from w returning id`, [kind, title, metadata, join(dir, name)])).rows[0]!.id;
+  film = await file('movie', 'Big Buck Bunny', 'film.mkv', '{"certification":"G"}');
+  adult = await file('movie', 'Sintel', 'adult.mp4', '{"certification":"R"}');
+  song = await file('track', 'A song', 'song.flac');
+  clip = await file('movie', 'Test pattern', 'clip.mp4');
+});
+after(async () => {
+  if (!url) return;
+  await app.close();
+  await drop();
+  await rm(dir, { recursive: true, force: true });
+});
+
+const get = (path: string, who?: string, headers: Record<string, string> = {}) => app.inject({ url: path, headers: { ...(who ? users[who]!.headers : {}), ...headers } });
+
+test('the stream: whole file, ranges for seeking, the right type, only for people who may see the title', { skip }, async () => {
+  const whole = await get(`/api/video/files/${film}/stream`, 'ana');
+  assert.deepEqual([whole.statusCode, whole.headers['content-type'], whole.headers['accept-ranges'], whole.rawPayload.length], [200, 'video/x-matroska', 'bytes', 1000]);
+  const part = await get(`/api/video/files/${film}/stream`, 'ana', { range: 'bytes=100-199' });
+  assert.deepEqual([part.statusCode, part.headers['content-range'], part.headers['content-length']], [206, 'bytes 100-199/1000', '100']);
+  assert.deepEqual(part.rawPayload, bytes.subarray(100, 200));
+  const tail = await get(`/api/video/files/${film}/stream`, 'ana', { range: 'bytes=900-' });
+  assert.deepEqual([tail.statusCode, tail.headers['content-range'], tail.rawPayload.length], [206, 'bytes 900-999/1000', 100]);
+  assert.equal((await get(`/api/video/files/${film}/stream`, 'ana', { range: 'bytes=5000-' })).statusCode, 416);
+  assert.equal((await get(`/api/video/files/${adult}/stream`, 'ana')).headers['content-type'], 'video/mp4');
+
+  assert.equal((await get(`/api/video/files/${film}/stream`)).statusCode, 401, 'signed out');
+  assert.equal((await get(`/api/video/files/${adult}/stream`, 'kid')).statusCode, 404, 'above their rating cap');
+  assert.equal((await get(`/api/video/files/${song}/stream`, 'ana')).statusCode, 404, 'music has its own stream');
+  assert.equal((await get(`/api/video/files/${crypto.randomUUID()}/stream`, 'ana')).statusCode, 404);
+  await db.query(`update file set path = $2 where id = $1`, [song, join(dir, 'gone.mkv')]);
+  await db.query(`update work set kind = 'movie' where id = (select work_id from file where id = $1)`, [song]);
+  assert.equal((await get(`/api/video/files/${song}/stream`, 'ana')).statusCode, 404, 'not on disk');
+});
+
+test('signed URLs play without a cookie, until they expire, for that file and person only', { skip }, async () => {
+  const made = await app.inject({ method: 'POST', url: `/api/video/files/${film}/stream-url`, headers: users.ana!.headers });
+  assert.equal(made.statusCode, 200);
+  const { url: signed, expiresAt } = made.json() as { url: string; expiresAt: string };
+  assert.ok(Date.parse(expiresAt) > Date.now() + (SIGNED_URL_TTL_SEC - 60) * 1000);
+  const played = await get(signed, undefined, { range: 'bytes=0-9' });
+  assert.deepEqual([played.statusCode, played.rawPayload.length], [206, 10], 'no cookie needed');
+
+  assert.equal((await get(`/api/video/signed/${film}`)).statusCode, 400, 'unsigned');
+  assert.equal((await get(signed.replace(/s=[^&]+/, 's=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'))).statusCode, 403, 'a made-up signature');
+  assert.equal((await get(signed.replace(film, adult))).statusCode, 403, 'another file');
+  assert.equal((await get(signed.replace(/e=\d+/, `e=${Math.floor(Date.now() / 1000) + 999_999}`))).statusCode, 403, 'a longer life than was signed');
+  assert.equal((await get(signed.replace(users.ana!.id, users.kid!.id))).statusCode, 403, 'another person');
+  const old = await signedStreamUrl(db, film, users.ana!.id, Math.floor(Date.now() / 1000) - SIGNED_URL_TTL_SEC - 5);
+  assert.equal((await get(old.url)).statusCode, 403, 'expired');
+
+  // The person's rights are checked when the link is used, not only when it was made.
+  const forKid = (await app.inject({ method: 'POST', url: `/api/video/files/${film}/stream-url`, headers: users.kid!.headers })).json().url as string;
+  assert.equal((await get(forKid)).statusCode, 200);
+  await db.query(`update work set metadata = '{"certification":"R"}' where id = (select work_id from file where id = $1)`, [film]);
+  assert.equal((await get(forKid)).statusCode, 403);
+  await db.query(`update work set metadata = '{"certification":"G"}' where id = (select work_id from file where id = $1)`, [film]);
+  assert.equal((await app.inject({ method: 'POST', url: `/api/video/files/${adult}/stream-url`, headers: users.kid!.headers })).statusCode, 404);
+  assert.equal((await app.inject({ method: 'POST', url: `/api/video/files/${film}/stream-url` })).statusCode, 401);
+});
+
+test('the decision endpoint reads a file it has not seen, and answers for this client', { skip }, async () => {
+  const decide = (fileId: string, profile: CapabilityProfile, who = 'ana') => app.inject({ method: 'POST', url: '/api/playback/decision', headers: users[who]!.headers, payload: { fileId, profile } });
+  const ok = (await decide(clip, chrome)).json();
+  assert.deepEqual([ok.decision, ok.reasons, ok.container, ok.videoStreamIndex, ok.audioStreamIndex], ['direct play', [], 'mp4', 0, 1]);
+  assert.equal((await db.query(`select count(*)::int as n from file_stream where file_id = $1`, [clip])).rows[0].n, 2, 'read on demand and kept');
+  const no = (await decide(clip, { containers: ['mp4'], video: [{ codec: 'hevc' }], audio: [{ codec: 'aac' }] })).json();
+  assert.deepEqual([no.decision, no.needs, no.reasons.map((r: { code: string }) => r.code)], ['transcode', 'video', ['video-codec']]);
+  const unread = (await decide(film, chrome)).json();
+  assert.deepEqual([unread.decision, unread.reasons[0].code], ['transcode', 'unreadable'], 'not a real video file');
+  assert.equal((await decide(adult, chrome, 'kid')).statusCode, 404);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/playback/decision', headers: users.ana!.headers, payload: { fileId: clip } })).statusCode, 400);
+});
