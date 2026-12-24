@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
@@ -7,6 +8,7 @@ import { parse } from '@muse/parser';
 import { waitForBulkAttention } from '../src/attention-bulk.ts';
 import { applyChanges, feedSync, rematchWork, reportRuleTags } from '../src/changes.ts';
 import { raise } from '../src/jobs.ts';
+import { BUILTIN_QUALITY_PACKS, fetchQualityPacks } from '../src/quality-packs.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -90,12 +92,20 @@ test('a reordered series re-syncs its episodes', { skip }, async () => {
   assert.equal((await db.query(`select count(*)::int as n from job where kind = 'sync-episodes' and payload->>'workId' = $1`, [id])).rows[0].n, 1);
 });
 
-test('installs without a feed use the pack shipped with MUSE, including its group lists', { skip }, async () => {
-  await db.query(`delete from setting where key = 'pack.attributes'`);
+test('MUSE ships no named release groups', async () => {
+  const pack = JSON.parse(await readFile(new URL('../packs/attributes.json', import.meta.url), 'utf8'));
+  assert.equal(pack.groupLists, undefined);
+  assert.ok(BUILTIN_QUALITY_PACKS.every((p) => !p.target.groups));
+  // Packs from the aggregator lose any groups they carry.
+  const agg = { qualityPacks: async () => ({ version: '9', packs: [{ ...BUILTIN_QUALITY_PACKS[0]!, target: { ...BUILTIN_QUALITY_PACKS[0]!.target, groups: { trusted: ['ZQREMOTE'] } } }] }) };
+  const remote = await fetchQualityPacks(agg as never);
+  assert.equal(remote.source, 'aggregator');
+  assert.equal(remote.packs[0]!.target.groups, undefined);
+});
+
+test('the group-lists endpoint is gone', { skip }, async () => {
   const app = buildApp({ db });
-  const lists = (await app.inject({ url: '/api/quality/group-lists' })).json();
-  assert.ok(lists.web.trusted.length > 10 && lists['low-quality'].blocked.length > 10);
-  assert.ok(lists.web.trusted.every((g: string) => /^[A-Za-z0-9][A-Za-z0-9._&+-]*$/.test(g)));
+  assert.equal((await app.inject({ url: '/api/quality/group-lists' })).statusCode, 404);
   await app.close();
 });
 

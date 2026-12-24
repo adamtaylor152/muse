@@ -410,7 +410,7 @@ export function ReleasePushPanel() {
         <h3 className="sub-label">Test a release name (dry run)</h3>
         <div className="inline-form">
           <label className="stacked-field grow">Release title
-            <input className="input-mono" placeholder="Dune.Part.Two.2024.2160p.WEB-DL.DV.H.265-FLUX" value={title} onChange={(e) => setTitle(e.target.value)} />
+            <input className="input-mono" placeholder="Big.Buck.Bunny.2008.2160p.WEB-DL.DV.H.265-GROUP" value={title} onChange={(e) => setTitle(e.target.value)} />
           </label>
           <label className="stacked-field">Protocol
             <select value={protocol} onChange={(e) => setProtocol(e.target.value as 'torrent' | 'usenet')}>

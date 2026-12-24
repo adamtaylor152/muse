@@ -167,7 +167,7 @@ const fileOf = async (tmdbId: number, episode?: [number, number]) => (await db.q
   `select f.work_id, f.path, f.unit_ids from file f join external_id e on e.work_id = f.work_id and e.provider = 'tmdb' and e.value = $1
    left join unit u on u.id = f.unit_ids[1] where $2::int is null or ((u.numbering->'aired'->>'season')::int = $2 and (u.numbering->'aired'->>'episode')::int = $3) limit 1`,
   [String(tmdbId), episode?.[0] ?? null, episode?.[1] ?? null])).rows[0];
-for (const [tmdbId, ep, name, gb] of [[872585, undefined, 'Oppenheimer.2023.720p.WEB-DL.DD5.1.H.264-FLUX', 3.1], [95396, [1, 1], 'Severance.S01E01.720p.HDTV.x264-DIMENSION', 0.9]] as const) {
+for (const [tmdbId, ep, name, gb] of [[872585, undefined, 'Oppenheimer.2023.720p.WEB-DL.DD5.1.H.264-GROUP', 3.1], [95396, [1, 1], 'Severance.S01E01.720p.HDTV.x264-GROUP', 0.9]] as const) {
   const f = await fileOf(tmdbId, ep as [number, number] | undefined);
   if (!f) continue;
   const path = join(resolve(f.path, '..'), `${name}.mkv`);

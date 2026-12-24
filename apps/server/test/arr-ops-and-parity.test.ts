@@ -430,7 +430,7 @@ test('Batch B fixes: authoritative music probe, SDR clear, scanner same-size pro
       );
       await scanFolder(db, undefined, root!, movieDir, async () => null);
       await db.query(
-        `update file set facts = facts || '{"releaseGroup":"FLUX","source":"webdl"}'::jsonb where path = $1`,
+        `update file set facts = facts || '{"releaseGroup":"ZQFA","source":"webdl"}'::jsonb where path = $1`,
         [mvFile],
       );
       const future = new Date(Date.now() + 10_000);
@@ -442,7 +442,7 @@ test('Batch B fixes: authoritative music probe, SDR clear, scanner same-size pro
         `select facts from file where path = $1`,
         [mvFile],
       );
-      assert.equal(afterTouch?.facts.releaseGroup, 'FLUX', 'release-name provenance preserved');
+      assert.equal(afterTouch?.facts.releaseGroup, 'ZQFA', 'release-name provenance preserved');
       assert.equal(afterTouch?.facts.resolution, '2160p', 'fresh probe resolution persisted');
       assert.equal(afterTouch?.facts.videoCodec, 'h265', 'fresh probe codec persisted');
       assert.deepEqual(afterTouch?.facts.hdr, [], 'fresh probe SDR persisted');

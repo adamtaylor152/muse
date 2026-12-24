@@ -20,7 +20,7 @@ const plan: ImportPlan = {
   rootFolders: [{ path: '/tv/' }],
   indexers: [
     { sourceId: 1, name: 'Good Indexer', implementation: 'Torznab', enabled: true, priority: 10, settings: { baseUrl: 'http://prowlarr:9696/1', apiPath: '/api', apiKey: { masked: true } }, tags: [] },
-    { sourceId: 2, name: 'Odd One', implementation: 'FileList', enabled: true, settings: {}, tags: [] },
+    { sourceId: 2, name: 'Odd One', implementation: 'OddTracker', enabled: true, settings: {}, tags: [] },
   ],
   downloadClients: [{ sourceId: 1, name: 'qBit', implementation: 'QBittorrent', enabled: true, settings: { host: 'qbit', port: 8080, useSsl: false, urlBase: '', username: 'admin', password: 'secret', tvCategory: 'tv' }, tags: [] }],
   qualityProfiles: [], customFormats: [], tags: [], exclusions: [],

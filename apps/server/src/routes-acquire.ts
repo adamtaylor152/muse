@@ -481,11 +481,6 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
 
   // ---------- Quality Targets ----------
   app.get('/api/quality/presets', async () => Object.keys(PRESETS).map((id) => ({ id, ...preset(id as PresetId) })));
-  // Curated release-group lists (attribute pack) a target can copy into its trusted / never-use groups.
-  app.get('/api/quality/group-lists', async () => {
-    const { currentAttributePack } = await import('./changes.ts');
-    return (await currentAttributePack(db))?.groupLists ?? {};
-  });
   app.get('/api/quality/targets', async () => {
     const [defaultMusicTargetId, res] = await Promise.all([
       getSetting<string>(db, 'quality.defaultMusicTargetId'),

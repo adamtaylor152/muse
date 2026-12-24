@@ -6,10 +6,10 @@
   "customformat": [{ "id": 3, "name": "x265 (HD)", "includeCustomFormatWhenRenaming": false, "specifications": [] }],
   "indexer": [
     {
-      "id": 1, "name": "NZBgeek", "implementation": "Newznab", "configContract": "NewznabSettings", "protocol": "usenet",
+      "id": 1, "name": "NZBexample", "implementation": "Newznab", "configContract": "NewznabSettings", "protocol": "usenet",
       "enableRss": true, "enableAutomaticSearch": true, "enableInteractiveSearch": true, "priority": 25, "tags": [2],
       "fields": [
-        { "order": 0, "name": "baseUrl", "value": "https://api.nzbgeek.info" },
+        { "order": 0, "name": "baseUrl", "value": "https://api.nzbexample.info" },
         { "order": 1, "name": "apiPath", "value": "/api" },
         { "order": 2, "name": "apiKey", "value": "********", "privacy": "apiKey" },
         { "order": 3, "name": "categories", "value": [5030, 5040] }
@@ -52,7 +52,7 @@
     }
   ],
   "episodefile?seriesId=1": [
-    { "id": 10, "seriesId": 1, "seasonNumber": 1, "relativePath": "Season 01/The Expanse - S01E01.mkv", "path": "/tv/The Expanse/Season 01/The Expanse - S01E01.mkv", "size": 2147483648, "releaseGroup": "NTb", "sceneName": "The.Expanse.S01E01.1080p.BluRay.x264-NTb", "dateAdded": "2021-03-04T05:06:07Z", "quality": { "quality": { "id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080 }, "revision": { "version": 1 } } },
+    { "id": 10, "seriesId": 1, "seasonNumber": 1, "relativePath": "Season 01/The Expanse - S01E01.mkv", "path": "/tv/The Expanse/Season 01/The Expanse - S01E01.mkv", "size": 2147483648, "releaseGroup": "ZQb", "sceneName": "The.Expanse.S01E01.1080p.BluRay.x264-ZQb", "dateAdded": "2021-03-04T05:06:07Z", "quality": { "quality": { "id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080 }, "revision": { "version": 1 } } },
     { "id": 11, "seriesId": 1, "seasonNumber": 1, "relativePath": "Season 01/The Expanse - S01E02.mkv", "size": 2000000000, "releaseGroup": "", "quality": { "quality": { "id": 3, "name": "WEBDL-1080p" } } }
   ],
   "episodefile?seriesId=2": [],

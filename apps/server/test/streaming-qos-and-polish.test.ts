@@ -145,7 +145,7 @@ test('Interactive Subtitle Manager per work: list embedded/sidecars, search, dow
             data: [
               {
                 attributes: {
-                  release: 'Dune.2021.2160p.WEB-DL-FLUX',
+                  release: 'Dune.2021.2160p.WEB-DL-ZQFA',
                   language: 'en',
                   hearing_impaired: false,
                   download_count: 9001,

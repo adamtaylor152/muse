@@ -51,8 +51,8 @@ test('Quality Target live sample tester (custom rules) & upgradeStatus on GET /a
       payload: {
         config: cfg,
         sampleTitles: [
-          'Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.IMAX.H.265-FLUX',
-          'Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H.265-FLUX',
+          'Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.IMAX.H.265-ZQFA',
+          'Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos.H.265-ZQFA',
           'Dune.Part.Two.2024.2160p.WEB-DL.KORSUB.H.265-BAD',
         ],
       },

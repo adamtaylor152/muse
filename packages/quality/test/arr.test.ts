@@ -35,7 +35,7 @@ test('sonarr: quality list, cutoff and groups', () => {
   assert.equal(t.sources!.remux, 'never', 'Sonarr ID 20 is a 1080p remux');
   assert.equal(t.sources!.hdtv, 'avoid', 'SourceSpecification with a negative score');
   assert.deepEqual(t.upgrade, { until: { resolution: '1080p', source: 'webdl' } }, 'cutoff is a quality group');
-  assert.deepEqual(t.groups, { blocked: ['BadGrp', 'YIFY'], trusted: ['FLUX', 'NTb'] });
+  assert.deepEqual(t.groups, { blocked: ['BadGrp', 'ZQLA'], trusted: ['ZQFA', 'ZQb'] });
 });
 
 test('sonarr: custom formats become controls, the rest is flagged', () => {
@@ -62,7 +62,7 @@ test('sonarr: custom formats become controls, the rest is flagged', () => {
 test('sonarr: the imported target behaves like the profile', () => {
   const t = sonarr.target;
   assert.deepEqual(evaluate(cand('Show.S01E01.1080p.WEB-DL.x265-GRP'), t).rejections, ['This target never accepts H.265 (HEVC)']);
-  assert.deepEqual(evaluate(cand('Show.S01E01.1080p.WEB-DL.H.264-YIFY'), t).rejections, ['From a blocked release group (YIFY)']);
+  assert.deepEqual(evaluate(cand('Show.S01E01.1080p.WEB-DL.H.264-ZQLA'), t).rejections, ['From a blocked release group (ZQLA)']);
   const ranked = rank([
     cand('Show.S01E01.1080p.WEB-DL.H.264-GRP'),
     cand('Show.S01E01.1080p.AMZN.WEB-DL.H.264-GRP'),
@@ -86,7 +86,7 @@ test('radarr: quality list, size definitions and language', () => {
 test('radarr: formats needed to reach the minimum score become Must', () => {
   const t = radarr.target;
   assert.deepEqual(t.hdr, { dv: 'must', hdr10plus: 'prefer', hdr10: 'prefer', hdr: 'prefer' });
-  assert.deepEqual(t.groups, { trusted: ['FraMeSToR', 'HQMUX'] });
+  assert.deepEqual(t.groups, { trusted: ['ZqMiXeDa', 'ZQHA'] });
   assert.deepEqual(t.editions, { IMAX: 'prefer' });
   assert.deepEqual(t.streamingServices, { DSNP: 'prefer' });
   assert.deepEqual(t.indexerFlags, { internal: 'prefer', freeleech: 'prefer' });
@@ -106,7 +106,7 @@ test('radarr: multi-spec title formats become flagged custom rules', () => {
   const dvOnly = evaluate(cand('Movie.2023.2160p.WEB-DL.DV.DDP5.1.H.265-GRP'), t);
   assert.ok(dvOnly.rejections.includes('Matches your custom rule "DV without HDR fallback", which is set to Never'));
   assert.equal(evaluate(cand('Movie.2023.2160p.WEB-DL.DV.HDR10.DDP5.1.H.265-GRP'), t).accepted, true);
-  const atmos = evaluate(cand('Movie.2023.2160p.BluRay.DV.HDR10.TrueHD.7.1.Atmos.H.265-FraMeSToR'), t);
+  const atmos = evaluate(cand('Movie.2023.2160p.BluRay.DV.HDR10.TrueHD.7.1.Atmos.H.265-ZqMiXeDa'), t);
   assert.ok(atmos.matches.includes('custom rule "TrueHD Atmos"'));
   assert.deepEqual(evaluate(cand('Movie.2023.2160p.WEB-DL.HDR10.DDP5.1.H.265-GRP'), t).rejections, ['Needs Dolby Vision (this release is HDR10)']);
 });

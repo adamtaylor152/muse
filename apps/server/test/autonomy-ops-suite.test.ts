@@ -155,7 +155,7 @@ test('Autonomy & Ops Suite: Hunter, 4K Companions, Newsletter, Issue Auto-Fix, P
         <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
           <channel>
             <item>
-              <title>Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.265-FLUX</title>
+              <title>Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.265-ZQFA</title>
               <guid>guid-1</guid>
               <link>https://prowlarr.test/dl/1</link>
               <enclosure url="https://prowlarr.test/dl/1" length="5368709120" type="application/x-bittorrent" />
@@ -197,7 +197,7 @@ test('Autonomy & Ops Suite: Hunter, 4K Companions, Newsletter, Issue Auto-Fix, P
     );
     const { rows: [f4k] } = await db.query<{ id: string }>(
       `insert into file (work_id, path, size, release_title, facts)
-       values ($1, $2, 8192, 'Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-FraMeSToR', '{"resolution":"2160p","source":"remux","audioCodecs":["truehd"]}') returning id`,
+       values ($1, $2, 8192, 'Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-ZqMiXeDa', '{"resolution":"2160p","source":"remux","audioCodecs":["truehd"]}') returning id`,
       [m4k!.id, f4kPath],
     );
 

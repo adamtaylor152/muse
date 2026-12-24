@@ -103,7 +103,7 @@ const SOURCES = [
   ['Wikipedia', 'https://www.wikipedia.org', 'Artist and album summaries and portraits.', 'CC BY-SA 4.0.'],
   ['AcoustID', 'https://acoustid.org', 'Recognising music files by their sound.', 'CC BY-SA 3.0.'],
   ['Trakt', 'https://trakt.tv', 'Public lists and what people are watching, for Muse 360’s lists and charts.', 'Data from Trakt.'],
-  ['TRaSH Guides', 'https://trash-guides.info', 'Suggested lists of good and low-quality release groups.', 'MIT licence.'],
+  ['TRaSH Guides', 'https://trash-guides.info', 'Recommendations behind the built-in quality packs.', 'MIT licence.'],
 ] as const;
 
 export function Credits() {

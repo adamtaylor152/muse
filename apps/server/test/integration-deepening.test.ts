@@ -226,11 +226,11 @@ test('Jackett individual import, live sync, local probe, /all/ warning, and pass
       syncCall++;
       const xml = syncCall <= 2
         ? `<?xml version="1.0"?><indexers>
-             <indexer id="1337x" configured="true"><title>1337x</title><type>public</type></indexer>
-             <indexer id="tl" configured="true"><title>TorrentLeech</title><type>private</type></indexer>
+             <indexer id="trackerone" configured="true"><title>trackerone</title><type>public</type></indexer>
+             <indexer id="tl" configured="true"><title>TrackerTwo</title><type>private</type></indexer>
            </indexers>`
         : `<?xml version="1.0"?><indexers>
-             <indexer id="tl" configured="true"><title>TorrentLeech</title><type>private</type></indexer>
+             <indexer id="tl" configured="true"><title>TrackerTwo</title><type>private</type></indexer>
            </indexers>`;
       return new Response(xml, { headers: { 'content-type': 'application/xml' } });
     }

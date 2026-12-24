@@ -54,7 +54,7 @@ test('Naming Format Studio 2.0: Plex/Jellyfin/MediaInfo presets, live preview, a
       );
       await db.query(
         `insert into file (work_id, path, size, release_title, facts)
-         values ($1, $2, 1000, 'Arrival.2016.2160p.WEB-DL.DV.H.265-FLUX', '{"resolution":"2160p","source":"webdl","hdr":["dv"],"videoCodec":"h265","releaseGroup":"FLUX"}'::jsonb)`,
+         values ($1, $2, 1000, 'Arrival.2016.2160p.WEB-DL.DV.H.265-ZQFA', '{"resolution":"2160p","source":"webdl","hdr":["dv"],"videoCodec":"h265","releaseGroup":"ZQFA"}'::jsonb)`,
         [work!.id, oldFile],
       );
 

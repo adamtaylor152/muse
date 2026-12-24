@@ -1,6 +1,6 @@
 [
  {
-  "name": "The.Last.Frontier.S02E05.1080p.WEB-DL.DDP5.1.H.264-NTb",
+  "name": "The.Last.Frontier.S02E05.1080p.WEB-DL.DDP5.1.H.264-ZQb",
   "expect": {
    "title": "The Last Frontier",
    "season": 2,
@@ -14,11 +14,11 @@
     "ddp"
    ],
    "audioChannels": "5.1",
-   "releaseGroup": "NTb"
+   "releaseGroup": "ZQb"
   }
  },
  {
-  "name": "The.Last.Frontier.S02E05.720p.HDTV.x264-KILLERS",
+  "name": "The.Last.Frontier.S02E05.720p.HDTV.x264-ZQKA",
   "expect": {
    "title": "The Last Frontier",
    "season": 2,
@@ -28,11 +28,11 @@
    "resolution": "720p",
    "source": "hdtv",
    "videoCodec": "h264",
-   "releaseGroup": "KILLERS"
+   "releaseGroup": "ZQKA"
   }
  },
  {
-  "name": "Night.Harbor.S01E01E02.2160p.AMZN.WEB-DL.DV.HDR10.DDP5.1.Atmos.H.265-FLUX",
+  "name": "Night.Harbor.S01E01E02.2160p.AMZN.WEB-DL.DV.HDR10.DDP5.1.Atmos.H.265-ZQFA",
   "expect": {
    "title": "Night Harbor",
    "season": 1,
@@ -53,7 +53,7 @@
    "audioChannels": "5.1",
    "atmos": true,
    "videoCodec": "h265",
-   "releaseGroup": "FLUX"
+   "releaseGroup": "ZQFA"
   }
  },
  {
@@ -101,18 +101,18 @@
   }
  },
  {
-  "name": "The.Daily.Roundup.2024.03.15.1080p.WEB.h264-EDITH",
+  "name": "The.Daily.Roundup.2024.03.15.1080p.WEB.h264-ZQEB",
   "expect": {
    "title": "The Daily Roundup",
    "airDate": "2024-03-15",
    "resolution": "1080p",
    "source": "web",
    "videoCodec": "h264",
-   "releaseGroup": "EDITH"
+   "releaseGroup": "ZQEB"
   }
  },
  {
-  "name": "Late.Show.2023-11-02.Guest.Name.720p.WEB.H264-JEBAITED",
+  "name": "Late.Show.2023-11-02.Guest.Name.720p.WEB.H264-ZQJB",
   "expect": {
    "title": "Late Show",
    "airDate": "2023-11-02",
@@ -120,13 +120,13 @@
   }
  },
  {
-  "name": "Ocean.Depths.S03.1080p.BluRay.x264-ROVERS",
+  "name": "Ocean.Depths.S03.1080p.BluRay.x264-ZQRA",
   "expect": {
    "title": "Ocean Depths",
    "season": 3,
    "seasonPack": true,
    "source": "bluray",
-   "releaseGroup": "ROVERS"
+   "releaseGroup": "ZQRA"
   }
  },
  {
@@ -154,38 +154,38 @@
   }
  },
  {
-  "name": "[SubsPlease] Starlight Academy - 12 (1080p) [A1B2C3D4].mkv",
+  "name": "[ZqSubsA] Starlight Academy - 12 (1080p) [A1B2C3D4].mkv",
   "expect": {
    "title": "Starlight Academy",
    "absoluteEpisodes": [
     12
    ],
    "resolution": "1080p",
-   "releaseGroup": "SubsPlease"
+   "releaseGroup": "ZqSubsA"
   }
  },
  {
-  "name": "[Erai-raws] Pirate King - 1071 [1080p][Multiple Subtitle][ABCDEF12].mkv",
+  "name": "[Zqe-raws] Pirate King - 1071 [1080p][Multiple Subtitle][ABCDEF12].mkv",
   "expect": {
    "title": "Pirate King",
    "absoluteEpisodes": [
     1071
    ],
    "resolution": "1080p",
-   "releaseGroup": "Erai-raws",
+   "releaseGroup": "Zqe-raws",
    "languages": []
   }
  },
  {
-  "name": "Starlight.Academy.S02E03.1080p.CR.WEB-DL.AAC2.0.H.264-VARYG",
+  "name": "Starlight.Academy.S02E03.1080p.CR.WEB-DL.AAC2.0.H.264-ZQVA",
   "expect": {
    "streamingService": "CR",
    "audioChannels": "2.0",
-   "releaseGroup": "VARYG"
+   "releaseGroup": "ZQVA"
   }
  },
  {
-  "name": "Iron.Meridian.2019.2160p.UHD.BluRay.REMUX.HDR.HEVC.TrueHD.7.1.Atmos-FGT",
+  "name": "Iron.Meridian.2019.2160p.UHD.BluRay.REMUX.HDR.HEVC.TrueHD.7.1.Atmos-ZQGA",
   "expect": {
    "title": "Iron Meridian",
    "year": 2019,
@@ -200,7 +200,7 @@
    ],
    "audioChannels": "7.1",
    "atmos": true,
-   "releaseGroup": "FGT"
+   "releaseGroup": "ZQGA"
   }
  },
  {
@@ -217,7 +217,7 @@
   }
  },
  {
-  "name": "1917.2019.1080p.BluRay.x264-SPARKS",
+  "name": "1917.2019.1080p.BluRay.x264-ZQSA",
   "expect": {
    "title": "1917",
    "year": 2019
@@ -246,7 +246,7 @@
   }
  },
  {
-  "name": "Quiet.Field.2021.PROPER.1080p.WEB-DL.DD5.1.H.264-EVO",
+  "name": "Quiet.Field.2021.PROPER.1080p.WEB-DL.DD5.1.H.264-ZQE",
   "expect": {
    "proper": true,
    "repack": false,
@@ -257,7 +257,7 @@
   }
  },
  {
-  "name": "Quiet.Field.2021.REPACK.720p.BluRay.x264-SPARKS",
+  "name": "Quiet.Field.2021.REPACK.720p.BluRay.x264-ZQSA",
   "expect": {
    "repack": true,
    "proper": false
@@ -285,11 +285,11 @@
   }
  },
  {
-  "name": "Quiet.Field.2021.DVDRip.XviD-AXXO",
+  "name": "Quiet.Field.2021.DVDRip.XviD-ZQXA",
   "expect": {
    "source": "dvd",
    "videoCodec": "xvid",
-   "releaseGroup": "AXXO"
+   "releaseGroup": "ZQXA"
   }
  },
  {
@@ -567,13 +567,13 @@
   }
  },
  {
-  "name": "Movie.Title.1999.1080p.BluRay.x264-GRP[rarbg]",
+  "name": "Movie.Title.1999.1080p.BluRay.x264-GRP[zqrb]",
   "expect": {
    "releaseGroup": "GRP"
   }
  },
  {
-  "name": "Movie Title (1999) [1080p] [WEBRip] [5.1] [YTS.MX]",
+  "name": "Movie Title (1999) [1080p] [WEBRip] [5.1] [ZQLB.MX]",
   "expect": {
    "title": "Movie Title",
    "year": 1999,
@@ -583,7 +583,7 @@
   }
  },
  {
-  "name": "Harbor.Lights.2023.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos-FGT",
+  "name": "Harbor.Lights.2023.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos-ZQGA",
   "expect": {
    "title": "Harbor Lights",
    "year": 2023,
@@ -599,11 +599,11 @@
    ],
    "audioChannels": "7.1",
    "atmos": true,
-   "releaseGroup": "FGT"
+   "releaseGroup": "ZQGA"
   }
  },
  {
-  "name": "Harbor.Lights.2023.1080p.AMZN.WEB-DL.DDP5.1.H.264-FLUX",
+  "name": "Harbor.Lights.2023.1080p.AMZN.WEB-DL.DDP5.1.H.264-ZQFA",
   "expect": {
    "streamingService": "AMZN",
    "source": "webdl",
@@ -611,21 +611,21 @@
    "audioCodecs": [
     "ddp"
    ],
-   "releaseGroup": "FLUX"
+   "releaseGroup": "ZQFA"
   }
  },
  {
-  "name": "Harbor.Lights.2023.2160p.NF.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX",
+  "name": "Harbor.Lights.2023.2160p.NF.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-ZQFA",
   "expect": {
    "streamingService": "NF",
    "resolution": "2160p",
    "atmos": true,
    "videoCodec": "h265",
-   "releaseGroup": "FLUX"
+   "releaseGroup": "ZQFA"
   }
  },
  {
-  "name": "Harbor.Lights.2023.720p.WEBRip.x264.AAC-YTS",
+  "name": "Harbor.Lights.2023.720p.WEBRip.x264.AAC-ZQLB",
   "expect": {
    "resolution": "720p",
    "source": "webrip",
@@ -635,14 +635,14 @@
   }
  },
  {
-  "name": "Harbor.Lights.2023.1080p.BluRay.DTS-HD.MA.5.1.x264-DON",
+  "name": "Harbor.Lights.2023.1080p.BluRay.DTS-HD.MA.5.1.x264-ZQD",
   "expect": {
    "source": "bluray",
    "audioCodecs": [
     "dts-hd-ma"
    ],
    "audioChannels": "5.1",
-   "releaseGroup": "DON"
+   "releaseGroup": "ZQD"
   }
  },
  {
@@ -738,7 +738,7 @@
   }
  },
  {
-  "name": "The.Long.Night.S04E01E02E03.720p.HDTV.x264-KILLERS",
+  "name": "The.Long.Night.S04E01E02E03.720p.HDTV.x264-ZQKA",
   "expect": {
    "season": 4,
    "episodes": [
@@ -781,7 +781,7 @@
   }
  },
  {
-  "name": "The.Long.Night.2x07.HDTV.XviD-LOL",
+  "name": "The.Long.Night.2x07.HDTV.XviD-ZQO",
   "expect": {
    "title": "The Long Night",
    "season": 2,
@@ -818,18 +818,18 @@
   }
  },
  {
-  "name": "[SubsPlease] Sky Lantern - 12 (1080p) [A1B2C3D4].mkv",
+  "name": "[ZqSubsA] Sky Lantern - 12 (1080p) [A1B2C3D4].mkv",
   "expect": {
    "title": "Sky Lantern",
    "absoluteEpisodes": [
     12
    ],
    "resolution": "1080p",
-   "releaseGroup": "SubsPlease"
+   "releaseGroup": "ZqSubsA"
   }
  },
  {
-  "name": "[Judas] Sky Lantern - S02E05 [1080p][HEVC x265 10bit][Multi-Subs]",
+  "name": "[ZqJa] Sky Lantern - S02E05 [1080p][HEVC x265 10bit][Multi-Subs]",
   "expect": {
    "title": "Sky Lantern",
    "season": 2,
@@ -837,7 +837,7 @@
     5
    ],
    "videoCodec": "h265",
-   "releaseGroup": "Judas"
+   "releaseGroup": "ZqJa"
   }
  },
  {
