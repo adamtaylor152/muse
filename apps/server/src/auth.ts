@@ -1,6 +1,5 @@
 import { createHash, createPublicKey, randomBytes, scrypt as scryptCb, timingSafeEqual, verify as verifySig, type JsonWebKey } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import { checkPin, createPin, HttpError, JellyfinServer, plexFriends, plexHomeSwitch, plexHomeUsers, plexUser, type PlexHomeUser } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';

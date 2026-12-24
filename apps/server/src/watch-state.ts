@@ -196,7 +196,7 @@ export async function unmarkPeerGone(db: Db, items: (WatchTarget & { userId: str
  * `scope` is what the person may see (scopeFor, access.ts): titles outside it are left out before the newest 20 are
  * taken, so history of titles since hidden from them does not crowd out what they can still watch.
  */
-export async function continueWatching(db: Db, userId: string, scope: Scope = null) {
+export async function continueWatching(db: Db, userId: string, scope: Scope) {
   const { resumeAfterSeconds, continueDays } = await getWatchingConfig(db);
   return (await db.query(
     `with mine as (
@@ -205,7 +205,7 @@ export async function continueWatching(db: Db, userId: string, scope: Scope = nu
      ), last as (
        select distinct on (work_id) * from mine
         where updated_at > now() - make_interval(days => $2::int) and (watched or position_ms > 0)
-          and exists (select 1 from work w where w.id = mine.work_id and ${withinScope('$4')})
+          and work_id in (select w.id from work w where w.id in (select work_id from mine) and ${withinScope('$4')})
         order by work_id, updated_at desc, s desc nulls last, e desc nulls last
      )
      select l.work_id as "workId", l.updated_at as at,

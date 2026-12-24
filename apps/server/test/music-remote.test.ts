@@ -112,6 +112,9 @@ describe('music remote access helpers (Tier 1 & Tier 2)', () => {
     process.env.MUSE_TRUSTED_PROXIES = '127.0.0.1, 10.0.0.0/8';
     try {
       assert.equal(clientIpForRateLimit({ headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.42, 10.0.0.2' }, ip: '10.0.0.2' }), '198.51.100.42', 'the last hop that is not a named proxy');
+      // What the proxy added is not an address (a port, "unknown"): nothing further left is believed.
+      for (const added of ['203.0.113.9:51234', '[2001:db8::1]:443', 'unknown']) assert.equal(clientIpForRateLimit({ headers: { 'x-forwarded-for': `6.6.6.6, ${added}` }, ip: '10.0.0.2' }), '10.0.0.2');
+      assert.equal(clientIpForRateLimit({ headers: {}, ip: '::ffff:10.0.0.2' }), '::ffff:10.0.0.2', 'a named proxy with no header is itself');
       assert.equal(clientIpForRateLimit({ headers: cf, ip: '127.0.0.1' }), '127.0.0.1', 'Cloudflare header needs MUSE_TRUST_CLOUDFLARE too');
       process.env.MUSE_TRUST_CLOUDFLARE = '1';
       assert.equal(clientIpForRateLimit({ headers: cf, ip: '127.0.0.1' }), '203.0.113.5');

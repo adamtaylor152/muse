@@ -194,6 +194,7 @@ test('devices, API keys and password changes', { skip }, async () => {
   const after = await linksReset();
   assert.ok(after && (!before || after > before), 'the links of the person left are reset');
   assert.deepEqual([(await switchTo(granId, device)).statusCode, (await switchTo(granId, device, { pin: '0000' })).statusCode], [400, 403]);
+  assert.equal((await db.query(`select links_reset_at from app_user where id = $1`, [kidId])).rows[0].links_reset_at, null, 'a switch that is refused resets nothing');
   assert.equal((await call('GET', '/api/me', device)).json().username, 'Grandkid');
   assert.equal((await switchTo(granId, device, { pin: '5555' })).statusCode, 200);
   assert.equal((await call('GET', '/api/me', device)).json().username, 'gran');

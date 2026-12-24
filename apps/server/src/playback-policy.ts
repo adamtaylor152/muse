@@ -157,14 +157,27 @@ export function isRemote(req: FastifyRequest): boolean {
  * MUSE_TRUST_CLOUDFLARE=1, Cloudflare's CF-Connecting-IP. A forwarding header from anyone else is not believed:
  * anyone can send one, and so choose whose count their wrong tries go on.
  */
+let warned = false;
 export function clientAddress(req: Pick<FastifyRequest, 'ip' | 'headers'>): string {
   const peer = (req.ip ?? '').trim();
   const trusted = trustedProxies();
-  if (!trusted || !inList(trusted, peer)) return peer || 'unknown';
+  const xff = String(req.headers['x-forwarded-for'] ?? '');
+  if (!trusted || !inList(trusted, peer)) {
+    // Said once: behind a proxy nobody named, everyone shares the proxy's address and so one count of wrong tries.
+    if (!warned && xff && inList(HOME, peer)) {
+      warned = true;
+      console.warn('[muse] A request came through a reverse proxy that is not named in MUSE_TRUSTED_PROXIES. Sign-in limits and the sign-in log use the proxy\'s address for everyone until it is named there.');
+    }
+    return peer || 'unknown';
+  }
   const cf = req.headers['cf-connecting-ip'];
   if (process.env.MUSE_TRUST_CLOUDFLARE === '1' && typeof cf === 'string' && isIP(cf.trim())) return cf.trim();
-  const chain = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter((a) => isIP(a.replace(/^::ffff:/i, '')) !== 0);
-  for (let n = chain.length - 1; n >= 0; n--) if (!inList(trusted, chain[n]!)) return chain[n]!;
+  // From the right, the first hop that is not a named proxy is who asked. One that is not an address (a port added,
+  // "unknown") ends the walk at the proxy: anything further left is whatever the caller typed.
+  for (const hop of xff.split(',').map((h) => h.trim()).filter(Boolean).reverse()) {
+    if (isIP(hop.replace(/^::ffff:/i, '')) === 0) break;
+    if (!inList(trusted, hop)) return hop;
+  }
   return peer || 'unknown';
 }
 

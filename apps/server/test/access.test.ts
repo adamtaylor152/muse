@@ -343,6 +343,9 @@ test('a TV signed in by someone with limits reaches nothing outside them through
   }
   const shelf = (await get('/api/v1/playback/continue', teenTv)).json() as { items: { title: string }[] };
   assert.deepEqual(shelf.items.map((i) => i.title), ['Lounge Gentle Film'], 'history of titles now hidden does not crowd out what they may still watch');
+  // The older shelf (a rating limit alone does not close it) leaves the hidden titles out too.
+  const older = await get('/api/v1/me/continue', teenTv);
+  assert.deepEqual([older.statusCode, (older.json() as { workId: string }[]).map((l) => l.workId)], [200, [gentle.id]]);
   // The kid is limited by library: the other library's page and its episode are not there for them.
   assert.equal((await get(`/api/v1/playback/libraries/${attic}/titles`, kidTv)).statusCode, 404);
   assert.equal((await get(`/api/v1/playback/episodes/${ep}`, kidTv)).statusCode, 404);
