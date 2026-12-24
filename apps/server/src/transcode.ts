@@ -348,13 +348,19 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
 
     /** Makes a transcode and starts ffmpeg at the segment that holds `startSec`. 'busy' when as many are running as allowed. */
     async create(input: { userId: string | null; file: PlayableFile; plan: TranscodePlan; segments: Segments; startSec?: number; kbps?: number | null; decision?: PlaybackDecision['decision']; reasons?: string[] }): Promise<Transcode | 'busy'> {
-      const theirs = [...all.values()].filter((x) => x.userId === input.userId).sort((a, b) => a.usedAt - b.usedAt);
+      // Read before counting: nothing may wait between counting this person's streams and adding the new one, or
+      // several asked for together would each see none.
+      const slots = Math.max(1, await (opts.maxConcurrent?.() ?? 3));
       // One person never holds every slot: with three slots (the default) that is two streams each, so someone else
       // can always start one. Their oldest stream ends to make room for the new one.
       // (A server with a single slot has nothing to share out: there the slot itself is the limit.)
-      const slots = Math.max(1, await (opts.maxConcurrent?.() ?? 3));
       const perPerson = slots > 1 ? Math.min(MAX_PER_PERSON, slots - 1) : MAX_PER_PERSON;
-      for (const old of theirs.slice(0, Math.max(0, theirs.length - perPerson + 1))) await api.remove(old.id);
+      // Counted again after each one ends, because ending one waits and another of theirs may have started meanwhile.
+      for (;;) {
+        const theirs = [...all.values()].filter((x) => x.userId === input.userId).sort((a, b) => a.usedAt - b.usedAt);
+        if (theirs.length < perPerson) break;
+        await api.remove(theirs[0]!.id);
+      }
       const id = randomUUID();
       const t: Transcode = {
         id, userId: input.userId, file: input.file, path: input.file.path, plan: input.plan, segments: input.segments, dir: join(mine, id),

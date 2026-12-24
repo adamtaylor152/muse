@@ -4,7 +4,6 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { gate } from './gate.ts';
 import { resolveBin } from './bins.ts';
 import {
   ffprobeAvailable, isAtmos, isPictureStream, isTextSubtitle, parseFfprobeOutput, probeRaw, videoHdr,
@@ -233,8 +232,8 @@ async function indexKeyframes(db: pg.Pool, file: { id: string; path: string; pro
  * A file's keyframe times for its video stream, or null when they cannot be had.
  * ponytail: a file the background pass has not reached is read now, while the player waits (see defaultKeyframeRunner).
  */
-const indexing = new Map<string, Promise<unknown>>();
-const reading = gate(2, 8);
+const indexing = new Map<string, Promise<unknown>>(); // reads under way
+const unreadable = new Map<string, number>(); // file id -> when it may be tried again
 export async function keyframesOf(db: pg.Pool, file: { id: string; path: string }): Promise<{ streamIdx: number; ptsMs: number[] } | null> {
   const read = async () => (await db.query<{ streamIdx: number; ptsMs: number[] }>(`select stream_idx as "streamIdx", pts_ms as "ptsMs" from file_keyframes where file_id = $1`, [file.id])).rows[0] ?? null;
   const have = await read();
@@ -244,11 +243,15 @@ export async function keyframesOf(db: pg.Pool, file: { id: string; path: string 
   // One read of a file at a time, however many players ask; a file that could not be read is not tried again for ten minutes.
   if (!indexing.has(file.id)) {
     const probedAt = f.probedAt;
-    // Two files read at a time for players that are waiting, eight more queued; past that this one plays without an index.
-    if (!indexing.has(file.id) && indexing.size >= 10) return null;
-    indexing.set(file.id, reading(() => indexKeyframes(db, { ...file, probedAt }, defaultKeyframeRunner)).catch(() => false).then((ok) => {
-      if (ok) indexing.delete(file.id);
-      else setTimeout(() => indexing.delete(file.id), 10 * 60_000).unref();
+    if ((unreadable.get(file.id) ?? 0) > Date.now()) return null;
+    // Two files are read at a time for players that are waiting. A third plays without an index straight away
+    // (nobody waits behind someone else's file) and the background pass reaches it later.
+    if (indexing.size >= 2) return null;
+    indexing.set(file.id, indexKeyframes(db, { ...file, probedAt }, defaultKeyframeRunner).catch(() => false).then((ok) => {
+      indexing.delete(file.id);
+      if (ok) return void unreadable.delete(file.id);
+      unreadable.set(file.id, Date.now() + 10 * 60_000);
+      for (const [id, until] of unreadable) if (until <= Date.now() || unreadable.size > 1000) unreadable.delete(id);
     }));
   }
   await indexing.get(file.id);

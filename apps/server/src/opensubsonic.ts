@@ -814,7 +814,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
   };
 
   const wrong = createAuthRateLimiter(30, 10 * 60_000);
-  const wrongFrom = new Map<string, { blockedUntil: number }>(); // ponytail: one entry per blocked address, cleared on restart
+  const checking = new Map<string, number>(); // sign-ins being checked right now, per address and name
   const handleSubsonic = async (req: FastifyRequest<{ Params: { op: string } }>, reply: FastifyReply) => {
     const op = req.params.op.replace(/\.view$/i, '');
     // Repeated query keys arrive as arrays and JSON bodies can hold anything: keep the first string so handlers never see a non-string.
@@ -828,12 +828,25 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
       }
     }
 
-    // Wrong passwords and keys are counted per address: 30 in ten minutes, then every sign-in from there waits.
-    const from = `rest:${authClientIp(req)}`;
-    if ((wrongFrom.get(from)?.blockedUntil ?? 0) > Date.now()) return reply.code(429).header('retry-after', '600').send({ error: 'Too many wrong passwords. Wait ten minutes and try again.' });
-    const user = await authenticateSubsonic(params, req);
+    // Wrong passwords and keys are counted per address and name: 30 in ten minutes, then that name waits from that
+    // address (other people there carry on, and a request that names nobody is not a guess). At most 60 are checked
+    // at once, so a burst sent together cannot all be answered before the first is counted.
+    const key = String(params.apiKey ?? req.headers['x-api-key'] ?? '').trim();
+    const name = (params.u ?? '').trim().toLowerCase().slice(0, 80);
+    const guess = Boolean(key || (name && (params.p || (params.t && params.s))));
+    const from = `rest:${authClientIp(req)}:${key ? '\0key' : name}`;
+    const wait = guess ? wrong.blocked(from) || ((checking.get(from) ?? 0) >= 60 ? 1 : 0) : 0;
+    if (wait) {
+      void reply.code(429).header('retry-after', String(wait));
+      return sendSubsonic(reply, params, { error: { code: 0, message: 'Too many wrong passwords. Wait a few minutes and try again.' } }, 'failed');
+    }
+    if (guess) checking.set(from, (checking.get(from) ?? 0) + 1);
+    const user = await authenticateSubsonic(params, req).finally(() => {
+      if (!guess) return;
+      if ((checking.get(from) ?? 1) <= 1) checking.delete(from); else checking.set(from, checking.get(from)! - 1);
+    });
     if (!user) {
-      if (!wrong.check(from).allowed) wrongFrom.set(from, { blockedUntil: Date.now() + 10 * 60_000 });
+      if (guess) wrong.check(from);
       return sendSubsonic(reply, params, { error: { code: 40, message: 'Wrong username or password' } }, 'failed');
     }
     // /rest is outside the /api guard, so the library check for music is made here.

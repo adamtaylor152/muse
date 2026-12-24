@@ -81,7 +81,7 @@ export async function subtitleTracks(db: pg.Pool, file: PlayableFile): Promise<S
 }
 
 const run = promisify(execFile);
-const converting = gate(2, 20);
+const converting = gate(2, 20, 30_000); // nobody waits more than half a minute for a place
 const pending = new Map<string, Promise<string>>();
 
 /**

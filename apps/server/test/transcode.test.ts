@@ -568,6 +568,13 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
       const live = await slow.create({ userId: 'ana', file, plan, segments: evenSegments(26) });
       assert.notEqual(live, 'busy');
       assert.notEqual(await slow.create({ userId: 'bea', file, plan, segments: evenSegments(26) }), 'busy', 'someone else can still start one');
+      // Asked for together, one person's streams still leave a place: three places, three at once from one person, two kept.
+      const three = createTranscoder({ root, now: () => clock, maxConcurrent: () => new Promise((r) => setTimeout(() => r(3), 20)) });
+      try {
+        await Promise.all(Array.from({ length: 4 }, () => three.create({ userId: 'ana', file, plan, segments: evenSegments(26) })));
+        assert.equal(three.count(), 2);
+        assert.notEqual(await three.create({ userId: 'bea', file, plan, segments: evenSegments(26) }), 'busy');
+      } finally { await three.close(); }
     } finally { await slow.close(); }
   } finally {
     await transcoder.close();

@@ -1655,6 +1655,8 @@ export function coreRoutes(
     authEvents.on('user-revoked', onUserRevoked);
     authEvents.on('setup-complete', onSetupComplete);
     req.raw.on('close', cleanup);
+    // A connection that went away while the request was being checked has already said so: nothing would ever tidy it.
+    if (req.raw.destroyed || reply.raw.destroyed) cleanup();
   });
 }
 
