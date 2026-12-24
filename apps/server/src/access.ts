@@ -64,15 +64,18 @@ export const isLibraryRestricted = (user: Viewer | undefined | null) => !!scopeF
 /**
  * SQL predicate over `work w`: true when the scope in parameter `p` (a Scope, sent as JSON; null = everything) lets
  * the person see the title. Anything that is not a well-formed list is treated as "no limit" only for a null scope;
- * a scope object always applies both of its parts.
+ * a scope object always applies both of its parts. Music is all or nothing (see canUseMusic): an artist's totals span
+ * its albums wherever they are stored, so music shows only to someone who may see every music library.
  */
 export const withinScope = (p: string) => `(${p}::jsonb is null or (
   (coalesce(jsonb_typeof(${p}::jsonb->'ratings'), 'null') = 'null' or w.kind not in ('movie', 'series') or coalesce(
     (select tmdb_certification(s.payload) from external_id e join source_record s on s.provider = 'tmdb' and s.namespace = (case when e.namespace = 'series' then 'tv' else e.namespace end) and s.value = e.value
       where e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current' limit 1),
     nullif(w.metadata->>'certification', '')) in (select jsonb_array_elements_text(${p}::jsonb->'ratings')))
-  and (coalesce(jsonb_typeof(${p}::jsonb->'libraries'), 'null') = 'null' or exists (
-    select 1 from root_folder rf where rf.id = w.root_folder_id and rf.library_id::text in (select jsonb_array_elements_text(${p}::jsonb->'libraries'))))))`;
+  and (coalesce(jsonb_typeof(${p}::jsonb->'libraries'), 'null') = 'null' or (exists (
+    select 1 from root_folder rf where rf.id = w.root_folder_id and rf.library_id::text in (select jsonb_array_elements_text(${p}::jsonb->'libraries')))
+    and (w.kind in ('movie', 'series') or not exists (
+      select 1 from library ml where ml.kind = 'music' and ml.id::text not in (select jsonb_array_elements_text(${p}::jsonb->'libraries'))))))))`;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

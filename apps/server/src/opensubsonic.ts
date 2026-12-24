@@ -4,7 +4,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
-import { canUseMusic } from './access.ts';
+import { canAccessWork, canUseMusic } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { AUDIO_MIME, cleanMusicTrackTitle, COVER, parseMusicTrackFilename, streamableAudioSql } from './music.ts';
@@ -1180,6 +1180,8 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
           // Resolve file_id -> work_id if needed
           const { rows: [f] } = await db.query<{ work_id: string }>(`select work_id from file where id = $1`, [rawId]).catch(() => ({ rows: [] }));
           const workId = f?.work_id ?? rawId;
+          // Only a title they may see (a film or show id works here too, so the rating limit and libraries apply).
+          if (!(await canAccessWork(db, viewer, workId))) return sendSubsonic(reply, params, { error: { code: 70, message: 'Not found' } }, 'failed');
           if (op === 'star') {
             await db.query(
               `insert into user_rating (user_id, work_id, rating, rated_at) values ($1, $2, 10, now())

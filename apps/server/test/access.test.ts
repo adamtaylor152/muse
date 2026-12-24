@@ -57,6 +57,8 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await patch(guestId, { libraryAccess: 'selected', libraryIds: [randomUUID()] })).statusCode, 400, 'an unknown library is refused');
   assert.equal((await patch(adminId, { libraryAccess: 'selected', libraryIds: [films] })).statusCode, 400, 'an admin cannot be restricted');
   assert.equal((await patch(mumId, { roles: ['admin'], libraryAccess: 'selected', libraryIds: [films] })).statusCode, 400, 'nor someone being made one');
+  assert.equal((await patch(noneId, { libraryAccess: 'all', username: 'guest' })).statusCode, 409);
+  assert.equal((await db.query(`select library_access from app_user where id = $1`, [noneId])).rows[0].library_access, 'selected', 'a change that fails changes nothing');
   const listed = (await app.inject({ url: '/api/users', headers: admin })).json() as { username: string; libraryAccess: string; libraryIds: string[] | null }[];
   const row = (n: string) => listed.find((u) => u.username === n)!;
   assert.deepEqual([row('guest').libraryAccess, row('guest').libraryIds], ['selected', [films]]);
@@ -164,6 +166,13 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
 
   // ----- music: all of it or none of it -----
   assert.equal(await canUseMusic(db, g), false);
+  const tapes = await library('Tapes', 'music');
+  assert.equal((await patch(guestId, { libraryIds: [films, music] })).statusCode, 200);
+  assert.deepEqual(titles((await get('/api/library', guest)).json()), ['Open Film'], 'one of two music libraries: no music, in lists too');
+  assert.equal((await get('/api/music/overview', guest)).statusCode, 403);
+  await db.query(`delete from library where id = $1`, [tapes]);
+  assert.deepEqual(titles((await get('/api/library', guest)).json()), ['An Artist', 'Open Film']);
+  assert.equal((await patch(guestId, { libraryIds: [films] })).statusCode, 200);
   assert.equal((await get('/api/music/overview', guest)).statusCode, 403);
   // (the sweep above called POST /api/me/api-key, which issued a new key)
   await db.query(`update app_user set api_key = $2 where id = $1`, [guestId, createHash('sha256').update('guest-key').digest('hex')]);
@@ -174,6 +183,9 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await ping()).status, 'ok');
   const cover = (id: string) => app.inject({ url: `/rest/getCoverArt.view?f=json&apiKey=guest-key&id=${id}` });
   assert.equal((await cover(secret.id)).statusCode, 404, 'cover art answers for music only');
+  const star = async (id: string) => (await app.inject({ url: `/rest/star.view?f=json&apiKey=guest-key&id=${id}` })).json()['subsonic-response'].status as string;
+  assert.equal(await star(secret.id), 'failed', 'starring cannot rate a hidden title');
+  assert.equal((await db.query(`select 1 from user_rating where work_id = $1`, [secret.id])).rowCount, 0);
 
   // ----- revoking takes effect on the next request; lifting the restriction restores everything -----
   assert.equal((await patch(guestId, { libraryIds: [music] })).statusCode, 200);

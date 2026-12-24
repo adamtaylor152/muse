@@ -321,31 +321,22 @@ async function userFor(db: pg.Pool, req: FastifyRequest): Promise<User | undefin
 
 /**
  * Sets which libraries a person may see: 'all', or 'selected' with exactly `libraryIds` (replacing any earlier list).
- * Sending only `libraryIds` implies 'selected'. Returns 'ok', 'no user', or the reason it was refused.
+ * Sending only `libraryIds` implies 'selected'. Returns 'ok', 'no user', or the reason it was refused. Runs on the caller's
+ * transaction: roll it back unless the answer is 'ok'.
  */
-export async function setLibraryAccess(db: pg.Pool, userId: string, mode: 'all' | 'selected' | undefined, libraryIds: string[] | undefined, rolesAfter?: string[]): Promise<string> {
+export async function setLibraryAccess(c: Q, userId: string, mode: 'all' | 'selected' | undefined, libraryIds: string[] | undefined, rolesAfter?: string[]): Promise<string> {
   const access = mode ?? 'selected';
   if (access === 'selected' && !libraryIds) return 'Send libraryIds with the libraries this person may see';
-  const c = await db.connect();
-  try {
-    await c.query('begin');
-    const { rows: [u] } = await c.query<{ roles: string[] }>(`select roles from app_user where id = $1 for update`, [userId]);
-    if (!u) { await c.query('rollback'); return 'no user'; }
-    if (access === 'selected' && (rolesAfter ?? u.roles).includes('admin')) { await c.query('rollback'); return 'Admins always see every library'; }
-    await c.query(`update app_user set library_access = $2 where id = $1`, [userId, access]);
-    await c.query(`delete from user_library where user_id = $1`, [userId]);
-    if (access === 'selected' && libraryIds!.length) {
-      const r = await c.query(`insert into user_library (user_id, library_id) select $1, id from library where id = any ($2::uuid[])`, [userId, libraryIds]);
-      if (r.rowCount !== libraryIds!.length) { await c.query('rollback'); return 'One of those libraries does not exist'; }
-    }
-    await c.query('commit');
-    return 'ok';
-  } catch (e) {
-    await c.query('rollback').catch(() => undefined);
-    throw e;
-  } finally {
-    c.release();
+  const { rows: [u] } = await c.query<{ roles: string[] }>(`select roles from app_user where id = $1 for update`, [userId]);
+  if (!u) return 'no user';
+  if (access === 'selected' && (rolesAfter ?? u.roles).includes('admin')) return 'Admins always see every library';
+  await c.query(`update app_user set library_access = $2 where id = $1`, [userId, access]);
+  await c.query(`delete from user_library where user_id = $1`, [userId]);
+  if (access === 'selected' && libraryIds!.length) {
+    const r = await c.query(`insert into user_library (user_id, library_id) select $1, id from library where id = any ($2::uuid[])`, [userId, libraryIds]);
+    if (r.rowCount !== libraryIds!.length) return 'One of those libraries does not exist';
   }
+  return 'ok';
 }
 
 /** Paths reachable without signing in. */
@@ -1230,13 +1221,19 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         [req.params.id, b.plexId === null, b.jellyfinId === null]);
       if (req.user?.id === req.params.id && u && u.n === 0) return reply.code(400).send({ error: 'Set a password first, so you can still sign in.' });
     }
-    if (b.libraryAccess !== undefined || b.libraryIds !== undefined) {
-      const saved = await setLibraryAccess(db, req.params.id, b.libraryAccess, b.libraryIds, b.roles);
-      if (saved !== 'ok') return reply.code(saved === 'no user' ? 404 : 400).send({ error: saved === 'no user' ? 'User not found' : saved });
-      authEvents.emit('user-revoked', req.params.id); // open event streams reconnect under the new access
-    }
+    // One transaction: a change that fails on any field (a taken username, an unknown library) changes nothing.
+    const accessChange = b.libraryAccess !== undefined || b.libraryIds !== undefined;
+    const c = await db.connect();
     try {
-      const r = await db.query(
+      await c.query('begin');
+      if (accessChange) {
+        const saved = await setLibraryAccess(c, req.params.id, b.libraryAccess, b.libraryIds, b.roles);
+        if (saved !== 'ok') {
+          await c.query('rollback');
+          return reply.code(saved === 'no user' ? 404 : 400).send({ error: saved === 'no user' ? 'User not found' : saved });
+        }
+      }
+      const r = await c.query(
         `update app_user set username = coalesce($2, username), email = case when $3 then $4 else email end, password_hash = coalesce($5, password_hash),
            roles = coalesce($6, roles), rating_cap = case when $7 then $8 else rating_cap end, quota = coalesce($9, quota),
            avatar = case when $10 then $11 else avatar end, plex_id = case when $12 then $13 else plex_id end, jellyfin_id = case when $14 then $15 else jellyfin_id end
@@ -1244,18 +1241,22 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         [req.params.id, b.username ?? null, b.email !== undefined, b.email ?? null, b.password ? await hashPassword(b.password) : null, b.roles ?? null, b.ratingCap !== undefined, b.ratingCap ?? null, b.quota ?? null,
           b.avatar !== undefined, b.avatar ?? null, b.plexId !== undefined, b.plexId ?? null, b.jellyfinId !== undefined, b.jellyfinId ?? null],
       );
+      await c.query('commit');
       if (r.rowCount && b.password) {
         const keepHash = req.user?.id === req.params.id ? (req.sessionTokenHash ?? '') : '';
         await db.query(`delete from session where user_id = $1 and token <> $2`, [req.params.id, keepHash]);
         await db.query(`update mobile_device set revoked_at = now() where user_id = $1 and revoked_at is null`, [req.params.id]);
         authEvents.emit('user-revoked', req.params.id);
-      } else if (r.rowCount && b.roles !== undefined) {
-        authEvents.emit('user-revoked', req.params.id);
+      } else if (r.rowCount && (b.roles !== undefined || accessChange)) {
+        authEvents.emit('user-revoked', req.params.id); // open event streams reconnect under the new roles or access
       }
       return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'User not found' });
     } catch (e) {
+      await c.query('rollback').catch(() => undefined);
       if ((e as { code?: string }).code === '23505') return reply.code(409).send({ error: (e as { constraint?: string }).constraint?.includes('username') ? 'That username is taken.' : 'That account is already linked to someone else.' });
       throw e;
+    } finally {
+      c.release();
     }
   });
   /** `?plex=unshare` takes away Plex access; `?jellyfin=disable|delete` disables or deletes their Jellyfin/Emby account. */
