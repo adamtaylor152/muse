@@ -11,9 +11,9 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
-import { createHardware, detectHardware, type Detected } from '../src/hwaccel.ts';
+import { createHardware, detectHardware, testEncode, type Detected } from '../src/hwaccel.ts';
 import { heightFor, type CapabilityProfile } from '../src/playback-decision.ts';
-import { canTonemap, createTranscoder, evenSegments, ffmpegArgs, keyframeSegments, playlist, type TranscodePlan } from '../src/transcode.ts';
+import { canTonemap, createTranscoder, evenSegments, ffmpegArgs, keyframeSegments, playlist, transcodeRoot, type TranscodePlan } from '../src/transcode.ts';
 import { pgsTrack } from '../../../scripts/preview/pgs.ts';
 import { skip as noDb, testDb } from './db.ts';
 
@@ -59,6 +59,11 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(hard('vaapi'), /-vaapi_device \S+ .*-c:v h264_vaapi .*-vf scale=-2:720,format=nv12,hwupload /);
   for (const id of ['videotoolbox', 'nvenc', 'qsv', 'vaapi'] as const) assert.doesNotMatch(hard(id), /libx264|-crf|sc_threshold/);
   assert.doesNotMatch(hard('videotoolbox', 'copy'), /videotoolbox/);
+
+  // The software encoder works at the speed chosen in Settings; a hardware encoder has no such choice.
+  const at = (hardware: 'videotoolbox' | null) => ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, hardware, true, 'fast').join(' ');
+  assert.match(at(null), /-c:v libx264 -preset fast /);
+  assert.doesNotMatch(at('videotoolbox'), /-preset/);
 
   // HDR is tone-mapped after it is made smaller, where this ffmpeg can; image subtitles are fitted to the picture and laid over it.
   const filtered = (more: Partial<TranscodePlan>, hardware: 'vaapi' | null = null, tonemap = true) =>
@@ -430,8 +435,24 @@ test('transcoder settings: an admin sees what hardware there is and chooses; nob
     assert.equal((await app.inject({ method: 'PUT', url: '/api/settings/transcoder', headers: users.ana!.headers, payload: { hardware: 'off' } })).statusCode, 403);
     const put = (payload: object) => app.inject({ method: 'PUT', url: '/api/settings/transcoder', headers: users.ben!.headers, payload });
     await db.query(`delete from setting where key = 'transcoder'`);
-    assert.deepEqual((await call('GET', '/api/settings/transcoder', 'ben')).json(), { maxConcurrent: 3, hardware: 'auto', encoders: [], using: null }, 'detection is off in these tests');
-    assert.deepEqual((await put({ hardware: 'qsv' })).json(), { maxConcurrent: 3, hardware: 'qsv', encoders: [], using: null });
+    const fresh = (await call('GET', '/api/settings/transcoder', 'ben')).json();
+    assert.deepEqual({ ...fresh, tempBytes: 0, canTonemap: true }, {
+      maxConcurrent: 3, hardware: 'auto', encoders: [], using: null, tonemap: true, preset: 'veryfast', throttle: true, keepBehindSec: 60,
+      canTonemap: true, tempDir: transcodeRoot(), tempBytes: 0,
+    }, 'detection is off in these tests');
+    assert.ok(Number.isInteger(fresh.tempBytes) && typeof fresh.canTonemap === 'boolean');
+    const chosen = (await put({ hardware: 'qsv' })).json();
+    assert.deepEqual([chosen.hardware, chosen.maxConcurrent, chosen.encoders, chosen.using], ['qsv', 3, [], null]);
+    const tuned = (await put({ tonemap: false, preset: 'fast', throttle: false, keepBehindSec: 300 })).json();
+    assert.deepEqual([tuned.tonemap, tuned.preset, tuned.throttle, tuned.keepBehindSec, tuned.hardware], [false, 'fast', false, 300, 'qsv']);
+    for (const bad of [{ preset: 'placebo' }, { keepBehindSec: 5 }, { tonemap: 'yes' }]) assert.equal((await put(bad)).statusCode, 400, JSON.stringify(bad));
+    // The self-test runs a real encode with what a stream would get: software here, at the speed chosen.
+    assert.equal((await call('POST', '/api/settings/transcoder/test', 'ana')).statusCode, 403);
+    const tested = (await call('POST', '/api/settings/transcoder/test', 'ben')).json();
+    assert.deepEqual([tested.ok, tested.encoder, tested.name, tested.error, tested.fellBack], [true, null, 'Software (libx264)', null, null]);
+    assert.ok(tested.fps > 0);
+    // An encoder this machine does not have fails it, with ffmpeg's reason.
+    assert.ok((await testEncode(process.platform === 'darwin' ? 'nvenc' : 'videotoolbox', [])).error);
     assert.deepEqual((await put({ maxConcurrent: 5 })).json().hardware, 'qsv', 'one setting changed keeps the other');
     for (const bad of [{ hardware: 'cuda' }, { maxConcurrent: 0 }, { maxConcurrent: 1.5 }]) assert.equal((await put(bad)).statusCode, 400, JSON.stringify(bad));
     assert.equal((await call('POST', '/api/settings/transcoder/detect', 'ana')).statusCode, 403);

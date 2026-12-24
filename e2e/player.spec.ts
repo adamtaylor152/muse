@@ -256,6 +256,29 @@ test('choices in Settings reach the player, and the quality menu is there only w
   }
 });
 
+test('Settings, Transcoder: an admin runs the self-test and sees what converted it', async ({ page }) => {
+  await signIn(page);
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  try {
+    await db.query(`update app_user set roles = '{admin}' where username = $1`, [username]);
+    await page.goto('/#/settings?s=transcoder');
+    await expect(page.getByRole('combobox', { name: 'Hardware acceleration' })).toHaveValue('auto');
+    await page.getByRole('button', { name: 'Run a test' }).click();
+    await expect(page.getByRole('status').filter({ hasText: /Converted with .+, at \d+ frames a second/ })).toBeVisible({ timeout: 40_000 });
+    // A setting is saved as it is changed, and is still there after a reload.
+    await page.getByRole('combobox', { name: 'Keep behind the viewer' }).selectOption('300');
+    await page.reload();
+    await expect(page.getByRole('combobox', { name: 'Keep behind the viewer' })).toHaveValue('300');
+    await page.getByRole('combobox', { name: 'Keep behind the viewer' }).selectOption('60');
+    await expect(page.getByRole('combobox', { name: 'Keep behind the viewer' })).toHaveValue('60');
+  } finally {
+    await db.query(`update app_user set roles = '{request}' where username = $1`, [username]);
+    await db.end();
+  }
+});
+
 test('Play buttons: an episode from its season page, for someone who is not an admin', async ({ page }) => {
   await signIn(page);
   await page.goto(`/#/work/${show}/season/1`);
