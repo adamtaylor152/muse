@@ -87,6 +87,9 @@ test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ p
 
   const bar = page.getByRole('slider', { name: 'Seek' });
   const box = (await bar.boundingBox())!;
+  // The controls hide while nothing is touched: the pointer arriving brings them back before the click.
+  await page.mouse.move(box.x + box.width * 0.2, box.y + box.height / 2, { steps: 4 });
+  await expect(bar).toBeVisible();
   await page.mouse.click(box.x + box.width * 0.2, box.y + box.height / 2);
   await expect.poll(() => time(page)).toBeLessThan(9);
   expect(await time(page)).toBeGreaterThan(5);
