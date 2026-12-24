@@ -31,7 +31,11 @@ import {
   type MusicPipTrackSnapshot,
 } from './music-pip.tsx';
 import {
+  clampLyricsScale,
   computeSleepFadeMultiplier,
+  dedupeQueueKeepingCurrent,
+  filterQueueIndices,
+  formatLyricQuoteText,
   formatSleepRemaining,
   formatTrackContext,
   normalizePlaybackRate,
@@ -744,6 +748,116 @@ export function clearPlayHistory() {
   playHistory = [];
   try { window.localStorage.removeItem(HISTORY_KEY); } catch { /* ignore */ }
   emitHistory();
+}
+
+// ---------- Browser Audio Output Device Picker (setSinkId / selectAudioOutput) ----------
+type SinkAudioElement = HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
+type MediaDevicesWithSelect = MediaDevices & { selectAudioOutput?: () => Promise<MediaDeviceInfo> };
+
+const OUTPUT_DEVICE_KEY = 'muse.music.outputDevice';
+type OutputDeviceState = { sinkId: string; label: string };
+function loadOutputDevice(): OutputDeviceState {
+  if (typeof window === 'undefined') return { sinkId: '', label: 'System Default' };
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(OUTPUT_DEVICE_KEY) || '{}') as Partial<OutputDeviceState>;
+    return {
+      sinkId: typeof raw.sinkId === 'string' ? raw.sinkId : '',
+      label: typeof raw.label === 'string' && raw.label ? raw.label : 'System Default',
+    };
+  } catch {
+    return { sinkId: '', label: 'System Default' };
+  }
+}
+let outputDeviceState: OutputDeviceState = loadOutputDevice();
+const outputDeviceSubs = new Set<() => void>();
+const emitOutputDevice = () => outputDeviceSubs.forEach((l) => l());
+
+export function isAudioOutputPickerSupported(): boolean {
+  if (typeof window === 'undefined' || typeof HTMLAudioElement === 'undefined') return false;
+  const hasSink = typeof (HTMLAudioElement.prototype as SinkAudioElement).setSinkId === 'function';
+  const md = navigator.mediaDevices as MediaDevicesWithSelect | undefined;
+  return Boolean(hasSink && md && (typeof md.selectAudioOutput === 'function' || typeof md.enumerateDevices === 'function'));
+}
+
+export function useAudioOutputDevice(): OutputDeviceState {
+  return useSyncExternalStore((l) => (outputDeviceSubs.add(l), () => outputDeviceSubs.delete(l)), () => outputDeviceState);
+}
+
+function applyOutputDeviceToEl(el: HTMLAudioElement | null | undefined) {
+  if (!el || !outputDeviceState.sinkId) return;
+  const sinkEl = el as SinkAudioElement;
+  if (typeof sinkEl.setSinkId === 'function') {
+    void sinkEl.setSinkId(outputDeviceState.sinkId).catch(() => undefined);
+  }
+}
+
+export async function setPlayerOutputDevice(sinkId: string, label: string) {
+  outputDeviceState = { sinkId, label: label || 'System Default' };
+  try { window.localStorage.setItem(OUTPUT_DEVICE_KEY, JSON.stringify(outputDeviceState)); } catch { /* quota */ }
+  const targets = [audioEl, rawAudioEl].filter((e): e is HTMLAudioElement => Boolean(e));
+  for (const el of targets) {
+    const sinkEl = el as SinkAudioElement;
+    if (typeof sinkEl.setSinkId === 'function') {
+      try { await sinkEl.setSinkId(sinkId); } catch { /* ignore */ }
+    }
+  }
+  emitOutputDevice();
+  toast(`Audio output: ${outputDeviceState.label}`);
+}
+
+export async function pickAudioOutputDevice(): Promise<void> {
+  const md = navigator.mediaDevices as MediaDevicesWithSelect | undefined;
+  if (md && typeof md.selectAudioOutput === 'function') {
+    try {
+      const info = await md.selectAudioOutput();
+      await setPlayerOutputDevice(info.deviceId, info.label || 'Selected Output');
+      return;
+    } catch (e) {
+      if ((e as DOMException)?.name === 'AbortError' || (e as DOMException)?.name === 'NotAllowedError') return;
+    }
+  }
+  toast('Select an output device from the dropdown.');
+}
+
+// ---------- Queue Undo Snapshot ----------
+type QueueUndoSnapshot = { queue: PlayableTrack[]; queueIndex: number; label: string };
+let queueUndoSnapshot: QueueUndoSnapshot | null = null;
+const queueUndoSubs = new Set<() => void>();
+const emitQueueUndo = () => queueUndoSubs.forEach((l) => l());
+
+export function useQueueUndo(): QueueUndoSnapshot | null {
+  return useSyncExternalStore((l) => (queueUndoSubs.add(l), () => queueUndoSubs.delete(l)), () => queueUndoSnapshot);
+}
+
+function saveQueueUndo(label: string) {
+  if (!previewState) return;
+  queueUndoSnapshot = {
+    queue: [...previewState.queue],
+    queueIndex: previewState.queueIndex,
+    label,
+  };
+  emitQueueUndo();
+}
+
+export function undoQueueChange() {
+  if (!queueUndoSnapshot || !previewState) return;
+  const snap = queueUndoSnapshot;
+  queueUndoSnapshot = null;
+  emitQueueUndo();
+  setPreview({ ...previewState, queue: snap.queue, queueIndex: Math.min(snap.queueIndex, Math.max(0, snap.queue.length - 1)) });
+  toast(`Restored queue (${snap.queue.length} tracks).`);
+}
+
+export function dedupeMusicQueue() {
+  if (!previewState) return;
+  const res = dedupeQueueKeepingCurrent(previewState.queue, previewState.queueIndex);
+  if (res.removedCount === 0) {
+    toast('No duplicate tracks in queue.');
+    return;
+  }
+  saveQueueUndo(`Removed ${res.removedCount} duplicate${res.removedCount === 1 ? '' : 's'}`);
+  setPreview({ ...previewState, queue: res.queue, queueIndex: res.currentIndex });
+  toast(`Removed ${res.removedCount} duplicate ${res.removedCount === 1 ? 'track' : 'tracks'} from queue.`);
 }
 
 export type LrcWord = { timeSec: number; endSec?: number; text: string };
@@ -1488,6 +1602,7 @@ async function crossfadeToIndex(
   clearAbLoop();
   recordPlayHistory(track);
   incoming.playbackRate = playerPrefs.playbackRate;
+  applyOutputDeviceToEl(incoming);
   setPreview({
     ...track,
     artistMbid: track.artistMbid ?? cachedMeta?.artistMbid ?? null,
@@ -1558,6 +1673,8 @@ async function startQueueIndex(
   clearAbLoop();
   recordPlayHistory(track);
   syncDeckPlaybackRates();
+  applyOutputDeviceToEl(audioEl);
+  applyOutputDeviceToEl(rawAudioEl);
   setPreview({
     ...track,
     artistMbid: track.artistMbid ?? cachedMeta?.artistMbid ?? null,
@@ -2136,6 +2253,8 @@ export function jumpToMusicQueueIndex(index: number) {
 
 export function removeFromMusicQueue(index: number) {
   if (!previewState || index < 0 || index >= previewState.queue.length) return;
+  const removed = previewState.queue[index];
+  saveQueueUndo(`Removed “${removed?.title ?? 'track'}”`);
   const nextQueue = previewState.queue.filter((_, i) => i !== index);
   if (!nextQueue.length) {
     stopMusicPreview();
@@ -2166,6 +2285,8 @@ export function moveInMusicQueue(from: number, to: number) {
 
 export function clearUpNextQueue() {
   if (!previewState) return;
+  const removed = Math.max(0, previewState.queue.length - previewState.queueIndex - 1);
+  if (removed > 0) saveQueueUndo(`Cleared ${removed} up next`);
   const kept = previewState.queue.slice(0, previewState.queueIndex + 1);
   setPreview({ ...previewState, queue: kept });
 }
@@ -2270,11 +2391,27 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
   const [offsetMs, setOffsetMs] = useState(0);
   const [offsetUnavailable, setOffsetUnavailable] = useState(false);
   const [savingOffset, setSavingOffset] = useState(false);
+  const [lyricsScale, setLyricsScale] = useState<number>(() => {
+    if (typeof window === 'undefined') return 1;
+    try { return clampLyricsScale(window.localStorage.getItem('muse.music.lyricsScale')); } catch { return 1; }
+  });
+  const [quoteMode, setQuoteMode] = useState(false);
+  const [quoteLines, setQuoteLines] = useState<number[]>([]);
   const [state, setState] = useState<{ trackKey: string; lyrics?: LyricsRes & { source?: string; offsetMs?: number | null; offsetUnavailable?: boolean; hasWordSync?: boolean }; error?: string }>({ trackKey: track.key });
   const reqSeqRef = useRef(0);
 
+  const stepLyricsScale = (delta: number) => {
+    setLyricsScale((prev) => {
+      const next = clampLyricsScale(prev + delta);
+      try { window.localStorage.setItem('muse.music.lyricsScale', String(next)); } catch { /* quota */ }
+      return next;
+    });
+  };
+
   useEffect(() => {
     setEditing(false);
+    setQuoteMode(false);
+    setQuoteLines([]);
     setOffsetMs(0);
     setOffsetUnavailable(false);
     const reqSeq = ++reqSeqRef.current;
@@ -2430,7 +2567,44 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
             </span>
           )}
           {(lyrics?.syncedLyrics || lyrics?.plainLyrics) && (
-            <button type="button" className="link-btn" onClick={downloadLrc}>Export .lrc</button>
+            <>
+              <span className="lyrics-offset-ctl" role="group" aria-label="Lyrics font size">
+                <button type="button" className="link-btn" title="Smaller lyrics" onClick={() => stepLyricsScale(-0.1)}>A−</button>
+                <button type="button" className="link-btn" title="Larger lyrics" onClick={() => stepLyricsScale(0.1)}>A+</button>
+              </span>
+              <button
+                type="button"
+                className="link-btn"
+                title="Copy lyrics to clipboard"
+                onClick={() => {
+                  const text = parsed.length > 0
+                    ? parsed.map((l) => l.text).join('\n')
+                    : (lyrics?.plainLyrics || lyrics?.syncedLyrics || '');
+                  if (!text.trim()) return;
+                  void navigator.clipboard?.writeText(text).then(
+                    () => toast('Lyrics copied to clipboard.'),
+                    () => toast('Could not access clipboard.'),
+                  );
+                }}
+              >
+                Copy
+              </button>
+              {parsed.length > 0 && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  aria-pressed={quoteMode}
+                  title="Select 1–4 lines to export a styled lyric quote card"
+                  onClick={() => {
+                    setQuoteMode((v) => !v);
+                    setQuoteLines([]);
+                  }}
+                >
+                  {quoteMode ? 'Done quote' : 'Quote card'}
+                </button>
+              )}
+              <button type="button" className="link-btn" onClick={downloadLrc}>Export .lrc</button>
+            </>
           )}
           {admin && track.fileId && (
             <button type="button" className="link-btn" onClick={openEditor}>{editing ? 'Cancel edit' : 'Edit .lrc'}</button>
@@ -2469,20 +2643,115 @@ export function PlayerLyricsDrawer({ track, currentTimeSec, isFullTrack, inline 
       ) : lyrics.instrumental ? (
         <p className="muted" style={{ margin: '0.5rem 0' }}>Instrumental track.</p>
       ) : parsed.length > 0 ? (
-        <div className="karaoke-list">
+        <div className="karaoke-list" style={{ ['--lyrics-scale' as string]: String(lyricsScale) }}>
+          {quoteMode && (
+            <div className="lyrics-quote-bar">
+              <small className="muted">
+                {quoteLines.length === 0 ? 'Click 1–4 lines to build a lyric card' : `${quoteLines.length} ${quoteLines.length === 1 ? 'line' : 'lines'} selected`}
+              </small>
+              <div className="toolbar" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="pill pill-glass pill-sm"
+                  disabled={quoteLines.length === 0}
+                  onClick={() => {
+                    const selected = [...quoteLines].sort((a, b) => a - b).map((idx) => parsed[idx]?.text ?? '').filter(Boolean);
+                    const formatted = formatLyricQuoteText(selected, track.title, track.artist);
+                    if (!formatted) return;
+                    void navigator.clipboard?.writeText(formatted).then(
+                      () => toast('Lyric quote copied.'),
+                      () => toast('Could not access clipboard.'),
+                    );
+                  }}
+                >
+                  Copy quote
+                </button>
+                <button
+                  type="button"
+                  className="pill pill-white pill-sm"
+                  disabled={quoteLines.length === 0}
+                  onClick={() => {
+                    const selected = [...quoteLines].sort((a, b) => a - b).map((idx) => parsed[idx]?.text ?? '').filter(Boolean);
+                    if (!selected.length) return;
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 1080;
+                    canvas.height = 1080;
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) return;
+                    const grad = ctx.createLinearGradient(0, 0, 1080, 1080);
+                    grad.addColorStop(0, '#131320');
+                    grad.addColorStop(1, '#251a3d');
+                    ctx.fillStyle = grad;
+                    ctx.fillRect(0, 0, 1080, 1080);
+                    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+                    ctx.beginPath();
+                    ctx.roundRect(72, 72, 936, 936, 44);
+                    ctx.fill();
+                    ctx.fillStyle = '#ffffff';
+                    ctx.font = '700 54px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+                    let y = 260;
+                    for (const line of selected) {
+                      const words = line.split(/\s+/);
+                      let curLine = '';
+                      for (const w of words) {
+                        const test = curLine ? `${curLine} ${w}` : w;
+                        if (ctx.measureText(test).width > 820 && curLine) {
+                          ctx.fillText(curLine, 130, y);
+                          y += 72;
+                          curLine = w;
+                        } else {
+                          curLine = test;
+                        }
+                      }
+                      if (curLine) {
+                        ctx.fillText(curLine, 130, y);
+                        y += 88;
+                      }
+                    }
+                    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+                    ctx.font = '600 34px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+                    ctx.fillText(track.title, 130, 880);
+                    ctx.fillStyle = 'rgba(255,255,255,0.62)';
+                    ctx.font = '500 28px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+                    ctx.fillText(`${track.artist}${track.album ? ` · ${track.album}` : ''}`, 130, 926);
+                    const a = document.createElement('a');
+                    a.href = canvas.toDataURL('image/png');
+                    a.download = `${track.artist} - ${track.title} (quote).png`.replace(/[\\/:*?"<>|]+/g, '_');
+                    a.click();
+                    toast('Saved lyric quote card PNG.');
+                  }}
+                >
+                  Save PNG
+                </button>
+              </div>
+            </div>
+          )}
           {!isFullTrack && <p className="muted" style={{ fontSize: 12, margin: '0 0 0.5rem' }}>Playing 30s preview — own the track for full-song karaoke sync.</p>}
           {parsed.map((line, i) => {
             const isActiveLine = i === activeIdx;
             const isPastLine = activeIdx >= 0 && i < activeIdx;
             const lineHasWords = Boolean(line.words && line.words.length > 0);
+            const isSelectedQuote = quoteMode && quoteLines.includes(i);
             return (
               <button
                 key={`${line.timeSec}-${i}`}
                 ref={isActiveLine ? activeRef : undefined}
                 type="button"
-                className={`karaoke-line${lineHasWords ? ' has-words' : ''}${isActiveLine ? ' active' : isPastLine ? ' past' : ''}`}
-                onClick={() => isFullTrack && seekMusicPlayer(Math.max(0, line.timeSec - offsetMs / 1000))}
-                title={isFullTrack ? `Jump to ${fmtClock(line.timeSec)}` : undefined}
+                className={`karaoke-line${lineHasWords ? ' has-words' : ''}${isActiveLine ? ' active' : isPastLine ? ' past' : ''}${isSelectedQuote ? ' is-quote-selected' : ''}`}
+                onClick={() => {
+                  if (quoteMode) {
+                    setQuoteLines((prev) => (
+                      prev.includes(i)
+                        ? prev.filter((x) => x !== i)
+                        : prev.length >= 4
+                          ? prev
+                          : [...prev, i]
+                    ));
+                    return;
+                  }
+                  if (isFullTrack) seekMusicPlayer(Math.max(0, line.timeSec - offsetMs / 1000));
+                }}
+                title={quoteMode ? 'Select line for quote card' : isFullTrack ? `Jump to ${fmtClock(line.timeSec)}` : undefined}
               >
                 {lineHasWords ? (
                   <span className="karaoke-words">
@@ -2537,10 +2806,13 @@ function useAutoplayEnabled(): boolean {
 export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { queue: PlayableTrack[]; currentIndex: number; inline?: boolean }) {
   const autoplay = useAutoplayEnabled();
   const history = usePlayHistory();
+  const undoSnap = useQueueUndo();
   const goTo = useTrackNavigator();
   const [view, setView] = useState<'upnext' | 'history'>('upnext');
+  const [filterText, setFilterText] = useState('');
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const visibleIndices = useMemo(() => filterQueueIndices(queue, filterText), [queue, filterText]);
   const upNextCount = Math.max(0, queue.length - currentIndex - 1);
   const [savingPl, setSavingPl] = useState(false);
   const playlistableTracks = queue.filter((t) => !t.isLiveRadio && (Boolean(t.fileId) || !t.streamUrl));
@@ -2619,6 +2891,9 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
                   {savingPl ? 'Saving…' : 'Save as playlist'}
                 </button>
               )}
+              {queue.length > 1 && (
+                <button type="button" className="link-btn" onClick={dedupeMusicQueue}>Dedupe</button>
+              )}
               {upNextCount > 0 && (
                 <button type="button" className="link-btn" onClick={clearUpNextQueue}>Clear up next</button>
               )}
@@ -2631,9 +2906,28 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
           {!inline && <button type="button" className="link-btn" onClick={togglePlayerQueue}>Hide</button>}
         </div>
       </div>
+      {undoSnap && view === 'upnext' && (
+        <div className="queue-undo-bar">
+          <small className="muted">{undoSnap.label}</small>
+          <button type="button" className="link-btn" onClick={undoQueueChange}>Undo</button>
+        </div>
+      )}
+      {view === 'upnext' && queue.length > 3 && (
+        <div className="queue-filter-bar">
+          <input
+            type="search"
+            className="queue-filter-input"
+            aria-label="Filter queue"
+            placeholder="Filter queue by track, artist, or album…"
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+          />
+        </div>
+      )}
       {view === 'upnext' ? (
         <ol className="queue-list">
-          {queue.map((t, i) => {
+          {visibleIndices.map((i) => {
+            const t = queue[i]!;
             const active = i === currentIndex;
             const isDragging = dragIdx === i;
             const isDragOver = dragOverIdx === i && dragIdx !== null && dragIdx !== i;
@@ -2641,7 +2935,7 @@ export function PlayerQueueDrawer({ queue, currentIndex, inline = false }: { que
               <li
                 key={`${t.key}-${i}`}
                 className={`queue-item${active ? ' active' : ''}${isDragging ? ' is-dragging' : ''}${isDragOver ? ' is-drag-over' : ''}`}
-                draggable={queue.length > 1}
+                draggable={queue.length > 1 && !filterText.trim()}
                 onDragStart={(e) => {
                   setDragIdx(i);
                   e.dataTransfer.effectAllowed = 'move';
@@ -2812,6 +3106,9 @@ export function WaveformScrubber({
   introEndSec,
   outroStartSec,
   showFadeCues,
+  abLoop,
+  onSetLoopA,
+  onSetLoopB,
   accentRgb,
   disabled,
   height = 28,
@@ -2824,6 +3121,9 @@ export function WaveformScrubber({
   introEndSec?: number | null;
   outroStartSec?: number | null;
   showFadeCues?: boolean;
+  abLoop?: AbLoopState;
+  onSetLoopA?: (sec: number) => void;
+  onSetLoopB?: (sec: number) => void;
   accentRgb: string;
   disabled?: boolean;
   height?: number;
@@ -2833,7 +3133,7 @@ export function WaveformScrubber({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [width, setWidth] = useState(260);
   const [hoverFrac, setHoverFrac] = useState<number | null>(null);
-  const draggingRef = useRef(false);
+  const draggingRef = useRef<false | 'seek' | 'a' | 'b'>(false);
 
   const hasMeasuredPeaks = Boolean(peaks && peaks.length >= 16);
   const bars = useMemo(
@@ -2911,12 +3211,25 @@ export function WaveformScrubber({
       }
     }
 
+    if (abLoop && safeDur > 0 && abLoop.aSec != null) {
+      const ax = Math.max(0, Math.min(width, (abLoop.aSec / safeDur) * width));
+      if (abLoop.bSec != null && abLoop.bSec > abLoop.aSec) {
+        const bx = Math.max(ax, Math.min(width, (abLoop.bSec / safeDur) * width));
+        ctx.fillStyle = `rgb(${accentRgb} / 0.22)`;
+        ctx.fillRect(ax, 0, Math.max(2, bx - ax), height);
+        ctx.fillStyle = `rgb(${accentRgb} / 0.95)`;
+        ctx.fillRect(bx - 1, 0, 2, height);
+      }
+      ctx.fillStyle = `rgb(${accentRgb} / 0.95)`;
+      ctx.fillRect(ax, 0, 2, height);
+    }
+
     if (safeDur > 0) {
       const px = Math.max(0, Math.min(width - 1.5, progress * width));
       ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
       ctx.fillRect(px, 0, 1.5, height);
     }
-  }, [bars, hasMeasuredPeaks, width, height, progress, hoverFrac, accentRgb, showFadeCues, introEndSec, outroStartSec, safeDur]);
+  }, [bars, hasMeasuredPeaks, width, height, progress, hoverFrac, accentRgb, showFadeCues, introEndSec, outroStartSec, abLoop, safeDur]);
 
   const fracFromClientX = (clientX: number): number => {
     const rect = wrapRef.current?.getBoundingClientRect();
@@ -2944,7 +3257,7 @@ export function WaveformScrubber({
       aria-disabled={disabled || undefined}
       onPointerDown={(e) => {
         if (disabled || safeDur <= 0) return;
-        draggingRef.current = true;
+        draggingRef.current = 'seek';
         e.currentTarget.setPointerCapture(e.pointerId);
         const f = fracFromClientX(e.clientX);
         setHoverFrac(f);
@@ -2954,7 +3267,9 @@ export function WaveformScrubber({
         if (disabled || safeDur <= 0) return;
         const f = fracFromClientX(e.clientX);
         setHoverFrac(f);
-        if (draggingRef.current) commitSeek(f);
+        if (draggingRef.current === 'seek') commitSeek(f);
+        else if (draggingRef.current === 'a') onSetLoopA?.(f * safeDur);
+        else if (draggingRef.current === 'b') onSetLoopB?.(f * safeDur);
       }}
       onPointerUp={(e) => {
         if (draggingRef.current) {
@@ -2976,6 +3291,36 @@ export function WaveformScrubber({
       }}
     >
       <canvas ref={canvasRef} className="waveform-canvas" style={{ width: '100%', height }} aria-hidden="true" />
+      {abLoop && safeDur > 0 && abLoop.aSec != null && (
+        <span
+          className="waveform-ab-pin"
+          style={{ left: `${Math.max(0, Math.min(100, (abLoop.aSec / safeDur) * 100))}%` }}
+          title={`Loop A: ${fmtClock(abLoop.aSec)} (drag to adjust)`}
+          onPointerDown={(e) => {
+            if (disabled || !onSetLoopA) return;
+            e.stopPropagation();
+            draggingRef.current = 'a';
+            wrapRef.current?.setPointerCapture?.(e.pointerId);
+          }}
+        >
+          A
+        </span>
+      )}
+      {abLoop && safeDur > 0 && abLoop.bSec != null && (
+        <span
+          className="waveform-ab-pin"
+          style={{ left: `${Math.max(0, Math.min(100, (abLoop.bSec / safeDur) * 100))}%` }}
+          title={`Loop B: ${fmtClock(abLoop.bSec)} (drag to adjust)`}
+          onPointerDown={(e) => {
+            if (disabled || !onSetLoopB) return;
+            e.stopPropagation();
+            draggingRef.current = 'b';
+            wrapRef.current?.setPointerCapture?.(e.pointerId);
+          }}
+        >
+          B
+        </span>
+      )}
       {hoverFrac != null && safeDur > 0 && (
         <span
           className="waveform-tooltip"
@@ -2991,6 +3336,26 @@ export function WaveformScrubber({
 
 function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: PlayerState; inline?: boolean }) {
   const abLoop = useAbLoop();
+  const outputDevice = useAudioOutputDevice();
+  const outputSupported = isAudioOutputPickerSupported();
+  const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
+  useEffect(() => {
+    if (!outputSupported || !navigator.mediaDevices?.enumerateDevices) return;
+    let alive = true;
+    const refresh = () => {
+      void navigator.mediaDevices.enumerateDevices()
+        .then((devs) => {
+          if (alive) setAudioOutputs(devs.filter((d) => d.kind === 'audiooutput'));
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    navigator.mediaDevices.addEventListener?.('devicechange', refresh);
+    return () => {
+      alive = false;
+      navigator.mediaDevices.removeEventListener?.('devicechange', refresh);
+    };
+  }, [outputSupported]);
   const rg = resolveAppliedReplayGain(cur, eq);
   const lufs = cur.audioMeta?.analysis?.trackLufs;
   const desktop = desktopBridge();
@@ -3162,6 +3527,34 @@ function PlayerEqDrawer({ eq, cur, inline = false }: { eq: EqConfig; cur: Player
                 Clear loop
               </button>
             )}
+          </div>
+        )}
+        {outputSupported && (
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+            <label className="eq-inline-select">
+              <span className="muted">Output</span>
+              {audioOutputs.length > 0 ? (
+                <select
+                  aria-label="Audio output device"
+                  className="player-xfade-select"
+                  value={outputDevice.sinkId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    const match = audioOutputs.find((d) => d.deviceId === id);
+                    void setPlayerOutputDevice(id, match?.label || 'System Default');
+                  }}
+                >
+                  <option value="">System Default</option>
+                  {audioOutputs.filter((d) => d.deviceId && d.deviceId !== 'default').map((d, idx) => (
+                    <option key={d.deviceId} value={d.deviceId}>{d.label || `Audio Output ${idx + 1}`}</option>
+                  ))}
+                </select>
+              ) : (
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void pickAudioOutputDevice()}>
+                  {outputDevice.label}
+                </button>
+              )}
+            </label>
           </div>
         )}
       </div>
@@ -4010,11 +4403,42 @@ function MusicFullScreenStage({
   onToggleMiniPlayer?: () => void;
 }) {
   const [stageTab, setStageTab] = useState<'lyrics' | 'queue' | 'info' | 'signal'>('lyrics');
+  const [ambientMode, setAmbientMode] = useState(false);
+  const [ambientIdle, setAmbientIdle] = useState(false);
+  const [ambientClock, setAmbientClock] = useState(() => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  const abLoop = useAbLoop();
   const goTo = useTrackNavigator();
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const exitBtnRef = useRef<HTMLButtonElement | null>(null);
   const artWrapRef = useRef<HTMLDivElement | null>(null);
   const trackContext = formatTrackContext(cur);
+
+  useEffect(() => {
+    if (!ambientMode) {
+      setAmbientIdle(false);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const arm = () => {
+      setAmbientIdle(false);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => setAmbientIdle(true), 4000);
+    };
+    arm();
+    const clockTimer = setInterval(() => {
+      setAmbientClock(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    }, 15_000);
+    window.addEventListener('pointermove', arm);
+    window.addEventListener('pointerdown', arm);
+    window.addEventListener('keydown', arm);
+    return () => {
+      if (timer) clearTimeout(timer);
+      clearInterval(clockTimer);
+      window.removeEventListener('pointermove', arm);
+      window.removeEventListener('pointerdown', arm);
+      window.removeEventListener('keydown', arm);
+    };
+  }, [ambientMode]);
   useEffect(() => {
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     exitBtnRef.current?.focus();
@@ -4059,12 +4483,13 @@ function MusicFullScreenStage({
   return (
     <div
       ref={overlayRef}
-      className="music-stage-overlay"
+      className={`music-stage-overlay${ambientMode ? ' is-ambient' : ''}${ambientIdle ? ' is-ambient-idle' : ''}`}
       role="dialog"
       aria-modal="true"
       aria-label={`Now playing ${cur.title}`}
       style={{ ['--player-accent' as string]: accentRgb }}
     >
+      {ambientMode && <div className="stage-ambient-clock" aria-hidden="true">{ambientClock}</div>}
       {stageBgSrc && !stageBgFailed && (
         <img className="music-stage-bg" src={stageBgSrc} alt="" aria-hidden="true" onError={onStageBgError} />
       )}
@@ -4093,6 +4518,15 @@ function MusicFullScreenStage({
           {analysis?.musicalKey && <span className="tag">{analysis.musicalKey}</span>}
         </div>
         <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`pill ${ambientMode ? 'pill-white' : 'pill-glass'} pill-sm`}
+            aria-pressed={ambientMode}
+            title="Living-room ambient display (auto-hides controls after 4s idle)"
+            onClick={() => setAmbientMode((v) => !v)}
+          >
+            Ambient
+          </button>
           <button
             type="button"
             className={`pill ${cur.visualizerEnabled ? 'pill-white' : 'pill-glass'} pill-sm`}
@@ -4234,6 +4668,9 @@ function MusicFullScreenStage({
               introEndSec={analysis?.introEndSec}
               outroStartSec={analysis?.outroStartSec}
               showFadeCues={cur.crossfadeSec === 'sweet'}
+              abLoop={abLoop}
+              onSetLoopA={setAbLoopPointA}
+              onSetLoopB={setAbLoopPointB}
               accentRgb={accentRgb}
               disabled={Boolean(cur.error)}
               height={42}
@@ -4613,6 +5050,7 @@ export function MusicPreviewBar() {
   const cur = useMusicPreview();
   const likes = useMusicLikes();
   const offline = useMusicOffline();
+  const abLoop = useAbLoop();
   const navigateTrack = useTrackNavigator();
   const navigate = useNavigate();
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
@@ -5199,6 +5637,9 @@ export function MusicPreviewBar() {
               introEndSec={analysis?.introEndSec}
               outroStartSec={analysis?.outroStartSec}
               showFadeCues={cur.crossfadeSec === 'sweet'}
+              abLoop={abLoop}
+              onSetLoopA={setAbLoopPointA}
+              onSetLoopB={setAbLoopPointB}
               accentRgb={accentRgb}
               disabled={Boolean(cur.error)}
               height={26}

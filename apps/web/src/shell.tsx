@@ -9,7 +9,18 @@ import { entryToItem, remember, statusOf, toast, useLibrary, useToasts, type Ent
 import { Logo } from './logo.tsx';
 import { AutoOnboarding } from './plex-panel.tsx';
 import { Art, detailLink, Icon, useFocusTrap } from './ui.tsx';
-import { MusicPreviewBar } from './music-extras.tsx';
+import {
+  MusicPreviewBar,
+  nextMusicTrack,
+  prevMusicTrack,
+  setSleepTimer,
+  startMusicRadio,
+  toggleCurrentPlayback,
+  togglePlayerShuffle,
+  togglePlayerStage,
+  useMusicPreview,
+  useTrackNavigator,
+} from './music-extras.tsx';
 import { desktopBridge } from './desktop.ts';
 
 const TABS = [
@@ -418,6 +429,8 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const catalog = useCatalog();
   const lib = useLibrary();
   const admin = canDo(useMe(), 'admin');
+  const playingTrack = useMusicPreview();
+  const navigateTrack = useTrackNavigator();
   const navigate = useNavigate();
   const [q, setQ] = useState('');
   const [remote, setRemote] = useState<Item[]>([]);
@@ -655,6 +668,64 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     { kind: 'action', id: 'act-franchises', label: 'Sync monitored movie franchises', sub: 'Run background task', run: runTask('sync-franchises', 'Movie franchises sync') },
   ] : [];
 
+  const playerActions: PaletteEntry[] = playingTrack ? [
+    {
+      kind: 'action',
+      id: 'act-music-toggle',
+      label: playingTrack.playing ? `Pause “${playingTrack.title}”` : `Play “${playingTrack.title}”`,
+      sub: `Music Player · ${playingTrack.artist}`,
+      run: async () => { await toggleCurrentPlayback(); },
+    },
+    ...(playingTrack.queue.length > 1 ? [
+      { kind: 'action', id: 'act-music-next', label: 'Next Track', sub: 'Music Player', run: async () => { nextMusicTrack(); } } as PaletteEntry,
+      { kind: 'action', id: 'act-music-prev', label: 'Previous Track', sub: 'Music Player', run: async () => { prevMusicTrack(); } } as PaletteEntry,
+    ] : []),
+    ...(!playingTrack.isLiveRadio ? [
+      {
+        kind: 'action',
+        id: 'act-music-album',
+        label: `Go to Playing Album${playingTrack.album ? ` (${playingTrack.album})` : ''}`,
+        sub: 'Music Navigation',
+        run: async () => { await navigateTrack(playingTrack, 'album'); },
+      } as PaletteEntry,
+      {
+        kind: 'action',
+        id: 'act-music-artist',
+        label: `Go to Playing Artist (${playingTrack.artist})`,
+        sub: 'Music Navigation',
+        run: async () => { await navigateTrack(playingTrack, 'artist'); },
+      } as PaletteEntry,
+      {
+        kind: 'action',
+        id: 'act-music-radio',
+        label: `Start Radio from ${playingTrack.artist}`,
+        sub: 'Music Player · Smart Radio',
+        run: async () => { await startMusicRadio({ artistMbid: playingTrack.artistMbid, artist: playingTrack.artist, title: playingTrack.title }); },
+      } as PaletteEntry,
+    ] : []),
+    {
+      kind: 'action',
+      id: 'act-music-stage',
+      label: playingTrack.stageOpen ? 'Exit Full-Screen Stage' : 'Open Full-Screen Stage',
+      sub: 'Music Player',
+      run: async () => { togglePlayerStage(); },
+    },
+    {
+      kind: 'action',
+      id: 'act-music-sleep',
+      label: 'Set Sleep Timer (30 min)',
+      sub: 'Music Player · 10s fade-out',
+      run: async () => { setSleepTimer('countdown', 30); },
+    },
+    {
+      kind: 'action',
+      id: 'act-music-shuffle',
+      label: playingTrack.shuffle ? 'Disable Shuffle' : 'Enable Shuffle',
+      sub: 'Music Player',
+      run: async () => { togglePlayerShuffle(); },
+    },
+  ] : [];
+
   const allPages: PaletteEntry[] = [
     ...[...TABS, ...MORE, ...(admin ? ACTIVITY : ACTIVITY.slice(0, 1)), { path: '/settings', label: 'Settings' }].map((p): PaletteEntry => ({
       kind: 'page', id: `p-${p.path}`, label: p.label, sub: 'Page', path: p.path,
@@ -662,7 +733,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     ...settingsDeepLinks,
   ];
   const matchedPages = needle ? allPages.filter((p) => `${p.label} ${p.sub}`.toLowerCase().includes(needle)).slice(0, 4) : [];
-  const matchedActions = needle ? adminActions.filter((a) => `${a.label} ${a.sub}`.toLowerCase().includes(needle)).slice(0, 3) : [];
+  const matchedActions = needle ? [...playerActions, ...adminActions].filter((a) => `${a.label} ${a.sub}`.toLowerCase().includes(needle)).slice(0, 4) : [];
   const matchedTags: PaletteEntry[] = (needle.startsWith('#') || needle.length >= 2)
     ? tags.filter((t) => !tagNeedle || t.tag.toLowerCase().includes(tagNeedle)).slice(0, 4).map((t) => {
       const to = t.primaryType === 'tv' ? '/tv' : t.primaryType === 'music' ? '/music' : '/movies';
@@ -672,6 +743,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     : [];
 
   const quickPages: PaletteEntry[] = [
+    ...(playerActions.length > 0 ? playerActions.slice(0, 2) : []),
     { kind: 'page', id: 'q-movies', label: 'Movies & Franchises', sub: 'Page', path: '/movies' },
     { kind: 'page', id: 'q-tv', label: 'TV', sub: 'Page', path: '/tv' },
     { kind: 'page', id: 'q-music', label: 'Music', sub: 'Page', path: '/music' },

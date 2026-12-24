@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  clampLyricsScale,
   computeSleepFadeMultiplier,
+  dedupeQueueKeepingCurrent,
+  filterQueueIndices,
+  formatLyricQuoteText,
   formatSleepRemaining,
   formatTrackContext,
   normalizePlaybackRate,
@@ -86,5 +90,36 @@ describe('Muse Music Player power helpers', () => {
     assert.equal(formatTrackContext({ trackNumber: 2, trackCount: 12, discNumber: 2, year: 1995 }), 'Disc 2 · Track 2 of 12 · 1995');
     assert.equal(formatTrackContext({ year: 2024 }), '2024');
     assert.equal(formatTrackContext({}), null);
+  });
+
+  it('dedupes play queues while preserving the currently playing track index', () => {
+    const q = [{ key: 'a' }, { key: 'b' }, { key: 'a' }, { key: 'c' }, { key: 'b' }];
+    const res = dedupeQueueKeepingCurrent(q, 2);
+    assert.deepEqual(res.queue.map((x) => x.key), ['b', 'a', 'c']);
+    assert.equal(res.currentIndex, 1);
+    assert.equal(res.removedCount, 2);
+  });
+
+  it('filters queue indices by title, artist, or album case-insensitively', () => {
+    const q = [
+      { title: 'Nude', artist: 'Radiohead', album: 'In Rainbows' },
+      { title: 'Midnight City', artist: 'M83', album: 'Hurry Up' },
+      { title: 'Weird Fishes', artist: 'Radiohead', album: 'In Rainbows' },
+    ];
+    assert.deepEqual(filterQueueIndices(q, ''), [0, 1, 2]);
+    assert.deepEqual(filterQueueIndices(q, 'radiohead'), [0, 2]);
+    assert.deepEqual(filterQueueIndices(q, 'hurry'), [1]);
+    assert.deepEqual(filterQueueIndices(q, 'nomatch'), []);
+  });
+
+  it('clamps lyrics font scale and formats lyric quote text', () => {
+    assert.equal(clampLyricsScale(0.5), 0.85);
+    assert.equal(clampLyricsScale(2.5), 1.45);
+    assert.equal(clampLyricsScale(1.15), 1.15);
+    assert.equal(clampLyricsScale('bad'), 1);
+    assert.equal(
+      formatLyricQuoteText(['Line one', '  Line two  '], 'Nude', 'Radiohead'),
+      '“Line one\nLine two”\n— Nude · Radiohead',
+    );
   });
 });
