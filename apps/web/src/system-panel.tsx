@@ -1,10 +1,10 @@
-// Unified System Health, Disk Space, Background Task Runner, Hardlink Verifier, and Recycle Bin Browser.
+// The Settings page "Health and tasks": system health, integration checks, hardlinks, recycle bin, tasks, logs and the metadata cache.
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ago, api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { configureImageCdn } from './data.ts';
 import { toast } from './library.ts';
-import { KindTag, Panel, StatusPill } from './settings-primitives.tsx';
+import { Advanced, Empty, KindTag, LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from './settings-primitives.tsx';
 
 type DiskRow = { id: string; path: string; kind: string; works: number; exists: boolean; totalBytes: number; freeBytes: number; usedBytes: number; usedPct: number; lowSpace: boolean };
 type IndexerHealth = { id: string; name: string; implementation: string; enabled: boolean; disabledUntil: string | null; failing: boolean };
@@ -267,8 +267,8 @@ export function SystemHealthPanel() {
   return (
     <>
       <Panel
-        title="Storage and system health"
-        lede="Live disk space for every library folder, runtime diagnostics, release updates, and indexer health in one place."
+        title="System health"
+        lede="Disk space in each library folder, the state of the server, and whether a newer version is out."
         badge={updateInfo?.updateAvailable ? (
           <StatusPill tone="warn">v{updateInfo.latestVersion} available</StatusPill>
         ) : status?.runtime.museVersion ? (
@@ -276,28 +276,19 @@ export function SystemHealthPanel() {
         ) : undefined}
         actions={
           <>
-            {updateInfo?.updateAvailable && updateInfo.releaseUrl && (
-              <a className="pill pill-brand" href={updateInfo.releaseUrl} target="_blank" rel="noreferrer">View v{updateInfo.latestVersion}</a>
-            )}
-            {admin && <a className="pill pill-glass" href="#/setup">Setup wizard</a>}
             <button type="button" className="pill pill-glass" disabled={checkingUpdate} onClick={() => void checkUpdatesNow()}>
-              {checkingUpdate ? 'Checking…' : 'Check updates'}
-            </button>
-            <button type="button" className="pill pill-glass" disabled={downloadingDiag} onClick={() => void downloadDiagnostics()}>
-              {downloadingDiag ? 'Preparing…' : 'Download diagnostics'}
+              {checkingUpdate ? 'Checking…' : 'Check for updates'}
             </button>
             <button type="button" className="pill pill-glass" onClick={() => { reloadStatus(); reloadInteg(); reloadHardlinks(); reloadBin(); reloadLogs(); }}>Refresh</button>
           </>
         }
       >
         {updateInfo?.updateAvailable && (
-          <div className="callout callout-warn" style={{ marginBottom: '0.9rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
-            <div>
-              <strong>{updateInfo.releaseName || `Muse 360 v${updateInfo.latestVersion}`} is available</strong>
-              <small className="muted" style={{ display: 'block' }}>
-                Running v{updateInfo.currentVersion}{updateInfo.publishedAt ? ` · published ${ago(updateInfo.publishedAt)}` : ''}
-              </small>
-            </div>
+          <div className="callout callout-warn">
+            <strong>{updateInfo.releaseName || `Muse 360 v${updateInfo.latestVersion}`} is available</strong>
+            <small className="muted">
+              You are running v{updateInfo.currentVersion}{updateInfo.publishedAt ? `, and this one was published ${ago(updateInfo.publishedAt)}` : ''}.
+            </small>
             <div className="toolbar">
               <button
                 type="button"
@@ -307,46 +298,44 @@ export function SystemHealthPanel() {
                   void navigator.clipboard?.writeText(cmd).then(() => toast('Copied Docker update command.'));
                 }}
               >
-                Copy Docker update
+                Copy Docker update command
               </button>
               {updateInfo.releaseUrl && (
-                <a className="pill pill-brand pill-sm" href={updateInfo.releaseUrl} target="_blank" rel="noreferrer">Release notes</a>
+                <a className="pill pill-glass pill-sm" href={updateInfo.releaseUrl} target="_blank" rel="noreferrer">Release notes</a>
               )}
             </div>
           </div>
         )}
-        {statusError && !status ? (
-          <div className="callout callout-bad">
-            <span className="s-problem">Couldn’t load system status: {statusError}</span>
-            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadStatus()}>Retry</button>
-          </div>
-        ) : !status ? <p className="muted">Checking system…</p> : (
+        {statusError && <LoadError what={status ? 'the latest system status' : 'system status'} error={statusError} retry={reloadStatus} />}
+        {!status ? (!statusError && <p className="settings-note">Checking the system…</p>) : (
           <>
-            {statusError && (
-              <div className="callout callout-warn">
-                <span className="s-wanted">Showing last loaded status — refresh failed: {statusError}</span>
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadStatus()}>Retry</button>
+            <dl className="kpi-grid">
+              <div className="kpi-card"><dt>Uptime</dt><dd>{uptimeLabel(status.runtime.uptimeSeconds)}</dd></div>
+              <div className="kpi-card"><dt>Node</dt><dd>{status.runtime.nodeVersion}</dd></div>
+              <div className="kpi-card"><dt>Memory</dt><dd>{bytes(status.runtime.memoryRssBytes)}</dd></div>
+              <div className="kpi-card">
+                <dt>MediaInfo</dt>
+                <dd className={status.runtime.ffprobeAvailable ? undefined : 's-wanted'}>{status.runtime.ffprobeAvailable ? 'Active' : 'Not installed'}</dd>
               </div>
-            )}
-            <ul className="status-line">
-              <li><strong>Node {status.runtime.nodeVersion}</strong>, up {uptimeLabel(status.runtime.uptimeSeconds)}</li>
-              <li>{bytes(status.runtime.memoryRssBytes)} memory</li>
-              <li className={status.runtime.ffprobeAvailable ? undefined : 's-wanted'}>MediaInfo {status.runtime.ffprobeAvailable ? 'active' : 'not installed'}</li>
-              <li>Background worker {status.runtime.workerEnabled ? 'running' : 'off'}</li>
-              <li className={status.indexers.some((i) => i.failing) ? 's-problem' : undefined}>
-                {status.indexers.filter((i) => i.enabled && !i.failing).length} of {status.indexers.length} indexers healthy
-              </li>
-              <li className={integHealth && (integHealth.summary.clientsReachable < integHealth.summary.clientsTotal || integHealth.summary.errors > 0) ? 's-problem' : integHealth && integHealth.summary.warnings > 0 ? 's-wanted' : undefined}>
-                {integHealth
-                  ? `${integHealth.summary.clientsReachable} of ${integHealth.summary.clientsTotal} download clients reachable`
-                  : `${status.clients.filter((c) => c.enabled).length} download clients enabled`}
-              </li>
-            </ul>
+              <div className="kpi-card"><dt>Background worker</dt><dd>{status.runtime.workerEnabled ? 'Running' : 'Off'}</dd></div>
+              <div className="kpi-card">
+                <dt>Indexers</dt>
+                <dd className={status.indexers.some((i) => i.failing) ? 's-problem' : undefined}>
+                  {status.indexers.filter((i) => i.enabled && !i.failing).length} of {status.indexers.length} healthy
+                </dd>
+              </div>
+              <div className="kpi-card">
+                <dt>Download clients</dt>
+                <dd className={integHealth && (integHealth.summary.clientsReachable < integHealth.summary.clientsTotal || integHealth.summary.errors > 0) ? 's-problem' : integHealth && integHealth.summary.warnings > 0 ? 's-wanted' : undefined}>
+                  {integHealth
+                    ? `${integHealth.summary.clientsReachable} of ${integHealth.summary.clientsTotal} reachable`
+                    : `${status.clients.filter((c) => c.enabled).length} enabled`}
+                </dd>
+              </div>
+            </dl>
 
             {status.disks.length === 0 ? (
-              <div className="settings-empty">
-                <p>No root folders added yet. Add a Movies, TV, or Music folder under <a href="#/settings?s=folders" className="link-btn">Settings → Folders</a>.</p>
-              </div>
+              <Empty>No library folders yet. Add a Movies, TV or Music folder under <a href="#/settings?s=folders" className="link-btn">Folders</a>.</Empty>
             ) : (
               <table className="data disk-table">
                 <thead><tr><th>Disk and its folders</th><th>Used</th><th className="num">Free</th><th className="num">Size</th></tr></thead>
@@ -372,7 +361,7 @@ export function SystemHealthPanel() {
                             </div>
                           )}
                         </td>
-                        <td className={`num ${bad ? 's-problem' : ''}`}>{d.exists ? `${bytes(d.freeBytes)} (${100 - d.usedPct}%)` : ''}</td>
+                        <td className={`num ${bad ? 's-problem' : ''}`}>{d.exists ? `${bad ? 'Low: ' : ''}${bytes(d.freeBytes)} (${100 - d.usedPct}%)` : ''}</td>
                         <td className="num muted">{d.exists ? bytes(d.totalBytes) : ''}</td>
                       </tr>
                     );
@@ -382,11 +371,17 @@ export function SystemHealthPanel() {
             )}
           </>
         )}
+        <div className="settings-actions">
+          <button type="button" className="pill pill-glass" disabled={downloadingDiag} onClick={() => void downloadDiagnostics()}>
+            {downloadingDiag ? 'Preparing…' : 'Download diagnostics'}
+          </button>
+          {admin && <a className="pill pill-glass" href="#/setup">Setup wizard</a>}
+        </div>
       </Panel>
 
       <Panel
-        title="Integration & media server health"
-        lede="Live configuration audit for download clients, indexers, and media servers: auto-remove/trash hazards, folder visibility, HW transcoding, and protocol coverage."
+        title="Download clients and media servers"
+        lede="Checks that each download client and media server can be reached and is set up safely."
         badge={integHealth ? (
           <StatusPill tone={integHealth.summary.status === 'error' ? 'bad' : integHealth.summary.status === 'warning' ? 'warn' : 'ok'}>
             {integHealth.summary.status === 'error'
@@ -407,7 +402,7 @@ export function SystemHealthPanel() {
                 await api('/system/integrations/health/run', { method: 'POST' });
                 reloadInteg();
                 reloadHardlinks();
-                toast('Integration health check complete.');
+                toast('Checks finished.');
               } catch (e) {
                 toast((e as Error).message);
               } finally {
@@ -415,50 +410,24 @@ export function SystemHealthPanel() {
               }
             }}
           >
-            {checkingInteg ? 'Auditing…' : 'Run full audit'}
+            {checkingInteg ? 'Checking…' : 'Run checks'}
           </button>
         }
       >
-        {integError && !integHealth ? (
-          <div className="callout callout-bad">
-            <span className="s-problem">Couldn’t audit integrations: {integError}</span>
-            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadInteg()}>Retry</button>
-          </div>
-        ) : !integHealth ? (
-          <p className="muted">Auditing download clients, media servers, folders, and indexers…</p>
-        ) : (
+        {integError && <LoadError what={integHealth ? 'the latest check results' : 'the check results'} error={integError} retry={reloadInteg} />}
+        {!integHealth ? (!integError && <p className="settings-note">Checking download clients, media servers, folders and indexers…</p>) : (
           <>
             {(integHealth.summary.mediaServersTotal ?? 0) > 0 && (
-              <p className="muted" style={{ marginTop: 0, marginBottom: '0.6rem', fontSize: '0.85rem' }}>
-                Clients: {integHealth.summary.clientsReachable}/{integHealth.summary.clientsTotal} reachable
-                {' · '}Indexers: {integHealth.summary.indexersHealthy}/{integHealth.summary.indexersTotal} healthy
-                {' · '}Media servers: {integHealth.summary.mediaServersReachable ?? 0}/{integHealth.summary.mediaServersTotal} reachable
+              <p className="settings-note">
+                {integHealth.summary.clientsReachable} of {integHealth.summary.clientsTotal} download clients reachable,{' '}
+                {integHealth.summary.indexersHealthy} of {integHealth.summary.indexersTotal} indexers healthy,{' '}
+                {integHealth.summary.mediaServersReachable ?? 0} of {integHealth.summary.mediaServersTotal} media servers reachable.
               </p>
             )}
-            {integHealth.globalDiagnostics.length > 0 && (
-              <div style={{ display: 'grid', gap: '0.45rem', marginBottom: '0.75rem' }}>
-                {integHealth.globalDiagnostics.map((d, i) => (
-                  <div key={`${d.code}-${i}`} className={`callout${d.severity === 'error' ? ' callout-bad' : d.severity === 'warning' ? ' callout-warn' : ''}`}>
-                    <strong>{d.title}</strong> — <small className="muted">{d.detail}</small>
-                    {d.suggestion && <div><small>{d.suggestion}</small></div>}
-                  </div>
-                ))}
-              </div>
-            )}
-            {integHealth.prowlarr.diagnostics.length > 0 && (
-              <div style={{ display: 'grid', gap: '0.45rem', marginBottom: '0.75rem' }}>
-                {integHealth.prowlarr.diagnostics.map((d, i) => (
-                  <div key={`prowlarr-${d.code}-${i}`} className={`callout${d.severity === 'error' ? ' callout-bad' : ' callout-warn'}`}>
-                    <strong>{d.title}</strong> — <small className="muted">{d.detail}</small>
-                    {d.suggestion && <div><small>{d.suggestion}</small></div>}
-                  </div>
-                ))}
-              </div>
-            )}
+            <DiagCallouts items={integHealth.globalDiagnostics} />
+            <DiagCallouts items={integHealth.prowlarr.diagnostics} />
             {integHealth.clients.length === 0 ? (
-              <div className="settings-empty">
-                <p>No download clients connected yet. Add one under <a href="#/settings?s=clients" className="link-btn">Settings → Download clients</a>.</p>
-              </div>
+              <Empty>No download clients yet. Add one under <a href="#/settings?s=clients" className="link-btn">Download clients</a>.</Empty>
             ) : (
               <ul className="rows">
                 {integHealth.clients.map((c) => {
@@ -466,9 +435,9 @@ export function SystemHealthPanel() {
                   const warnCount = c.diagnostics.filter((d) => d.severity === 'warning').length;
                   return (
                     <li key={c.id} className="row">
-                      <div className="row-main" style={{ width: '100%' }}>
+                      <div className="row-main">
                         <span className="row-title">
-                          {c.name}
+                          {c.name}{' '}
                           {!c.enabled ? <StatusPill tone="muted">Paused</StatusPill>
                             : !c.reachable ? <StatusPill tone="bad">Unreachable</StatusPill>
                             : errCount > 0 ? <StatusPill tone="bad">{errCount} {errCount === 1 ? 'error' : 'errors'}</StatusPill>
@@ -478,62 +447,48 @@ export function SystemHealthPanel() {
                         <small className="muted">
                           {c.implementation}
                           {c.version ? ` · ${c.version}` : ''}
-                          {c.category ? ` · category: ${c.category}` : ''}
+                          {c.category ? ` · category ${c.category}` : ''}
                           {c.reachable && c.latencyMs ? ` · ${c.latencyMs} ms` : ''}
                           {c.freeSpaceBytes != null ? ` · ${bytes(c.freeSpaceBytes)} free` : ''}
                         </small>
-                        {c.directories.length > 0 && (
-                          <div style={{ display: 'grid', gap: '0.3rem', marginTop: '0.45rem' }}>
-                            {c.directories.map((dir) => (
-                              <div key={dir.remotePath} style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-                                <StatusPill tone={dir.status === 'readable' && !dir.insideLibraryRoot ? (dir.hardlinkStatus === 'different-filesystem' ? 'warn' : 'ok') : 'bad'}>
-                                  {dir.status === 'readable'
-                                    ? dir.insideLibraryRoot
-                                      ? 'Overlaps library'
-                                      : dir.hardlinkStatus === 'same-filesystem'
-                                        ? 'Readable · Hardlink ready'
-                                        : dir.hardlinkStatus === 'different-filesystem'
-                                          ? 'Readable · Copy mode'
-                                          : 'Readable'
-                                    : dir.status === 'permission-denied'
-                                      ? 'Permission denied'
-                                      : 'Unreadable'}
-                                </StatusPill>
-                                <code>{dir.remotePath}</code>
-                                {dir.mapped && <><span className="muted">→</span><code>{dir.localPath}</code></>}
-                                {dir.suggestedMapping && (
-                                  <button
-                                    type="button"
-                                    className="pill pill-white pill-sm"
-                                    onClick={async () => {
-                                      try {
-                                        await api('/path-mappings', { json: { clientId: c.id, ...dir.suggestedMapping } });
-                                        toast(`Mapped ${dir.suggestedMapping!.remote} → ${dir.suggestedMapping!.local}.`);
-                                        reloadInteg();
-                                        reloadHardlinks();
-                                      } catch (e) {
-                                        toast((e as Error).message);
-                                      }
-                                    }}
-                                  >
-                                    Use {dir.suggestedMapping.local}
-                                  </button>
-                                )}
-                              </div>
-                            ))}
+                        {c.directories.map((dir) => (
+                          <div key={dir.remotePath} className="toolbar">
+                            <StatusPill tone={dir.status === 'readable' && !dir.insideLibraryRoot ? (dir.hardlinkStatus === 'different-filesystem' ? 'warn' : 'ok') : 'bad'}>
+                              {dir.status === 'readable'
+                                ? dir.insideLibraryRoot
+                                  ? 'Overlaps library'
+                                  : dir.hardlinkStatus === 'same-filesystem'
+                                    ? 'Readable, hardlinks work'
+                                    : dir.hardlinkStatus === 'different-filesystem'
+                                      ? 'Readable, files are copied'
+                                      : 'Readable'
+                                : dir.status === 'permission-denied'
+                                  ? 'Permission denied'
+                                  : 'Unreadable'}
+                            </StatusPill>
+                            <code>{dir.remotePath}</code>
+                            {dir.mapped && <><span className="muted">→</span><code>{dir.localPath}</code></>}
+                            {dir.suggestedMapping && (
+                              <button
+                                type="button"
+                                className="pill pill-glass pill-sm"
+                                onClick={async () => {
+                                  try {
+                                    await api('/path-mappings', { json: { clientId: c.id, ...dir.suggestedMapping } });
+                                    toast(`Mapped ${dir.suggestedMapping!.remote} → ${dir.suggestedMapping!.local}.`);
+                                    reloadInteg();
+                                    reloadHardlinks();
+                                  } catch (e) {
+                                    toast((e as Error).message);
+                                  }
+                                }}
+                              >
+                                Map to {dir.suggestedMapping.local}
+                              </button>
+                            )}
                           </div>
-                        )}
-                        {c.diagnostics.length > 0 && (
-                          <div style={{ display: 'grid', gap: '0.35rem', marginTop: '0.45rem' }}>
-                            {c.diagnostics.map((d, idx) => (
-                              <div key={`${d.code}-${idx}`} className={`callout${d.severity === 'error' ? ' callout-bad' : d.severity === 'warning' ? ' callout-warn' : ''}`}>
-                                <strong>{d.title}</strong>
-                                <div><small className="muted">{d.detail}</small></div>
-                                {d.suggestion && <div><small>{d.suggestion}</small></div>}
-                              </div>
-                            ))}
-                          </div>
-                        )}
+                        ))}
+                        <DiagLines items={c.diagnostics} />
                       </div>
                     </li>
                   );
@@ -541,17 +496,17 @@ export function SystemHealthPanel() {
               </ul>
             )}
             {(integHealth.mediaServers?.length ?? 0) > 0 && (
-              <div style={{ marginTop: '0.85rem' }}>
-                <div className="muted" style={{ fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.35rem', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Media servers</div>
+              <>
+                <h4 className="settings-subhead">Media servers</h4>
                 <ul className="rows">
                   {integHealth.mediaServers!.map((ms) => {
                     const errCount = ms.diagnostics.filter((d) => d.severity === 'error').length;
                     const warnCount = ms.diagnostics.filter((d) => d.severity === 'warning').length;
                     return (
                       <li key={ms.id} className="row">
-                        <div className="row-main" style={{ width: '100%' }}>
+                        <div className="row-main">
                           <span className="row-title">
-                            {ms.name}
+                            {ms.name}{' '}
                             {!ms.reachable ? <StatusPill tone="bad">Unreachable</StatusPill>
                               : errCount > 0 ? <StatusPill tone="bad">{errCount} {errCount === 1 ? 'error' : 'errors'}</StatusPill>
                               : warnCount > 0 ? <StatusPill tone="warn">{warnCount} {warnCount === 1 ? 'warning' : 'warnings'}</StatusPill>
@@ -562,38 +517,24 @@ export function SystemHealthPanel() {
                             {ms.version ? ` · ${ms.version}` : ''}
                             {ms.reachable && ms.latencyMs ? ` · ${ms.latencyMs} ms` : ''}
                           </small>
-                          {ms.diagnostics.length > 0 && (
-                            <div style={{ display: 'grid', gap: '0.35rem', marginTop: '0.45rem' }}>
-                              {ms.diagnostics.map((d, idx) => (
-                                <div key={`${d.code}-${idx}`} className={`callout${d.severity === 'error' ? ' callout-bad' : d.severity === 'warning' ? ' callout-warn' : ''}`}>
-                                  <strong>{d.title}</strong>
-                                  <div><small className="muted">{d.detail}</small></div>
-                                  {d.suggestion && <div><small>{d.suggestion}</small></div>}
-                                </div>
-                              ))}
-                            </div>
-                          )}
+                          <DiagLines items={ms.diagnostics} />
                         </div>
                       </li>
                     );
                   })}
                 </ul>
-              </div>
+              </>
             )}
           </>
         )}
       </Panel>
 
       <Panel
-        title="Hardlink and atomic-move check"
-        lede="Hardlinks let Muse 360 import finished torrents instantly without duplicating disk space while you seed. Both folders must live on the same filesystem."
+        title="Hardlinks and instant moves"
+        lede="Checks whether finished downloads can be hardlinked into your library, which needs both folders on the same filesystem."
       >
-        {hardlinksError && !hardlinks ? (
-          <div className="callout callout-bad">
-            <span className="s-problem">Couldn’t inspect filesystems: {hardlinksError}</span>
-            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadHardlinks()}>Retry</button>
-          </div>
-        ) : !hardlinks ? <p className="muted">Inspecting filesystems…</p> : (
+        {hardlinksError && <LoadError what={hardlinks ? 'the latest filesystem check' : 'the filesystem check'} error={hardlinksError} retry={reloadHardlinks} />}
+        {!hardlinks ? (!hardlinksError && <p className="settings-note">Checking filesystems…</p>) : (
           <>
             {hardlinks.checks.length > 0 ? (
               <ul className="rows">
@@ -601,9 +542,9 @@ export function SystemHealthPanel() {
                   <li key={`${c.mappingId}-${c.rootId}`} className="row">
                     <div className="row-main">
                       <span className="row-title">
-                        <code>{c.localPath}</code> <span className="muted">→</span> <code>{c.rootPath}</code>
+                        <code>{c.localPath}</code> <span className="muted">→</span> <code>{c.rootPath}</code>{' '}
                         <StatusPill tone={c.status === 'hardlink-ready' ? 'ok' : c.status === 'copy-warning' ? 'warn' : 'bad'}>
-                          {c.status === 'hardlink-ready' ? 'Hardlink ready' : c.status === 'copy-warning' ? 'Copy warning' : 'Unreachable'}
+                          {c.status === 'hardlink-ready' ? 'Hardlinks work' : c.status === 'copy-warning' ? 'Files are copied' : 'Unreachable'}
                         </StatusPill>
                       </span>
                       <small className="muted">{c.message}</small>
@@ -612,31 +553,34 @@ export function SystemHealthPanel() {
                 ))}
               </ul>
             ) : (
-              <div className="settings-empty">
-                <p>
-                  {hardlinks.allRootsSameFilesystem
-                    ? 'All configured library folders share one filesystem. Test your download folder below to verify hardlinks.'
-                    : 'Your library folders span multiple filesystems. Test any download path below to verify hardlinks.'}
-                </p>
-              </div>
+              <p className="settings-note">
+                {hardlinks.allRootsSameFilesystem
+                  ? 'All your library folders are on one filesystem. Test your download folder below to check that hardlinks work.'
+                  : 'Your library folders are on more than one filesystem. Test a download folder below to check that hardlinks work.'}
+              </p>
             )}
 
-            <form className="panel-sub" onSubmit={(e) => void checkCustomPaths(e)}>
-              <h3 className="sub-label">Test two paths</h3>
-              <div className="inline-form">
-                <label className="stacked-field grow">Download folder path
-                  <input className="input-mono" placeholder="/data/downloads" value={srcPath} onChange={(e) => setSrcPath(e.target.value)} />
-                </label>
-                <label className="stacked-field grow">Library root folder
-                  <input className="input-mono" placeholder={hardlinks.roots[0]?.path ?? '/data/media/movies'} value={dstPath} onChange={(e) => setDstPath(e.target.value)} />
-                </label>
+            <form className="settings-stack" onSubmit={(e) => void checkCustomPaths(e)}>
+              <h4 className="settings-subhead">Test two folders</h4>
+              <div className="settings-list">
+                <SettingRow
+                  label="Download folder"
+                  hint="Where your download client saves finished files."
+                  control={(ids) => <input {...ids} className="input-mono" placeholder="/data/downloads" value={srcPath} onChange={(e) => setSrcPath(e.target.value)} />}
+                />
+                <SettingRow
+                  label="Library folder"
+                  hint="The folder those files are imported into."
+                  control={(ids) => <input {...ids} className="input-mono" placeholder={hardlinks.roots[0]?.path ?? '/data/media/movies'} value={dstPath} onChange={(e) => setDstPath(e.target.value)} />}
+                />
+              </div>
+              <div className="settings-actions">
                 <button type="submit" className="pill pill-white" disabled={!srcPath.trim() || !dstPath.trim()}>Test hardlink</button>
               </div>
               {customCheck && (
                 <div className={`callout${customCheck.status === 'hardlink-ready' ? ' callout-ok' : customCheck.status === 'copy-warning' ? ' callout-warn' : ' callout-bad'}`}>
-                  <span className={customCheck.status === 'hardlink-ready' ? 's-available' : customCheck.status === 'copy-warning' ? 's-wanted' : 's-problem'}>
-                    {customCheck.message}
-                  </span>
+                  <strong>{customCheck.status === 'hardlink-ready' ? 'Hardlinks work' : customCheck.status === 'copy-warning' ? 'Files are copied' : 'Could not check'}</strong>
+                  <small className="muted">{customCheck.message}</small>
                 </div>
               )}
             </form>
@@ -646,29 +590,17 @@ export function SystemHealthPanel() {
 
       <Panel
         title="Recycle bin"
-        lede={`Replaced upgrades and removed copies are kept here safely${bin?.retentionDays ? ` for ${bin.retentionDays} days` : ' until you empty the bin'}.${bin && bin.totalBytes > 0 ? ` Using ${bytes(bin.totalBytes)}.` : ''}`}
+        lede={`Replaced and removed files are kept here ${bin?.retentionDays ? `for ${bin.retentionDays} days` : 'until you empty the bin'}.`}
         badge={bin ? <StatusPill tone={bin.count > 0 ? 'warn' : 'muted'}>{bin.count} {bin.count === 1 ? 'file' : 'files'}</StatusPill> : undefined}
         actions={bin && bin.count > 0 ? (
-          <button className="pill pill-glass pill-danger" disabled={busyBin} onClick={() => void emptyAll()}>Empty bin ({bytes(bin.totalBytes)})</button>
+          <button type="button" className="pill pill-glass pill-danger" disabled={busyBin} onClick={() => void emptyAll()}>Empty bin ({bytes(bin.totalBytes)})</button>
         ) : undefined}
       >
-        {binError && !bin ? (
-          <div className="callout callout-bad">
-            <span className="s-problem">Couldn’t scan recycle bin: {binError}</span>
-            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadBin()}>Retry</button>
-          </div>
-        ) : !bin ? <p className="muted">Scanning recycle bin…</p> : bin.items.length === 0 ? (
-          <div className="settings-empty">
-            <p>The recycle bin is empty.</p>
-          </div>
+        {binError && <LoadError what={bin ? 'the latest recycle bin contents' : 'the recycle bin'} error={binError} retry={reloadBin} />}
+        {!bin ? (!binError && <p className="settings-note">Reading the recycle bin…</p>) : bin.items.length === 0 ? (
+          <Empty>The recycle bin is empty. Files that an upgrade replaces or that you remove show up here.</Empty>
         ) : (
           <>
-            {binError && (
-              <div className="callout callout-warn">
-                <span className="s-wanted">Showing last loaded recycle bin — refresh failed: {binError}</span>
-                <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadBin()}>Retry</button>
-              </div>
-            )}
             <ul className="rows">
               {bin.items.slice(0, binVisible).map((item) => {
                 const isCustomRestoreOpen = restoringPath === item.path;
@@ -676,15 +608,15 @@ export function SystemHealthPanel() {
                   <li key={item.path} className={`row${isCustomRestoreOpen ? ' row-open' : ''}`}>
                     <div className="row-main">
                       <span className="row-title">{item.name}</span>
-                      <small className="muted row-sub">{item.relativePath} · {bytes(item.size)} · recycled {ago(item.deletedAt)}</small>
+                      <small className="muted row-sub">{item.relativePath} · {bytes(item.size)} · removed {ago(item.deletedAt)}</small>
                     </div>
                     <div className="row-actions">
                       {item.originalPath ? (
-                        <button className="pill pill-white" disabled={busyBin} onClick={() => void restoreItem(item)}>Restore</button>
+                        <button type="button" className="pill pill-glass pill-sm" disabled={busyBin} onClick={() => void restoreItem(item)}>Restore</button>
                       ) : (
                         <button
                           type="button"
-                          className="pill pill-white"
+                          className="pill pill-glass pill-sm"
                           disabled={busyBin}
                           aria-expanded={isCustomRestoreOpen}
                           onClick={() => openCustomRestore(item)}
@@ -692,59 +624,61 @@ export function SystemHealthPanel() {
                           {isCustomRestoreOpen ? 'Cancel' : 'Restore to…'}
                         </button>
                       )}
-                      <button className="pill pill-glass pill-danger" disabled={busyBin} onClick={() => void deleteItem(item)}>Delete</button>
+                      <button type="button" className="pill pill-glass pill-danger pill-sm" disabled={busyBin} onClick={() => void deleteItem(item)}>Delete</button>
                     </div>
                     {isCustomRestoreOpen && (
-                      <div className="row-detail">
-                        <div className="settings-stack">
-                          {availableRoots.length > 0 && (
-                            <div className="chips" role="group" aria-label="Library root folders">
-                              {availableRoots.map((root) => {
-                                const rel = item.relativePath.replace(/^\/+/, '');
-                                const candidate = `${root.path.replace(/\/+$/, '')}/${rel}`;
-                                return (
-                                  <button
-                                    key={root.id}
-                                    type="button"
-                                    aria-pressed={restoreDest === candidate}
-                                    onClick={() => setRestoreDest(candidate)}
-                                  >
-                                    {root.path}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                          <form
-                            className="inline-form"
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              if (restoreDest.trim()) void restoreItem(item, restoreDest.trim());
-                            }}
-                          >
-                            <label className="stacked-field grow">
-                              Restore destination path
+                      <form
+                        className="row-detail settings-stack"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (restoreDest.trim()) void restoreItem(item, restoreDest.trim());
+                        }}
+                      >
+                        {availableRoots.length > 0 && (
+                          <div className="chips" role="group" aria-label="Library folders">
+                            {availableRoots.map((root) => {
+                              const rel = item.relativePath.replace(/^\/+/, '');
+                              const candidate = `${root.path.replace(/\/+$/, '')}/${rel}`;
+                              return (
+                                <button
+                                  key={root.id}
+                                  type="button"
+                                  aria-pressed={restoreDest === candidate}
+                                  onClick={() => setRestoreDest(candidate)}
+                                >
+                                  {root.path}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                        <div className="settings-list">
+                          <SettingRow
+                            label="Restore to"
+                            hint="The full path the file goes back to."
+                            control={(ids) => (
                               <input
+                                {...ids}
                                 className="input-mono"
                                 placeholder={`/media/movies/${item.relativePath}`}
                                 value={restoreDest}
                                 onChange={(e) => setRestoreDest(e.target.value)}
                                 required
                               />
-                            </label>
-                            <button type="submit" className="pill pill-white pill-sm" disabled={busyBin || !restoreDest.trim()}>
-                              Restore file
-                            </button>
-                          </form>
+                            )}
+                          />
                         </div>
-                      </div>
+                        <div className="settings-actions">
+                          <button type="submit" className="pill pill-white" disabled={busyBin || !restoreDest.trim()}>Restore file</button>
+                        </div>
+                      </form>
                     )}
                   </li>
                 );
               })}
             </ul>
             {bin.items.length > binVisible && (
-              <div className="toolbar" style={{ marginTop: '0.75rem' }}>
+              <div className="toolbar">
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => setBinVisible((n) => n + 50)}>
                   Show more ({bin.items.length - binVisible} remaining)
                 </button>
@@ -759,37 +693,37 @@ export function SystemHealthPanel() {
 
       <Panel
         title="Background tasks"
-        lede="Every scheduled maintenance, sync, and search job — with one-click manual triggers."
+        lede="Jobs Muse 360 runs on a schedule, each of which you can also start now."
       >
-        {statusError && !status ? (
-          <div className="callout callout-bad">
-            <span className="s-problem">Couldn’t load background tasks: {statusError}</span>
-            <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadStatus()}>Retry</button>
-          </div>
-        ) : !status ? <p className="muted">Loading tasks…</p> : (
+        {statusError && <LoadError what={status ? 'the latest task status' : 'background tasks'} error={statusError} retry={reloadStatus} />}
+        {!status ? (!statusError && <p className="settings-note">Loading tasks…</p>) : status.tasks.length === 0 ? (
+          <Empty>No background tasks are set up on this server.</Empty>
+        ) : (
           <ul className="rows">
             {status.tasks.map((t) => (
               <li key={t.kind} className="row">
                 <div className="row-main">
                   <span className="row-title">
-                    {t.label}
-                    <StatusPill tone="muted">{t.interval}</StatusPill>
+                    {t.label}{' '}
                     {t.running > 0 ? <StatusPill tone="warn">Running</StatusPill>
                       : t.queued > 0 ? <StatusPill tone="info">Queued</StatusPill>
-                      : t.lastError ? <StatusPill tone="bad">Failed</StatusPill> : null}
+                      : t.lastError ? <StatusPill tone="bad">Failed</StatusPill>
+                      : t.lastFinishedAt ? <StatusPill tone="ok">Finished</StatusPill>
+                      : <StatusPill tone="muted">Not run yet</StatusPill>}
                   </span>
                   <small className="muted row-sub">{t.description}</small>
-                  <small className={t.lastError ? 's-problem' : t.running > 0 ? 's-wanted' : 'muted'}>
-                    {t.running > 0 ? 'Running now…'
-                      : t.queued > 0 ? 'Queued to run'
-                      : t.lastError ? `Last run failed: ${t.lastError}`
-                      : t.lastFinishedAt ? `Last finished ${ago(t.lastFinishedAt)}`
-                      : 'Not run yet'}
+                  <small className={t.lastError && t.running === 0 && t.queued === 0 ? 's-problem' : 'muted'}>
+                    {t.interval}
+                    {t.running > 0 || t.queued > 0 ? ''
+                      : t.lastError ? ` · last run failed: ${t.lastError}`
+                      : t.lastFinishedAt ? ` · last finished ${ago(t.lastFinishedAt)}`
+                      : ''}
                   </small>
                 </div>
                 <div className="row-actions">
                   <button
-                    className="pill pill-glass"
+                    type="button"
+                    className="pill pill-glass pill-sm"
                     disabled={runningTask === t.kind || t.running > 0}
                     onClick={() => void runTask(t)}
                   >
@@ -801,60 +735,48 @@ export function SystemHealthPanel() {
           </ul>
         )}
       </Panel>
+
       <Panel
         title="Live logs"
-        lede="Real-time server activity, warnings, and background job errors — tokens and API keys are automatically redacted."
+        lede="What the server is doing right now, with tokens and API keys removed."
         actions={
           <button type="button" className="pill pill-glass" onClick={reloadLogs}>Refresh</button>
         }
       >
-        <div className="settings-stack">
-          <div className="log-toolbar">
-            <div className="chips" role="group" aria-label="Log level">
-              {(['all', 'info', 'warn', 'error'] as const).map((lvl) => (
-                <button key={lvl} type="button" aria-pressed={logLevel === lvl} onClick={() => setLogLevel(lvl)}>
-                  {lvl === 'all' ? 'All' : lvl === 'warn' ? 'Warnings' : lvl === 'error' ? 'Errors' : 'Info'}
-                </button>
-              ))}
-            </div>
-            <input
-              type="search"
-              placeholder="Filter logs by source or message…"
-              aria-label="Filter logs"
-              value={logQ}
-              onChange={(e) => setLogQ(e.target.value)}
-            />
-          </div>
-          {logsError && !logsRes ? (
-            <div className="callout callout-bad">
-              <span className="s-problem">Couldn’t load live logs: {logsError}</span>
-              <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadLogs()}>Retry</button>
-            </div>
-          ) : !logsRes ? <p className="muted">Loading live logs…</p> : (
-            <>
-              {logsError && (
-                <div className="callout callout-warn">
-                  <span className="s-wanted">Showing stale logs — refresh failed: {logsError}</span>
-                  <button type="button" className="pill pill-glass pill-sm" onClick={() => void reloadLogs()}>Retry</button>
-                </div>
-              )}
-              {logsRes.entries.length === 0 ? (
-                <div className="settings-empty"><p>No log entries match this filter yet.</p></div>
-              ) : (
-                <div className="log-console" role="log" aria-live="polite">
-                  {logsRes.entries.map((entry) => (
-                    <div key={entry.id} className={`log-line log-${entry.level}`}>
-                      <time dateTime={entry.at}>{new Date(entry.at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
-                      <span className={`log-lvl log-lvl-${entry.level}`}>{entry.level.toUpperCase()}</span>
-                      <span className="log-src">{entry.source}</span>
-                      <span className="log-msg">{entry.message}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
+        <div className="settings-list">
+          <SettingRow
+            label="Level"
+            hint="Show every entry, or only one kind."
+            control={(ids) => (
+              <select {...ids} value={logLevel} onChange={(e) => setLogLevel(e.target.value as typeof logLevel)}>
+                <option value="all">All</option>
+                <option value="info">Info</option>
+                <option value="warn">Warnings</option>
+                <option value="error">Errors</option>
+              </select>
+            )}
+          />
+          <SettingRow
+            label="Filter"
+            hint="Matches the source or the message."
+            control={(ids) => <input {...ids} type="search" placeholder="import" value={logQ} onChange={(e) => setLogQ(e.target.value)} />}
+          />
         </div>
+        {logsError && <LoadError what={logsRes ? 'the latest log entries' : 'the logs'} error={logsError} retry={reloadLogs} />}
+        {!logsRes ? (!logsError && <p className="settings-note">Loading logs…</p>) : logsRes.entries.length === 0 ? (
+          <Empty>{logLevel !== 'all' || logQ.trim() ? 'No log entries match this filter.' : 'Nothing has been logged yet.'}</Empty>
+        ) : (
+          <div className="log-console" role="log" aria-live="polite">
+            {logsRes.entries.map((entry) => (
+              <div key={entry.id} className={`log-line log-${entry.level}`}>
+                <time dateTime={entry.at}>{new Date(entry.at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
+                <span className={`log-lvl log-lvl-${entry.level}`}>{entry.level.toUpperCase()}</span>
+                <span className="log-src">{entry.source}</span>
+                <span className="log-msg">{entry.message}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </Panel>
 
       <MuseIdCoveragePanel />
@@ -862,6 +784,27 @@ export function SystemHealthPanel() {
       <AggregatorOpsPanel />
     </>
   );
+}
+
+const severityWord = (s: IntegrationDiag['severity']) => (s === 'error' ? 'Error' : s === 'warning' ? 'Warning' : 'Note');
+
+function DiagCallouts({ items }: { items: IntegrationDiag[] }) {
+  return items.map((d, i) => (
+    <div key={`${d.code}-${i}`} className={`callout${d.severity === 'error' ? ' callout-bad' : d.severity === 'warning' ? ' callout-warn' : ''}`}>
+      <strong>{severityWord(d.severity)}: {d.title}</strong>
+      <small className="muted">{d.detail}</small>
+      {d.suggestion && <small>{d.suggestion}</small>}
+    </div>
+  ));
+}
+
+function DiagLines({ items }: { items: IntegrationDiag[] }) {
+  return items.map((d, i) => (
+    <small key={`${d.code}-${i}`} className="muted">
+      <strong className={d.severity === 'error' ? 's-problem' : d.severity === 'warning' ? 's-wanted' : undefined}>{severityWord(d.severity)}: {d.title}</strong>{' '}
+      {d.detail}{d.suggestion ? ` ${d.suggestion}` : ''}
+    </small>
+  ));
 }
 
 type QuotaBucketRow = {
@@ -955,10 +898,12 @@ type MuseIdStatsPayload = {
 };
 
 const MUSE_KIND_LABELS = ['movies', 'TV shows', 'artists', 'albums'] as const;
+const MUSE_ID_LEDE = 'How much of your library is linked to a MuseID, the permanent ID Muse 360 shares with Plex, Jellyfin and .nfo files.';
 
 function MuseIdCoveragePanel() {
   const [data, setData] = useState<MuseIdStatsPayload>();
   const [busy, setBusy] = useState<'link' | 'nfo' | null>(null);
+  const [loadError, setLoadError] = useState<string>();
   const inFlightRef = useRef(false);
   const pendingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -972,9 +917,10 @@ function MuseIdCoveragePanel() {
     inFlightRef.current = true;
     try {
       const next = await api<MuseIdStatsPayload>('/system/muse-id/stats');
-      if (mountedRef.current) setData(next);
-    } catch {
+      if (mountedRef.current) { setData(next); setLoadError(undefined); }
+    } catch (e) {
       // keep last known stats on transient UI poll errors
+      if (mountedRef.current) setLoadError((e as Error).message);
     } finally {
       inFlightRef.current = false;
       if (mountedRef.current && pendingRef.current) {
@@ -1023,7 +969,13 @@ function MuseIdCoveragePanel() {
     };
   }, [linkRunning, fetchStats]);
 
-  if (!data) return null;
+  if (!data) {
+    return loadError ? (
+      <Panel title="MuseID coverage" lede={MUSE_ID_LEDE}>
+        <LoadError what="MuseID coverage" error={loadError} retry={() => void fetchStats()} />
+      </Panel>
+    ) : null;
+  }
 
   const linkAll = async () => {
     setBusy('link');
@@ -1043,12 +995,12 @@ function MuseIdCoveragePanel() {
       } else if (jobStatus === 'interrupted') {
         toast(res.linkJob?.error ?? 'MuseID linking was interrupted by a temporary aggregator error. Try again shortly.');
       } else if (res.backgroundQueued) {
-        toast(`Started full zero-quota MuseID sweep (${res.linked.toLocaleString()} linked so far; continuing in background across all titles & episodes).`);
+        toast(`Linking the whole library to MuseIDs. ${res.linked.toLocaleString()} linked so far, and the rest continues in the background.`);
       } else if (res.linked > 0 || (res.episodesLinked ?? 0) > 0) {
         const parts: string[] = [];
         if (res.linked > 0) parts.push(`${res.linked.toLocaleString()} titles`);
         if ((res.episodesLinked ?? 0) > 0) parts.push(`${res.episodesLinked!.toLocaleString()} episodes`);
-        toast(`Linked ${parts.join(' and ')} to canonical MuseIDs (zero upstream quota).`);
+        toast(`Linked ${parts.join(' and ')} to MuseIDs.`);
       } else if (jobStatus === 'done' || res.linkJob?.phase === 'done') {
         toast('All cached MuseID matches are already linked.');
       } else {
@@ -1088,65 +1040,65 @@ function MuseIdCoveragePanel() {
   const linkUnconfigured = Boolean(lj && lj.status === 'unconfigured');
   const linkProgressLabel = lj?.running
     ? lj.phase === 'episodes'
-      ? `Linking episodes in background (${lj.episodesLinked.toLocaleString()} episodes linked across ${lj.seriesChecked.toLocaleString()} shows…)`
-      : `Linking ${MUSE_KIND_LABELS[lj.kindIndex] ?? 'library'} in background (${lj.worksLinked.toLocaleString()} linked / ${lj.worksChecked.toLocaleString()} checked…)`
+      ? `Linking episodes in the background: ${lj.episodesLinked.toLocaleString()} linked across ${lj.seriesChecked.toLocaleString()} shows so far.`
+      : `Linking ${MUSE_KIND_LABELS[lj.kindIndex] ?? 'library'} in the background: ${lj.worksLinked.toLocaleString()} linked of ${lj.worksChecked.toLocaleString()} checked so far.`
     : linkInterrupted
-      ? `Last sweep was interrupted (${lj?.error ?? 'aggregator unavailable'}). Click “Link library (zero-quota)” to retry.`
+      ? `The last run was interrupted (${lj?.error ?? 'aggregator unavailable'}). Choose “Link library” to try again.`
       : linkUnconfigured
         ? (lj?.error ?? 'Cloud metadata aggregator is not configured.')
         : null;
 
   return (
     <Panel
-      title="Canonical MuseID coverage"
-      lede="Permanent provider-independent IDs shared across Muse 360, Jellyfin, Plex, and .nfo sidecars. Linking uses zero upstream API quota."
+      title="MuseID coverage"
+      lede={MUSE_ID_LEDE}
       badge={
         <StatusPill tone={linkRunning ? 'info' : linkInterrupted ? 'warn' : linkUnconfigured ? 'muted' : tone}>
           {linkRunning
-            ? 'Linking in background…'
+            ? 'Linking'
             : linkInterrupted
-              ? 'Sweep interrupted'
+              ? 'Interrupted'
               : linkUnconfigured
-                ? 'Aggregator unconfigured'
+                ? 'Aggregator not set up'
                 : data.overall.total > 0
-                  ? `${data.overall.percent}% linked (${data.overall.linked.toLocaleString()} / ${data.overall.total.toLocaleString()})`
-                  : 'No items yet'}
+                  ? `${data.overall.percent}% linked`
+                  : 'No titles yet'}
         </StatusPill>
       }
       actions={
-        <div className="toolbar">
+        <>
           <button type="button" className="pill pill-white" disabled={busy !== null || linkRunning} onClick={() => void linkAll()}>
-            {busy === 'link' || linkRunning ? 'Linking…' : 'Link library (zero-quota)'}
+            {busy === 'link' || linkRunning ? 'Linking…' : 'Link library'}
           </button>
           <button type="button" className="pill pill-glass" disabled={busy !== null} onClick={() => void exportNfo()}>
-            {busy === 'nfo' ? 'Exporting…' : 'Export .nfo sidecars'}
+            {busy === 'nfo' ? 'Writing…' : 'Write .nfo files'}
           </button>
-        </div>
+        </>
       }
     >
-      {linkProgressLabel && (
-        <p className={linkInterrupted ? 's-wanted' : 'muted'} style={{ marginTop: 0, marginBottom: '0.75rem', fontSize: '0.85rem' }}>
-          {linkProgressLabel}
-        </p>
-      )}
-      <div className="settings-stack">
-        {rows.map(({ key, label, stat }) => (
-          <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', fontSize: '0.88rem' }}>
-              <span>{label}</span>
-              <span className="muted" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                {stat.total > 0 ? `${stat.linked.toLocaleString()} / ${stat.total.toLocaleString()} (${stat.percent}%)` : '—'}
-              </span>
-            </div>
-            <div className="meter">
-              <span style={{ width: `${stat.total > 0 ? Math.min(100, stat.percent) : 0}%` }} />
-            </div>
-          </div>
-        ))}
-      </div>
+      {linkProgressLabel && <p className="settings-note">{linkProgressLabel}</p>}
+      <table className="data disk-table">
+        <thead><tr><th>Type</th><th>Linked</th><th className="num">Titles</th><th className="num">Share</th></tr></thead>
+        <tbody>
+          {rows.map(({ key, label, stat }) => (
+            <tr key={key}>
+              <td>{label}</td>
+              <td>
+                <div className="meter" role="progressbar" aria-label={`${label} linked`} aria-valuenow={stat.total > 0 ? Math.min(100, stat.percent) : 0} aria-valuemin={0} aria-valuemax={100}>
+                  <span style={{ width: `${stat.total > 0 ? Math.min(100, stat.percent) : 0}%` }} />
+                </div>
+              </td>
+              <td className="num">{stat.total > 0 ? `${stat.linked.toLocaleString()} of ${stat.total.toLocaleString()}` : 'None yet'}</td>
+              <td className="num muted">{stat.total > 0 ? `${stat.percent}%` : ''}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </Panel>
   );
 }
+
+const AGGREGATOR_LEDE = 'Daily request limits, cache size and health of the shared metadata aggregator.';
 
 function AggregatorOpsPanel() {
   const { data, error, reload } = useApi<AggStatsPayload>('/system/aggregator');
@@ -1158,12 +1110,8 @@ function AggregatorOpsPanel() {
   const [showAllQuotas, setShowAllQuotas] = useState(false);
   if (error) {
     return (
-      <Panel
-        title="Cloud metadata cache"
-        lede="Live upstream API quotas, cache telemetry, and refresh triggers for the shared MUSE aggregator."
-        actions={<button type="button" className="pill pill-glass" onClick={reload}>Retry</button>}
-      >
-        <p className="s-problem">Couldn’t load aggregator stats: {error}</p>
+      <Panel title="Cloud metadata cache" lede={AGGREGATOR_LEDE}>
+        <LoadError what="the cloud metadata cache" error={error} retry={reload} />
       </Panel>
     );
   }
@@ -1225,7 +1173,7 @@ function AggregatorOpsPanel() {
         json: { directImages: next },
       });
       configureImageCdn({ enabled: res.directImages, aggregatorUrl: res.aggregatorUrl });
-      toast(next ? 'Direct edge image delivery enabled.' : 'Switched back to local MUSE image proxy.');
+      toast(next ? 'Images now load straight from the CDN.' : 'Images now pass through this server.');
       reload();
     } catch (e) {
       toast((e as Error).message);
@@ -1237,137 +1185,99 @@ function AggregatorOpsPanel() {
   return (
     <Panel
       title="Cloud metadata cache"
-      lede="Live upstream API quotas, store-once cache telemetry, R2 edge mirroring, and health flags for the shared MUSE aggregator."
+      lede={AGGREGATOR_LEDE}
       badge={s
         ? healthFlags.length > 0
-          ? <StatusPill tone="bad">Degraded ({healthFlags.length} {healthFlags.length === 1 ? 'flag' : 'flags'})</StatusPill>
-          : <StatusPill tone="ok">{s.installs.active7d} active installs (7d)</StatusPill>
+          ? <StatusPill tone="bad">{healthFlags.length} {healthFlags.length === 1 ? 'problem' : 'problems'}</StatusPill>
+          : <StatusPill tone="ok">{s.installs.active7d} installs active this week</StatusPill>
         : data.statsError
           ? <StatusPill tone="warn">Stats unavailable{data.quotas ? ` · ${data.quotas.day}` : ''}</StatusPill>
           : data.quotas
             ? <StatusPill tone="ok">Connected · {data.quotas.day}</StatusPill>
             : undefined}
-      actions={s ? (
-        <div className="toolbar">
-          <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('music')}>{busy === 'music' ? 'Refreshing…' : 'Refresh music'}</button>
-          <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('lists')}>{busy === 'lists' ? 'Refreshing…' : 'Refresh lists'}</button>
-          <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('packs')}>{busy === 'packs' ? 'Syncing…' : 'Sync TRaSH packs'}</button>
-          <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('hygiene')}>{busy === 'hygiene' ? 'Pruning…' : 'Prune cold cache'}</button>
-          {s.r2?.enabled && <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('r2')}>{busy === 'r2' ? 'Mirroring…' : 'Backfill R2'}</button>}
-          {s.r2?.enabled && <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('art')}>{busy === 'art' ? 'Warming…' : 'Warm R2 art'}</button>}
-          {s.r2?.enabled && <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('evict')}>{busy === 'evict' ? 'Evicting…' : 'Evict mirrored PVC'}</button>}
-          <button className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void sendDigest()}>{busy === 'digest' ? 'Sending…' : 'Send Discord digest'}</button>
-        </div>
-      ) : (
-        <button type="button" className="pill pill-glass" onClick={reload}>Refresh</button>
-      )}
+      actions={s ? undefined : <button type="button" className="pill pill-glass" onClick={reload}>Refresh</button>}
     >
       {!s && data.statsError && (
-        <div className="callout callout-warn" style={{ marginBottom: quotas.length > 0 ? '0.9rem' : 0 }}>
-          <span className="s-wanted">Admin stats and controls are unavailable: {data.statsError}</span>
+        <div className="callout callout-warn">
+          <strong>Stats and controls are unavailable</strong>
+          <small className="muted">{data.statsError}</small>
         </div>
       )}
 
       {healthFlags.length > 0 && (
-        <div className="callout callout-bad" style={{ marginBottom: '0.9rem', display: 'grid', gap: '0.35rem' }}>
-          <strong className="s-problem">Active aggregator health flags</strong>
+        <div className="callout callout-bad">
+          <strong>Problems the aggregator reports</strong>
           {healthFlags.map((f) => (
-            <div key={f.flag} style={{ fontSize: 13 }}>
-              <code>{f.flag}</code> — {f.message} <span className="muted">({ago(f.since)})</span>
-            </div>
+            <small key={f.flag}><code>{f.flag}</code> {f.message} <span className="muted">(since {ago(f.since)})</span></small>
           ))}
         </div>
       )}
 
       {s && (
-        <div className="stat-strip" style={{ marginBottom: '0.9rem' }}>
-          <div className="stat-tile"><strong>{totalCacheRows.toLocaleString()}</strong><small>Cached records ({bytes(totalCacheBytes)})</small></div>
-          <div className="stat-tile"><strong>{s.images.files.toLocaleString()}</strong><small>Cached images ({bytes(s.images.bytes)})</small></div>
-          <div className="stat-tile"><strong>{portraits.toLocaleString()}</strong><small>Artist portraits</small></div>
-          <div className="stat-tile">
-            <strong>{s.r2?.enabled ? `${(s.r2.totalObjects ?? s.r2.mirrored ?? 0).toLocaleString()} on R2` : 'Local PVC'}</strong>
-            <small>
+        <dl className="kpi-grid">
+          <div className="kpi-card"><dt>Cached records ({bytes(totalCacheBytes)})</dt><dd>{totalCacheRows.toLocaleString()}</dd></div>
+          <div className="kpi-card"><dt>Cached images ({bytes(s.images.bytes)})</dt><dd>{s.images.files.toLocaleString()}</dd></div>
+          <div className="kpi-card"><dt>Artist portraits</dt><dd>{portraits.toLocaleString()}</dd></div>
+          <div className="kpi-card">
+            <dt>
               {s.r2?.enabled
                 ? [
+                    'Images on R2',
                     s.r2.totalBytes ? bytes(s.r2.totalBytes) : null,
-                    typeof s.r2.mirroredLast24h === 'number' && s.r2.mirroredLast24h > 0 ? `+${s.r2.mirroredLast24h} (24h)` : null,
-                    s.r2.publicUrl ? s.r2.publicUrl.replace(/^https?:\/\//, '') : 'R2 edge tier',
+                    typeof s.r2.mirroredLast24h === 'number' && s.r2.mirroredLast24h > 0 ? `${s.r2.mirroredLast24h} added in 24 hours` : null,
+                    s.r2.publicUrl ? s.r2.publicUrl.replace(/^https?:\/\//, '') : null,
                   ].filter(Boolean).join(' · ')
-                : 'Image edge tier'}
-            </small>
+                : 'Image storage'}
+            </dt>
+            <dd>{s.r2?.enabled ? (s.r2.totalObjects ?? s.r2.mirrored ?? 0).toLocaleString() : 'Local disk'}</dd>
           </div>
           {s.backups?.latest && (
-            <div className="stat-tile">
-              <strong className={s.backups.latest.status === 'ok' ? 's-available' : 's-problem'}>
-                {s.backups.latest.status === 'ok' ? bytes(s.backups.latest.bytes) : 'Backup failed'}
-              </strong>
-              <small>R2 backup · {ago(s.backups.latest.at)}{s.r2?.backupLifecycleDays ? ` · ${s.r2.backupLifecycleDays}d retention` : ''}</small>
+            <div className="kpi-card">
+              <dt>Last R2 backup · {ago(s.backups.latest.at)}{s.r2?.backupLifecycleDays ? ` · kept ${s.r2.backupLifecycleDays} days` : ''}</dt>
+              <dd className={s.backups.latest.status === 'ok' ? undefined : 's-problem'}>
+                {s.backups.latest.status === 'ok' ? bytes(s.backups.latest.bytes) : 'Failed'}
+              </dd>
             </div>
           )}
-          {s.hygiene && <div className="stat-tile"><strong>{s.hygiene.hotRows7d.toLocaleString()}</strong><small>Hot rows (7d) · {s.hygiene.coldRows180d} cold</small></div>}
+          {s.hygiene && (
+            <div className="kpi-card">
+              <dt>Records read this week · {s.hygiene.coldRows180d.toLocaleString()} unread for 180 days</dt>
+              <dd>{s.hygiene.hotRows7d.toLocaleString()}</dd>
+            </div>
+          )}
           {s.errors && (
-            <div className="stat-tile">
-              <strong className={s.errors.lastHour > 0 ? 's-problem' : 's-available'}>{s.errors.lastHour}</strong>
-              <small>Errors (1h) · {s.errors.total} total</small>
+            <div className="kpi-card">
+              <dt>Errors in the last hour · {s.errors.total.toLocaleString()} in total</dt>
+              <dd className={s.errors.lastHour > 0 ? 's-problem' : undefined}>{s.errors.lastHour}</dd>
             </div>
           )}
-        </div>
+        </dl>
       )}
 
       {s?.r2?.enabled && s.r2.byType && Object.keys(s.r2.byType).length > 0 && (
-        <div className="panel-sub" style={{ marginBottom: '0.9rem' }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', alignItems: 'center' }}>
-            <span className="sub-label" style={{ margin: 0 }}>R2 edge bucket ({s.r2.bucket ?? 'muse-art'})</span>
-            {Object.entries(s.r2.byType).map(([mime, info]) => (
-              <StatusPill key={mime} tone={mime === 'image/webp' ? 'ok' : 'muted'}>
-                {mime.replace('image/', '').toUpperCase()}: {info.objects.toLocaleString()} ({bytes(info.bytes)})
-              </StatusPill>
-            ))}
-            {s.r2.webpOptimize && (
-              <StatusPill tone="ok">
-                WebP auto-opt{s.r2.webpSavedBytes ? ` · saved ${bytes(s.r2.webpSavedBytes)}` : ''}
-              </StatusPill>
-            )}
-          </div>
-        </div>
+        <p className="settings-note">
+          R2 bucket {s.r2.bucket ?? 'muse-art'} holds{' '}
+          {Object.entries(s.r2.byType).map(([mime, info]) => `${info.objects.toLocaleString()} ${mime.replace('image/', '').toUpperCase()} (${bytes(info.bytes)})`).join(', ')}.
+          {s.r2.webpOptimize ? ` Images are converted to WebP${s.r2.webpSavedBytes ? `, which has saved ${bytes(s.r2.webpSavedBytes)}` : ''}.` : ''}
+        </p>
       )}
 
       {data.aggregatorUrl && (
-        <div className="panel-sub" style={{ marginBottom: '0.9rem' }}>
-          <ul className="rows">
-            <li className="row">
-              <div className="row-main">
-                <span className="row-title">
-                  Direct edge image delivery{' '}
-                  <StatusPill tone={data.directImages ? 'ok' : 'muted'}>
-                    {data.directImages ? 'Direct CDN' : 'Local proxy'}
-                  </StatusPill>
-                </span>
-                <small className="muted row-sub">
-                  Load posters, backdrops, and album covers straight from{' '}
-                  <code>{s?.r2?.publicUrl ? s.r2.publicUrl.replace(/^https?:\/\//, '') : data.aggregatorUrl.replace(/^https?:\/\//, '')}</code>{' '}
-                  instead of proxying image bytes through this MUSE server.
-                </small>
-              </div>
-              <div className="row-actions">
-                <button
-                  type="button"
-                  className={`pill ${data.directImages ? 'pill-white' : 'pill-glass'} pill-sm`}
-                  disabled={busy === 'directImages'}
-                  onClick={() => void toggleDirectImages(!data.directImages)}
-                >
-                  {busy === 'directImages' ? 'Saving…' : data.directImages ? 'Use local proxy' : 'Enable direct CDN'}
-                </button>
-              </div>
-            </li>
-          </ul>
+        <div className="settings-list">
+          <SettingSwitch
+            label="Load images straight from the CDN"
+            hint={<>Posters, backdrops and album covers come from <code>{s?.r2?.publicUrl ? s.r2.publicUrl.replace(/^https?:\/\//, '') : data.aggregatorUrl.replace(/^https?:\/\//, '')}</code> instead of passing through this server.</>}
+            checked={Boolean(data.directImages)}
+            disabled={busy === 'directImages'}
+            onChange={(on) => void toggleDirectImages(on)}
+          />
         </div>
       )}
 
       {recentErrors.length > 0 && (
-        <div className="panel-sub" style={{ marginBottom: '0.9rem' }}>
-          <h3 className="sub-label">Recent aggregator errors</h3>
-          <div className="log-console" role="log" style={{ maxHeight: 220 }}>
+        <>
+          <h4 className="settings-subhead">Recent errors</h4>
+          <div className="log-console" role="log">
             {recentErrors.slice(0, 15).map((err) => (
               <div key={err.id} className={`log-line log-${err.severity}`}>
                 <time dateTime={err.at}>{new Date(err.at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
@@ -1377,16 +1287,16 @@ function AggregatorOpsPanel() {
               </div>
             ))}
           </div>
-        </div>
+        </>
       )}
 
       {quotas.length > 0 && (
-        <div className="panel-sub" style={{ marginBottom: s ? '0.9rem' : 0 }}>
-          <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.5rem' }}>
-            <h3 className="sub-label" style={{ margin: 0 }}>Upstream API daily quotas ({data.quotas?.day} UTC)</h3>
+        <>
+          <div className="panel-sub-head">
+            <h4 className="settings-subhead">Daily request limits ({data.quotas?.day} UTC)</h4>
             {quotas.length > filteredQuotas.length && (
               <button type="button" className="link-btn" onClick={() => setShowAllQuotas((v) => !v)}>
-                {showAllQuotas ? 'Show active & strict only' : `Show all ${quotas.length} providers`}
+                {showAllQuotas ? 'Show only providers in use' : `Show all ${quotas.length} providers`}
               </button>
             )}
           </div>
@@ -1398,61 +1308,65 @@ function AggregatorOpsPanel() {
                     <span className="row-title">
                       <code>{b.bucket}</code>{' '}
                       <StatusPill tone={b.exhausted ? 'bad' : b.reserveOnly ? 'warn' : 'ok'}>
-                        {b.exhausted ? 'Exhausted' : b.reserveOnly ? 'SWR paused (80%+)' : `${b.pctUsed}%`}
+                        {b.exhausted ? 'Used up' : b.reserveOnly ? 'Nearly used up' : `${b.pctUsed}% used`}
                       </StatusPill>
                     </span>
                     <small className={b.exhausted ? 's-problem' : b.reserveOnly ? 's-wanted' : 'muted'}>
-                      {b.usedToday.toLocaleString()} / {b.dailyLimit.toLocaleString()} today
+                      {b.usedToday.toLocaleString()} of {b.dailyLimit.toLocaleString()} today
                     </small>
                   </div>
-                  <div className={b.exhausted ? 'meter meter-bad' : 'meter'} role="progressbar" aria-label={`${b.bucket} daily quota`} aria-valuenow={b.pctUsed} aria-valuemin={0} aria-valuemax={100}>
+                  <div className={b.exhausted ? 'meter meter-bad' : 'meter'} role="progressbar" aria-label={`${b.bucket} daily limit`} aria-valuenow={b.pctUsed} aria-valuemin={0} aria-valuemax={100}>
                     <span style={{ width: `${b.pctUsed}%` }} />
                   </div>
                   <small className="muted">
                     {b.publishedLimit} · {b.ttlPolicy}
-                    {b.cooldownUntil ? ` · cooling down until ${new Date(b.cooldownUntil).toLocaleTimeString()}` : ''}
+                    {b.reserveOnly && !b.exhausted ? ' · background refreshes are paused' : ''}
+                    {b.cooldownUntil ? ` · waiting until ${new Date(b.cooldownUntil).toLocaleTimeString()}` : ''}
                   </small>
                 </div>
               </li>
             ))}
           </ul>
-        </div>
+        </>
       )}
 
       {s && Object.keys(s.providers).length > 0 && (
-        <ul className="rows">
-          {Object.entries(s.providers).map(([p, v]) => (
-            <li key={p} className="row">
-              <div className="row-main">
-                <span className="row-title">{p}</span>
-                <small className="muted row-sub">{v.fresh} fresh · {v.stale} stale (SWR) · {v.miss} misses</small>
-              </div>
-              <div className="row-actions"><StatusPill tone={v.hitRate >= 0.7 ? 'ok' : 'muted'}>{Math.round(v.hitRate * 100)}% hit</StatusPill></div>
-            </li>
-          ))}
-        </ul>
+        <>
+          <h4 className="settings-subhead">Answers served from the cache</h4>
+          <ul className="rows">
+            {Object.entries(s.providers).map(([p, v]) => (
+              <li key={p} className="row">
+                <div className="row-main">
+                  <span className="row-title">{p}</span>
+                  <small className="muted row-sub">{v.fresh} fresh · {v.stale} out of date · {v.miss} not cached</small>
+                </div>
+                <StatusPill tone={v.hitRate >= 0.7 ? 'ok' : 'muted'}>{Math.round(v.hitRate * 100)}% from cache</StatusPill>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
 
       {s?.endpoints && s.endpoints.length > 0 && (
-        <div className="panel-sub" style={{ marginTop: '0.9rem' }}>
-          <h3 className="sub-label">Top aggregator endpoints</h3>
+        <>
+          <h4 className="settings-subhead">Busiest endpoints</h4>
           <ul className="rows">
             {s.endpoints.slice(0, 8).map((ep) => (
               <li key={ep.route} className="row">
                 <div className="row-main">
                   <span className="row-title"><code>{ep.route}</code></span>
-                  <small className="muted row-sub">{ep.requests.toLocaleString()} requests · {ep.avgMs}ms avg</small>
+                  <small className="muted row-sub">{ep.requests.toLocaleString()} requests · {ep.avgMs} ms on average</small>
                 </div>
-                {ep.errors5xx > 0 && <StatusPill tone="bad">{ep.errors5xx} 5xx</StatusPill>}
+                {ep.errors5xx > 0 && <StatusPill tone="bad">{ep.errors5xx} server {ep.errors5xx === 1 ? 'error' : 'errors'}</StatusPill>}
               </li>
             ))}
           </ul>
-        </div>
+        </>
       )}
 
       {installsData && (installsData.flagged.length > 0 || installsData.revoked.length > 0) && (
-        <div className="panel-sub" style={{ marginTop: '0.9rem' }}>
-          <h3 className="sub-label">Flagged &amp; revoked installs</h3>
+        <>
+          <h4 className="settings-subhead">Flagged and revoked installs</h4>
           <ul className="rows">
             {installsData.flagged.map((inst) => (
               <li key={`flag-${inst.id}`} className="row">
@@ -1468,7 +1382,7 @@ function AggregatorOpsPanel() {
                     {busy === `unflag:${inst.id}` ? 'Unflagging…' : 'Unflag'}
                   </button>
                   {!inst.revoked && (
-                    <button type="button" className="pill pill-glass pill-sm" disabled={Boolean(busy)} onClick={() => void manageInstall(inst.id, 'revoke')}>
+                    <button type="button" className="pill pill-glass pill-danger pill-sm" disabled={Boolean(busy)} onClick={() => void manageInstall(inst.id, 'revoke')}>
                       {busy === `revoke:${inst.id}` ? 'Revoking…' : 'Revoke'}
                     </button>
                   )}
@@ -1493,7 +1407,26 @@ function AggregatorOpsPanel() {
                 </li>
               ))}
           </ul>
-        </div>
+        </>
+      )}
+
+      {s && (
+        <>
+          <div className="settings-actions">
+            <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('music')}>{busy === 'music' ? 'Refreshing…' : 'Refresh music'}</button>
+            <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('lists')}>{busy === 'lists' ? 'Refreshing…' : 'Refresh lists'}</button>
+            <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('packs')}>{busy === 'packs' ? 'Syncing…' : 'Sync TRaSH packs'}</button>
+          </div>
+          <Advanced label="Maintenance">
+            <div className="toolbar">
+              <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('hygiene')}>{busy === 'hygiene' ? 'Removing…' : 'Remove old cache records'}</button>
+              {s.r2?.enabled && <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('r2')}>{busy === 'r2' ? 'Copying…' : 'Backfill R2'}</button>}
+              {s.r2?.enabled && <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('art')}>{busy === 'art' ? 'Warming…' : 'Warm R2 art'}</button>}
+              {s.r2?.enabled && <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void trigger('evict')}>{busy === 'evict' ? 'Evicting…' : 'Evict mirrored PVC'}</button>}
+              <button type="button" className="pill pill-glass" disabled={Boolean(busy)} onClick={() => void sendDigest()}>{busy === 'digest' ? 'Sending…' : 'Send Discord digest'}</button>
+            </div>
+          </Advanced>
+        </>
       )}
     </Panel>
   );

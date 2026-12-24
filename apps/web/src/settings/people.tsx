@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { api, useApi } from '../api.ts';
 import { useMe } from '../auth.tsx';
 import { toast } from '../library.ts';
-import { clean, CopyBox, Form, Panel, StatusPill } from '../settings-primitives.tsx';
+import { clean, CopyBox, Empty, Form, LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
 import { Face } from '../history.tsx';
 import { del } from './shared.ts';
 
@@ -32,7 +32,7 @@ function squareImage(file: File): Promise<string> {
 }
 
 export function People() {
-  const { data, reload } = useApi<UserRow[]>('/users');
+  const { data, error, reload } = useApi<UserRow[]>('/users');
   const { data: accounts } = useApi<Accounts>('/users/accounts');
   const { data: sharing, reload: reloadSharing } = useApi<Sharing>('/plex/sharing');
   const me = useMe();
@@ -54,20 +54,11 @@ export function People() {
     <>
     <Panel
       title="People" bare
-      lede="Everyone who can use Muse 360. Link each person to their Plex, Jellyfin or Emby account so their watch history and sign-in follow them."
-      actions={
-        <>
-          {accounts?.plex && <button className="pill pill-glass" onClick={() => importFrom('/users/import-plex', 'Plex')}>Add everyone from Plex</button>}
-          {accounts?.jellyfin && <button className="pill pill-glass" onClick={() => importFrom('/users/import-jellyfin', jfName)}>Add everyone from {jfName}</button>}
-          <button className="pill pill-white" onClick={() => setAdding((a) => !a)}>Add a person</button>
-        </>
-      }
+      lede="Everyone who can use Muse 360, and the Plex, Jellyfin or Emby account each person is linked to."
+      actions={<button className="pill pill-white" onClick={() => setAdding((a) => !a)}>Add a person</button>}
     >
       {adding && (
         <div className="settings-subcard">
-          <div className="subcard-head">
-            <strong>Add a person</strong>
-          </div>
           <Form submit="Add person" onCancel={() => setAdding(false)} fields={[{ name: 'username', label: 'Username', required: true }, { name: 'email', label: 'Email' }, { name: 'password', label: 'Password', type: 'password', hint: 'At least 8 characters. Leave empty if they’ll sign in with Plex, Jellyfin or Emby.' }]}
             onSubmit={async (v) => { await api('/users', { json: clean(v) }); setAdding(false); reload(); }} />
         </div>
@@ -78,10 +69,16 @@ export function People() {
             sharing={sharing?.available ? sharing : undefined} />)}
         </ul>
       ) : data ? (
-        <div className="settings-empty">
-          <p>No user accounts yet. Add a person or import everyone from Plex or Jellyfin.</p>
-        </div>
+        <Empty>No accounts yet. Add a person, or add everyone from Plex or Jellyfin.</Empty>
+      ) : error ? (
+        <LoadError what="people" error={error} retry={reload} />
       ) : null}
+      {(accounts?.plex || accounts?.jellyfin) && (
+        <div className="settings-actions">
+          {accounts.plex && <button className="pill pill-glass" onClick={() => importFrom('/users/import-plex', 'Plex')}>Add everyone from Plex</button>}
+          {accounts.jellyfin && <button className="pill pill-glass" onClick={() => importFrom('/users/import-jellyfin', jfName)}>Add everyone from {jfName}</button>}
+        </div>
+      )}
       <PlexLifecycle onChange={() => { reload(); reloadSharing(); }} />
     </Panel>
     <Invites sharing={sharing?.available ? sharing : undefined} onDone={reloadSharing} />
@@ -97,7 +94,7 @@ type RequestRuleRow = {
 };
 
 export function RequestRulesPanel({ people }: { people: UserRow[] }) {
-  const { data: rules, reload } = useApi<RequestRuleRow[]>('/request-rules');
+  const { data: rules, error, reload } = useApi<RequestRuleRow[]>('/request-rules');
   const { data: targets } = useApi<{ id: string; name: string }[]>('/quality/targets');
   const { data: roots } = useApi<{ id: string; path: string; kind: string }[]>('/root-folders');
   const [adding, setAdding] = useState(false);
@@ -145,78 +142,76 @@ export function RequestRulesPanel({ people }: { people: UserRow[] }) {
 
   const summary = (r: RequestRuleRow) => {
     const cond = [
-      r.mediaType ? r.mediaType.toUpperCase() : 'Any type',
+      r.mediaType ? { movie: 'Movies', tv: 'TV shows', music: 'Music' }[r.mediaType] : 'Any type',
       r.is4k === true ? '4K' : r.is4k === false ? 'Standard' : null,
       r.genres.length ? `Genres: ${r.genres.join(', ')}` : null,
-      r.languages.length ? `Lang: ${r.languages.join(', ')}` : null,
-      r.userIds.length ? `Users: ${r.userIds.map((id) => people.find((p) => p.id === id)?.username ?? id.slice(0, 6)).join(', ')}` : null,
+      r.languages.length ? `Languages: ${r.languages.join(', ')}` : null,
+      r.userIds.length ? `People: ${r.userIds.map((id) => people.find((p) => p.id === id)?.username ?? id.slice(0, 6)).join(', ')}` : null,
     ].filter(Boolean).join(' · ');
     const dest = [
       r.targetName && `Quality: ${r.targetName}`,
       r.rootFolderPath && `Folder: ${r.rootFolderPath}`,
-      r.autoApprove === true ? 'Auto-approve' : r.autoApprove === false ? 'Require approval' : null,
+      r.autoApprove === true ? 'Approved automatically' : r.autoApprove === false ? 'Needs approval' : null,
     ].filter(Boolean).join(' · ');
-    return `${cond} → ${dest || 'Default routing'}`;
+    return `${cond} → ${dest || 'Default quality and folder'}`;
   };
 
   return (
     <Panel
       title="Request routing rules"
-      lede="Automatically route incoming requests to a Quality Target, root folder, or approval mode based on media type, genre, language, or 4K flag."
+      lede="Send requests to a quality target, root folder or approval mode by media type, genre, language or resolution."
       actions={
         !adding && <button type="button" className="pill pill-glass" onClick={() => setAdding(true)}>Add a routing rule</button>
       }
     >
       {adding && (
         <div className="settings-subcard">
-          <div className="subcard-head">
-            <strong>New routing rule</strong>
-          </div>
-          <label className="stacked-field">
-            Rule name
-            <input aria-label="Rule name" placeholder="e.g. Anime → 1080p Anime folder" value={name} onChange={(e) => setName(e.target.value)} />
-          </label>
-          <div className="field-grid">
-            <label className="stacked-field">Media type
-              <select value={mediaType} onChange={(e) => setMediaType(e.target.value)}>
-                <option value="">Any media type</option>
-                <option value="movie">Movies</option>
-                <option value="tv">TV shows</option>
-                <option value="music">Music</option>
-              </select>
-            </label>
-            <label className="stacked-field">Resolution flag
-              <select value={is4k} onChange={(e) => setIs4k(e.target.value)}>
-                <option value="">Any</option>
-                <option value="true">4K requests only</option>
-                <option value="false">Standard (non-4K) only</option>
-              </select>
-            </label>
-            <label className="stacked-field">Genres (comma separated)
-              <input placeholder="Animation, Documentary" value={genres} onChange={(e) => setGenres(e.target.value)} />
-            </label>
-            <label className="stacked-field">Original languages (ISO code)
-              <input placeholder="ja, ko" value={languages} onChange={(e) => setLanguages(e.target.value)} />
-            </label>
-            <label className="stacked-field">Quality target
-              <select value={targetId} onChange={(e) => setTargetId(e.target.value)}>
-                <option value="">Default quality target</option>
-                {targets?.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-              </select>
-            </label>
-            <label className="stacked-field">Root folder
-              <select value={rootFolderId} onChange={(e) => setRootFolderId(e.target.value)}>
-                <option value="">Default root folder</option>
-                {roots?.map((r) => <option key={r.id} value={r.id}>{r.path} ({r.kind})</option>)}
-              </select>
-            </label>
-            <label className="stacked-field">Approval override
-              <select value={autoApprove} onChange={(e) => setAutoApprove(e.target.value)}>
-                <option value="">Use person’s role</option>
-                <option value="true">Auto-approve</option>
-                <option value="false">Always require approval</option>
-              </select>
-            </label>
+          <div className="settings-list">
+            <SettingRow label="Rule name"
+              control={(ids) => <input {...ids} placeholder="Anime to the anime folder" value={name} onChange={(e) => setName(e.target.value)} />} />
+            <SettingRow label="Media type"
+              control={(ids) => (
+                <select {...ids} value={mediaType} onChange={(e) => setMediaType(e.target.value)}>
+                  <option value="">Any media type</option>
+                  <option value="movie">Movies</option>
+                  <option value="tv">TV shows</option>
+                  <option value="music">Music</option>
+                </select>
+              )} />
+            <SettingRow label="Resolution"
+              control={(ids) => (
+                <select {...ids} value={is4k} onChange={(e) => setIs4k(e.target.value)}>
+                  <option value="">Any</option>
+                  <option value="true">4K requests only</option>
+                  <option value="false">Standard requests only</option>
+                </select>
+              )} />
+            <SettingRow label="Genres" hint="Separate several with commas."
+              control={(ids) => <input {...ids} placeholder="Animation, Documentary" value={genres} onChange={(e) => setGenres(e.target.value)} />} />
+            <SettingRow label="Original languages" hint="Two-letter language codes, separated with commas."
+              control={(ids) => <input {...ids} placeholder="ja, ko" value={languages} onChange={(e) => setLanguages(e.target.value)} />} />
+            <SettingRow label="Quality target"
+              control={(ids) => (
+                <select {...ids} value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+                  <option value="">Default quality target</option>
+                  {targets?.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+              )} />
+            <SettingRow label="Root folder"
+              control={(ids) => (
+                <select {...ids} value={rootFolderId} onChange={(e) => setRootFolderId(e.target.value)}>
+                  <option value="">Default root folder</option>
+                  {roots?.map((r) => <option key={r.id} value={r.id}>{r.path} ({r.kind})</option>)}
+                </select>
+              )} />
+            <SettingRow label="Approval"
+              control={(ids) => (
+                <select {...ids} value={autoApprove} onChange={(e) => setAutoApprove(e.target.value)}>
+                  <option value="">Use the person’s role</option>
+                  <option value="true">Approve automatically</option>
+                  <option value="false">Always ask for approval</option>
+                </select>
+              )} />
           </div>
           <div className="form-actions">
             <button type="button" className="pill pill-white" disabled={busy || !name.trim()} onClick={() => void create()}>{busy ? 'Saving…' : 'Save rule'}</button>
@@ -236,17 +231,17 @@ export function RequestRulesPanel({ people }: { people: UserRow[] }) {
                 <small className="muted">{summary(r)}</small>
               </div>
               <div className="row-actions">
-                <button type="button" className="pill pill-glass" onClick={() => void toggle(r)}>{r.enabled ? 'Pause' : 'Enable'}</button>
-                <button type="button" className="pill pill-glass pill-danger" onClick={() => del(`/request-rules/${r.id}`, r.name, reload)}>Remove</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void toggle(r)}>{r.enabled ? 'Pause' : 'Turn on'}</button>
+                <button type="button" className="pill pill-glass pill-sm pill-danger" onClick={() => del(`/request-rules/${r.id}`, r.name, reload)}>Remove</button>
               </div>
             </li>
           ))}
         </ul>
-      ) : (
-        <div className="settings-empty">
-          <p>No routing rules yet. All approved requests use your default quality target and root folder.</p>
-        </div>
-      )}
+      ) : rules ? (
+        <Empty>No routing rules yet. Requests use your default quality target and root folder.</Empty>
+      ) : error ? (
+        <LoadError what="routing rules" error={error} retry={reload} />
+      ) : null}
     </Panel>
   );
 }
@@ -267,16 +262,17 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
     const owner = (id: string) => people.find((p) => p[key] === id && p.id !== u.id);
     const current = u[key];
     return (
-      <label className="select-label">{label}
-        <select value={current ?? ''} onChange={(e) => {
-          const a = list.find((x) => x.id === e.target.value);
-          void patch({ [key]: a?.id ?? null, ...(a?.thumb && !u.avatar ? { avatar: a.thumb } : {}) });
-        }}>
-          <option value="">Not linked</option>
-          {current && !list.some((a) => a.id === current) && <option value={current}>Linked (not found on the server)</option>}
-          {list.map((a) => <option key={a.id} value={a.id} disabled={!!owner(a.id)}>{a.name}{owner(a.id) ? ` (${owner(a.id)!.username})` : ''}</option>)}
-        </select>
-      </label>
+      <SettingRow label={`${label} account`}
+        control={(ids) => (
+          <select {...ids} value={current ?? ''} onChange={(e) => {
+            const a = list.find((x) => x.id === e.target.value);
+            void patch({ [key]: a?.id ?? null, ...(a?.thumb && !u.avatar ? { avatar: a.thumb } : {}) });
+          }}>
+            <option value="">Not linked</option>
+            {current && !list.some((a) => a.id === current) && <option value={current}>Linked (not found on the server)</option>}
+            {list.map((a) => <option key={a.id} value={a.id} disabled={!!owner(a.id)}>{a.name}{owner(a.id) ? ` (${owner(a.id)!.username})` : ''}</option>)}
+          </select>
+        )} />
     );
   };
   return (
@@ -287,95 +283,87 @@ function Person({ u, you, open, toggle, people, accounts, jfName, patch, reload,
           <span className="row-title">{u.username}{you && <StatusPill tone="info">You</StatusPill>}</span>
           <small className="muted">{[u.email, signIns, `${u.requests} ${u.requests === 1 ? 'request' : 'requests'}`].filter(Boolean).join(' · ')}</small>
         </span>
-        <small className="muted member-role">{u.roles.includes('admin') ? 'Full control' : u.roles.length ? ROLES.filter(([r]) => u.roles.includes(r)).map(([, l]) => l).join(', ') : 'Can only browse'}</small>
+        <small className="muted member-role">{u.roles.includes('admin') ? 'Full control' : u.roles.length ? ROLES.filter(([r]) => u.roles.includes(r)).map(([, l], i) => (i ? l.replace(/^Can /, '').replace(/^./, (c) => c.toLowerCase()) : l)).join(', ') : 'Can only browse'}</small>
         <span className="member-chevron" aria-hidden>›</span>
       </button>
-      {open && <>
-      <section className="member-section">
-        <h4>Picture</h4>
-        <div className="toolbar">
-          <label className="pill pill-glass file-pick">Change picture
-            <input type="file" accept="image/*" aria-label={`Picture for ${u.username}`} onChange={async (e) => {
-              const file = e.target.files?.[0];
-              e.target.value = '';
-              if (file) await squareImage(file).then((avatar) => patch({ avatar })).catch((err: Error) => toast(err.message));
-            }} />
-          </label>
-          {u.avatar && <button className="pill pill-glass" onClick={() => patch({ avatar: null })}>Remove picture</button>}
-        </div>
-      </section>
-
-      <section className="member-section">
-        <h4>Linked accounts</h4>
-        {accounts && (accounts.plex || accounts.jellyfin) ? (
-          <div className="member-fields">
-            {accounts.plex && link('plexId', accounts.plex, 'Plex')}
-            {accounts.jellyfin && link('jellyfinId', accounts.jellyfin, jfName)}
+      {open && (
+        <div className="settings-stack">
+          <div className="settings-list">
+            <SettingRow label="Picture" hint="Shown beside their name."
+              control={(ids) => (
+                <>
+                  <label className="pill pill-glass pill-sm file-pick">Change picture
+                    <input {...ids} type="file" accept="image/*" aria-label={`Picture for ${u.username}`} onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (file) await squareImage(file).then((avatar) => patch({ avatar })).catch((err: Error) => toast(err.message));
+                    }} />
+                  </label>
+                  {u.avatar && <button type="button" className="pill pill-glass pill-sm" onClick={() => patch({ avatar: null })}>Remove picture</button>}
+                </>
+              )} />
+            {accounts?.plex && link('plexId', accounts.plex, 'Plex')}
+            {accounts?.jellyfin && link('jellyfinId', accounts.jellyfin, jfName)}
           </div>
-        ) : <small className="muted">Connect Plex, Jellyfin or Emby under Plex and Jellyfin to link accounts.</small>}
-      </section>
+          {!(accounts && (accounts.plex || accounts.jellyfin)) && <p className="settings-note">Connect Plex, Jellyfin or Emby under Plex and Jellyfin to link accounts.</p>}
 
-      {sharing && !you && (
-        <section className="member-section">
-          <h4>Plex libraries</h4>
-          <div className="member-roles">
-            {sharing.libraries.map((l) => (
-              <label key={l.key} className="switch small"><input type="checkbox" checked={!!share?.libraries.includes(l.key)} disabled={!share && !u.plexId && !u.email}
-                onChange={(e) => setLibraries(e.target.checked ? [...(share?.libraries ?? []), l.key] : (share?.libraries ?? []).filter((k) => k !== l.key))} /> <span>{l.title}</span></label>
+          {sharing && !you && (
+            <>
+              <h4 className="settings-subhead">Plex libraries</h4>
+              <p className="settings-note">
+                {share?.pending ? `Invited to ${sharing.server}; they haven’t accepted on Plex yet.`
+                  : share ? `Can see these on ${sharing.server}.`
+                  : u.plexId || u.email ? `${sharing.server} isn’t shared with them. Turn on a library to share it.`
+                  : 'Link their Plex account or add their email to share your Plex server with them.'}
+              </p>
+              <div className="settings-list">
+                {sharing.libraries.map((l) => (
+                  <SettingSwitch key={l.key} label={l.title} checked={!!share?.libraries.includes(l.key)} disabled={!share && !u.plexId && !u.email}
+                    onChange={(on) => void setLibraries(on ? [...(share?.libraries ?? []), l.key] : (share?.libraries ?? []).filter((k) => k !== l.key))} />
+                ))}
+              </div>
+            </>
+          )}
+
+          <h4 className="settings-subhead">What they can do</h4>
+          <div className="settings-list">
+            {ROLES.map(([r, l]) => (
+              <SettingSwitch key={r} label={l} checked={u.roles.includes(r)} disabled={you && r === 'admin'} onChange={(on) => void patch({ roles: on ? [...u.roles, r] : u.roles.filter((x) => x !== r) })} />
             ))}
           </div>
-          <small className="muted">
-            {share?.pending ? `Invited to ${sharing.server}; they haven’t accepted on Plex yet.`
-              : share ? `Can see these on ${sharing.server}.`
-              : u.plexId || u.email ? `${sharing.server} isn’t shared with them. Tick a library to share it.`
-              : 'Link their Plex account or add their email to share your Plex server with them.'}
-          </small>
-        </section>
+
+          <h4 className="settings-subhead">Limits</h4>
+          <div className="settings-list">
+            <SettingRow label="Highest rating"
+              control={(ids) => (
+                <select {...ids} value={u.ratingCap ?? ''} onChange={(e) => patch({ ratingCap: e.target.value || null })}>
+                  <option value="">No limit</option>
+                  {['G', 'PG', 'PG-13', 'R', 'TV-Y7', 'TV-PG', 'TV-14'].map((r) => <option key={r}>{r}</option>)}
+                </select>
+              )} />
+            <SettingRow label="Movie requests"
+              control={(ids) => <span className="with-unit"><input {...ids} type="number" min={0} placeholder="No limit" defaultValue={u.quota.movie?.limit ?? ''} onBlur={(e) => patch({ quota: { ...u.quota, movie: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} /><span>per week</span></span>} />
+            <SettingRow label="Season requests"
+              control={(ids) => <span className="with-unit"><input {...ids} type="number" min={0} placeholder="No limit" defaultValue={u.quota.tv?.limit ?? ''} onBlur={(e) => patch({ quota: { ...u.quota, tv: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} /><span>per week</span></span>} />
+          </div>
+
+          {!you && <div className="settings-actions"><button type="button" className="pill pill-glass pill-danger" onClick={remove}>Remove {u.username}</button></div>}
+        </div>
       )}
-
-      <section className="member-section">
-        <h4>What they can do</h4>
-        <div className="member-roles">
-          {ROLES.map(([r, l]) => (
-            <label key={r} className="switch small"><input type="checkbox" checked={u.roles.includes(r)} disabled={you && r === 'admin'} onChange={(e) => patch({ roles: e.target.checked ? [...u.roles, r] : u.roles.filter((x) => x !== r) })} /> <span>{l}</span></label>
-          ))}
-        </div>
-      </section>
-
-      <section className="member-section">
-        <h4>Limits</h4>
-        <div className="member-fields">
-          <label className="select-label">Highest rating
-            <select value={u.ratingCap ?? ''} onChange={(e) => patch({ ratingCap: e.target.value || null })}>
-              <option value="">No limit</option>
-              {['G', 'PG', 'PG-13', 'R', 'TV-Y7', 'TV-PG', 'TV-14'].map((r) => <option key={r}>{r}</option>)}
-            </select>
-          </label>
-          <label className="select-label">Movies per week
-            <input type="number" min={0} placeholder="No limit" defaultValue={u.quota.movie?.limit ?? ''} onBlur={(e) => patch({ quota: { ...u.quota, movie: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} />
-          </label>
-          <label className="select-label">Seasons per week
-            <input type="number" min={0} placeholder="No limit" defaultValue={u.quota.tv?.limit ?? ''} onBlur={(e) => patch({ quota: { ...u.quota, tv: e.target.value ? { limit: Number(e.target.value), days: 7 } : undefined } })} />
-          </label>
-        </div>
-      </section>
-
-      {!you && <section className="member-section"><div className="toolbar"><button className="pill pill-glass pill-danger" onClick={remove}>Remove {u.username}</button></div></section>}
-      </>}
     </li>
   );
 }
 
 type InviteRow = { id: string; email: string | null; note: string | null; accessDays?: number | null; expiresAt: string; usedAt: string | null; usedBy: string | null };
 function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: true }>; onDone: () => void }) {
-  const { data, reload } = useApi<InviteRow[]>('/invites');
+  const { data, error, reload } = useApi<InviteRow[]>('/invites');
   const [link, setLink] = useState<string>();
   const [making, setMaking] = useState(false);
   const open = data?.filter((i) => !i.usedAt && new Date(i.expiresAt) > new Date()) ?? [];
   return (
     <Panel
       title="Invites"
-      lede="Send one-time invite links to friends or family — optionally pre-sharing Plex libraries and setting a guest trial expiration."
+      lede="One-time links that let someone create their own account, with Plex libraries shared if you choose."
       actions={
         !making && <button className="pill pill-glass" onClick={() => { setLink(undefined); setMaking(true); }}>Invite someone</button>
       }
@@ -389,14 +377,11 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
       )}
       {making && (
         <div className="settings-subcard">
-          <div className="subcard-head">
-            <strong>Create an invite</strong>
-          </div>
           <Form submit="Make invite link" onCancel={() => setMaking(false)} fields={[
             { name: 'note', label: 'Who it’s for', placeholder: 'Mum' },
             { name: 'email', label: 'Email', hint: sharing ? 'Optional, unless you share Plex libraries below: Plex sends its invite there.' : 'Optional. Saved on their account.' },
             { name: 'days', label: 'Link works for', type: 'select', options: [['7', '7 days'], ['1', '1 day'], ['30', '30 days']] },
-            { name: 'accessDays', label: 'Plex access expires after (optional guest trial)', type: 'number', unit: 'days', zero: 'Never', hint: 'Automatically unshares Plex when the trial ends.' },
+            { name: 'accessDays', label: 'Plex access ends after', type: 'number', unit: 'days', zero: 'Never', hint: 'Leave empty to keep sharing; otherwise Plex is unshared when the time is up.' },
             { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' },
             ...(sharing?.libraries.map((l, i) => ({ name: `plex:${l.key}`, label: `Share ${l.title} on Plex`, type: 'checkbox' as const, ...(i === 0 ? { group: `Share libraries on ${sharing.server}`, hint: `${sharing.server} is shared with them now; Plex emails them to accept.` } : {}) })) ?? []),
           ]}
@@ -422,15 +407,15 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
                 <small className="muted">{[i.email, i.accessDays ? `${i.accessDays}-day Plex access` : null, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(' · ')}</small>
               </div>
               <div className="row-actions">
-                <button className="pill pill-glass pill-danger" onClick={() => del(`/invites/${i.id}`, 'this invite', reload)}>Cancel</button>
+                <button type="button" className="pill pill-glass pill-sm pill-danger" onClick={() => del(`/invites/${i.id}`, 'this invite', reload)}>Cancel invite</button>
               </div>
             </li>
           ))}
         </ul>
-      ) : !making && !link ? (
-        <div className="settings-empty">
-          <p>No active invite links right now.</p>
-        </div>
+      ) : error && !data ? (
+        <LoadError what="invites" error={error} retry={reload} />
+      ) : data && !making && !link ? (
+        <Empty>No open invites. Choose Invite someone to make a link.</Empty>
       ) : null}
     </Panel>
   );
@@ -478,8 +463,8 @@ function PlexLifecycle({ onChange }: { onChange: () => void }) {
   return (
     <>
       {data.expiring.length > 0 && (
-        <div className="panel-sub">
-          <h3 className="sub-label">Expiring Plex shares</h3>
+        <>
+          <h4 className="settings-subhead">Plex access that ends soon</h4>
           <ul className="rows">
             {data.expiring.map((e) => (
               <li key={e.userId} className="row">
@@ -489,17 +474,17 @@ function PlexLifecycle({ onChange }: { onChange: () => void }) {
                   <small className="muted">Expires {new Date(e.expiresAt).toLocaleDateString()}{e.note ? ` · ${e.note}` : ''}</small>
                 </div>
                 <div className="row-actions">
-                  <button className="pill pill-glass" onClick={() => void extend(e.userId, e.expiresAt)}>+30 days</button>
-                  <button className="pill pill-glass" onClick={() => void clearExpiry(e.userId)}>Make permanent</button>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={() => void extend(e.userId, e.expiresAt)}>Add 30 days</button>
+                  <button type="button" className="pill pill-glass pill-sm" onClick={() => void clearExpiry(e.userId)}>Never end</button>
                 </div>
               </li>
             ))}
           </ul>
-        </div>
+        </>
       )}
       {data.inactive.length > 0 && (
-        <div className="panel-sub">
-          <h3 className="sub-label">Inactive Plex users ({data.inactiveDays}+ days)</h3>
+        <>
+          <h4 className="settings-subhead">Nothing watched on Plex in {data.inactiveDays} days</h4>
           <ul className="rows">
             {data.inactive.map((u) => (
               <li key={u.userId} className="row">
@@ -509,12 +494,12 @@ function PlexLifecycle({ onChange }: { onChange: () => void }) {
                   <small className="muted">{u.lastWatchedAt ? `Last watched ${new Date(u.lastWatchedAt).toLocaleDateString()}` : 'Never watched on Plex'}</small>
                 </div>
                 <div className="row-actions">
-                  <button className="pill pill-glass pill-danger" onClick={() => void unshare(u.userId, u.username)}>Unshare on Plex</button>
+                  <button type="button" className="pill pill-glass pill-sm pill-danger" onClick={() => void unshare(u.userId, u.username)}>Unshare on Plex</button>
                 </div>
               </li>
             ))}
           </ul>
-        </div>
+        </>
       )}
     </>
   );

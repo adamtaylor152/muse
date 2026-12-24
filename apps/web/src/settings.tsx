@@ -10,7 +10,7 @@ import { AutomationHooksPanel, ExternalAppsBridgePanel, HouseholdVotingPanel, Me
 import { ReleasePushPanel } from './naming-studio.tsx';
 import { QualityPacksAndDebuggerPanel } from './power-intelligence-panels.tsx';
 import { BacklogHunterPanel, Companion4kPanel, NewsletterStudioPanel } from './autonomy-ops-panels.tsx';
-import { RequestRulesAndSeasonPackPanel } from './movies-tv-power.tsx';
+import { HouseholdAlertsPanel, RequestRulesAndSeasonPackPanel } from './movies-tv-power.tsx';
 import { SmartHomePanel } from './smart-home-panel.tsx';
 import { AlexaSkillCard } from './music-alexa.tsx';
 import { GROUPS, isSection, PAGE, type SectionId, type SettingsPage } from './settings/pages.ts';
@@ -46,6 +46,12 @@ function Requests() {
   );
 }
 
+/** Household alerts and calendar feeds are an admin's to set up; everyone else sees only their own notifications. */
+function NotificationsPage() {
+  const admin = canDo(useMe(), 'admin');
+  return <><Notifications />{admin && <HouseholdAlertsPanel />}</>;
+}
+
 const BODY: Record<SectionId, () => ReactNode> = {
   folders: Folders,
   servers: Servers,
@@ -62,7 +68,7 @@ const BODY: Record<SectionId, () => ReactNode> = {
   people: People,
   requests: Requests,
   signin: SignInSettings,
-  notifications: Notifications,
+  notifications: NotificationsPage,
   newsletter: NewsletterStudioPanel,
   integrations: () => <><ExternalAppsBridgePanel /><ReleasePushPanel /><AutomationHooksPanel /></>,
   smarthome: () => <><SmartHomePanel /><AlexaSkillCard /></>,
@@ -189,12 +195,28 @@ export function Settings() {
     setSaveError(errors[0]);
     setSaving(false);
   };
+  // A row's "More" menu closes like any menu: on Escape, on a click elsewhere, and once you pick something from it.
+  useEffect(() => {
+    const close = (e: Event) => {
+      const inside = e.target instanceof Element ? e.target.closest('.row-more') : null;
+      const picked = e.target instanceof Element && e.target.closest('.row-more-menu button');
+      for (const d of document.querySelectorAll<HTMLDetailsElement>('.row-more[open]')) {
+        if (e.type === 'keydown' ? (e as KeyboardEvent).key === 'Escape' : d !== inside || picked) {
+          d.open = false;
+          if (e.type === 'keydown' && d === inside) d.querySelector('summary')?.focus();
+        }
+      }
+    };
+    document.addEventListener('click', close);
+    document.addEventListener('keydown', close);
+    return () => { document.removeEventListener('click', close); document.removeEventListener('keydown', close); };
+  }, []);
   const visibleGroups = GROUPS.map(([group, pages]) => [group, pages.filter((p: SettingsPage) => admin || p.member)] as const).filter(([, pages]) => pages.length > 0);
   // Only the admin's Notifications page has more than the one panel, and members see no admin panels anywhere.
   const jumps = admin && page.panels && page.panels.length > 2 ? page.panels : undefined;
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hits = words.length
-    ? searchIndex().filter((e) => (admin || PAGE[e.section].member) && words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12)
+    ? searchIndex().filter((e) => (admin || (PAGE[e.section].member && !e.admin)) && words.every((w) => e.label.toLowerCase().includes(w))).slice(0, 12)
     : undefined;
   const Body = BODY[section];
   return (

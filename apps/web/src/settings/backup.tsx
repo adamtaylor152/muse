@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { api, useApi } from '../api.ts';
 import { toast } from '../library.ts';
-import { Form, Panel } from '../settings-primitives.tsx';
+import { Form, LoadError, Panel } from '../settings-primitives.tsx';
 
 export function Backup() {
-  const { data, reload } = useApi<{ dir: string; keep: number }>('/settings/backup');
+  const { data, error, reload } = useApi<{ dir: string; keep: number }>('/settings/backup');
   const [busy, setBusy] = useState(false);
   const restore = async (file: File) => {
     if (!confirm(`Replace everything Muse 360 knows with the backup “${file.name}”? Muse 360 saves a copy of the current state first, so this can be reversed.`)) return;
@@ -21,11 +21,11 @@ export function Backup() {
       setBusy(false);
     }
   };
-  if (!data) return null;
+  if (!data) return error ? <Panel title="Backup" bare><LoadError what="backup settings" error={error} retry={reload} /></Panel> : null;
   return (
     <Panel
       title="Backup" bare
-      lede="Everything Muse 360 knows (library, history, settings and people) in one file. Your media files aren’t included."
+      lede="A backup holds your library, history, settings and people in one file, without the media files."
       actions={
         <>
           <a className="pill pill-white" href="api/backup" download>Download backup</a>
@@ -37,7 +37,7 @@ export function Backup() {
       }
     >
       <Form initial={{ dir: data.dir, keep: String(data.keep) }} fields={[
-        { group: 'Scheduled daily backups', name: 'dir', label: 'Back up every day to this folder', placeholder: '/backups/muse', mono: true, hint: 'Leave empty to turn daily backups off.' },
+        { group: 'Daily backups', name: 'dir', label: 'Folder for daily backups', placeholder: '/backups/muse', mono: true, hint: 'Leave empty to turn daily backups off.' },
         { name: 'keep', label: 'Keep the newest', type: 'number', unit: 'backups' },
       ]} onSubmit={async (v) => { await api('/settings/backup', { method: 'PUT', json: { dir: v.dir, keep: Number(v.keep) || 7 } }); toast('Saved.'); reload(); }} />
     </Panel>

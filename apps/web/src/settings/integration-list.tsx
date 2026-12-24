@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, bytes } from '../api.ts';
 import { toast } from '../library.ts';
-import { Form, fromForm, StatusPill, toForm, type Field } from '../settings-primitives.tsx';
+import { Empty, Form, fromForm, StatusPill, toForm, type Field } from '../settings-primitives.tsx';
 import { del } from './shared.ts';
 
 // ---------- Indexers and download clients ----------
@@ -124,14 +124,13 @@ export function DiagnosticCallouts({
     }
   };
   return (
-    <div style={{ display: 'grid', gap: '0.45rem', marginTop: '0.55rem' }}>
+    <div className="settings-stack">
       {diagnostics.map((d, idx) => (
         <div
           key={`${d.code}-${idx}`}
           className={`callout${d.severity === 'error' ? ' callout-bad' : d.severity === 'warning' ? ' callout-warn' : ''}`}
-          style={{ display: 'grid', gap: '0.25rem' }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+          <div className="toolbar">
             <StatusPill tone={d.severity === 'error' ? 'bad' : d.severity === 'warning' ? 'warn' : 'info'}>
               {d.severity === 'error' ? 'Error' : d.severity === 'warning' ? 'Warning' : 'Note'}
             </StatusPill>
@@ -140,10 +139,10 @@ export function DiagnosticCallouts({
           <small className="muted">{d.detail}</small>
           {d.suggestion && <small>{d.suggestion}</small>}
           {d.code === 'download-dir-unreadable' && suggestedDir?.suggestedMapping && (
-            <div style={{ marginTop: '0.2rem' }}>
+            <div className="toolbar">
               <button
                 type="button"
-                className="pill pill-white pill-sm"
+                className="pill pill-glass pill-sm"
                 disabled={mappingBusy === suggestedDir.suggestedMapping.remote}
                 onClick={() => void applySuggested(suggestedDir.suggestedMapping!)}
               >
@@ -216,7 +215,7 @@ export function IntegrationList({
     reload();
   };
   if (rows && !rows.length) {
-    return <div className="settings-empty"><p>{emptyText ?? 'None yet.'}</p></div>;
+    return <Empty>{emptyText ?? 'None yet.'}</Empty>;
   }
   return (
     <ul className="rows">
@@ -258,7 +257,7 @@ export function IntegrationList({
                 </small>
               )}
               {testRes && !testRes.ok && (
-                <div className="callout callout-bad" style={{ marginTop: '0.45rem' }}>
+                <div className="callout callout-bad">
                   <span className="s-problem">{testRes.error}</span>
                 </div>
               )}
@@ -274,28 +273,36 @@ export function IntegrationList({
             <div className="row-actions">
               {connEdit && (
                 <button
-                  className="pill pill-glass"
+                  className="pill pill-glass pill-sm"
                   aria-expanded={editing?.id === r.id && editing.tab === 'connection'}
                   onClick={() => setEditing(editing?.id === r.id && editing.tab === 'connection' ? null : { id: r.id, tab: 'connection' })}
                 >
                   Edit
                 </button>
               )}
-              {rowOptions && rowOptions.length > 0 && (
-                <button
-                  className="pill pill-glass"
-                  aria-expanded={editing?.id === r.id && editing.tab === 'options'}
-                  onClick={() => setEditing(editing?.id === r.id && editing.tab === 'options' ? null : { id: r.id, tab: 'options' })}
-                >
-                  Options
-                </button>
-              )}
-              {renderExtraActions?.(r)}
-              <button className="pill pill-glass" disabled={testingId === r.id} onClick={() => void test(r)}>
+              <button className="pill pill-glass pill-sm" disabled={testingId === r.id} onClick={() => void test(r)}>
                 {testingId === r.id ? 'Testing…' : 'Test'}
               </button>
-              <button className="pill pill-glass" onClick={() => void toggle(r)}>{r.enabled ? 'Pause' : 'Resume'}</button>
-              <button className="pill pill-glass pill-danger" onClick={() => del(`${base}/${r.id}`, r.name, reload)}>Remove</button>
+              <button className="pill pill-glass pill-sm" onClick={() => void toggle(r)}>{r.enabled ? 'Pause' : 'Resume'}</button>
+              <details className="row-more">
+                <summary className="pill pill-glass pill-sm">More</summary>
+                <div className="row-more-menu">
+                  {rowOptions && rowOptions.length > 0 && (
+                    <button
+                      className="pill pill-glass pill-sm"
+                      aria-expanded={editing?.id === r.id && editing.tab === 'options'}
+                      onClick={(e) => {
+                        e.currentTarget.closest('details')?.removeAttribute('open');
+                        setEditing(editing?.id === r.id && editing.tab === 'options' ? null : { id: r.id, tab: 'options' });
+                      }}
+                    >
+                      Options
+                    </button>
+                  )}
+                  {renderExtraActions?.(r)}
+                  <button className="pill pill-glass pill-sm pill-danger" onClick={() => del(`${base}/${r.id}`, r.name, reload)}>Remove</button>
+                </div>
+              </details>
             </div>
             {connEdit && editing?.id === r.id && editing.tab === 'connection' && (
               <div className="row-detail">

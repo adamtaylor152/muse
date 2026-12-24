@@ -1,8 +1,8 @@
 import { Link } from '@tanstack/react-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { api, useApi } from '../api.ts';
 import { toast } from '../library.ts';
-import { clean, Form, Panel, StatusPill, type Field } from '../settings-primitives.tsx';
+import { clean, Empty, Form, LoadError, Panel, StatusPill, type Field } from '../settings-primitives.tsx';
 import { type ClientDiagnostic } from './integration-list.tsx';
 import { ConfigPanel } from './config.tsx';
 import { DiagnosticCallouts } from './integration-list.tsx';
@@ -14,15 +14,15 @@ import { type IntegrationTestRes } from './integration-list.tsx';
 import { safeHost } from './integration-list.tsx';
 
 const CLIENT_OPTION_FIELDS: Field[] = [
-  { name: 'priority', label: 'Priority', type: 'number', hint: '1 is tried first among clients for the same kind of download (1–50).' },
+  { name: 'priority', label: 'Priority', type: 'number', hint: 'From 1 to 50; the lowest number is tried first among clients for the same kind of download.' },
   { name: 'addPaused', label: 'Add downloads paused', type: 'checkbox' },
-  { name: 'removeCompleted', label: 'Remove downloads once imported and done seeding', type: 'checkbox', hint: 'Also deletes the downloaded files; the library copy stays.' },
+  { name: 'removeCompleted', label: 'Remove downloads once imported and done seeding', type: 'checkbox', hint: 'The downloaded files are deleted too; the library copy stays.' },
 ];
 
 const USENET_CLIENT_OPTION_FIELDS: Field[] = [
-  { name: 'priority', label: 'Priority', type: 'number', hint: '1 is tried first among clients for the same kind of download (1–50).' },
+  { name: 'priority', label: 'Priority', type: 'number', hint: 'From 1 to 50; the lowest number is tried first among clients for the same kind of download.' },
   { name: 'addPaused', label: 'Add downloads paused', type: 'checkbox' },
-  { name: 'removeCompleted', label: 'Remove completed jobs from history after import', type: 'checkbox', hint: 'Keeps SABnzbd/NZBGet history clean once Muse imports the files.' },
+  { name: 'removeCompleted', label: 'Remove finished jobs from the client’s history after import', type: 'checkbox' },
 ];
 
 const CLIENTS: [string, string, 'user' | 'key' | 'password', string][] = [
@@ -50,6 +50,7 @@ export function Clients() {
   const [inspectPreview, setInspectPreview] = useState<InspectPreviewRes | null>(null);
   const [mappingRefreshKey, setMappingRefreshKey] = useState(0);
   const [recentWarnings, setRecentWarnings] = useState<{ clientId?: string; warnings: ClientDiagnostic[]; directories?: DirectoryCheck[] } | null>(null);
+  const addLabelId = useId();
   const clientSpec = CLIENTS.find((c) => c[0] === impl);
   const auth = clientSpec?.[2];
   const defaultPlaceholder = clientSpec?.[3] ?? 'http://192.168.1.10:8080';
@@ -63,10 +64,10 @@ export function Clients() {
     <Panel
       title="Download clients"
       bare
-      lede="Where downloads happen. Muse 360 sends torrents and NZBs to the matching client, checks for auto-remove and download folder visibility issues, auto-heals mismatched paths, and imports finished files."
+      lede="Muse 360 sends torrents and NZBs to these clients and imports the files when they finish."
       actions={
         <button className="pill pill-glass" onClick={() => void api('/system/integrations/health/run', { method: 'POST' }).then(() => { refreshHealthAndMappings(); toast('Checked download clients and folders.'); }).catch((e: Error) => toast(e.message))}>
-          Check client health
+          Check clients now
         </button>
       }
     >
@@ -102,20 +103,20 @@ export function Clients() {
           const availCats = healthById.get(r.id)?.availableCategories ?? [];
           const availHint = availCats.length
             ? `Available in ${r.name}: ${availCats.slice(0, 10).join(', ')}${availCats.length > 10 ? '…' : ''}.`
-            : 'Match the categories configured in your download client.';
+            : 'Use the category names set up in your download client.';
           return {
             fields: [
               { name: 'name', label: 'Name', required: true },
               { name: 'url', label: 'Address', type: 'url', required: true },
               ...(mode === 'user' ? [{ name: 'username', label: 'Username' }] : []),
               ...(mode === 'key'
-                ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, placeholder: 'Leave blank to keep saved key' }]
-                : [{ name: 'password', label: 'Password', type: 'password' as const, placeholder: 'Leave blank to keep saved password' }]),
-              { group: 'Categories by media type', name: 'catMovie', label: 'Movies category', placeholder: 'e.g. movies or radarr', datalist: availCats, hint: availHint },
-              { name: 'catSeries', label: 'TV shows category', placeholder: 'e.g. tv or sonarr', datalist: availCats },
-              { name: 'catMusic', label: 'Music category', placeholder: 'e.g. music or lidarr', datalist: availCats },
-              { name: 'category', label: 'Default fallback category', placeholder: 'Optional fallback (e.g. muse)', datalist: availCats, hint: 'Used only for media types left blank above.' },
-              { name: 'allowOffline', label: 'Save without testing connection (for offline clients)', type: 'checkbox' },
+                ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, placeholder: 'Leave empty to keep the saved key' }]
+                : [{ name: 'password', label: 'Password', type: 'password' as const, placeholder: 'Leave empty to keep the saved password' }]),
+              { group: 'Categories', name: 'catMovie', label: 'Movies category', placeholder: 'movies', datalist: availCats, hint: availHint },
+              { name: 'catSeries', label: 'TV shows category', placeholder: 'tv', datalist: availCats },
+              { name: 'catMusic', label: 'Music category', placeholder: 'music', datalist: availCats },
+              { name: 'category', label: 'Category for anything else', placeholder: 'muse', datalist: availCats, hint: 'Used for a kind of media left empty above.' },
+              { name: 'allowOffline', label: 'Save without testing the connection', type: 'checkbox', hint: 'For a client that is offline right now.' },
             ],
             initial: {
               name: r.name,
@@ -149,127 +150,130 @@ export function Clients() {
             },
           };
         }}
-        emptyText="No download clients connected yet. Pick a torrent or Usenet client below to add one."
+        emptyText="No download clients yet. Pick yours below to add it."
         label={(r) => `${CLIENTS.find((c) => c[0] === r.implementation)?.[1] ?? r.implementation}, ${safeHost(r.settings.url)}`}
       />
-      <div className="panel-sub">
-        <h3 className="sub-label">Add a download client</h3>
-        <div className="chips" role="group" aria-label="Add a download client">
-          {CLIENTS.map(([id, name]) => (
-            <button
-              key={id}
-              aria-pressed={impl === id}
-              onClick={() => { setImpl(impl === id ? undefined : id); setInspectPreview(null); }}
-            >
-              {name}
-            </button>
-          ))}
-        </div>
-        {impl && (
-          <div className="settings-subcard">
-            <div className="subcard-head">
-              <strong>Connect {CLIENTS.find((c) => c[0] === impl)![1]}</strong>
-            </div>
-            <Form
-              key={impl}
-              submit="Test and add"
-              onCancel={() => { setImpl(undefined); setInspectPreview(null); }}
-              initial={{ name: CLIENTS.find((c) => c[0] === impl)![1] }}
-              extraAction={(v, applyPatch) => (
-                <button
-                  type="button"
-                  className="pill pill-glass"
-                  disabled={inspectBusy || !v.url?.trim()}
-                  onClick={async () => {
-                    setInspectBusy(true);
-                    try {
-                      const res = await api<InspectPreviewRes>('/download-clients/inspect', {
-                        method: 'POST',
-                        json: {
-                          implementation: impl,
-                          settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '' }),
-                        },
-                      });
-                      setInspectPreview(res);
-                      const patchVals: Record<string, string> = {};
-                      if (res.suggested.movie && !v.catMovie) patchVals.catMovie = res.suggested.movie;
-                      if (res.suggested.series && !v.catSeries) patchVals.catSeries = res.suggested.series;
-                      if (res.suggested.music && !v.catMusic) patchVals.catMusic = res.suggested.music;
-                      if (Object.keys(patchVals).length) applyPatch(patchVals);
-                      toast(res.version ? `Inspected ${clientSpec?.[1]} ${res.version}.` : 'Inspected client configuration.');
-                    } catch (e) {
-                      toast((e as Error).message);
-                    } finally {
-                      setInspectBusy(false);
-                    }
-                  }}
-                >
-                  {inspectBusy ? 'Inspecting…' : 'Auto-inspect categories'}
-                </button>
-              )}
-              fields={[
-                { name: 'name', label: 'Name', required: true },
-                { name: 'url', label: 'Address', type: 'url', required: true, placeholder: defaultPlaceholder },
-                ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
-                ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
-                { group: 'Categories by media type', name: 'catMovie', label: 'Movies category', placeholder: 'e.g. movies or radarr', datalist: inspectPreview?.categories },
-                { name: 'catSeries', label: 'TV shows category', placeholder: 'e.g. tv or sonarr', datalist: inspectPreview?.categories },
-                { name: 'catMusic', label: 'Music category', placeholder: 'e.g. music or lidarr', datalist: inspectPreview?.categories },
-                { name: 'category', label: 'Default fallback category', placeholder: 'Optional fallback (e.g. muse)', datalist: inspectPreview?.categories, hint: 'Leave blank if you set categories by media type above.' },
-              ]}
-              onSubmit={async (v) => {
-                const categories: { movie?: string; series?: string; music?: string } = {};
-                if (v.catMovie?.trim()) categories.movie = v.catMovie.trim();
-                if (v.catSeries?.trim()) categories.series = v.catSeries.trim();
-                if (v.catMusic?.trim()) categories.music = v.catMusic.trim();
-                const hasPerMedia = Object.keys(categories).length > 0;
-                const res = await api<IntegrationTestRes & { id?: string }>('/download-clients', {
-                  json: {
-                    name: v.name,
-                    implementation: impl,
-                    category: v.category?.trim() || (hasPerMedia ? '' : undefined),
-                    ...(hasPerMedia ? { options: { categories } } : {}),
-                    settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '' }),
-                  },
-                });
-                if (res.warnings?.length) {
-                  setRecentWarnings({ clientId: res.id, warnings: res.warnings, directories: res.info?.directories });
-                  toast(`Connected ${v.name} with ${res.warnings.length} configuration note${res.warnings.length === 1 ? '' : 's'}.`);
-                } else {
-                  setRecentWarnings(null);
-                  toast(`Connected ${v.name}${res.version ? ` (${res.version})` : ''}.`);
-                }
-                setImpl(undefined);
-                setInspectPreview(null);
-                reload();
-                refreshHealthAndMappings();
-              }}
-            />
-            {inspectPreview && (
-              <div className="st-inspect-box">
-                <div>
-                  <strong>Live inspection{inspectPreview.version ? ` · ${inspectPreview.version}` : ''}</strong>
-                  {inspectPreview.defaultDownloadDir && <span className="muted"> · Default folder: <code>{inspectPreview.defaultDownloadDir}</code></span>}
-                </div>
-                {inspectPreview.categories.length > 0 && (
-                  <span className="muted">Detected categories: {inspectPreview.categories.join(', ')}</span>
-                )}
-                {inspectPreview.diagnostics.length > 0 && (
-                  <DiagnosticCallouts diagnostics={inspectPreview.diagnostics} />
-                )}
-              </div>
-            )}
+      <div className="settings-list">
+        <div className="setting-row setting-row-block">
+          <div className="setting-row-main">
+            <span className="setting-row-title" id={addLabelId}>Add a download client</span>
+            <small>Pick the client you use, then enter its address.</small>
           </div>
-        )}
+          <div className="toolbar" role="group" aria-labelledby={addLabelId}>
+            {CLIENTS.map(([id, name]) => (
+              <button
+                key={id}
+                type="button"
+                className="pill pill-glass pill-sm"
+                aria-expanded={impl === id}
+                onClick={() => { setImpl(impl === id ? undefined : id); setInspectPreview(null); }}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
+      {impl && (
+        <div className="settings-subcard">
+          <div className="subcard-head">
+            <strong>Connect {CLIENTS.find((c) => c[0] === impl)![1]}</strong>
+          </div>
+          <Form
+            key={impl}
+            submit="Test and add"
+            onCancel={() => { setImpl(undefined); setInspectPreview(null); }}
+            initial={{ name: CLIENTS.find((c) => c[0] === impl)![1] }}
+            extraAction={(v, applyPatch) => (
+              <button
+                type="button"
+                className="pill pill-glass"
+                disabled={inspectBusy || !v.url?.trim()}
+                onClick={async () => {
+                  setInspectBusy(true);
+                  try {
+                    const res = await api<InspectPreviewRes>('/download-clients/inspect', {
+                      method: 'POST',
+                      json: {
+                        implementation: impl,
+                        settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '' }),
+                      },
+                    });
+                    setInspectPreview(res);
+                    const patchVals: Record<string, string> = {};
+                    if (res.suggested.movie && !v.catMovie) patchVals.catMovie = res.suggested.movie;
+                    if (res.suggested.series && !v.catSeries) patchVals.catSeries = res.suggested.series;
+                    if (res.suggested.music && !v.catMusic) patchVals.catMusic = res.suggested.music;
+                    if (Object.keys(patchVals).length) applyPatch(patchVals);
+                    toast(res.version ? `Read categories from ${clientSpec?.[1]} ${res.version}.` : 'Read categories from the client.');
+                  } catch (e) {
+                    toast((e as Error).message);
+                  } finally {
+                    setInspectBusy(false);
+                  }
+                }}
+              >
+                {inspectBusy ? 'Reading…' : 'Read categories from the client'}
+              </button>
+            )}
+            fields={[
+              { name: 'name', label: 'Name', required: true },
+              { name: 'url', label: 'Address', type: 'url', required: true, placeholder: defaultPlaceholder },
+              ...(auth === 'user' ? [{ name: 'username', label: 'Username' }] : []),
+              ...(auth === 'key' ? [{ name: 'apiKey', label: 'API key', type: 'password' as const, required: true }] : [{ name: 'password', label: 'Password', type: 'password' as const }]),
+              { group: 'Categories', name: 'catMovie', label: 'Movies category', placeholder: 'movies', datalist: inspectPreview?.categories },
+              { name: 'catSeries', label: 'TV shows category', placeholder: 'tv', datalist: inspectPreview?.categories },
+              { name: 'catMusic', label: 'Music category', placeholder: 'music', datalist: inspectPreview?.categories },
+              { name: 'category', label: 'Category for anything else', placeholder: 'muse', datalist: inspectPreview?.categories, hint: 'Leave empty if you set a category for each kind of media above.' },
+            ]}
+            onSubmit={async (v) => {
+              const categories: { movie?: string; series?: string; music?: string } = {};
+              if (v.catMovie?.trim()) categories.movie = v.catMovie.trim();
+              if (v.catSeries?.trim()) categories.series = v.catSeries.trim();
+              if (v.catMusic?.trim()) categories.music = v.catMusic.trim();
+              const hasPerMedia = Object.keys(categories).length > 0;
+              const res = await api<IntegrationTestRes & { id?: string }>('/download-clients', {
+                json: {
+                  name: v.name,
+                  implementation: impl,
+                  category: v.category?.trim() || (hasPerMedia ? '' : undefined),
+                  ...(hasPerMedia ? { options: { categories } } : {}),
+                  settings: clean({ url: v.url, username: v.username ?? '', password: v.password ?? '', apiKey: v.apiKey ?? '' }),
+                },
+              });
+              if (res.warnings?.length) {
+                setRecentWarnings({ clientId: res.id, warnings: res.warnings, directories: res.info?.directories });
+                toast(`Connected ${v.name} with ${res.warnings.length} ${res.warnings.length === 1 ? 'thing' : 'things'} to check.`);
+              } else {
+                setRecentWarnings(null);
+                toast(`Connected ${v.name}${res.version ? ` (${res.version})` : ''}.`);
+              }
+              setImpl(undefined);
+              setInspectPreview(null);
+              reload();
+              refreshHealthAndMappings();
+            }}
+          />
+          {inspectPreview && (
+            <div className="st-inspect-box">
+              <div>
+                <strong>What the client reports{inspectPreview.version ? ` · ${inspectPreview.version}` : ''}</strong>
+                {inspectPreview.defaultDownloadDir && <span className="muted"> · Download folder: <code>{inspectPreview.defaultDownloadDir}</code></span>}
+              </div>
+              {inspectPreview.categories.length > 0 && (
+                <span className="muted">Categories: {inspectPreview.categories.join(', ')}</span>
+              )}
+              {inspectPreview.diagnostics.length > 0 && (
+                <DiagnosticCallouts diagnostics={inspectPreview.diagnostics} />
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </Panel>
-    <div className="st-seeding-link-row">
-      <div>
-        <strong style={{ display: 'block', fontSize: 14.5 }}>Seeding &amp; cross-seed manager</strong>
-        <small className="muted">Audit active torrent seeds, hit-and-run protection, orphaned torrents, and cross-seed matches in Activity.</small>
-      </div>
-      <Link to="/seeding" className="pill pill-glass">Open Seeding</Link>
-    </div>
+    <Panel title="Seeding" actions={<Link to="/seeding" className="pill pill-glass">Open Seeding</Link>}>
+      <p className="settings-note">The Seeding page lists the torrents still seeding, torrents no title uses, and cross-seed matches.</p>
+    </Panel>
     <PathMappings clients={data ?? []} refreshKey={mappingRefreshKey} onChanged={refreshHealthAndMappings} />
     <ConfigPanel section="downloads" />
     </>
@@ -287,12 +291,12 @@ type AutoDetectPathRes = {
   mappings: Mapping[];
 };
 function PathMappings({ clients, refreshKey, onChanged }: { clients: { id: string; name: string }[]; refreshKey?: number; onChanged?: () => void }) {
-  const { data, reload } = useApi<Mapping[]>('/path-mappings');
+  const { data, error, reload } = useApi<Mapping[]>('/path-mappings');
   const [detecting, setDetecting] = useState(false);
   useEffect(() => {
     if (refreshKey && refreshKey > 0) reload();
   }, [refreshKey, reload]);
-  if (!data) return null;
+  if (!data) return error ? <Panel title="Folder names"><LoadError what="folder mappings" error={error} retry={reload} /></Panel> : null;
   const name = (id: string | null) => (id ? clients.find((c) => c.id === id)?.name ?? 'A removed client' : 'Every client');
   const runAutoDetect = async () => {
     setDetecting(true);
@@ -303,15 +307,15 @@ function PathMappings({ clients, refreshKey, onChanged }: { clients: { id: strin
       const retryNote = res.retriedGrabs > 0 ? `retried ${res.retriedGrabs} ${res.retriedGrabs === 1 ? 'download' : 'downloads'}` : '';
       if (res.healed.length > 0) {
         const summary = res.healed.map((h) => `${h.clientName}: ${h.mapping.remote} → ${h.mapping.local}`).join(', ');
-        toast(`Auto-mapped ${summary}${retryNote ? ` and ${retryNote}` : ''}.`);
+        toast(`Mapped ${summary}${retryNote ? ` and ${retryNote}` : ''}.`);
       } else if (retryNote) {
         toast(`Re-checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'} and ${retryNote}.`);
       } else if (res.unreachableClients > 0) {
         toast(`Could not reach ${res.unreachableClients} download ${res.unreachableClients === 1 ? 'client' : 'clients'} (${res.checkedClients} checked). Check connection details above.`);
       } else if (res.unresolvedClients > 0) {
-        toast(`Checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'} — ${res.unresolvedClients} still ${res.unresolvedClients === 1 ? 'has' : 'have'} an unresolved folder mismatch. Add a mapping below.`);
+        toast(`Checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'}: ${res.unresolvedClients} still ${res.unresolvedClients === 1 ? 'has' : 'have'} a folder Muse 360 can’t find. Add a mapping below.`);
       } else {
-        toast(`Checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'} — no path mappings needed.`);
+        toast(`Checked ${res.checkedClients} download ${res.checkedClients === 1 ? 'client' : 'clients'}: no mappings needed.`);
       }
     } catch (e) {
       toast((e as Error).message);
@@ -322,14 +326,14 @@ function PathMappings({ clients, refreshKey, onChanged }: { clients: { id: strin
   return (
     <Panel
       title="Folder names"
-      lede="Remote path mappings for download clients in Docker or on another machine. Muse 360 automatically discovers and self-heals mismatched folders by matching files your clients report against local mounts, or you can add a mapping manually below."
+      lede="When a download client runs in Docker or on another machine, tell Muse 360 what the client’s folders are called here."
       actions={
         <button className="pill pill-glass" disabled={detecting} onClick={() => void runAutoDetect()}>
-          {detecting ? 'Scanning…' : 'Auto-detect & repair'}
+          {detecting ? 'Checking…' : 'Find mappings'}
         </button>
       }
     >
-      {data.length > 0 && (
+      {data.length > 0 ? (
         <ul className="rows">
           {data.map((m) => (
             <li key={m.id} className="row">
@@ -340,7 +344,7 @@ function PathMappings({ clients, refreshKey, onChanged }: { clients: { id: strin
                 </span>
               </div>
               <div className="row-actions">
-                <button className="pill pill-glass pill-danger" onClick={async () => {
+                <button className="pill pill-glass pill-sm pill-danger" onClick={async () => {
                   try { await api(`/path-mappings/${m.id}`, { method: 'DELETE' }); reload(); onChanged?.(); }
                   catch (e) { toast((e as Error).message); }
                 }}>Remove</button>
@@ -348,15 +352,15 @@ function PathMappings({ clients, refreshKey, onChanged }: { clients: { id: strin
             </li>
           ))}
         </ul>
+      ) : (
+        <Empty>No mappings yet. You only need one if a client reports a folder Muse 360 can’t find.</Empty>
       )}
-      <div className={data.length > 0 ? 'panel-sub' : undefined}>
-        {data.length > 0 && <h3 className="sub-label">Add a mapping</h3>}
-        <Form submit="Add" fields={[
-          { name: 'clientId', label: 'Download client', type: 'select', options: [['', 'Every client'], ...clients.map((c) => [c.id, c.name] as [string, string])] },
-          { name: 'remote', label: 'The client calls it', placeholder: '/downloads', required: true, mono: true },
-          { name: 'local', label: 'Muse 360 sees it as', placeholder: '/mnt/data/downloads', required: true, mono: true },
-        ]} onSubmit={async (v) => { await api('/path-mappings', { json: { clientId: v.clientId || null, remote: v.remote, local: v.local } }); toast('Saved.'); reload(); onChanged?.(); }} />
-      </div>
+      <h4 className="settings-subhead">Add a mapping</h4>
+      <Form submit="Add mapping" fields={[
+        { name: 'clientId', label: 'Download client', type: 'select', options: [['', 'Every client'], ...clients.map((c) => [c.id, c.name] as [string, string])] },
+        { name: 'remote', label: 'The client calls it', placeholder: '/downloads', required: true, mono: true },
+        { name: 'local', label: 'Muse 360 sees it as', placeholder: '/mnt/data/downloads', required: true, mono: true },
+      ]} onSubmit={async (v) => { await api('/path-mappings', { json: { clientId: v.clientId || null, remote: v.remote, local: v.local } }); toast('Saved.'); reload(); onChanged?.(); }} />
     </Panel>
   );
 }

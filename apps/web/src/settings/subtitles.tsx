@@ -1,22 +1,23 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { api, useApi } from '../api.ts';
 import { toast } from '../library.ts';
-import { Panel, StatusPill } from '../settings-primitives.tsx';
+import { LoadError, Panel, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
 
 const SUB_LANGS: [string, string][] = [['en', 'English'], ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'], ['ja', 'Japanese'], ['pt', 'Portuguese'], ['it', 'Italian'], ['ko', 'Korean']];
 type SubPolicyRes = { enabled: boolean; languages: string[]; fix4kBurnIn: boolean; hearingImpaired: boolean; autoClean?: boolean; configured: boolean; source?: 'aggregator' | 'direct' | 'none'; providers?: { name: string; available: boolean }[] };
 
 export function SubtitlesPanel() {
-  const { data, reload } = useApi<SubPolicyRes>('/settings/subtitles');
+  const { data, error, reload } = useApi<SubPolicyRes>('/settings/subtitles');
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  if (!data) return null;
+  const langLabelId = useId();
+  if (!data) return error ? <Panel title="Automatic subtitles" bare><LoadError what="subtitle settings" error={error} retry={reload} /></Panel> : null;
   const save = async (patch: Partial<SubPolicyRes>) => {
     setBusy(true);
     try {
       await api('/settings/subtitles', { method: 'PUT', json: patch });
       reload();
-      toast('Subtitle policy saved.');
+      toast('Saved subtitle settings.');
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -43,34 +44,35 @@ export function SubtitlesPanel() {
   return (
     <Panel
       title="Automatic subtitles" bare
-      lede="Fetch clean SRT sidecar subtitles through the Muse Aggregator (multi-provider, zero local keys required) or your own OpenSubtitles key after imports and on a 6-hour schedule."
-      badge={<StatusPill tone={data.configured ? (data.enabled ? 'ok' : 'muted') : 'warn'}>{data.source === 'aggregator' ? (data.enabled ? 'Aggregator · Active' : 'Aggregator · Ready') : data.configured ? (data.enabled ? 'Active' : 'Off') : 'Key needed'}</StatusPill>}
+      lede="Muse 360 downloads SRT subtitles after each import and checks the library for missing ones every 6 hours."
+      badge={<StatusPill tone={data.configured ? (data.enabled ? 'ok' : 'muted') : 'warn'}>{data.source === 'aggregator' || data.configured ? (data.enabled ? 'On' : 'Off') : 'Key needed'}</StatusPill>}
       actions={
         <button type="button" className="pill pill-glass" disabled={syncing || !data.configured} onClick={() => void runNow()}>
-          {syncing ? 'Scanning library…' : 'Scan for missing subtitles now'}
+          {syncing ? 'Scanning…' : 'Find missing subtitles'}
         </button>
       }
     >
       {!data.configured && (
         <div className="callout callout-warn">
           <strong>OpenSubtitles key needed</strong>
-          <p className="muted">Add your OpenSubtitles API key in <a href="#/settings?s=keys" className="link-btn">Settings → Metadata keys</a> (or set <code>OPENSUBTITLES_API_KEY</code>) to enable automatic SRT downloads.</p>
+          <p className="muted">Add your OpenSubtitles API key in <a href="#/settings?s=keys" className="link-btn">Settings → Metadata keys</a> (or set <code>OPENSUBTITLES_API_KEY</code>) to turn on subtitle downloads.</p>
         </div>
       )}
       <div className="settings-list">
-        <label className="setting-row is-switch switch">
-          <span className="setting-row-main">
-            <span className="setting-row-title">Automatically fetch missing SRT subtitles</span>
-            <small className="muted">Runs right after each import and checks the library every 6 hours.</small>
-          </span>
-          <input type="checkbox" checked={data.enabled} disabled={busy} onChange={(e) => void save({ enabled: e.target.checked })} />
-        </label>
-        <div className="setting-row setting-row-block">
+        <SettingSwitch
+          name="enabled"
+          label="Automatically fetch missing SRT subtitles"
+          hint="Runs right after each import and checks the library every 6 hours."
+          checked={data.enabled}
+          disabled={busy}
+          onChange={(on) => void save({ enabled: on })}
+        />
+        <div className="setting-row setting-row-block" data-setting="languages">
           <div className="setting-row-main">
-            <span className="setting-row-title">Preferred languages</span>
-            <small className="muted">Pick one or more languages to download as sidecar <code>.srt</code> files.</small>
+            <span className="setting-row-title" id={langLabelId}>Languages</span>
+            <small>Each language you pick is saved as its own <code>.srt</code> file beside the video.</small>
           </div>
-          <div className="chips" role="group" aria-label="Preferred subtitle languages">
+          <div className="chips" role="group" aria-labelledby={langLabelId}>
             {SUB_LANGS.map(([code, label]) => (
               <button key={code} type="button" aria-pressed={data.languages.includes(code)} disabled={busy} onClick={() => toggleLang(code)}>
                 {label}
@@ -78,27 +80,30 @@ export function SubtitlesPanel() {
             ))}
           </div>
         </div>
-        <label className="setting-row is-switch switch">
-          <span className="setting-row-main">
-            <span className="setting-row-title">Replace 4K PGS/ASS burn-in traps with clean SRT sidecars</span>
-            <small className="muted">Prevents image subtitles from forcing expensive 4K HDR video transcodes.</small>
-          </span>
-          <input type="checkbox" checked={data.fix4kBurnIn} disabled={busy} onChange={(e) => void save({ fix4kBurnIn: e.target.checked })} />
-        </label>
-        <label className="setting-row is-switch switch">
-          <span className="setting-row-main">
-            <span className="setting-row-title">Automatically strip HI cues &amp; ad watermarks on download</span>
-            <small className="muted">Cleans bracketed sound tags like [music playing] and uploader ads from downloaded SRTs.</small>
-          </span>
-          <input type="checkbox" checked={Boolean(data.autoClean)} disabled={busy} onChange={(e) => void save({ autoClean: e.target.checked })} />
-        </label>
-        <label className="setting-row is-switch switch">
-          <span className="setting-row-main">
-            <span className="setting-row-title">Prefer SDH (hearing impaired) subtitles</span>
-            <small className="muted">Include speaker labels and sound descriptions when available.</small>
-          </span>
-          <input type="checkbox" checked={data.hearingImpaired} disabled={busy} onChange={(e) => void save({ hearingImpaired: e.target.checked })} />
-        </label>
+        <SettingSwitch
+          name="fix4kBurnIn"
+          label="Use SRT instead of image subtitles on 4K titles"
+          hint="Image subtitles (PGS, ASS) can force a 4K HDR video to be transcoded."
+          checked={data.fix4kBurnIn}
+          disabled={busy}
+          onChange={(on) => void save({ fix4kBurnIn: on })}
+        />
+        <SettingSwitch
+          name="autoClean"
+          label="Remove sound descriptions and adverts from downloaded subtitles"
+          hint="Takes out bracketed tags like [music playing] and lines added by uploaders."
+          checked={Boolean(data.autoClean)}
+          disabled={busy}
+          onChange={(on) => void save({ autoClean: on })}
+        />
+        <SettingSwitch
+          name="hearingImpaired"
+          label="Prefer subtitles for the deaf and hard of hearing (SDH)"
+          hint="These include speaker labels and sound descriptions."
+          checked={data.hearingImpaired}
+          disabled={busy}
+          onChange={(on) => void save({ hearingImpaired: on })}
+        />
       </div>
     </Panel>
   );

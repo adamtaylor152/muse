@@ -1,9 +1,9 @@
-// Naming Format Studio 2.0 (presets, rich Plex/Jellyfin/MediaInfo tokens, live preview, bulk library rename)
+// Naming (presets, Plex/Jellyfin/MediaInfo tokens, live preview, bulk library rename)
 // and Release Push (autobrr / cross-seed) setup & dry-run tester.
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { absolute, api, useApi } from './api.ts';
 import { toast } from './library.ts';
-import { CopyBox, KindTag, Panel, StatusPill, useRegisterSave } from './settings-primitives.tsx';
+import { CopyBox, KindTag, LoadError, Panel, SettingRow, SettingSwitch, StatusPill, useRegisterSave } from './settings-primitives.tsx';
 
 type NamingFormat = {
   movieFolder: string;
@@ -71,7 +71,7 @@ const sameNaming = (a: NamingFormat, b: NamingFormat) =>
   JSON.stringify(normalizeNaming(a)) === JSON.stringify(normalizeNaming(b));
 
 export function NamingStudio() {
-  const { data, reload } = useApi<{ naming: NamingFormat; hardlinkOnly: boolean; shareRuleTags: boolean }>('/settings/media');
+  const { data, error, reload } = useApi<{ naming: NamingFormat; hardlinkOnly: boolean; shareRuleTags: boolean }>('/settings/media');
   const { data: meta } = useApi<PresetsRes>('/naming/presets');
   const [naming, setNaming] = useState<Required<NamingFormat> | null>(null);
   const [hardlinkOnly, setHardlinkOnly] = useState(false);
@@ -132,7 +132,7 @@ export function NamingStudio() {
 
   const hasSaveBar = useRegisterSave(dirty, persist, reset);
 
-  if (!data || !naming) return null;
+  if (!data || !naming) return error ? <Panel title="Naming"><LoadError what="the naming settings" error={error} retry={reload} /></Panel> : null;
 
   const setField = (k: NamingKey, v: string) => setNaming({ ...naming, [k]: v });
 
@@ -195,43 +195,45 @@ export function NamingStudio() {
     }
   };
 
-  const activePresetId = meta?.presets.find((p) => sameNaming(naming, p.format))?.id;
+  const activePreset = meta?.presets.find((p) => sameNaming(naming, p.format));
 
   return (
     <Panel
       title="Naming"
-      lede="Pick a Muse 360, Plex, Jellyfin, or MediaInfo preset or customize any pattern. Embed {muse-{museId}}, {tmdb-{tmdbId}}, or [tmdbid-{tmdbId}] for zero-ambiguity matching."
-      badge={dirty ? <StatusPill tone="warn">Unsaved</StatusPill> : activePresetId ? <StatusPill tone="info">{meta?.presets.find((p) => p.id === activePresetId)?.label.split(' (')[0]}</StatusPill> : <StatusPill tone="muted">Custom</StatusPill>}
+      lede="Choose how Muse 360 names the folders and files in your library, from a preset or with your own patterns."
+      badge={dirty ? <StatusPill tone="warn">Unsaved</StatusPill> : activePreset ? <StatusPill tone="info">{activePreset.label.split(' (')[0]}</StatusPill> : <StatusPill tone="muted">Custom</StatusPill>}
       actions={
         <button type="button" className="pill pill-glass" disabled={renaming || saving} onClick={() => void loadLibraryPlan()}>
-          {renaming ? 'Checking…' : dirty ? 'Save & preview rename' : 'Preview library rename'}
+          {renaming ? 'Checking…' : dirty ? 'Save and preview rename' : 'Preview library rename'}
         </button>
       }
     >
       {meta?.presets && (
-        <div className="settings-stack">
-          <h3 className="sub-label">Preset templates</h3>
-          <div className="preset-grid" role="group" aria-label="Naming presets">
-            {meta.presets.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className="preset-card"
-                aria-pressed={activePresetId === p.id}
-                onClick={() => setNaming(normalizeNaming(p.format))}
+        <div className="settings-list">
+          <SettingRow
+            label="Preset"
+            hint={activePreset?.description ?? 'Fills in every pattern below, and you can still change any of them.'}
+            control={(ids) => (
+              <select
+                {...ids}
+                value={activePreset?.id ?? ''}
+                onChange={(e) => {
+                  const p = meta.presets.find((x) => x.id === e.target.value);
+                  if (p) setNaming(normalizeNaming(p.format));
+                }}
               >
-                <strong>{p.label}</strong>
-                <small>{p.description}</small>
-              </button>
-            ))}
-          </div>
+                {!activePreset && <option value="">Custom</option>}
+                {meta.presets.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+              </select>
+            )}
+          />
         </div>
       )}
 
       {preview && (
         <div className="naming-preview" aria-live="polite">
           <div className="naming-preview-head">
-            <span className="sub-label">Live preview</span>
+            <span className="sub-label">Example names</span>
             <small className="muted">Updates as you type</small>
           </div>
           <div className="naming-preview-rows">
@@ -301,27 +303,29 @@ export function NamingStudio() {
         })}
       </div>
 
+      <p className="settings-note">Add an ID such as {'{tmdb-{tmdbId}}'} or {'[tmdbid-{tmdbId}]'} to a folder name so Plex and Jellyfin match the title exactly.</p>
+
       <div className="settings-list">
-        <label data-setting="hardlinkOnly" className="setting-row is-switch switch">
-          <span className="setting-row-main">
-            <span className="setting-row-title">Only hardlink, never copy</span>
-            <small className="muted">Keeps torrents seeding without using extra disk space. Fails instead of falling back to a full copy.</small>
-          </span>
-          <input type="checkbox" checked={hardlinkOnly} onChange={(e) => setHardlinkOnly(e.target.checked)} />
-        </label>
-        <label data-setting="shareRuleTags" className="setting-row is-switch switch">
-          <span className="setting-row-main">
-            <span className="setting-row-title">Share custom rule patterns</span>
-            <small className="muted">Helps Muse 360 learn new release tags over time.</small>
-          </span>
-          <input type="checkbox" checked={shareRuleTags} onChange={(e) => setShareRuleTags(e.target.checked)} />
-        </label>
+        <SettingSwitch
+          name="hardlinkOnly"
+          label="Only hardlink, never copy"
+          hint="Keeps torrents seeding without using extra disk space, and fails instead of making a full copy."
+          checked={hardlinkOnly}
+          onChange={setHardlinkOnly}
+        />
+        <SettingSwitch
+          name="shareRuleTags"
+          label="Share custom rule patterns"
+          hint="Helps Muse 360 learn new release tags over time."
+          checked={shareRuleTags}
+          onChange={setShareRuleTags}
+        />
       </div>
 
       {!hasSaveBar && (
-        <div className="toolbar">
+        <div className="settings-actions">
           <button type="button" className="pill pill-white" disabled={saving || !dirty} onClick={() => void persist()}>
-            {saving ? 'Saving…' : 'Save naming'}
+            {saving ? 'Saving…' : 'Save changes'}
           </button>
         </div>
       )}
@@ -354,6 +358,7 @@ export function NamingStudio() {
   );
 }
 
+const PUSH_DECISION: Record<string, string> = { 'would-grab': 'Would download', grabbed: 'Downloaded', delayed: 'Waiting' };
 const PUSH_SAMPLE_BODY = '{"title":"...","downloadUrl":"...","protocol":"torrent","indexer":"...","sizeBytes":0,"seeders":10}';
 
 export function ReleasePushPanel() {
@@ -390,41 +395,46 @@ export function ReleasePushPanel() {
   return (
     <Panel
       title="Release push"
-      lede="Push newly announced releases directly into Muse 360’s Quality Target engine in milliseconds — no waiting for RSS polling. Authenticate with your API key in the X-Api-Key header."
+      lede="Lets autobrr or cross-seed send a release to Muse 360 the moment it is announced, using your API key in the X-Api-Key header."
       badge={<StatusPill tone="info">autobrr · cross-seed</StatusPill>}
     >
-      <div className="settings-subcard">
-        <div className="settings-stack">
-          <div className="setting-row-main">
-            <span className="sub-label">POST endpoint</span>
-            <CopyBox value={endpoint} label="endpoint URL" />
-          </div>
-          <div className="setting-row-main">
-            <span className="sub-label">JSON payload</span>
-            <CopyBox value={PUSH_SAMPLE_BODY} label="JSON payload" />
-          </div>
+      <div className="settings-stack">
+        <div className="setting-row-main">
+          <span className="sub-label">Send a POST request to</span>
+          <CopyBox value={endpoint} label="endpoint URL" />
+        </div>
+        <div className="setting-row-main">
+          <span className="sub-label">With a JSON body like this</span>
+          <CopyBox value={PUSH_SAMPLE_BODY} label="JSON body" />
         </div>
       </div>
 
-      <form className="panel-sub" onSubmit={(e) => void runDryPush(e)}>
-        <h3 className="sub-label">Test a release name (dry run)</h3>
-        <div className="inline-form">
-          <label className="stacked-field grow">Release title
-            <input className="input-mono" placeholder="Big.Buck.Bunny.2008.2160p.WEB-DL.DV.H.265-GROUP" value={title} onChange={(e) => setTitle(e.target.value)} />
-          </label>
-          <label className="stacked-field">Protocol
-            <select value={protocol} onChange={(e) => setProtocol(e.target.value as 'torrent' | 'usenet')}>
-              <option value="torrent">Torrent</option>
-              <option value="usenet">Usenet</option>
-            </select>
-          </label>
-          <button type="submit" className="pill pill-white" disabled={testing || !title.trim()}>{testing ? 'Testing…' : 'Dry-run push'}</button>
+      <h4 className="settings-subhead">Test a release name</h4>
+      <form className="settings-stack" onSubmit={(e) => void runDryPush(e)}>
+        <p className="settings-note">Shows what Muse 360 would do with the release, without downloading anything.</p>
+        <div className="settings-list">
+          <SettingRow
+            label="Release name"
+            control={(ids) => <input {...ids} className="input-mono" placeholder="Paper.Lanterns.2001.2160p.WEB-DL.DV.H.265-GRP" value={title} onChange={(e) => setTitle(e.target.value)} />}
+          />
+          <SettingRow
+            label="Protocol"
+            control={(ids) => (
+              <select {...ids} value={protocol} onChange={(e) => setProtocol(e.target.value as 'torrent' | 'usenet')}>
+                <option value="torrent">Torrent</option>
+                <option value="usenet">Usenet</option>
+              </select>
+            )}
+          />
+        </div>
+        <div className="settings-actions">
+          <button type="submit" className="pill pill-white" disabled={testing || !title.trim()}>{testing ? 'Testing…' : 'Test release'}</button>
         </div>
         {result && (
           <div className={`callout${result.decision === 'would-grab' || result.decision === 'grabbed' ? ' callout-ok' : result.decision === 'delayed' ? ' callout-warn' : ''}`}>
             <span className="row-title">
               <StatusPill tone={result.decision === 'would-grab' || result.decision === 'grabbed' ? 'ok' : result.decision === 'delayed' ? 'warn' : 'muted'}>
-                {result.decision.toUpperCase()}
+                {PUSH_DECISION[result.decision] ?? result.decision}
               </StatusPill>
               {result.workTitle && <strong>{result.workTitle}</strong>}
             </span>

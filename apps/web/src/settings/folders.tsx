@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { api, bytes, useApi } from '../api.ts';
 import { desktopBridge } from '../desktop.ts';
 import { reloadLibrary, toast } from '../library.ts';
-import { Form, KindTag, Panel, StatusPill } from '../settings-primitives.tsx';
+import { Empty, Form, KindTag, LoadError, Panel, StatusPill } from '../settings-primitives.tsx';
 import { del } from './shared.ts';
 
 // ---------- Library folders ----------
@@ -19,7 +19,7 @@ type RootFolderRow = {
   suggestedPath?: string;
 };
 export function Folders() {
-  const { data, reload } = useApi<RootFolderRow[]>('/root-folders', ['activity']);
+  const { data, error, reload } = useApi<RootFolderRow[]>('/root-folders', ['activity']);
   const { data: storage } = useApi<{
     summary: { totalBytes: number; freeBytes: number; usedBytes: number; usedPct: number };
     roots: { id: string; kind: string; trackedBytes: number; totalBytes: number; freeBytes: number; accessible: boolean }[];
@@ -39,12 +39,12 @@ export function Folders() {
         `/root-folders/${folder.id}/remap`,
         { json: { path: nextPath } },
       );
-      const parts = [`Remapped ${folder.path} → ${res.path}`];
+      const parts = [`Changed ${folder.path} to ${res.path}`];
       if (res.worksUpdated > 0) parts.push(`${res.worksUpdated} ${res.worksUpdated === 1 ? 'title' : 'titles'} updated`);
       if (res.retriedDownloads && res.retriedDownloads > 0) {
         parts.push(`${res.retriedDownloads} blocked ${res.retriedDownloads === 1 ? 'download' : 'downloads'} queued for import`);
       }
-      if (res.writable === false) parts.push('folder is read-only — check permissions');
+      if (res.writable === false) parts.push('the folder is read-only, so check its permissions');
       toast(`${parts.join(' · ')}.`);
       setRemapping(null);
       setRemapPatch(undefined);
@@ -81,7 +81,7 @@ export function Folders() {
   return (
     <Panel
       title="Library folders" bare
-      lede="Where your movies, shows and music live. Muse 360 reads what’s there, watches for changes and never deletes your files."
+      lede="The folders your movies, shows and music are in."
       actions={
         <>
           <a className="pill pill-white" href="#/library-import">Import existing library</a>
@@ -92,7 +92,7 @@ export function Folders() {
       {lensStats && lensStats.totalVol > 0 && (
         <div className="st-lens-wrap" aria-label="Library storage breakdown">
           <div className="st-lens-top">
-            <strong>Storage across library volumes</strong>
+            <strong>Space used by your library</strong>
             <span className="muted tabular">{bytes(lensStats.freeBytes)} free of {bytes(lensStats.totalVol)}</span>
           </div>
           <div className="st-lens-bar" role="presentation">
@@ -101,9 +101,9 @@ export function Folders() {
             {lensStats.musicPct > 0 && <div className="st-lens-seg-music" style={{ width: `${Math.max(1.5, lensStats.musicPct)}%` }} />}
           </div>
           <div className="st-lens-legend tabular">
-            <span><i style={{ background: 'var(--brand-cyan)' }} />Movies · {bytes(lensStats.movieBytes)}</span>
-            <span><i style={{ background: 'var(--brand-indigo)' }} />TV · {bytes(lensStats.tvBytes)}</span>
-            <span><i style={{ background: 'var(--brand-violet)' }} />Music · {bytes(lensStats.musicBytes)}</span>
+            <span><i className="st-lens-seg-movie" />Movies · {bytes(lensStats.movieBytes)}</span>
+            <span><i className="st-lens-seg-tv" />TV · {bytes(lensStats.tvBytes)}</span>
+            <span><i className="st-lens-seg-music" />Music · {bytes(lensStats.musicBytes)}</span>
           </div>
         </div>
       )}
@@ -119,49 +119,55 @@ export function Folders() {
                   {r.readable !== false && r.writable === false && <StatusPill tone="warn">Read-only</StatusPill>}
                 </span>
                 <small className="muted">{{ movie: 'Movies', series: 'TV', music: 'Music' }[r.kind]}, {r.works} {r.works === 1 ? 'title' : 'titles'}</small>
-                {r.error && <small className="problem" style={{ display: 'block', marginTop: 4 }}>{r.error}</small>}
+                {r.error && <small className="s-problem">{r.error}</small>}
               </div>
               <div className="row-actions">
                 {r.suggestedPath && r.readable === false && (
                   <button
-                    className="pill pill-white"
+                    className="pill pill-glass pill-sm"
                     disabled={remapBusyId === r.id}
                     onClick={() => void applyRemap(r, r.suggestedPath!)}
                   >
-                    {remapBusyId === r.id ? 'Remapping…' : `Remap to ${r.suggestedPath}`}
+                    {remapBusyId === r.id ? 'Changing…' : `Use ${r.suggestedPath}`}
                   </button>
                 )}
-                {desktop && r.readable !== false && <button className="pill pill-glass" onClick={() => void desktop.openPath(r.path)}>Show folder</button>}
-                <button
-                  className="pill pill-glass"
-                  onClick={() => {
-                    setRemapping(r);
-                    setRemapPatch({ seq: (remapPatch?.seq ?? 0) + 1, values: { path: r.suggestedPath ?? r.path } });
-                  }}
-                >
-                  Remap path
-                </button>
-                <a className="pill pill-glass" href={`#/library-import?path=${encodeURIComponent(r.path)}&kind=${r.kind}`}>Review &amp; import</a>
-                <button className="pill pill-glass" disabled={scanningId === r.id || r.readable === false} onClick={async () => {
+                <button className="pill pill-glass pill-sm" disabled={scanningId === r.id || r.readable === false} onClick={async () => {
                   setScanningId(r.id);
                   try { await api(`/root-folders/${r.id}/scan`, { method: 'POST' }); toast(`Scanning ${r.path}.`); }
                   catch (e) { toast((e as Error).message); }
                   finally { setScanningId((cur) => (cur === r.id ? null : cur)); }
                 }}>{scanningId === r.id ? 'Scanning…' : 'Scan now'}</button>
-                <button className="pill pill-glass pill-danger" onClick={() => del(`/root-folders/${r.id}`, r.path, reload)}>Remove</button>
+                <a className="pill pill-glass pill-sm" href={`#/library-import?path=${encodeURIComponent(r.path)}&kind=${r.kind}`}>Review and import</a>
+                <details className="row-more">
+                  <summary className="pill pill-glass pill-sm">More</summary>
+                  <div className="row-more-menu">
+                    {desktop && r.readable !== false && <button className="pill pill-glass pill-sm" onClick={() => void desktop.openPath(r.path)}>Show folder</button>}
+                    <button
+                      className="pill pill-glass pill-sm"
+                      onClick={(e) => {
+                        e.currentTarget.closest('details')?.removeAttribute('open');
+                        setRemapping(r);
+                        setRemapPatch({ seq: (remapPatch?.seq ?? 0) + 1, values: { path: r.suggestedPath ?? r.path } });
+                      }}
+                    >
+                      Change path
+                    </button>
+                    <button className="pill pill-glass pill-sm pill-danger" onClick={() => del(`/root-folders/${r.id}`, r.path, reload)}>Remove</button>
+                  </div>
+                </details>
               </div>
             </li>
           ))}
         </ul>
       ) : data ? (
-        <div className="settings-empty">
-          <p>No folders yet. Import an existing media library or add a folder to begin.</p>
-        </div>
+        <Empty>No folders yet. Add a folder, or import a library you already have.</Empty>
+      ) : error ? (
+        <LoadError what="your library folders" error={error} retry={reload} />
       ) : null}
       {remapping && (
         <div className="settings-subcard">
           <div className="subcard-head">
-            <strong>Remap <code>{remapping.path}</code></strong>
+            <strong>Change the path of <code>{remapping.path}</code></strong>
             {desktop && (
               <button
                 type="button"
@@ -175,16 +181,16 @@ export function Folders() {
               </button>
             )}
           </div>
-          <p className="muted" style={{ marginTop: 0 }}>
-            Updates all {remapping.works} {remapping.works === 1 ? 'title' : 'titles'} and files under this folder atomically and retries any blocked downloads.
+          <p className="settings-note">
+            Points the {remapping.works} {remapping.works === 1 ? 'title' : 'titles'} in this folder at the new path and retries any downloads that were waiting on it.
           </p>
           <Form
-            submit="Remap folder"
+            submit="Change path"
             onCancel={() => { setRemapping(null); setRemapPatch(undefined); }}
             patch={remapPatch}
             initial={{ path: remapping.suggestedPath ?? remapping.path }}
             fields={[
-              { name: 'path', label: 'New path inside Muse 360', placeholder: '/data/media/movies', required: true, mono: true },
+              { name: 'path', label: 'New path as Muse 360 sees it', placeholder: '/data/media/movies', required: true, mono: true },
             ]}
             onSubmit={async (v) => { if (v.path) await applyRemap(remapping, v.path); }}
           />
@@ -212,7 +218,7 @@ export function Folders() {
             onCancel={() => { setAdding(false); setPathPatch(undefined); }}
             patch={pathPatch}
             fields={[
-              { name: 'path', label: 'Folder', placeholder: desktop ? 'Click “Choose folder…” or enter a full path' : '/media/movies', required: true, mono: true },
+              { name: 'path', label: 'Folder', placeholder: desktop ? 'Choose a folder or type its full path' : '/media/movies', required: true, mono: true },
               { name: 'kind', label: 'Holds', type: 'select', options: [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']] },
             ]}
             onSubmit={async (v) => { await api('/root-folders', { json: v }); toast(`Added ${v.path}. Scanning it now.`); setAdding(false); setPathPatch(undefined); reload(); void reloadLibrary(); }}

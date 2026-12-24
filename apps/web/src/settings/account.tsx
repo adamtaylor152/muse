@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { announce, api, useApi } from '../api.ts';
 import { plexPopup, signOut, useMe } from '../auth.tsx';
 import { toast } from '../library.ts';
-import { clean, CopyBox, Form, Panel, StatusPill } from '../settings-primitives.tsx';
+import { clean, CopyBox, Form, Panel, SettingRow, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
 import { Face } from '../history.tsx';
 import { OnboardingGuide } from '../plex-panel.tsx';
 import { BrowserPush } from './notifications.tsx';
@@ -16,13 +16,11 @@ function WatchlistSync() {
     await api('/me/watchlist', { method: 'PUT', json: { enabled } }).catch((e: Error) => { toast(e.message); setData(data); });
   };
   return (
-    <label className="setting-row is-switch switch">
-      <span className="setting-row-main">
-        <span className="setting-row-title">Ask for what I add to my watchlist</span>
-        <small className="muted">Each title is asked for once, with your usual approval and limits.{data.plex ? ' Your watchlist is kept in step with your Plex watchlist, both ways.' : ' Sign in with Plex once to keep it in step with your Plex watchlist.'}</small>
-      </span>
-      <input type="checkbox" checked={data.enabled} disabled={!data.available} onChange={(e) => toggle(e.target.checked)} />
-    </label>
+    <SettingSwitch
+      label="Ask for what I add to my watchlist"
+      hint={`Each title is asked for once, with your usual approval and limits${data.plex ? ', and your watchlist is kept in step with your Plex watchlist' : '; sign in with Plex once to keep it in step with your Plex watchlist'}.`}
+      checked={data.enabled} disabled={!data.available} onChange={(on) => void toggle(on)}
+    />
   );
 }
 type HomeProfile = { id: string; name: string; thumb: string | null; pin: boolean; managed: boolean; ratingCap: string | null; current: boolean };
@@ -46,33 +44,37 @@ function HomeProfiles() {
     }
   };
   return (
-    <div className="panel-sub">
-      <div className="setting-row-main">
-        <h3 className="sub-label">Plex Home profiles</h3>
-        <small className="muted">Switch this browser to someone else in your Plex Home: their watchlist, history and Continue watching, with the limits set for them on Plex.</small>
-      </div>
-      <div className="home-profiles" role="group" aria-label="Plex Home profiles">
+    <>
+      <h4 className="settings-subhead">Plex Home profiles</h4>
+      <p className="settings-note">Switch this browser to someone else in your Plex Home, with their watchlist, history and limits.</p>
+      <ul className="rows">
         {data.map((p) => (
-          <button key={p.id} type="button" className="home-profile" aria-pressed={p.current} disabled={p.current || busy}
-            onClick={() => (p.pin ? (setAsking(p), setPin('')) : void go(p))}>
-            <Face name={p.name} avatar={p.thumb} size={44} />
-            <span>{p.name}</span>
-            {p.ratingCap && <small className="muted">Up to {p.ratingCap}</small>}
-          </button>
+          <li key={p.id} className="row">
+            <Face name={p.name} avatar={p.thumb} size={32} />
+            <div className="row-main">
+              <span className="row-title">{p.name}{p.current && <StatusPill tone="info">In use</StatusPill>}</span>
+              {(p.ratingCap || p.pin) && <small className="muted">{[p.ratingCap && `Up to ${p.ratingCap}`, p.pin && 'Has a PIN'].filter(Boolean).join(' · ')}</small>}
+            </div>
+            {!p.current && (
+              <div className="row-actions">
+                <button type="button" className="pill pill-glass pill-sm" disabled={busy} aria-label={`Switch to ${p.name}`}
+                  onClick={() => (p.pin ? (setAsking(p), setPin('')) : void go(p))}>Switch</button>
+              </div>
+            )}
+          </li>
         ))}
-      </div>
+      </ul>
       {asking && (
         <form className="settings-subcard" onSubmit={(e) => { e.preventDefault(); void go(asking, pin); }}>
-          <div className="inline-form">
-            <label className="stacked-field grow">{asking.name}’s 4-digit PIN
-              <input type="password" inputMode="numeric" pattern="\d{4}" maxLength={4} autoComplete="off" autoFocus required value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))} />
-            </label>
+          <SettingRow label={`${asking.name}’s PIN`} hint="Four digits."
+            control={(ids) => <input {...ids} type="password" inputMode="numeric" pattern="\d{4}" maxLength={4} autoComplete="off" autoFocus required value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))} />} />
+          <div className="form-actions">
             <button className="pill pill-white" disabled={busy || pin.length !== 4}>Switch</button>
             <button type="button" className="pill pill-glass" onClick={() => setAsking(undefined)}>Cancel</button>
           </div>
         </form>
       )}
-    </div>
+    </>
   );
 }
 type TraktAuthPending =
@@ -156,61 +158,49 @@ function TraktConnect() {
     setPending(undefined);
     void api('/me/trakt/auth', { method: 'DELETE' }).catch(() => undefined);
   };
+  const connected = data.connected && !data.expired;
   return (
-    <div className="settings-subcard">
-      <div className="subcard-head">
-        <span className="row-title">
-          <strong>Trakt</strong>
-          {data.connected && !data.expired ? <StatusPill tone="ok">Connected as {data.username}</StatusPill>
-            : data.expired ? <StatusPill tone="warn">Expired</StatusPill>
-            : <StatusPill tone="muted">Not connected</StatusPill>}
-        </span>
-        {data.connected && !data.expired ? (
-          <button className="pill pill-glass pill-sm pill-danger" onClick={() => void api('/me/trakt', { method: 'DELETE' }).then(reload, (e: Error) => toast(e.message))}>Disconnect Trakt</button>
-        ) : !pending && (
-          <button className="pill pill-white pill-sm" disabled={starting} onClick={() => void start()}>{starting ? 'Starting…' : 'Connect Trakt'}</button>
-        )}
-      </div>
-      {data.connected && !data.expired ? (
+    <>
+      <SettingRow
+        label="Trakt"
+        state={connected ? 'Connected' : pending ? 'Waiting' : data.expired ? 'Expired' : 'Not connected'}
+        hint={connected ? `Signed in as ${data.username}; your lists, recommendations and watchlist stay in step with Trakt.`
+          : pending ? 'Waiting for you to approve the sign-in on Trakt.'
+          : data.expired ? 'Trakt signed you out, so connect again to keep your lists and watchlist in step.'
+          : 'Shows your Trakt lists and recommendations, and keeps your watchlist in step.'}
+        control={(ids) => connected ? <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm pill-danger" onClick={() => void api('/me/trakt', { method: 'DELETE' }).then(reload, (e: Error) => toast(e.message))}>Disconnect Trakt</button>
+          : pending ? <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm" onClick={cancel}>Cancel</button>
+          : <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm" disabled={starting} onClick={() => void start()}>{starting ? 'Starting…' : 'Connect Trakt'}</button>}
+      />
+      {connected ? (
         <>
-          <p className="muted">Your Trakt lists and recommendations show under Lists and on Home, and your watchlist is kept in step with Trakt, both ways.</p>
-          <div className="settings-list">
-            <label className="setting-row is-switch switch">
-              <span className="setting-row-main">
-                <span className="setting-row-title">Send what I watch to Trakt</span>
-                <small className="muted">Films and episodes you finish on Plex or Jellyfin are added to your Trakt history, each once.</small>
-              </span>
-              <input type="checkbox" checked={data.history || asking} onChange={(e) => e.target.checked ? setAsking(true) : void setHistory(false)} />
-            </label>
-          </div>
+          <SettingSwitch label="Send what I watch to Trakt" hint="Films and episodes you finish on Plex or Jellyfin are added to your Trakt history, each once."
+            checked={data.history || asking} onChange={(on) => on ? setAsking(true) : void setHistory(false)} />
           {asking && !data.history && (
-            <div className="toolbar">
-              <button className="pill pill-white pill-sm" onClick={() => void setHistory(true, false)}>From now on</button>
-              <button className="pill pill-glass pill-sm" onClick={() => void setHistory(true, true)}>Everything I’ve watched too</button>
-              <button className="pill pill-glass pill-sm" onClick={() => setAsking(false)}>Cancel</button>
+            <div className="callout">
+              <p>Send what you have already watched as well?</p>
+              <div className="toolbar">
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void setHistory(true, false)}>From now on</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => void setHistory(true, true)}>Everything I’ve watched too</button>
+                <button type="button" className="pill pill-glass pill-sm" onClick={() => setAsking(false)}>Cancel</button>
+              </div>
             </div>
           )}
         </>
       ) : pending?.mode === 'pkce' ? (
         <div className="callout">
-          <p>Finish signing in on Trakt in the window that opened. This page connects automatically once you approve.</p>
+          <p>Finish signing in on Trakt in the window that opened. This page connects once you approve.</p>
           <div className="toolbar">
-            <a href={pending.authUrl} target="_blank" rel="noreferrer" className="pill pill-white pill-sm">Open Trakt sign-in</a>
-            <button type="button" className="pill pill-glass pill-sm" onClick={cancel}>Cancel</button>
+            <a href={pending.authUrl} target="_blank" rel="noreferrer" className="pill pill-glass pill-sm">Open Trakt sign-in</a>
           </div>
         </div>
       ) : pending?.mode === 'device' ? (
         <div className="callout">
           <p>Go to <a href={pending.verificationUrl} target="_blank" rel="noreferrer" className="link-btn">{pending.verificationUrl.replace(/^https?:\/\//, '')}</a> and enter this code. This page notices when you’re done.</p>
           <CopyBox value={pending.userCode} label="Trakt code" />
-          <div className="toolbar">
-            <button type="button" className="pill pill-glass pill-sm" onClick={cancel}>Cancel</button>
-          </div>
         </div>
-      ) : (
-        <p className="muted">{data.expired ? 'Trakt signed you out: connect again to keep your lists and watchlist in step.' : 'Connect Trakt to browse and subscribe to your own lists, see what Trakt recommends, and keep your watchlist in step.'}</p>
-      )}
-    </div>
+      ) : null}
+    </>
   );
 }
 
@@ -220,6 +210,7 @@ function ListenBrainzConnect() {
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [scrobbleBusy, setScrobbleBusy] = useState(false);
+  const [open, setOpen] = useState(false);
   if (!data) return null;
   const connect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -257,54 +248,51 @@ function ListenBrainzConnect() {
     } catch (err) { toast((err as Error).message); } finally { setScrobbleBusy(false); }
   };
   return (
-    <div className="settings-subcard">
-      <div className="subcard-head">
-        <span className="row-title">
-          <strong>ListenBrainz</strong>
-          {data.connected ? <StatusPill tone="ok">Connected as {data.username}</StatusPill> : <StatusPill tone="muted">Not connected</StatusPill>}
-        </span>
-        {data.connected && (
-          <button className="pill pill-glass pill-sm pill-danger" onClick={() => void api('/me/listenbrainz', { method: 'DELETE' }).then(() => { toast('Disconnected ListenBrainz.'); reload(); }, (e: Error) => toast(e.message))}>Disconnect ListenBrainz</button>
-        )}
-      </div>
-      {data.connected ? (
-        <div className="settings-stack">
-          <p className="muted">Your ListenBrainz Weekly Exploration, Weekly Jams, playlists and top charts appear under Music and Lists.</p>
-          {!data.hasToken && (
-            <div className="inline-form">
-              <input aria-label="ListenBrainz user token" type="password" placeholder="Paste ListenBrainz user token to enable scrobbling" value={token} onChange={(e) => setToken(e.target.value)} />
-              <button className="pill pill-glass pill-sm" disabled={!token.trim()} onClick={() => void toggleScrobble(true)}>Save token &amp; enable scrobbling</button>
-            </div>
-          )}
-          {data.hasToken && (
-            <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-              <label className="switch">
-                <input type="checkbox" checked={Boolean(data.scrobble)} onChange={(e) => void toggleScrobble(e.target.checked)} />
-                <span>Scrobble finished Plexamp &amp; Jellyfin track plays to ListenBrainz</span>
-              </label>
-              {data.scrobble && (
-                <button className="pill pill-glass pill-sm" disabled={scrobbleBusy} onClick={() => void syncScrobbles()}>
-                  {scrobbleBusy ? 'Scrobbling…' : 'Sync plays now'}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      ) : (
-        <form onSubmit={(e) => void connect(e)} className="settings-stack">
-          <p className="muted">Enter your ListenBrainz username to pull Weekly Exploration, Weekly Jams, and your playlists into Music &amp; Lists. You can also save your user token now, then turn on the scrobbling switch after connecting to scrobble track plays.</p>
-          <div className="inline-form">
-            <input aria-label="ListenBrainz username" placeholder="ListenBrainz username" value={username} onChange={(e) => setUsername(e.target.value)} />
-            <input aria-label="User token (optional)" type="password" placeholder="User token (optional, for scrobbling)" value={token} onChange={(e) => setToken(e.target.value)} />
+    <>
+      <SettingRow
+        label="ListenBrainz"
+        state={data.connected ? 'Connected' : 'Not connected'}
+        hint={data.connected ? `Signed in as ${data.username}; your weekly playlists and charts show under Music and Lists.`
+          : 'Shows your ListenBrainz weekly playlists and charts under Music and Lists, and can record what you play.'}
+        control={(ids) => data.connected ? <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm pill-danger" onClick={() => void api('/me/listenbrainz', { method: 'DELETE' }).then(() => { toast('Disconnected ListenBrainz.'); setOpen(false); reload(); }, (e: Error) => toast(e.message))}>Disconnect ListenBrainz</button>
+          : open ? null
+          : <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm" onClick={() => setOpen(true)}>Connect ListenBrainz</button>}
+      />
+      {data.connected && !data.hasToken && (
+        <SettingRow label="ListenBrainz user token" hint="Needed to record what you play; copy it from your ListenBrainz settings."
+          control={(ids) => (
+            <>
+              <input {...ids} type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} />
+              <button type="button" className="pill pill-glass pill-sm" disabled={!token.trim()} onClick={() => void toggleScrobble(true)}>Save token and start recording</button>
+            </>
+          )} />
+      )}
+      {data.connected && data.hasToken && (
+        <SettingSwitch label="Send what I play to ListenBrainz" hint="Tracks you finish on Plexamp or Jellyfin are added to your ListenBrainz listens."
+          checked={Boolean(data.scrobble)} onChange={(on) => void toggleScrobble(on)} />
+      )}
+      {data.connected && data.hasToken && data.scrobble && (
+        <SettingRow label="Plays not sent yet" hint="Sends any finished plays that have not reached ListenBrainz."
+          control={(ids) => <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm" disabled={scrobbleBusy} onClick={() => void syncScrobbles()}>{scrobbleBusy ? 'Sending…' : 'Sync plays now'}</button>} />
+      )}
+      {!data.connected && open && (
+        <form onSubmit={(e) => void connect(e)} className="settings-subcard">
+          <div className="settings-list">
+            <SettingRow label="ListenBrainz username"
+              control={(ids) => <input {...ids} autoComplete="off" value={username} onChange={(e) => setUsername(e.target.value)} />} />
+            <SettingRow label="User token" hint="Optional; needed only to record what you play."
+              control={(ids) => <input {...ids} type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} />} />
+          </div>
+          <div className="form-actions">
             <button className="pill pill-white" disabled={busy || !username.trim()}>{busy ? 'Checking…' : 'Connect'}</button>
+            <button type="button" className="pill pill-glass" disabled={busy} onClick={() => setOpen(false)}>Cancel</button>
           </div>
         </form>
       )}
-    </div>
+    </>
   );
 }
 
-// ---------- Account ----------
 function Logins() {
   const { data, reload } = useApi<{ plex: boolean; password: boolean }>('/me/logins');
   const [pw, setPw] = useState(false);
@@ -313,44 +301,37 @@ function Logins() {
   if (!data) return null;
   const run = (fn: () => Promise<unknown>) => fn().then(() => { reload(); announce('plex-link'); }, (e: Error) => { if (e.name !== 'AbortError') toast(e.message); });
   return (
-    <div className="settings-stack">
-      <div className="settings-list">
-        <div className="setting-row">
-          <div className="setting-row-main">
-            <span className="setting-row-title">Plex account</span>
-            <small className="muted">{data.plex ? 'Linked — you can sign in with Plex and sync your watchlist.' : 'Link your Plex account to sign in with Plex and sync your watchlist.'}</small>
-          </div>
-          {data.plex
-            ? <button className="pill pill-glass pill-sm pill-danger" onClick={() => run(() => api('/me/plex', { method: 'DELETE' }))}>Unlink Plex</button>
-            : <button className="pill pill-white pill-sm" onClick={() => run(async () => {
-                plexAbortRef.current?.abort();
-                const ctrl = new AbortController();
-                plexAbortRef.current = ctrl;
-                try {
-                  toast(`Linked Plex account ${(await plexPopup<{ done: boolean; username: string }>('/me/plex', (id) => `/me/plex/${id}`, { checkMethod: 'POST', signal: ctrl.signal })).username}.`);
-                } finally {
-                  if (plexAbortRef.current === ctrl) plexAbortRef.current = null;
-                }
-              })}>Link Plex account</button>}
-        </div>
-        <div className="setting-row">
-          <div className="setting-row-main">
-            <span className="setting-row-title">Local password</span>
-            <small className="muted">{data.password ? 'A password is set on your account.' : 'No local password set yet.'}</small>
-          </div>
-          {!pw && <button className="pill pill-glass pill-sm" onClick={() => setPw(true)}>{data.password ? 'Change password' : 'Set a password'}</button>}
-        </div>
-      </div>
+    <>
+      <SettingRow
+        label="Plex account"
+        state={data.plex ? 'Linked' : 'Not linked'}
+        hint={data.plex ? 'You can sign in with Plex and sync your watchlist.' : 'Link it to sign in with Plex and sync your watchlist.'}
+        control={(ids) => data.plex
+          ? <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm pill-danger" onClick={() => run(() => api('/me/plex', { method: 'DELETE' }))}>Unlink Plex</button>
+          : <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm" onClick={() => run(async () => {
+              plexAbortRef.current?.abort();
+              const ctrl = new AbortController();
+              plexAbortRef.current = ctrl;
+              try {
+                toast(`Linked Plex account ${(await plexPopup<{ done: boolean; username: string }>('/me/plex', (id) => `/me/plex/${id}`, { checkMethod: 'POST', signal: ctrl.signal })).username}.`);
+              } finally {
+                if (plexAbortRef.current === ctrl) plexAbortRef.current = null;
+              }
+            })}>Link Plex account</button>}
+      />
+      <SettingRow
+        label="Local password"
+        state={data.password ? 'Set' : 'Not set'}
+        hint={data.password ? 'You can sign in with your username and this password.' : 'Set one to sign in with your username and a password.'}
+        control={(ids) => pw ? null : <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm" onClick={() => setPw(true)}>{data.password ? 'Change password' : 'Set a password'}</button>}
+      />
       {pw && (
         <div className="settings-subcard">
-          <div className="subcard-head">
-            <strong>{data.password ? 'Change password' : 'Set a password'}</strong>
-          </div>
           <Form submit="Save password" onCancel={() => setPw(false)} fields={[...(data.password ? [{ name: 'current', label: 'Current password', type: 'password' as const, required: true }] : []), { name: 'password', label: 'New password', type: 'password', required: true, hint: 'At least 8 characters.' }]}
             onSubmit={async (v) => { await api('/me/password', { json: clean(v) }); toast('Password saved.'); setPw(false); reload(); }} />
         </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -358,31 +339,21 @@ function Sharing() {
   const { data, setData } = useApi<{ share: boolean; plex: boolean }>('/me/sharing', ['plex-link']);
   if (!data?.plex) return null;
   const set = (share: boolean) => api('/me/sharing', { method: 'PUT', json: { share } }).then(() => setData({ ...data, share }), (e: Error) => toast(e.message));
-  return (
-    <label className="setting-row is-switch switch">
-      <span className="setting-row-main">
-        <span className="setting-row-title">Let other people here see what I watch</span>
-        <small className="muted">Admins can always see server watch activity.</small>
-      </span>
-      <input type="checkbox" checked={data.share} onChange={(e) => void set(e.target.checked)} />
-    </label>
-  );
+  return <SettingSwitch label="Let other people here see what I watch" hint="Admins can always see what is watched on the server." checked={data.share} onChange={(on) => void set(on)} />;
 }
 
 /** Ratings/favorites made on Plex or Jellyfin/Emby come into MUSE only when you ask. */
 function PlexRatingsIn() {
   const { data, setData } = useApi<{ in: boolean; plex: boolean; jellyfin?: boolean }>('/me/plex-ratings', ['plex-link']);
   if (!data?.plex && !data?.jellyfin) return null;
-  const target = data.plex && data.jellyfin ? 'Plex & Jellyfin/Emby' : data.jellyfin ? 'Jellyfin/Emby' : 'Plex';
+  const target = data.plex && data.jellyfin ? 'Plex and Jellyfin/Emby' : data.jellyfin ? 'Jellyfin/Emby' : 'Plex';
   const set = (on: boolean) => api('/me/plex-ratings', { method: 'PUT', json: { in: on } }).then(() => setData({ ...data, in: on }), (e: Error) => toast(e.message));
   return (
-    <label className="setting-row is-switch switch">
-      <span className="setting-row-main">
-        <span className="setting-row-title">Bring my ratings & favorites from {target} into Muse 360</span>
-        <small className="muted">Leave off if a tool like Kometa sets ratings on Plex; ratings you make in Muse 360 sync to {target} either way.</small>
-      </span>
-      <input type="checkbox" checked={data.in} onChange={(e) => void set(e.target.checked)} />
-    </label>
+    <SettingSwitch
+      label={`Bring my ratings & favorites from ${target} into Muse 360`}
+      hint={`Leave off if another tool sets ratings on ${target}; ratings you make in Muse 360 go to ${target} either way.`}
+      checked={data.in} onChange={(on) => void set(on)}
+    />
   );
 }
 
@@ -400,68 +371,58 @@ export function Account() {
     <>
       <Panel
         title="Your account" bare
-        lede={me ? 'Personal preferences, display accessibility, and Plex Home profile switching.' : 'No accounts yet: Muse 360 is open to anyone on your network until you create one.'}
+        lede={me ? 'Your sign-in, display options on this device and Plex Home profiles.' : 'No accounts yet, so Muse 360 is open to anyone on your network until you create one.'}
         actions={me && <button className="pill pill-glass pill-danger" onClick={() => void signOut()}>Sign out</button>}
       >
         {me && (
-          <div className="account-banner">
-            <Face name={me.username} avatar={me.avatar} size={48} />
-            <div className="account-banner-info">
-              <strong>{me.username}</strong>
-              <small className="muted">{[me.email, me.roles.includes('admin') ? 'Administrator' : 'Member'].filter(Boolean).join(' · ')}</small>
-            </div>
-            <button className="pill pill-glass pill-sm" onClick={() => setGuide(true)}>Direct Play setup guide</button>
-          </div>
+          <ul className="rows">
+            <li className="row">
+              <Face name={me.username} avatar={me.avatar} size={40} />
+              <div className="row-main">
+                <span className="row-title">{me.username}</span>
+                <small className="muted">{[me.email, me.roles.includes('admin') ? 'Administrator' : 'Member'].filter(Boolean).join(' · ')}</small>
+              </div>
+            </li>
+          </ul>
         )}
         <div className="settings-list">
-          <div className="setting-row">
-            <div className="setting-row-main">
-              <span className="setting-row-title">Browser notifications</span>
-              <small className="muted">Show alerts for requests and finished downloads on this device.</small>
-            </div>
-            <BrowserPush />
-          </div>
-          <label className="setting-row is-switch switch">
-            <span className="setting-row-main">
-              <span className="setting-row-title">Colour-blind friendly colours on this device</span>
-              <small className="muted">Uses an Okabe-Ito status palette designed to stay distinct with red-green colour vision deficiency.</small>
-            </span>
-            <input type="checkbox" checked={cvd} onChange={(e) => setCvd(e.target.checked)} />
-          </label>
+          <SettingRow label="Browser notifications" hint="Show alerts for requests and finished downloads on this device." control={() => <BrowserPush />} />
+          <SettingSwitch label="Colour-blind friendly colours on this device" hint="Uses status colours that stay distinct with red-green colour blindness." checked={cvd} onChange={setCvd} />
           {me && <WatchlistSync />}
           {me && <Sharing />}
           {me && <PlexRatingsIn />}
+          {me && (
+            <SettingRow label="Direct Play setup guide" hint="Steps for setting up your players so files play without being converted."
+              control={(ids) => <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm" onClick={() => setGuide(true)}>Open guide</button>} />
+          )}
         </div>
         {me && <HomeProfiles />}
         <OnboardingGuide open={guide} onClose={() => setGuide(false)} />
       </Panel>
 
       {me && (
-        <Panel title="Connected services" lede="Sync watchlists, scrobble history, and pull personalized lists from Trakt and ListenBrainz.">
-          <TraktConnect />
-          <ListenBrainzConnect />
+        <Panel title="Connected services" lede="Other services that Muse 360 keeps your lists, watchlist and history in step with.">
+          <div className="settings-list">
+            <TraktConnect />
+            <ListenBrainzConnect />
+          </div>
         </Panel>
       )}
 
       {me && (
-        <Panel title="Sign-in & security" lede="Manage how you sign in, generate an API key for automation tools, or explore the OpenAPI reference.">
-          <Logins />
-          <div className="panel-sub">
-            <div className="setting-row">
-              <div className="setting-row-main">
-                <span className="setting-row-title">Personal API key</span>
-                <small className="muted">Authenticate scripts, autobrr, or cross-seed using the <code>X-Api-Key</code> header.</small>
-              </div>
-              <button className="pill pill-glass pill-sm" onClick={() => void api<{ apiKey: string }>('/me/api-key', { method: 'POST' }).then((r) => setKey(r.apiKey), (e) => toast((e as Error).message))}>Make a new API key</button>
-            </div>
-            {key && (
-              <div className="callout callout-ok">
-                <strong>New API key (shown once)</strong>
-                <CopyBox value={key} label="API key" />
-              </div>
-            )}
-            <p className="muted">Building something on Muse 360? The <a href="api/openapi.json" target="_blank" rel="noreferrer" className="link-btn">API reference</a> (OpenAPI) lists every endpoint.</p>
+        <Panel title="Sign-in and security" lede="How you sign in, and a key for scripts that use the Muse 360 API.">
+          <div className="settings-list">
+            <Logins />
+            <SettingRow label="Personal API key" hint={<>Scripts and other tools send it in the <code>X-Api-Key</code> header.</>}
+              control={(ids) => <button type="button" aria-describedby={ids['aria-describedby']} className="pill pill-glass pill-sm" onClick={() => void api<{ apiKey: string }>('/me/api-key', { method: 'POST' }).then((r) => setKey(r.apiKey), (e) => toast((e as Error).message))}>Make a new API key</button>} />
           </div>
+          {key && (
+            <div className="callout callout-ok">
+              <strong>New API key, shown once</strong>
+              <CopyBox value={key} label="API key" />
+            </div>
+          )}
+          <p className="settings-note">The <a href="api/openapi.json" target="_blank" rel="noreferrer" className="link-btn">API reference</a> (OpenAPI) lists every endpoint.</p>
         </Panel>
       )}
     </>

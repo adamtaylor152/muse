@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ago, api } from './api.ts';
 import { toast } from './library.ts';
+import { Advanced, CopyBox, Empty, Panel, SettingRow, SettingSwitch, StatusPill } from './settings-primitives.tsx';
 
 type AlexaAudioFormat = 'mp3' | 'aac';
 type AlexaBitrateKbps = 128 | 192 | 256 | 320;
@@ -120,8 +121,6 @@ export function AlexaSkillCard({ refreshKey = 0 }: { refreshKey?: number }) {
   const [scrobblePlays, setScrobblePlays] = useState(true);
 
   const [busy, setBusy] = useState<string | null>(null);
-  const [showCommands, setShowCommands] = useState(false);
-  const [showActivity, setShowActivity] = useState(false);
 
   const [utterance, setUtterance] = useState('play my liked songs');
   const [simResult, setSimResult] = useState<VoiceSimResult | null>(null);
@@ -179,7 +178,7 @@ export function AlexaSkillCard({ refreshKey = 0 }: { refreshKey?: number }) {
           scrobblePlays: overrides?.scrobblePlays ?? scrobblePlays,
         },
       });
-      toast('Saved Amazon Alexa skill settings.');
+      toast('Alexa settings saved.');
       await load();
     } catch (e) {
       toast((e as Error).message);
@@ -192,7 +191,7 @@ export function AlexaSkillCard({ refreshKey = 0 }: { refreshKey?: number }) {
     setBusy('rotate');
     try {
       await api('/music/alexa/rotate-token', { method: 'POST' });
-      toast('Rotated Alexa webhook secret & stream signing key. Update your Alexa Developer Console endpoint URL.');
+      toast('Secret rotated. Paste the new endpoint address into the Alexa developer console.');
       await load();
     } catch (e) {
       toast((e as Error).message);
@@ -205,7 +204,7 @@ export function AlexaSkillCard({ refreshKey = 0 }: { refreshKey?: number }) {
     setBusy('model');
     try {
       const model = await api<Record<string, unknown>>('/music/alexa/model');
-      await copyText(JSON.stringify(model, null, 2), 'Alexa Interaction Model JSON');
+      await copyText(JSON.stringify(model, null, 2), 'the interaction model JSON');
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -238,416 +237,240 @@ export function AlexaSkillCard({ refreshKey = 0 }: { refreshKey?: number }) {
   const inv = invocationName.trim() || 'muse music';
 
   return (
-    <section className="card" style={{ padding: '1.15rem 1.25rem', marginBottom: '1.25rem', display: 'grid', gap: '1rem' }}>
-      {/* Header */}
-      <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-        <div>
-          <h2 style={{ margin: '2px 0 0', fontSize: 19 }}>Amazon Alexa (Echo AudioPlayer)</h2>
-          <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
-            Stream your Muse library directly to Echo devices over your Cloudflare Tunnel, Tailscale Funnel, or HTTPS proxy.
-            Ask Alexa for songs, artists, albums, playlists, genres, decades, favorites, live radio, or similar mixes.
-          </p>
-        </div>
-        <div className="toolbar" style={{ gap: 8 }}>
-          <span
-            className="tag"
-            style={{
-              fontSize: 11.5,
-              background: enabled && data.remoteReady ? 'rgba(29,185,84,0.18)' : undefined,
-              borderColor: enabled && data.remoteReady ? 'rgba(29,185,84,0.4)' : undefined,
-            }}
-          >
-            {enabled ? (data.remoteReady ? 'Alexa Skill Live' : 'Needs HTTPS URL') : 'Disabled'}
-          </span>
-        </div>
-      </div>
-
-      {/* HTTPS Readiness Banner */}
+    <Panel
+      title="Amazon Alexa (Echo AudioPlayer)"
+      lede="Plays your music library on Echo devices through a private Alexa skill that reaches Muse 360 over HTTPS."
+      badge={<StatusPill tone={!enabled ? 'muted' : data.remoteReady ? 'ok' : 'warn'}>{enabled ? (data.remoteReady ? 'On' : 'Needs an HTTPS address') : 'Off'}</StatusPill>}
+    >
       {!data.remoteReady ? (
-        <div
-          style={{
-            padding: '0.8rem 1rem',
-            borderRadius: 10,
-            background: 'rgba(251,191,36,0.12)',
-            border: '1px solid rgba(251,191,36,0.35)',
-            fontSize: 12.5,
-          }}
-        >
-          <strong>Public HTTPS Remote Access Required:</strong> Amazon Alexa only connects to <code>https://</code> endpoints.
-          Configure your Cloudflare Tunnel, Tailscale Funnel, or HTTPS reverse proxy in <strong>Remote Access</strong> above,
-          and your Alexa webhook URL will appear here automatically.
+        <div className="callout callout-warn">
+          <p>Alexa only connects to <code>https://</code> addresses. Set up remote access with Cloudflare Tunnel, Tailscale Funnel or an HTTPS reverse proxy, and the skill endpoint address appears here.</p>
         </div>
       ) : (
-        <div
-          style={{
-            padding: '0.85rem 1rem',
-            borderRadius: 10,
-            background: 'rgba(255,255,255,0.04)',
-            border: '1px solid rgba(255,255,255,0.09)',
-            display: 'grid',
-            gap: 8,
-          }}
-        >
-          <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <strong style={{ fontSize: 13 }}>Alexa Skill HTTPS Endpoint URL</strong>
-            <span className="muted" style={{ fontSize: 11.5 }}>
-              Via {data.remoteMode === 'cloudflare' ? 'Cloudflare Tunnel' : data.remoteMode === 'tailscale' ? 'Tailscale Funnel' : 'HTTPS Remote Access'}
-            </span>
-          </div>
-          <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
-            <code
-              style={{
-                flex: '1 1 300px',
-                padding: '6px 10px',
-                borderRadius: 8,
-                background: 'rgba(0,0,0,0.38)',
-                fontSize: 12,
-                wordBreak: 'break-all',
-              }}
-            >
-              {data.webhookUrl}
-            </code>
-            <button
-              type="button"
-              className="pill pill-brand pill-sm"
-              onClick={() => void copyText(data.webhookUrl, 'Alexa HTTPS Endpoint URL')}
-            >
-              Copy Endpoint URL
-            </button>
-            <button
-              type="button"
-              className="pill pill-glass pill-sm"
-              disabled={busy === 'rotate'}
-              onClick={() => void rotateToken()}
-            >
-              {busy === 'rotate' ? 'Rotating…' : 'Rotate Secret'}
-            </button>
-          </div>
-        </div>
+        <>
+          <h4 className="settings-subhead">Skill endpoint address</h4>
+          <p className="settings-note">
+            Reached through {data.remoteMode === 'cloudflare' ? 'Cloudflare Tunnel' : data.remoteMode === 'tailscale' ? 'Tailscale Funnel' : 'your HTTPS remote access'}. Paste it into the Alexa developer console.
+          </p>
+          <CopyBox value={data.webhookUrl} label="the skill endpoint address" />
+        </>
       )}
 
-      {/* Core Settings */}
-      <div style={{ display: 'grid', gap: '0.75rem' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', alignItems: 'center' }}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={enabled}
-              onChange={(e) => setEnabled(e.target.checked)}
-            />
-            Enable Alexa Custom Skill webhook & audio streaming
-          </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={verifySignatures}
-              onChange={(e) => setVerifySignatures(e.target.checked)}
-            />
-            Verify Amazon RSA signatures (recommended)
-          </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={scrobblePlays}
-              onChange={(e) => setScrobblePlays(e.target.checked)}
-            />
-            Scrobble completed Echo plays
-          </label>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '0.6rem' }}>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span className="muted">Invocation Name (2+ words)</span>
-            <input
-              value={invocationName}
-              onChange={(e) => setInvocationName(e.target.value)}
-              placeholder="muse music"
-            />
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span className="muted">Alexa Skill ID (optional lock)</span>
-            <input
-              value={skillId}
-              onChange={(e) => setSkillId(e.target.value)}
-              placeholder="amzn1.ask.skill.…"
-            />
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span className="muted">Linked Muse Account</span>
-            <select value={linkedUserId} onChange={(e) => setLinkedUserId(e.target.value)}>
-              <option value="">Default Admin Account</option>
+      <div className="settings-list">
+        <SettingSwitch label="Alexa skill" hint="Answers requests from the skill and streams audio to Echo devices." checked={enabled} onChange={setEnabled} />
+        <SettingRow
+          label="Invocation name"
+          hint="Two or more words, said after “Alexa, ask”."
+          control={(ids) => <input {...ids} value={invocationName} onChange={(e) => setInvocationName(e.target.value)} placeholder="muse music" />}
+        />
+        <SettingRow
+          label="Muse 360 account"
+          hint="Alexa plays this person’s library, playlists and liked songs."
+          control={(ids) => (
+            <select {...ids} value={linkedUserId} onChange={(e) => setLinkedUserId(e.target.value)}>
+              <option value="">Default admin account</option>
               {data.users.map((u) => (
                 <option key={u.id} value={u.id}>{u.username}</option>
               ))}
             </select>
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span className="muted">Echo Audio Codec</span>
-            <select value={audioFormat} onChange={(e) => setAudioFormat(e.target.value as AlexaAudioFormat)}>
-              <option value="mp3">MP3 (Universal Echo compatibility)</option>
-              <option value="aac">AAC / M4A</option>
-            </select>
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span className="muted">Transcode Bitrate</span>
-            <select value={bitrateKbps} onChange={(e) => setBitrateKbps(Number(e.target.value) as AlexaBitrateKbps)}>
-              <option value={128}>128 kbps</option>
-              <option value={192}>192 kbps</option>
-              <option value={256}>256 kbps (Recommended)</option>
-              <option value={320}>320 kbps</option>
-            </select>
-          </label>
-        </div>
-
-        <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="pill pill-brand pill-sm"
-            disabled={busy === 'save'}
-            onClick={() => void saveConfig()}
-          >
-            {busy === 'save' ? 'Saving…' : 'Save Alexa Settings'}
-          </button>
-          <button
-            type="button"
-            className="pill pill-glass pill-sm"
-            disabled={busy === 'model'}
-            onClick={() => void copyModelJson()}
-          >
-            {busy === 'model' ? 'Building JSON…' : 'Copy Interaction Model JSON'}
-          </button>
-          <a
-            href="api/music/alexa/model?download=1"
-            download="muse-alexa-interaction-model.json"
-            className="pill pill-glass pill-sm"
-            style={{ textDecoration: 'none' }}
-          >
-            Download Model JSON
-          </a>
-          <button
-            type="button"
-            className="pill pill-glass pill-sm"
-            onClick={() => setShowCommands((v) => !v)}
-          >
-            {showCommands ? 'Hide Voice Commands' : 'Voice Commands Guide'}
-          </button>
-          <button
-            type="button"
-            className="pill pill-glass pill-sm"
-            onClick={() => setShowActivity((v) => !v)}
-          >
-            {showActivity ? 'Hide Activity Log' : `Sessions & Log (${activity.length})`}
-          </button>
-        </div>
-      </div>
-
-      {/* 4-Step Setup Guide */}
-      <div
-        style={{
-          padding: '0.85rem 1rem',
-          borderRadius: 10,
-          background: 'rgba(255,255,255,0.03)',
-          border: '1px solid rgba(255,255,255,0.07)',
-          fontSize: 12.5,
-          lineHeight: 1.55,
-        }}
-      >
-        <strong style={{ display: 'block', marginBottom: 4, fontSize: 13 }}>Quick Setup in Amazon Alexa Developer Console (Private Dev Mode — No Store Certification Needed)</strong>
-        <ol style={{ margin: 0, paddingLeft: '1.2rem', display: 'grid', gap: 3 }} className="muted">
-          <li>
-            Sign in to <code>developer.amazon.com/alexa/console/ask</code> with the same Amazon account as your Echo, click <strong>Create Skill</strong> → <strong>Custom</strong> → <strong>Provision your own</strong>.
-          </li>
-          <li>
-            In the left sidebar open <strong>Interfaces</strong>, toggle <strong>Audio Player</strong> ON, and click <strong>Save Interfaces</strong>.
-          </li>
-          <li>
-            Open <strong>Interaction Model → JSON Editor</strong>, paste the <strong>Interaction Model JSON</strong> above (automatically seeded with your {data.library.tracks} tracks, {data.library.playlists} playlists &amp; {data.library.stations} radio stations), then click <strong>Save &amp; Build Model</strong>.
-          </li>
-          <li>
-            Open <strong>Endpoint → HTTPS</strong>, paste your <strong>Alexa HTTPS Endpoint URL</strong>, select <em>“My development endpoint is a sub-domain of a domain that has a wildcard certificate”</em> (works with Cloudflare Tunnel &amp; Tailscale), save, and say: <strong>“Alexa, ask {inv} to play my liked songs.”</strong>
-          </li>
-        </ol>
-        <p className="muted" style={{ margin: '6px 0 0', fontSize: 11.5 }}>
-          Note: Amazon limits custom AudioPlayer skills to the single Echo that hears you (native multi-room groups are restricted by Amazon to commercial providers).
-          Enable <strong>Music-Only Remote Mode</strong> above if you want your Cloudflare Tunnel restricted strictly to music &amp; Alexa streaming.
-        </p>
-      </div>
-
-      {/* Collapsible Voice Commands Cheat Sheet */}
-      {showCommands && (
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-            gap: '0.75rem',
-            padding: '0.85rem 1rem',
-            borderRadius: 10,
-            background: 'rgba(255,255,255,0.03)',
-            border: '1px solid rgba(255,255,255,0.07)',
-          }}
-        >
-          {VOICE_GROUPS.map((g) => (
-            <div key={g.title} style={{ display: 'grid', gap: 4, alignContent: 'start' }}>
-              <strong style={{ fontSize: 12.5 }}>{g.title}</strong>
-              <ul style={{ margin: 0, paddingLeft: '1.05rem', fontSize: 12, display: 'grid', gap: 3 }} className="muted">
-                {g.examples.map((ex) => (
-                  <li key={ex}>“Alexa, ask {inv} to {ex.toLowerCase()}”</li>
-                ))}
-              </ul>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Interactive Voice Simulator */}
-      <div
-        style={{
-          padding: '0.85rem 1rem',
-          borderRadius: 10,
-          background: 'rgba(255,255,255,0.03)',
-          border: '1px solid rgba(255,255,255,0.07)',
-          display: 'grid',
-          gap: 8,
-        }}
-      >
-        <strong style={{ fontSize: 13 }}>Voice Command Simulator</strong>
-        <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
-          <input
-            value={utterance}
-            onChange={(e) => setUtterance(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') void runSimulator(); }}
-            placeholder='Try: play bohemian rhapsody by queen, play 90s music, play my favorites…'
-            style={{ flex: '1 1 260px', minWidth: 200 }}
-          />
-          <button
-            type="button"
-            className="pill pill-brand pill-sm"
-            disabled={busy === 'sim' || !utterance.trim()}
-            onClick={() => void runSimulator()}
-          >
-            {busy === 'sim' ? 'Testing…' : 'Test Command'}
-          </button>
-        </div>
-        <div className="toolbar" style={{ gap: 6, flexWrap: 'wrap' }}>
-          {[
-            'play my liked songs',
-            'play recently added',
-            'shuffle my library',
-            'what is playing',
-            'how many songs do I have',
-          ].map((preset) => (
-            <button
-              key={preset}
-              type="button"
-              className="pill pill-glass pill-sm"
-              style={{ fontSize: 11.5 }}
-              disabled={busy === 'sim'}
-              onClick={() => void runSimulator(preset)}
-            >
-              “{preset}”
-            </button>
-          ))}
-        </div>
-        {simResult && (
-          <div
-            style={{
-              padding: '0.7rem 0.85rem',
-              borderRadius: 8,
-              background: 'rgba(0,0,0,0.3)',
-              fontSize: 12.5,
-              display: 'grid',
-              gap: 4,
-            }}
-          >
-            <div className="toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
-              <span className="tag" style={{ fontSize: 11 }}>{simResult.parsedIntent}</span>
-              {Object.entries(simResult.slots).map(([k, v]) => (
-                <span key={k} className="tag" style={{ fontSize: 11 }}>{k}: {v}</span>
-              ))}
-            </div>
-            {simResult.speech && <div><strong>Alexa says:</strong> “{simResult.speech}”</div>}
-            {simResult.trackSummary && <div className="muted"><strong>Matched:</strong> {simResult.trackSummary}</div>}
-            {simResult.streamUrlPreview && (
-              <div className="muted" style={{ fontSize: 11.5, wordBreak: 'break-all' }}>
-                <strong>Signed Stream URL:</strong> <code>{simResult.streamUrlPreview}</code>
-                {!simResult.streamReady && ' (placeholder until HTTPS Remote Access URL is saved)'}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Active Echo Sessions & Recent Activity */}
-      {showActivity && (
-        <div style={{ display: 'grid', gap: 10 }}>
-          {data.sessions.length > 0 && (
-            <div style={{ display: 'grid', gap: 6 }}>
-              <strong style={{ fontSize: 13 }}>Active Echo Sessions ({data.sessions.length})</strong>
-              {data.sessions.map((s) => (
-                <div
-                  key={s.deviceId}
-                  className="toolbar"
-                  style={{
-                    justifyContent: 'space-between',
-                    padding: '6px 10px',
-                    borderRadius: 8,
-                    background: 'rgba(255,255,255,0.03)',
-                    fontSize: 12,
-                  }}
-                >
-                  <div>
-                    <strong>{s.shortDeviceId}</strong>{' '}
-                    <span className="muted">
-                      {s.currentTitle ? `${s.currentTitle} — ${s.currentArtist ?? ''}` : 'Idle'}
-                      {s.queueLength > 0 ? ` (${s.queueIndex + 1}/${s.queueLength})` : ''}
-                    </span>
-                  </div>
-                  <span className="muted">
-                    {s.isPlaying ? 'Playing' : 'Paused'}
-                    {s.shuffle ? ' · Shuffle' : ''}
-                    {s.loopMode !== 'off' ? ` · Loop ${s.loopMode}` : ''}
-                    {' · '}{ago(s.updatedAt)}
-                  </span>
-                </div>
-              ))}
-            </div>
           )}
-
-          <div style={{ display: 'grid', gap: 6 }}>
-            <div className="toolbar" style={{ justifyContent: 'space-between' }}>
-              <strong style={{ fontSize: 13 }}>Recent Voice &amp; Playback Events</strong>
-              <button type="button" className="pill pill-glass pill-sm" onClick={() => void load()}>
-                Refresh
-              </button>
-            </div>
-            {activity.length === 0 ? (
-              <span className="muted" style={{ fontSize: 12 }}>No Alexa requests logged yet.</span>
-            ) : (
-              activity.slice(0, 12).map((a) => (
-                <div
-                  key={a.id}
-                  style={{
-                    padding: '6px 10px',
-                    borderRadius: 8,
-                    background: a.ok ? 'rgba(255,255,255,0.03)' : 'rgba(248,113,113,0.12)',
-                    fontSize: 12,
-                    display: 'grid',
-                    gap: 2,
-                  }}
-                >
-                  <div className="toolbar" style={{ justifyContent: 'space-between', gap: 8 }}>
-                    <strong>{a.intentName || a.requestType}</strong>
-                    <span className="muted">{a.deviceId} · {ago(a.createdAt)}</span>
-                  </div>
-                  {a.speech && <div className="muted">“{a.speech}”</div>}
-                  {a.trackSummary && <div className="muted">{a.trackSummary}</div>}
-                  {a.error && <div style={{ color: '#f87171' }}>{a.error}</div>}
-                </div>
-              ))
+        />
+        <SettingSwitch label="Scrobble Echo plays" hint="Counts a track as played once an Echo finishes it." checked={scrobblePlays} onChange={setScrobblePlays} />
+      </div>
+      <Advanced>
+        <div className="settings-list">
+          <SettingRow
+            label="Audio format"
+            hint="Every Echo plays MP3."
+            control={(ids) => (
+              <select {...ids} value={audioFormat} onChange={(e) => setAudioFormat(e.target.value as AlexaAudioFormat)}>
+                <option value="mp3">MP3</option>
+                <option value="aac">AAC (M4A)</option>
+              </select>
             )}
+          />
+          <SettingRow
+            label="Bitrate"
+            hint="256 suits most connections."
+            control={(ids) => (
+              <span className="with-unit">
+                <select {...ids} value={bitrateKbps} onChange={(e) => setBitrateKbps(Number(e.target.value) as AlexaBitrateKbps)}>
+                  <option value={128}>128</option>
+                  <option value={192}>192</option>
+                  <option value={256}>256</option>
+                  <option value={320}>320</option>
+                </select>
+                <span>kbps</span>
+              </span>
+            )}
+          />
+          <SettingRow
+            label="Skill ID"
+            hint="Only requests from this skill are accepted; leave empty to accept any skill."
+            control={(ids) => <input {...ids} className="input-mono" value={skillId} onChange={(e) => setSkillId(e.target.value)} placeholder="amzn1.ask.skill.…" />}
+          />
+          <SettingSwitch label="Verify Amazon signatures" hint="Rejects requests that Amazon did not sign; leave it on unless you are testing." checked={verifySignatures} onChange={setVerifySignatures} />
+          {data.remoteReady && (
+            <SettingRow
+              label="Endpoint secret"
+              hint="Rotating it changes the endpoint address, so the old one stops working."
+              control={(ids) => (
+                <button aria-describedby={ids['aria-describedby']} type="button" className="pill pill-glass pill-sm" disabled={busy === 'rotate'} onClick={() => void rotateToken()}>
+                  {busy === 'rotate' ? 'Rotating…' : 'Rotate secret'}
+                </button>
+              )}
+            />
+          )}
+        </div>
+      </Advanced>
+      <div className="settings-actions">
+        <button type="button" className="pill pill-white" disabled={busy === 'save'} onClick={() => void saveConfig()}>
+          {busy === 'save' ? 'Saving…' : 'Save changes'}
+        </button>
+        <button type="button" className="pill pill-glass" disabled={busy === 'model'} onClick={() => void copyModelJson()}>
+          {busy === 'model' ? 'Building…' : 'Copy interaction model JSON'}
+        </button>
+        <a href="api/music/alexa/model?download=1" download="muse-alexa-interaction-model.json" className="pill pill-glass">
+          Download interaction model JSON
+        </a>
+      </div>
+
+      <h4 className="settings-subhead">Set up the skill in the Alexa developer console</h4>
+      <p className="settings-note">The skill stays in development mode on your own Amazon account, so it needs no store review.</p>
+      <ol className="settings-note">
+        <li>
+          Sign in to <code>developer.amazon.com/alexa/console/ask</code> with the Amazon account your Echo uses, then choose <strong>Create Skill</strong>, <strong>Custom</strong> and <strong>Provision your own</strong>.
+        </li>
+        <li>
+          Open <strong>Interfaces</strong>, turn on <strong>Audio Player</strong> and choose <strong>Save Interfaces</strong>.
+        </li>
+        <li>
+          Open <strong>Interaction Model</strong>, then <strong>JSON Editor</strong>, paste the interaction model JSON from above (it lists your {data.library.tracks} tracks, {data.library.playlists} playlists and {data.library.stations} radio stations) and choose <strong>Save and Build Model</strong>.
+        </li>
+        <li>
+          Open <strong>Endpoint</strong>, choose <strong>HTTPS</strong>, paste the skill endpoint address, pick the option for a sub-domain of a domain with a wildcard certificate, save, and say “Alexa, ask {inv} to play my liked songs.”
+        </li>
+      </ol>
+      <p className="settings-note">
+        Amazon plays a custom skill only on the Echo that heard you, not on a multi-room group. Turn on music-only remote mode if the tunnel should carry nothing but music and Alexa streaming.
+      </p>
+
+      <Advanced label="Voice commands">
+        {VOICE_GROUPS.map((g) => (
+          <div key={g.title}>
+            <h4 className="settings-subhead">{g.title}</h4>
+            <ul className="settings-note">
+              {g.examples.map((ex) => (
+                <li key={ex}>“Alexa, ask {inv} to {ex.toLowerCase()}”</li>
+              ))}
+            </ul>
           </div>
+        ))}
+      </Advanced>
+
+      <h4 className="settings-subhead">Try a voice command</h4>
+      <div className="settings-list">
+        <SettingRow
+          label="Phrase"
+          hint={`What you would say after “Alexa, ask ${inv} to”.`}
+          control={(ids) => (
+            <>
+              <input
+                {...ids}
+                value={utterance}
+                onChange={(e) => setUtterance(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') void runSimulator(); }}
+                placeholder="play 90s music"
+              />
+              <button type="button" className="pill pill-glass pill-sm" disabled={busy === 'sim' || !utterance.trim()} onClick={() => void runSimulator()}>
+                {busy === 'sim' ? 'Testing…' : 'Test command'}
+              </button>
+            </>
+          )}
+        />
+      </div>
+      <div className="toolbar">
+        {[
+          'play my liked songs',
+          'play recently added',
+          'shuffle my library',
+          'what is playing',
+          'how many songs do I have',
+        ].map((preset) => (
+          <button key={preset} type="button" className="pill pill-glass pill-sm" disabled={busy === 'sim'} onClick={() => void runSimulator(preset)}>
+            “{preset}”
+          </button>
+        ))}
+      </div>
+      {simResult && (
+        <div className="callout">
+          <div className="toolbar">
+            <StatusPill tone="info">{simResult.parsedIntent}</StatusPill>
+            {Object.entries(simResult.slots).map(([k, v]) => (
+              <StatusPill key={k}>{k}: {v}</StatusPill>
+            ))}
+          </div>
+          {simResult.speech && <p><strong>Alexa says:</strong> “{simResult.speech}”</p>}
+          {simResult.trackSummary && <p className="muted"><strong>Matched:</strong> {simResult.trackSummary}</p>}
+          {simResult.streamUrlPreview && (
+            <p className="muted">
+              <strong>Signed stream address:</strong> <code>{simResult.streamUrlPreview}</code>
+              {!simResult.streamReady && ' (a placeholder until an HTTPS remote access address is saved)'}
+            </p>
+          )}
         </div>
       )}
-    </section>
+
+      <Advanced label={`Sessions and recent requests (${activity.length})`}>
+        {data.sessions.length > 0 && (
+          <>
+            <h4 className="settings-subhead">Echo devices playing now ({data.sessions.length})</h4>
+            <ul className="rows">
+              {data.sessions.map((s) => (
+                <li key={s.deviceId} className="row">
+                  <div className="row-main">
+                    <span className="row-title">{s.shortDeviceId}</span>
+                    <small className="muted">
+                      {s.currentTitle ? `${s.currentTitle}, ${s.currentArtist ?? ''}` : 'Idle'}
+                      {s.queueLength > 0 ? ` (${s.queueIndex + 1}/${s.queueLength})` : ''}
+                    </small>
+                    <small className="muted">
+                      {s.isPlaying ? 'Playing' : 'Paused'}
+                      {s.shuffle ? ' · Shuffle' : ''}
+                      {s.loopMode !== 'off' ? ` · Loop ${s.loopMode}` : ''}
+                      {' · '}{ago(s.updatedAt)}
+                    </small>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+        <h4 className="settings-subhead">Recent requests</h4>
+        {activity.length === 0 ? (
+          <Empty>No Alexa requests yet. Ask your Echo to play something, or try a phrase above.</Empty>
+        ) : (
+          <ul className="rows">
+            {activity.slice(0, 12).map((a) => (
+              <li key={a.id} className="row">
+                <div className="row-main">
+                  <span className="row-title">
+                    {a.intentName || a.requestType}{' '}
+                    {!a.ok && <StatusPill tone="bad">Failed</StatusPill>}
+                  </span>
+                  <small className="muted">{a.deviceId} · {ago(a.createdAt)}</small>
+                  {a.speech && <small className="muted">“{a.speech}”</small>}
+                  {a.trackSummary && <small className="muted">{a.trackSummary}</small>}
+                  {a.error && <small className="s-problem">{a.error}</small>}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="settings-actions">
+          <button type="button" className="pill pill-glass" onClick={() => void load()}>Refresh</button>
+        </div>
+      </Advanced>
+    </Panel>
   );
 }

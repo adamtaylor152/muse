@@ -30,7 +30,7 @@ export function Import() {
   return (
     <Panel
       title="Move from Sonarr, Radarr, Lidarr, Seerr or Tautulli"
-      lede="Connect each service by URL and API key. Muse 360 verifies each connection in seconds and imports them one after another in the background — even massive 300k+ episode libraries stay safe, resumable, and non-blocking."
+      lede="Connect each app with its address and API key, and Muse 360 imports them one after another in the background."
     >
       <ImportQueuePanel
         queue={queue}
@@ -55,15 +55,16 @@ export function Import() {
       />
 
       {syncing && syncing.length > 0 && (
-        <div className="panel-sub">
-          <h3 className="sub-label">Running side by side (30-minute read-only sync)</h3>
+        <>
+          <h4 className="settings-subhead">Still running alongside Muse 360</h4>
+          <p className="settings-note">Muse 360 reads these apps every 30 minutes and never changes anything in them.</p>
           <ul className="rows">
             {syncing.map((x) => (
               <li key={x.id} className="row">
                 <div className="row-main">
                   <span className="row-title">
                     {IMPORT_SERVICE_META.find((m) => m.id === x.app)?.name ?? x.app}
-                    <StatusPill tone={x.lastError ? 'bad' : 'ok'}>{x.lastError ? 'Error' : 'Syncing'}</StatusPill>
+                    <StatusPill tone={x.lastError ? 'bad' : 'ok'}>{x.lastError ? 'Failed' : 'Syncing'}</StatusPill>
                   </span>
                   <small className="muted">{x.from}</small>
                   <small className={x.lastError ? 's-problem' : 'muted'}>
@@ -72,20 +73,20 @@ export function Import() {
                 </div>
                 <div className="row-actions">
                   <button
-                    className="pill pill-glass"
+                    className="pill pill-glass pill-sm"
                     onClick={async () => {
                       await api(`/import/sync/${x.id}`, { method: 'DELETE' });
                       toast('Muse 360 stopped checking the old app. Everything imported stays.');
                       reloadSyncing();
                     }}
                   >
-                    I’ve switched over
+                    Stop syncing
                   </button>
                 </div>
               </li>
             ))}
           </ul>
-        </div>
+        </>
       )}
     </Panel>
   );

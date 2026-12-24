@@ -1,7 +1,7 @@
 import { api, useApi } from '../api.ts';
 import { useMe } from '../auth.tsx';
 import { toast } from '../library.ts';
-import { KindTag, Panel, StatusPill } from '../settings-primitives.tsx';
+import { Empty, KindTag, LoadError, Panel, StatusPill } from '../settings-primitives.tsx';
 import { MODES, type Subscription } from '../lists.tsx';
 
 // ---------- Lists ----------
@@ -25,25 +25,15 @@ export function ListSettings() {
     <>
       <Panel
         title="Your subscriptions"
-        lede="Movie, TV and music lists you follow. Muse 360 checks each one every few hours. Subscribe from any list’s page."
+        lede="Movie, TV and music lists you follow, checked every few hours."
         actions={<a className="pill pill-glass" href="#/lists">Browse lists</a>}
       >
-        {!me ? <div className="settings-empty"><p>Create an account to subscribe to lists.</p></div>
-          : bothSubsReady && totalSubs === 0 ? <div className="settings-empty"><p>No subscriptions yet. Open any list under <a href="#/lists" className="link-btn">Lists</a> and choose Subscribe.</p></div>
+        {!me ? <Empty>Create an account to subscribe to lists.</Empty>
+          : bothSubsReady && totalSubs === 0 ? <Empty>No subscriptions yet. Open any list under <a href="#/lists" className="link-btn">Lists</a> and choose Subscribe.</Empty>
           : (
             <div className="settings-stack">
-              {subsError && (
-                <div className="toolbar" style={{ justifyContent: 'space-between' }}>
-                  <p className="s-problem" style={{ margin: 0 }}>Couldn’t load movie and TV subscriptions: {subsError}</p>
-                  <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
-                </div>
-              )}
-              {musicSubsError && (
-                <div className="toolbar" style={{ justifyContent: 'space-between' }}>
-                  <p className="s-problem" style={{ margin: 0 }}>Couldn’t load music subscriptions: {musicSubsError}</p>
-                  <button type="button" className="pill pill-glass pill-sm" onClick={reloadMusicSubs}>Retry</button>
-                </div>
-              )}
+              {subsError && <LoadError what="movie and TV subscriptions" error={subsError} retry={reload} />}
+              {musicSubsError && <LoadError what="music subscriptions" error={musicSubsError} retry={reloadMusicSubs} />}
               {totalSubs > 0 && (
                 <ul className="rows">
                   {(subs ?? []).map((s) => (
@@ -56,8 +46,8 @@ export function ListSettings() {
                         <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
                       </div>
                       <div className="row-actions">
-                        {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reload)}>Check now</button>}
-                        <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reload)}>Unsubscribe</button>
+                        {s.mode !== 'shelf' && <button type="button" className="pill pill-glass pill-sm" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reload)}>Check now</button>}
+                        <button type="button" className="pill pill-glass pill-sm pill-danger" onClick={() => void run(() => api(`/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reload)}>Unsubscribe</button>
                       </div>
                     </li>
                   ))}
@@ -72,8 +62,8 @@ export function ListSettings() {
                         <small className="muted">{s.syncedAt ? `Last checked ${new Date(s.syncedAt).toLocaleString()} · ${result(s.result)}` : 'Not checked yet'}</small>
                       </div>
                       <div className="row-actions">
-                        {s.mode !== 'shelf' && <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reloadMusicSubs)}>Check now</button>}
-                        <button className="pill pill-glass pill-danger" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reloadMusicSubs)}>Unsubscribe</button>
+                        {s.mode !== 'shelf' && <button type="button" className="pill pill-glass pill-sm" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}/sync`, { method: 'POST' }), reloadMusicSubs)}>Check now</button>}
+                        <button type="button" className="pill pill-glass pill-sm pill-danger" onClick={() => void run(() => api(`/music/lists/subscriptions/${s.id}`, { method: 'DELETE' }), reloadMusicSubs)}>Unsubscribe</button>
                       </div>
                     </li>
                   ))}
@@ -83,21 +73,11 @@ export function ListSettings() {
             </div>
           )}
       </Panel>
-      <Panel title="Excluded titles" lede="Titles removed from the library after a list added them. No list adds them again.">
-        {bothExcludedReady && totalExcluded === 0 ? <div className="settings-empty"><p>Nothing excluded.</p></div> : (
+      <Panel title="Excluded titles" lede="Titles removed from the library after a list added them, which no list adds again.">
+        {bothExcludedReady && totalExcluded === 0 ? <Empty>Nothing is excluded. A title you remove after a list added it shows here.</Empty> : (
           <div className="settings-stack">
-            {excludedError && (
-              <div className="toolbar" style={{ justifyContent: 'space-between' }}>
-                <p className="s-problem" style={{ margin: 0 }}>Couldn’t load movie and TV exclusions: {excludedError}</p>
-                <button type="button" className="pill pill-glass pill-sm" onClick={reloadEx}>Retry</button>
-              </div>
-            )}
-            {musicExcludedError && (
-              <div className="toolbar" style={{ justifyContent: 'space-between' }}>
-                <p className="s-problem" style={{ margin: 0 }}>Couldn’t load music exclusions: {musicExcludedError}</p>
-                <button type="button" className="pill pill-glass pill-sm" onClick={reloadMusicEx}>Retry</button>
-              </div>
-            )}
+            {excludedError && <LoadError what="excluded movies and TV" error={excludedError} retry={reloadEx} />}
+            {musicExcludedError && <LoadError what="excluded music" error={musicExcludedError} retry={reloadMusicEx} />}
             {totalExcluded > 0 && (
               <ul className="rows">
                 {(excluded ?? []).map((x) => (
@@ -111,7 +91,7 @@ export function ListSettings() {
                     </div>
                     {admin && (
                       <div className="row-actions">
-                        <button className="pill pill-glass" onClick={() => void run(() => api(`/lists/exclusions/${x.type}/${x.tmdbId}`, { method: 'DELETE' }), reloadEx)}>Allow again</button>
+                        <button type="button" className="pill pill-glass pill-sm" onClick={() => void run(() => api(`/lists/exclusions/${x.type}/${x.tmdbId}`, { method: 'DELETE' }), reloadEx)}>Allow again</button>
                       </div>
                     )}
                   </li>
@@ -127,7 +107,7 @@ export function ListSettings() {
                     </div>
                     {admin && (
                       <div className="row-actions">
-                        <button className="pill pill-glass" onClick={() => void run(() => api(`/music/lists/exclusions/${x.kind}/${x.mbid}`, { method: 'DELETE' }), reloadMusicEx)}>Allow again</button>
+                        <button type="button" className="pill pill-glass pill-sm" onClick={() => void run(() => api(`/music/lists/exclusions/${x.kind}/${x.mbid}`, { method: 'DELETE' }), reloadMusicEx)}>Allow again</button>
                       </div>
                     )}
                   </li>

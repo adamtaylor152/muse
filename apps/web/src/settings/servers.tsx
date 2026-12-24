@@ -1,15 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { absolute, api, bytes, useApi } from '../api.ts';
 import { plexPopup } from '../auth.tsx';
 import { toast } from '../library.ts';
-import { AddFromServers, CopyBox, Form, KindTag, Panel, StatusPill } from '../settings-primitives.tsx';
+import { AddFromServers, CopyBox, Empty, Form, KindTag, LoadError, Panel, SettingRow, StatusPill } from '../settings-primitives.tsx';
 import { PosterOverlaysPanel } from '../ecosystem-panels.tsx';
 import { del } from './shared.ts';
 
 // ---------- Media servers ----------
 type PlexServer = { name: string; machineId: string; owned: boolean; connections: { uri: string; local: boolean; relay: boolean }[] };
 export function Servers() {
-  const { data, reload } = useApi<{ id: string; kind: string; name: string; settings: { url: string } }[]>('/media-servers');
+  const { data, error, reload } = useApi<{ id: string; kind: string; name: string; settings: { url: string } }[]>('/media-servers');
   const { data: hook } = useApi<{ path: string }>('/webhooks/url');
   const [plex, setPlex] = useState<{ user: string; servers: PlexServer[] }>();
   const [jelly, setJelly] = useState(false);
@@ -18,6 +18,7 @@ export function Servers() {
   const [open, setOpen] = useState<{ id: string; what: 'folders' | 'unmatched' | 'health' }>();
   const [importingHistoryId, setImportingHistoryId] = useState<string | null>(null);
   const plexAbortRef = useRef<AbortController | null>(null);
+  const connectLabelId = useId();
   useEffect(() => () => { plexAbortRef.current?.abort(); }, []);
   const toggle = (id: string, what: 'folders' | 'unmatched' | 'health') => setOpen(open?.id === id && open.what === what ? undefined : { id, what });
   const signInPlex = async () => {
@@ -38,7 +39,7 @@ export function Servers() {
   const addPlex = async (name: string, settings: { machineId: string } | { url: string }) => {
     try {
       await api('/media-servers', { json: { kind: 'plex', name, settings } });
-      toast(`Connected ${name}. Muse 360 is reading what’s already there, then you can add it to your library here.`);
+      toast(`Connected ${name}. Muse 360 is reading what’s on it; then you can add its titles to your library here.`);
       setPlex(undefined);
       setManual(false);
       reload();
@@ -50,15 +51,8 @@ export function Servers() {
   return (
     <>
     <Panel
-      title="Plex, Jellyfin & Navidrome"
-      lede="Muse 360 tells your media server about new files, syncs playlists, knows what’s been watched or played, and can add titles it finds there."
-      actions={!plex && (
-        <>
-          <button className="pill pill-white" onClick={signInPlex}>Connect Plex</button>
-          <button className="pill pill-glass" onClick={() => { setJelly((j) => !j); setSubsonic(false); }}>Connect Jellyfin or Emby</button>
-          <button className="pill pill-glass" onClick={() => { setSubsonic((s) => !s); setJelly(false); }}>Connect Navidrome</button>
-        </>
-      )}
+      title="Plex, Jellyfin and Navidrome"
+      lede="Muse 360 tells your media server about new files, reads what has been watched or played, and can add titles it finds there."
     >
       {data && data.length > 0 ? (
         <ul className="rows">
@@ -72,16 +66,21 @@ export function Servers() {
                 <small className="muted">{srvLabel(s.kind)}, {s.settings.url}</small>
               </div>
               <div className="row-actions">
-                <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
-                {s.kind !== 'subsonic' && <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>}
-                {s.kind !== 'subsonic' && <button className="pill pill-glass" disabled={importingHistoryId === s.id} onClick={async () => {
-                  setImportingHistoryId(s.id);
-                  try { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before Muse 360 was watching. It shows up in History.`); }
-                  catch (e) { toast((e as Error).message); }
-                  finally { setImportingHistoryId((cur) => (cur === s.id ? null : cur)); }
-                }}>{importingHistoryId === s.id ? 'Starting…' : 'Import history'}</button>}
-                <button className="pill pill-glass" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
-                <button className="pill pill-glass pill-danger" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
+                <button className="pill pill-glass pill-sm" aria-expanded={open?.id === s.id && open.what === 'unmatched'} onClick={() => toggle(s.id, 'unmatched')}>Unmatched</button>
+                {s.kind !== 'subsonic' && <button className="pill pill-glass pill-sm" aria-expanded={open?.id === s.id && open.what === 'health'} onClick={() => toggle(s.id, 'health')}>Health</button>}
+                <button className="pill pill-glass pill-sm" aria-expanded={open?.id === s.id && open.what === 'folders'} onClick={() => toggle(s.id, 'folders')}>Folders</button>
+                <details className="row-more">
+                  <summary className="pill pill-glass pill-sm">More</summary>
+                  <div className="row-more-menu">
+                    {s.kind !== 'subsonic' && <button className="pill pill-glass pill-sm" disabled={importingHistoryId === s.id} onClick={async () => {
+                      setImportingHistoryId(s.id);
+                      try { await api(`/media-servers/${s.id}/import-history`, { method: 'POST' }); toast(`Bringing in what people watched on ${s.name} before Muse 360 was connected. It shows up in History.`); }
+                      catch (e) { toast((e as Error).message); }
+                      finally { setImportingHistoryId((cur) => (cur === s.id ? null : cur)); }
+                    }}>{importingHistoryId === s.id ? 'Starting…' : 'Import history'}</button>}
+                    <button className="pill pill-glass pill-sm pill-danger" onClick={() => del(`/media-servers/${s.id}`, s.name, reload)}>Disconnect</button>
+                  </div>
+                </details>
               </div>
               {open?.id === s.id && (
                 <div className="row-detail">
@@ -92,24 +91,39 @@ export function Servers() {
           ))}
         </ul>
       ) : data ? (
-        <div className="settings-empty">
-          <p>No media servers connected yet. Connect Plex, Jellyfin or Emby to sync watch history and trigger instant library scans.</p>
-        </div>
+        <Empty>No media servers connected yet. Connect one below so Muse 360 can read what has been watched and tell the server about new files.</Empty>
+      ) : error ? (
+        <LoadError what="your media servers" error={error} retry={reload} />
       ) : null}
       {data && data.length > 0 && <AddFromServers kinds={['movie', 'show']} />}
+      {!plex && (
+        <div className="settings-list">
+          <div className="setting-row setting-row-block">
+            <div className="setting-row-main">
+              <span className="setting-row-title" id={connectLabelId}>Connect a media server</span>
+              <small>Plex asks you to sign in; the others need an address and a key or password.</small>
+            </div>
+            <div className="toolbar" role="group" aria-labelledby={connectLabelId}>
+              <button type="button" className="pill pill-glass pill-sm" onClick={signInPlex}>Connect Plex</button>
+              <button type="button" className="pill pill-glass pill-sm" aria-expanded={jelly} onClick={() => { setJelly((j) => !j); setSubsonic(false); }}>Connect Jellyfin or Emby</button>
+              <button type="button" className="pill pill-glass pill-sm" aria-expanded={subsonic} onClick={() => { setSubsonic((s) => !s); setJelly(false); }}>Connect Navidrome</button>
+            </div>
+          </div>
+        </div>
+      )}
       {plex && (
         <div className="settings-subcard">
           <div className="subcard-head">
             <strong>Choose a Plex server ({plex.user})</strong>
             <button type="button" className="pill pill-glass pill-sm" onClick={() => { setPlex(undefined); setManual(false); }}>Cancel</button>
           </div>
-          <p className="muted">Pick a server below. Muse 360 tries all its addresses and switches automatically if one stops working.</p>
+          <p className="settings-note">Muse 360 tries every address the server has and switches if one stops working.</p>
           <div className="toolbar">
             {plex.servers.map((s) => (
-              <button key={s.machineId} className="pill pill-white" onClick={() => addPlex(s.name, { machineId: s.machineId })}>{s.name}{s.owned ? '' : ' (shared with you)'}</button>
+              <button key={s.machineId} className="pill pill-glass" onClick={() => addPlex(s.name, { machineId: s.machineId })}>{s.name}{s.owned ? '' : ' (shared with you)'}</button>
             ))}
             {plex.servers.length === 0 && <p className="muted">No Plex servers on this account.</p>}
-            <button className="pill pill-glass" onClick={() => setManual(!manual)}>{manual ? 'Hide manual address' : 'Enter an address instead'}</button>
+            <button className="pill pill-glass" onClick={() => setManual(!manual)}>{manual ? 'Hide the address form' : 'Enter an address instead'}</button>
           </div>
           {manual && (
             <Form submit="Connect" onCancel={() => setManual(false)} fields={[{ name: 'name', label: 'Name', placeholder: 'Living room', required: true }, { name: 'url', label: 'Address', type: 'url', placeholder: 'http://192.168.1.10:32400', required: true, hint: 'Muse 360 will only use this address.' }]}
@@ -133,7 +147,7 @@ export function Servers() {
       {subsonic && (
         <div className="settings-subcard">
           <div className="subcard-head">
-            <strong>Connect Navidrome / OpenSubsonic</strong>
+            <strong>Connect Navidrome or another OpenSubsonic server</strong>
           </div>
           <Form submit="Connect" onCancel={() => setSubsonic(false)} fields={[
             { name: 'name', label: 'Name', placeholder: 'Navidrome', required: true },
@@ -144,9 +158,9 @@ export function Servers() {
         </div>
       )}
       {hook && (
-        <div className="callout">
-          <strong>Instant updates (webhook)</strong>
-          <p className="muted">Paste this into Plex (Settings → Webhooks) or the Jellyfin Webhook plugin so Muse 360 hears about plays straight away:</p>
+        <div className="settings-stack">
+          <h4 className="settings-subhead">Webhook for instant updates</h4>
+          <p className="settings-note">Paste this into Plex (Settings → Webhooks) or the Jellyfin Webhook plugin so Muse 360 hears about plays straight away.</p>
           <CopyBox value={absolute(hook.path)} label="webhook URL" />
         </div>
       )}
@@ -184,24 +198,26 @@ function ServerHealth({ id }: { id: string }) {
       setBusy(undefined);
     }
   };
-  if (error) return <p className="s-problem">{error}</p>;
-  if (!data) return <p className="muted">Reading server telemetry…</p>;
+  if (error) return <LoadError what="the server’s health" error={error} retry={reload} />;
+  if (!data) return <p className="muted">Checking the server…</p>;
   const isPlex = (data.kind ?? 'plex') === 'plex';
   const srvName = data.kind === 'jellyfin' ? 'Jellyfin' : data.kind === 'emby' ? 'Emby' : 'Plex';
   return (
     <div className="settings-stack">
-      <div className="health-metrics">
-        <div>
-          <small className="muted">{srvName} version</small>
-          <strong>{data.version}</strong>
-          {data.update.updateAvailable && <span className="now-tag now-tag-warn">Update{data.update.version ? ` ${data.update.version}` : ' available'}</span>}
-          {data.hasPendingRestart && <span className="now-tag now-tag-warn">Restart pending</span>}
+      <dl className="kpi-grid">
+        <div className="kpi-card">
+          <dt>{srvName} version</dt>
+          <dd>
+            {data.version}
+            {data.update.updateAvailable && <> <StatusPill tone="warn">Update{data.update.version ? ` ${data.update.version}` : ' available'}</StatusPill></>}
+            {data.hasPendingRestart && <> <StatusPill tone="warn">Restart pending</StatusPill></>}
+          </dd>
         </div>
-        {data.operatingSystem && <div><small className="muted">Host OS</small><strong>{data.operatingSystem}</strong></div>}
-        {data.cpu && <div><small className="muted">CPU (host / {srvName})</small><strong>{data.cpu.host.toFixed(0)}% / {data.cpu.process.toFixed(0)}%</strong></div>}
-        {data.memory && <div><small className="muted">Memory (host / {srvName})</small><strong>{data.memory.host.toFixed(0)}% / {data.memory.process.toFixed(0)}%</strong></div>}
-        {isPlex && <div><small className="muted">24h bandwidth</small><strong>{bytes(data.bandwidth.lanBytes)} LAN · {bytes(data.bandwidth.wanBytes)} WAN</strong></div>}
-      </div>
+        {data.operatingSystem && <div className="kpi-card"><dt>Host system</dt><dd>{data.operatingSystem}</dd></div>}
+        {data.cpu && <div className="kpi-card"><dt>CPU (host / {srvName})</dt><dd>{data.cpu.host.toFixed(0)}% / {data.cpu.process.toFixed(0)}%</dd></div>}
+        {data.memory && <div className="kpi-card"><dt>Memory (host / {srvName})</dt><dd>{data.memory.host.toFixed(0)}% / {data.memory.process.toFixed(0)}%</dd></div>}
+        {isPlex && <div className="kpi-card"><dt>Data sent in 24 hours</dt><dd>{bytes(data.bandwidth.lanBytes)} local · {bytes(data.bandwidth.wanBytes)} remote</dd></div>}
+      </dl>
       <div className="toolbar">
         {isPlex ? (
           <>
@@ -218,7 +234,7 @@ function ServerHealth({ id }: { id: string }) {
       </div>
       {data.tasks && data.tasks.length > 0 && (
         <div className="settings-stack">
-          <h4 className="sub-label">Scheduled tasks</h4>
+          <h4 className="settings-subhead">Scheduled tasks</h4>
           <ul className="rows">
             {data.tasks.slice(0, 8).map((t) => (
               <li key={t.id} className="row">
@@ -233,7 +249,7 @@ function ServerHealth({ id }: { id: string }) {
       )}
       {data.unavailable.length > 0 && (
         <div className="settings-stack">
-          <p className="s-problem">{data.unavailable.length} unavailable {data.unavailable.length === 1 ? 'item' : 'items'} (missing files on disk):</p>
+          <p className="s-problem">{data.unavailable.length} {data.unavailable.length === 1 ? 'title has' : 'titles have'} no file on disk.</p>
           <ul className="rows">
             {data.unavailable.slice(0, 10).map((u) => (
               <li key={u.ratingKey} className="row">
@@ -256,7 +272,7 @@ const unmatchedLabel = (type: string) =>
 /** Titles on the server MUSE couldn't match by ID: pick the library title by hand, or ignore them. */
 function ServerUnmatched({ id }: { id: string }) {
   const [ignored, setIgnored] = useState(false);
-  const { data, reload } = useApi<Unmatched[]>(`/media-servers/${id}/unmatched${ignored ? '?ignored=1' : ''}`);
+  const { data, error, reload } = useApi<Unmatched[]>(`/media-servers/${id}/unmatched${ignored ? '?ignored=1' : ''}`);
   const [picking, setPicking] = useState<string>();
   const set = async (key: string, body: object) => {
     try { await api(`/media-servers/${id}/items/${key}`, { json: body }); setPicking(undefined); reload(); } catch (e) { toast((e as Error).message); }
@@ -267,7 +283,9 @@ function ServerUnmatched({ id }: { id: string }) {
         <button type="button" aria-pressed={!ignored} onClick={() => setIgnored(false)}>Not matched</button>
         <button type="button" aria-pressed={ignored} onClick={() => setIgnored(true)}>Ignored</button>
       </div>
-      {data?.length === 0 ? (
+      {error && !data ? (
+        <LoadError what="unmatched titles" error={error} retry={reload} />
+      ) : data?.length === 0 ? (
         <p className="muted">{ignored ? 'Nothing ignored.' : 'Everything on this server is matched to the library.'}</p>
       ) : data && (
         <ul className="rows">
@@ -284,10 +302,10 @@ function ServerUnmatched({ id }: { id: string }) {
                 </div>
                 <div className="row-actions">
                   {ignored
-                    ? <button className="pill pill-glass" onClick={() => set(u.key, {})}>Stop ignoring</button>
+                    ? <button className="pill pill-glass pill-sm" onClick={() => set(u.key, {})}>Stop ignoring</button>
                     : <>
-                        {pickKind && <button className="pill pill-glass" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>}
-                        <button className="pill pill-glass" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
+                        {pickKind && <button className="pill pill-glass pill-sm" aria-expanded={picking === u.key} onClick={() => setPicking(picking === u.key ? undefined : u.key)}>Match</button>}
+                        <button className="pill pill-glass pill-sm" onClick={() => set(u.key, { ignore: true })}>Ignore</button>
                       </>}
                 </div>
                 {picking === u.key && pickKind && <div className="row-detail"><PickTitle kind={pickKind} initial={u.title} onPick={(workId) => set(u.key, { workId })} /></div>}
@@ -307,7 +325,9 @@ function PickTitle({ kind, initial, onPick }: { kind: PickKind; initial: string;
   const noun = kind === 'movie' ? 'movie' : kind === 'series' ? 'show' : kind;
   return (
     <div className="settings-stack">
-      <label className="stacked-field">Find it in your library<input value={q} onChange={(e) => setQ(e.target.value)} autoFocus /></label>
+      <div className="settings-list">
+        <SettingRow label="Find it in your library" control={(ids) => <input {...ids} value={q} onChange={(e) => setQ(e.target.value)} autoFocus />} />
+      </div>
       {data && hits.length === 0 && <p className="muted">No {noun} in the library by that name. Add it first, then match.</p>}
       {hits.length > 0 && <div className="toolbar">{hits.map((h) => <button key={h.id} className="pill pill-glass pill-sm" onClick={() => onPick(h.id)}>{h.title}{h.artistName ? ` · ${h.artistName}` : ''}{h.year ? ` (${h.year})` : ''}</button>)}</div>}
     </div>
@@ -317,16 +337,16 @@ function PickTitle({ kind, initial, onPick }: { kind: PickKind; initial: string;
 type FolderInfo = { libraries: { name: string; locations: string[] }[]; mappings: { from: string; to: string }[]; suggestions: { from: string; to: string }[]; roots: { path: string; seenAs: string; covered: boolean }[] };
 /** Where the media server sees MUSE's library folders, so new downloads get scanned in the right place. */
 function ServerFolders({ id, kind }: { id: string; kind: string }) {
-  const { data, reload } = useApi<FolderInfo>(`/media-servers/${id}/folders`);
-  if (!data) return <p className="muted">Asking the server for its library folders…</p>;
+  const { data, error, reload } = useApi<FolderInfo>(`/media-servers/${id}/folders`);
+  if (!data) return error ? <LoadError what="the server’s folders" error={error} retry={reload} /> : <p className="muted">Asking the server for its library folders…</p>;
   const save = async (mappings: FolderInfo['mappings']) => {
     try { await api(`/media-servers/${id}/folders`, { method: 'PUT', json: mappings }); reload(); } catch (e) { toast((e as Error).message); }
   };
   const missing = data.roots.filter((r) => !r.covered);
   return (
     <div className="settings-stack">
-      <p className="muted">When Muse 360 adds a file it asks {kind === 'plex' ? 'Plex' : 'the server'} to scan just that folder. If the server sees your files at a different path (Docker, another machine), say where.</p>
-      {data.libraries.length > 0 && <p className="muted">Library folders on the server: {data.libraries.map((l) => `${l.name} (${l.locations.join(', ')})`).join('; ')}</p>}
+      <p className="settings-note">When Muse 360 adds a file it asks {kind === 'plex' ? 'Plex' : 'the server'} to scan just that folder, so say where the server sees your files if its path differs (Docker, another machine).</p>
+      {data.libraries.length > 0 && <p className="settings-note">Library folders on the server: {data.libraries.map((l) => `${l.name} (${l.locations.join(', ')})`).join('; ')}</p>}
       {data.roots.length > 0 && (
         <ul className="rows">
           {data.roots.map((r) => (
@@ -335,7 +355,7 @@ function ServerFolders({ id, kind }: { id: string; kind: string }) {
                 <span className="row-title"><code>{r.path}</code></span>
                 <small className={r.covered ? 'muted' : 's-problem'}>{data.libraries.length === 0 ? `Scans are sent as ${r.seenAs}` : r.covered ? (r.seenAs === r.path ? 'The server sees it at the same path' : `The server sees it as ${r.seenAs}`) : `The server has no library folder for ${r.seenAs}`}</small>
               </div>
-              <StatusPill tone={r.covered ? 'ok' : 'bad'}>{r.covered ? 'Matched' : 'Unmapped'}</StatusPill>
+              <StatusPill tone={r.covered ? 'ok' : 'bad'}>{r.covered ? 'Matched' : 'Not mapped'}</StatusPill>
             </li>
           ))}
         </ul>
@@ -343,7 +363,7 @@ function ServerFolders({ id, kind }: { id: string; kind: string }) {
       {data.suggestions.map((m) => (
         <div key={m.from} className="callout">
           <span>The server probably sees <code>{m.from}</code> as <code>{m.to}</code>.</span>
-          <div className="toolbar"><button className="pill pill-white pill-sm" onClick={() => save([...data.mappings, m])}>Use this mapping</button></div>
+          <div className="toolbar"><button className="pill pill-glass pill-sm" onClick={() => save([...data.mappings, m])}>Use this mapping</button></div>
         </div>
       ))}
       {data.mappings.length > 0 && (
@@ -352,7 +372,7 @@ function ServerFolders({ id, kind }: { id: string; kind: string }) {
             <li key={m.from} className="row">
               <div className="row-main"><span className="row-title"><code>{m.from}</code> → <code>{m.to}</code></span></div>
               <div className="row-actions">
-                <button className="pill pill-glass pill-danger" onClick={() => save(data.mappings.filter((x) => x !== m))}>Remove</button>
+                <button className="pill pill-glass pill-sm pill-danger" onClick={() => save(data.mappings.filter((x) => x !== m))}>Remove</button>
               </div>
             </li>
           ))}

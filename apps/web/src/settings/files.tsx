@@ -1,7 +1,7 @@
 import { useRef } from 'react';
 import { api, useApi } from '../api.ts';
 import { toast } from '../library.ts';
-import { Panel, type Field } from '../settings-primitives.tsx';
+import { LoadError, Panel, SettingSwitch, type Field } from '../settings-primitives.tsx';
 import { NamingStudio } from '../naming-studio.tsx';
 import { ConfigPanel } from './config.tsx';
 
@@ -30,12 +30,12 @@ type MusicPostProcessConfig = { writeTags: boolean; fetchCoverArt: boolean; fetc
 const POST_PROCESS_KEYS: (keyof MusicPostProcessConfig)[] = ['writeTags', 'fetchCoverArt', 'fetchLyrics'];
 
 function MusicPostProcessPanel() {
-  const { data, setData } = useApi<MusicPostProcessConfig>('/settings/music-postprocess');
+  const { data, error, reload, setData } = useApi<MusicPostProcessConfig>('/settings/music-postprocess');
   const fieldSeq = useRef<Record<keyof MusicPostProcessConfig, number>>({ writeTags: 0, fetchCoverArt: 0, fetchLyrics: 0 });
   const pending = useRef<Record<keyof MusicPostProcessConfig, number>>({ writeTags: 0, fetchCoverArt: 0, fetchLyrics: 0 });
   const confirmed = useRef<MusicPostProcessConfig | undefined>(undefined);
   if (data && !confirmed.current) confirmed.current = data;
-  if (!data) return null;
+  if (!data) return error ? <Panel title="Music import post-processing"><LoadError what="music import settings" error={error} retry={reload} /></Panel> : null;
   const save = async (patch: Partial<MusicPostProcessConfig>) => {
     const keys = Object.keys(patch) as (keyof MusicPostProcessConfig)[];
     const seqs = {} as Partial<Record<keyof MusicPostProcessConfig, number>>;
@@ -75,20 +75,29 @@ function MusicPostProcessPanel() {
     }
   };
   return (
-    <Panel title="Music import post-processing" lede="Automatically enrich newly imported albums and individual songs with artwork, synced lyrics, and clean MusicBrainz metadata tags.">
-      <div className="settings-stack">
-        <label className="switch">
-          <input type="checkbox" checked={data.fetchCoverArt} onChange={(e) => void save({ fetchCoverArt: e.target.checked })} />
-          <span>Save <code>cover.jpg</code> from Cover Art Archive into the album folder</span>
-        </label>
-        <label className="switch">
-          <input type="checkbox" checked={data.fetchLyrics} onChange={(e) => void save({ fetchLyrics: e.target.checked })} />
-          <span>Download synced <code>.lrc</code> lyrics alongside imported tracks (LRCLIB, keyless)</span>
-        </label>
-        <label className="switch">
-          <input type="checkbox" checked={data.writeTags} onChange={(e) => void save({ writeTags: e.target.checked })} />
-          <span>Write canonical MusicBrainz metadata tags on import (requires <code>ffmpeg</code>)</span>
-        </label>
+    <Panel title="Music import post-processing" lede="What Muse 360 adds to albums and songs as it imports them.">
+      <div className="settings-list">
+        <SettingSwitch
+          name="fetchCoverArt"
+          label="Save album cover art"
+          hint={<>Saves <code>cover.jpg</code> from the Cover Art Archive into the album folder.</>}
+          checked={data.fetchCoverArt}
+          onChange={(on) => void save({ fetchCoverArt: on })}
+        />
+        <SettingSwitch
+          name="fetchLyrics"
+          label="Download synced lyrics"
+          hint={<>Saves an <code>.lrc</code> file from LRCLIB beside each imported track.</>}
+          checked={data.fetchLyrics}
+          onChange={(on) => void save({ fetchLyrics: on })}
+        />
+        <SettingSwitch
+          name="writeTags"
+          label="Write MusicBrainz tags"
+          hint={<>Writes artist, album and track tags into each file, which needs <code>ffmpeg</code>.</>}
+          checked={data.writeTags}
+          onChange={(on) => void save({ writeTags: on })}
+        />
       </div>
     </Panel>
   );
