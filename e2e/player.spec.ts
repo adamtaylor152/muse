@@ -88,21 +88,23 @@ test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ p
   await playing(page);
   await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
 
-  const before = await time(page);
-  await page.keyboard.press('ArrowRight');
-  await expect.poll(() => time(page)).toBeGreaterThan(before + 9);
   await page.keyboard.press('5'); // half way
   await expect.poll(() => time(page)).toBeGreaterThan(14.5);
   expect(await time(page)).toBeLessThan(20);
+  // The arrows skip by the person's own choice: 10 seconds back unless they change it.
+  const before = await time(page);
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(() => time(page)).toBeLessThan(before - 8);
+  await expect(page.getByRole('button', { name: 'Back 10 seconds' })).toBeVisible();
 
   const bar = page.getByRole('slider', { name: 'Seek' });
-  // A click on the bar a fifth of the way along. The locator's own click waits for the bar to be still and to be the
+  // A click on the bar four fifths of the way along. The locator's own click waits for the bar to be still and to be the
   // thing under the pointer (the controls slide away while nothing is touched, and the pointer brings them back).
   await page.mouse.move(200, 200, { steps: 4 });
   const box = (await bar.boundingBox())!;
-  await bar.click({ position: { x: box.width * 0.2, y: box.height / 2 } });
-  await expect.poll(() => time(page)).toBeLessThan(9);
-  expect(await time(page)).toBeGreaterThan(5);
+  await bar.click({ position: { x: box.width * 0.8, y: box.height / 2 } });
+  await expect.poll(() => time(page)).toBeGreaterThan(23);
+  expect(await time(page)).toBeLessThan(28);
   await expect(bar).toHaveAttribute('aria-valuetext', /of 0:30/);
 
   await page.keyboard.press(' ');

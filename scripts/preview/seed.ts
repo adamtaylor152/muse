@@ -233,6 +233,9 @@ try {
     execFileSync(ffmpeg, ['-v', 'error', '-y', ...args, out]);
     // The clip's real size, so the bitrate Muse works out for it (and the player's quality menu) is true.
     await db.query(`update file set path = $2, size = $3 where id = $1`, [f.id, out, statSync(out).size]);
+    // The player plays a title's largest file, and the clip is now far smaller than any other copy of it: it is the only one.
+    const { rows: others } = await db.query<{ path: string }>(`delete from file o using file c where c.id = $1 and o.work_id = c.work_id and o.unit_ids = c.unit_ids and o.id <> c.id returning o.path`, [f.id]);
+    for (const o of others) rmSync(o.path, { force: true });
     await probeFileStreams(db, { id: f.id, path: out });
     return out;
   };

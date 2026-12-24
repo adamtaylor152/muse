@@ -50,6 +50,8 @@ export type PlaybackDecision = {
   container: string;
   videoStreamIndex: number | null;
   videoHeight: number | null;
+  /** This client plays H.264, which is what Muse re-encodes a picture to. Without it a picture can only be sent as it is. */
+  canEncode: boolean;
   audioStreamIndex: number | null;
   /** Each audio track, and whether this client could play it as the file stands. */
   audio: { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean }[];
@@ -111,12 +113,19 @@ export function capBitrate<D extends PlaybackDecision>(d: D, maxKbps: number, fi
   const smaller = d.convert && { ...d.convert, ...encodeAt(d.videoHeight, maxKbps) };
   // Under the limit as it stands: nothing changes, except that a picture re-encoded for another reason is kept under it too.
   if (fileKbps != null && fileKbps <= maxKbps) return d.convert?.video === 'h264' ? { ...d, convert: smaller } : d;
-  return { ...d, decision: 'transcode', needs: 'video', reasons: [...d.reasons, { ...reason, needs: 'video' }], convert: smaller };
+  const reasons = [...d.reasons, { ...reason, needs: 'video' as const }];
+  // Fitting it means re-encoding the picture, which a client without H.264 cannot be sent: nothing to offer, and why.
+  if (!d.canEncode && d.videoStreamIndex !== null) {
+    if (!reasons.some((r) => r.code === 'client')) reasons.push({ code: 'client', needs: 'video', message: cannotPlayConverted('H.264 video') });
+    return { ...d, decision: 'transcode', needs: 'video', reasons, convert: null };
+  }
+  return { ...d, decision: 'transcode', needs: 'video', reasons, convert: smaller };
 }
+const cannotPlayConverted = (what: string) => `Muse would convert this to ${what}, which this browser cannot play either.`;
 
 const mbps = (kbps: number) => `${(kbps / 1000).toFixed(kbps < 10_000 ? 1 : 0)} Mbps`;
 /** The same for a quality the viewer chose themselves. */
-export const capToQuality = <D extends PlaybackDecision>(d: D, maxKbps: number, fileKbps: number | null): D => !d.convert ? d : capBitrate(d, maxKbps, fileKbps, {
+export const capToQuality = <D extends PlaybackDecision>(d: D, maxKbps: number, fileKbps: number | null): D => !d.convert || !d.canEncode ? d : capBitrate(d, maxKbps, fileKbps, {
   code: 'quality',
   message: fileKbps == null ? `Muse has not measured this file yet, so it is converted to the ${mbps(maxKbps)} chosen for this device.`
     : `This plays at about ${mbps(fileKbps)}, more than the ${mbps(maxKbps)} chosen for this device.`,
@@ -178,8 +187,9 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
     : null;
   // ponytail: Muse converts to H.264 and AAC only, so a client that plays neither (a browser without licensed codecs)
   // gets no converted stream. VP9 and Opus output when such clients matter.
+  const canEncode = profile.video.some((v) => v.codec === 'h264');
   const lacks = [
-    plan?.video === 'h264' && !profile.video.some((v) => v.codec === 'h264') && 'H.264 video',
+    plan?.video === 'h264' && !canEncode && 'H.264 video',
     plan?.audio === 'aac' && !profile.audio.some((a) => a.codec === 'aac') && 'AAC sound',
   ].filter(Boolean);
   const convert = lacks.length ? null : plan;
@@ -197,17 +207,18 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
     reasons.push({ code: 'audio-copy', needs: 'audio', streamIndex: audio.idx, message: `The sound is ${name(audio.codec)}, which Muse converts for streaming rather than repackaging.` });
   }
   if (reasons.length && lacks.length) {
-    reasons.push({ code: 'client', needs: plan!.video === 'h264' ? 'video' : 'audio', message: `Muse would convert this to ${lacks.join(' and ')}, which this browser cannot play either.` });
+    reasons.push({ code: 'client', needs: plan!.video === 'h264' ? 'video' : 'audio', message: cannotPlayConverted(lacks.join(' and ')) });
   }
   const needs = reasons.reduce<PlaybackDecision['needs']>((worst, r) => (!worst || RANK[r.needs] > RANK[worst] ? r.needs : worst), null);
   return {
-    decision: !reasons.length ? 'direct play' : convert ? conversionKind(convert) : 'transcode',
+    decision: !reasons.length ? 'direct play' : plan ? conversionKind(plan) : 'transcode',
     reasons,
     needs,
     convert,
     container,
     videoStreamIndex: video?.idx ?? null,
     videoHeight: video?.height ?? null,
+    canEncode,
     audioStreamIndex: audio?.idx ?? null,
     audio: audios.map((s) => ({
       index: s.idx, codec: s.codec, language: s.language, title: s.title, channels: s.channels, isDefault: s.isDefault,

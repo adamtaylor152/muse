@@ -56,7 +56,7 @@ test('the rules, merged: a managed profile gets the stricter of its own and its 
   assert.deepEqual(policyOf({ roles: [], playback: { remote: false, maxStreams: 3 }, accountPlayback: { download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000 } }),
     { play: true, remote: false, transcode: true, download: false, maxStreams: 2, maxRemoteBitrateKbps: 4000, schedules: [] });
 
-  const direct = { decision: 'direct play', reasons: [], needs: null } as unknown as PlaybackDecision;
+  const direct = { decision: 'direct play', reasons: [], needs: null, canEncode: true } as unknown as PlaybackDecision;
   const capped = { ...open, maxRemoteBitrateKbps: 4000 };
   assert.equal(applyPolicy(direct, capped, { remote: false, kbps: 8000 }).decision, 'direct play', 'the limit is for away from home');
   assert.equal(applyPolicy(direct, capped, { remote: true, kbps: 3000 }).decision, 'direct play');
