@@ -107,6 +107,10 @@ test('scans movies and series, maps episodes, flags unknown folders, forgets del
   assert.equal((await db.query(`select count(*)::int as n from attention where resolved_at is null`)).rows[0].n, 1, 'the notice survives a rescan');
   // Picking the match puts it on the title that already holds the file: no second title for the same folder.
   const { attentionActions } = await import('../src/routes-core.ts');
+  // The notice sends the admin to the title's own page, and a match another title already has is refused, not doubled up.
+  assert.match(att[0].actions[1].payload.to, /^\/work\/[0-9a-f-]{36}$/);
+  await assert.rejects(attentionActions['match-folder']!(db, { ...att[0].actions[0].payload, tmdbId: 550 }), /already has that match/);
+  assert.equal((await import('../src/scanner.ts')).scanProgress.size, 0, 'no scan is counting once it ends');
   await attentionActions['match-folder']!(db, att[0].actions[0].payload);
   const { rows: held } = await db.query(`select w.id, (select count(*)::int from external_id e where e.work_id = w.id) as ids from work w where w.path like '%Unknowable Film%'`);
   assert.equal(held.length, 1);

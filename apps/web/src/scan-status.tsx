@@ -22,9 +22,10 @@ export function useScans(): Scans | undefined {
   const { data, reload } = useApi<Scans>(admin ? '/library/scans' : null, ['activity']);
   const busy = Boolean(data && (data.folders.length || data.matching));
   useEffect(() => {
-    const t = setInterval(() => void reload(), busy ? 3000 : 20000);
+    if (!admin) return;
+    const t = setInterval(() => { if (!document.hidden) void reload(); }, busy ? 3000 : 20000);
     return () => clearInterval(t);
-  }, [busy, reload]);
+  }, [admin, busy, reload]);
   // The library pages read a cached index: refresh it as titles arrive and once more when the work ends.
   const seen = useRef('');
   const mark = data ? `${data.folders.map((f) => f.titles).join()}:${data.matching}` : '';

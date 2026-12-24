@@ -7,7 +7,7 @@ import type { Tmdb } from '@muse/metadata';
 import type pg from 'pg';
 import { rematchWork } from './changes.ts';
 import { enqueue, logActivity, publish, type AttentionAction } from './jobs.ts';
-import { reverifyDeletedWorks, upsertWork } from './library.ts';
+import { claimFolder, reverifyDeletedWorks, upsertWork } from './library.ts';
 import { buildMediaServerIndex, createMatchCache, extractEmbeddedIds, extractFolderMeta, lookupMediaServerHint, matchVideoItem } from './library-import.ts';
 
 export type BulkRematchKind = 'metadata-deleted' | 'unmatched-folder' | 'all';
@@ -259,6 +259,7 @@ export async function startBulkAttentionRematch(
 
         if ((outcome.confidence === 'exact' || outcome.confidence === 'high') && outcome.match) {
           const m = outcome.match;
+          await claimFolder(db, dir, m.aliases);
           const work = await upsertWork(db, {
             kind: importKind,
             title: m.title,
@@ -449,6 +450,7 @@ export async function startBulkAcceptSuggestions(
       }
       const labelTitle = typeof matchAction?.label === 'string' ? matchAction.label.replace(/^Use\s+/i, '').trim() : '';
       const kind = type === 'movie' ? 'movie' : 'series';
+      await claimFolder(db, dir, [{ provider: 'tmdb', namespace: type, value: String(tmdbId) }]);
       const w = await upsertWork(db, {
         kind,
         title: labelTitle || basename(dir),

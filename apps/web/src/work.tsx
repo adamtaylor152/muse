@@ -211,7 +211,8 @@ function MuseIdPill({
 export function WorkPage() {
   const { id } = useParams({ from: '/work/$id' });
   const navigate = useNavigate();
-  const { data, error } = useApi<WorkDetail>(`/works/${id}`);
+  const me = useMe();
+  const { data, error } = useApi<WorkDetail>(`/works/${id}`, ['activity']);
   useEffect(() => {
     if (!data) return;
     if (data.entry.tmdbId && data.entry.type !== 'music') {
@@ -239,6 +240,12 @@ export function WorkPage() {
           <p className="muted">{[e.kind === 'track' ? 'Song' : e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.artistName, e.year, e.contentRating, e.rating ? `★ ${e.rating.toFixed(1)}` : null].filter(Boolean).join(' · ')}</p>
           <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album' && e.kind !== 'track'} rate />
           <PlainPlay workId={id} />
+          {canDo(me, 'admin') && (e.kind === 'movie' || e.kind === 'series') && (
+            <div className="work-identify">
+              <p className="muted">No catalogue match yet, so this title has no artwork or details. Pick the match and Muse 360 fetches them.</p>
+              <Identify workId={id} title={e.title} kind={e.kind} />
+            </div>
+          )}
         </div>
       </div>
       <WorkPanel workId={id} standalone />
@@ -334,8 +341,12 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
     onDrop: (ev: React.DragEvent) => { ev.preventDefault(); ev.currentTarget.classList.remove('drop'); void matchFile(ev.dataTransfer.getData('application/x-muse-file'), [unitId]); },
   });
   const searchNow = async () => {
-    await api(`/works/${workId}/search`, { method: 'POST' });
-    toast(`Searching for ${e.title}. Results show up in Activity.`);
+    try {
+      await api(`/works/${workId}/search`, { method: 'POST' });
+      toast(`Searching for ${e.title}. Results show up in Activity.`);
+    } catch (err) {
+      toast((err as Error).message);
+    }
   };
   const inspectFiles = async () => {
     setProbing(true);

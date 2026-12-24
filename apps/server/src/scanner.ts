@@ -6,7 +6,7 @@ import type { Tmdb } from '@muse/metadata';
 import { parse } from '@muse/parser';
 import type pg from 'pg';
 import { enqueue, logActivity, raise, resolve } from './jobs.ts';
-import { upsertWork, type Alias } from './library.ts';
+import { attachAliases, upsertWork, workForAliases, type Alias } from './library.ts';
 import {
   buildMediaServerIndex,
   canonicalize,
@@ -166,7 +166,7 @@ async function identify(
 
   if (tmdb) {
     // Avoid re-querying TMDB on every 12h scan for folders already flagged (or dismissed) as unmatched.
-    // Renaming the folder, adding an NFO/embedded ID, or matching via Library import still resolves it.
+    // Renaming the folder still resolves it; a film kept under its folder name is matched on its own page.
     const { rows: [knownUnmatched] } = await db.query<{ ok: boolean }>(
       `select true as ok from attention where dedupe_key = $1 limit 1`,
       [`unmatched:${dir}`],
@@ -204,22 +204,26 @@ async function identify(
       return work.id;
     }
     const guess = outcome.match ?? outcome.alternatives[0];
+    // A film nothing matched still plays: it is kept under its folder name until someone picks the match.
+    // ponytail: films only; a show needs its episode list to play, so an unmatched show waits for a match.
+    const kept = root.kind === 'movie' ? (await upsertWork(db, { kind, title, year, aliases: [], path: dir, rootFolderId: root.id })).id : undefined;
     await raise(db, {
       kind: 'unmatched-folder',
       title: `Couldn’t identify “${name}”`,
       detail: guess
         ? `Closest match is ${guess.title} (${guess.year || 'no year'}).${outcome.reason ? ` ${outcome.reason}` : ''}`
+        : kept ? 'No match found. It plays under its folder name. Pick the match on its page, or rename the folder to “Title (Year)”.'
         : 'No match found. Use Library import to match it by hand, or rename the folder to “Title (Year)”.',
       actions: [
         ...(guess ? [{ label: `Use ${guess.title}`, action: 'match-folder', payload: { dir, rootId: root.id, type, tmdbId: Number(guess.id) } }] : []),
-        { label: 'Review in Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=${root.kind}&autostart=1` } },
+        // Library import leaves a folder that already holds a title alone, so a kept film is matched on its own page.
+        kept ? { label: 'Pick the match', action: 'open', payload: { to: `/work/${kept}` } }
+          : { label: 'Review in Library import', action: 'open', payload: { to: `/library-import?path=${encodeURIComponent(root.path)}&kind=${root.kind}&autostart=1` } },
         { label: 'Ignore', action: 'dismiss' },
       ],
       dedupeKey: `unmatched:${dir}`,
     });
-    // A film nothing matched still plays: it is kept under its folder name until someone picks the match.
-    // ponytail: films only; a show needs its episode list to play, so an unmatched show waits for a match.
-    if (root.kind === 'movie') return (await upsertWork(db, { kind, title, year, aliases: [], path: dir, rootFolderId: root.id })).id;
+    if (kept) return kept;
     return undefined;
   }
   // No metadata source configured: keep the title so it shows under Library health, ready to match by hand.
@@ -355,6 +359,13 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
   }
   if (!workId || isWorkExcludedFromScan(workId)) return result;
   result.workId = workId;
+  // A film kept under its folder name is not looked up again on every scan, but an ID since written into the folder
+  // name is read here. ponytail: the folder name only; an .nfo added later is matched by hand or after a rename.
+  const named = root.kind === 'movie' ? folderAliases(basename(dir), root.kind) : [];
+  if (named.length && !(await workForAliases(db, named))) {
+    await attachAliases(db, workId, named);
+    await enqueue(db, 'refresh-metadata', { workId }, { dedupeKey: `refresh-metadata:${workId}` });
+  }
   // A film kept under its folder name is still waiting for its match, so its notice stays.
   if ((await db.query(`select 1 from external_id where work_id = $1 and provider in ('tmdb', 'tvdb', 'imdb', 'muse') limit 1`, [workId])).rowCount || root.kind === 'music') await resolve(db, `unmatched:${dir}`);
 
@@ -449,6 +460,7 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
   const looseVideos: string[] = [];
   const progress = { done: 0, total: entries.filter((e) => e.isDirectory()).length };
   scanProgress.set(root.id, progress);
+  try {
   for (const e of entries) {
     if (isSystemJunkDir(e.name)) continue;
     const full = join(root.path, e.name);
@@ -462,6 +474,9 @@ export async function scanRoot(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFo
     } else if (e.isFile() && (root.kind === 'music' ? AUDIO : VIDEO).test(e.name) && !SAMPLE.test(e.name)) {
       looseVideos.push(full);
     }
+  }
+  } finally {
+    scanProgress.delete(root.id); // read, or failed part way: either way nothing is counting now
   }
   if (looseVideos.length) {
     const known = new Set((await db.query<{ path: string }>(`select path from file where path = any ($1::text[])`, [looseVideos])).rows.map((r) => r.path));

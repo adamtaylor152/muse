@@ -217,6 +217,19 @@ function GenreChips({ movie, tv, music }: { movie: string[]; tv: string[]; music
   );
 }
 
+const serverName = (k: string) => (k === 'plex' ? 'Plex' : k === 'emby' ? 'Emby' : 'Jellyfin');
+
+/** Play from Home: the person's own first choice of player, as the title page offers it. */
+function HeroPlay({ workId, item }: { workId: string; item: Item }) {
+  const { data: play } = useApi<{ kind: string; url: string }[]>(`/works/${workId}/play`);
+  const first = play?.[0];
+  if (!play) return null;
+  if (!first) return <PrimaryAction item={item} large />;
+  return first.kind === 'muse'
+    ? <Link className="pill pill-white pill-lg" to="/play/$id" params={{ id: workId }}><Icon.play /> Play</Link>
+    : <a className="pill pill-white pill-lg" href={first.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {serverName(first.kind)}</a>;
+}
+
 function Hero({ items }: { items: Item[] }) {
   const lib = useLibrary();
   const [index, setIndex] = useState(0);
@@ -246,7 +259,7 @@ function Hero({ items }: { items: Item[] }) {
         <div className="hero-actions">
           {/* A title with its files here plays from Home; anything else gets its library action. */}
           {heroEntry?.status === 'available' && item.type !== 'music'
-            ? <Link className="pill pill-white pill-lg" to="/play/$id" params={{ id: heroEntry.id }}><Icon.play /> Play</Link>
+            ? <HeroPlay workId={heroEntry.id} item={item} />
             : <PrimaryAction item={item} large />}
           <Link {...detailLink(item)} className="round-btn" aria-label={`More about ${item.title}`}><Icon.info /></Link>
           <Badge status={statusOf(item, lib)} resolution={resolutionOf(item, lib)} />
@@ -1025,7 +1038,6 @@ export function Title() {
       : [];
   const heroCert = (details && certification(details, region)) || entry?.contentRating || undefined;
   const showAbout = Boolean(about && (about.facts.length > 0 || about.watch));
-  const serverName = (k: string) => (k === 'plex' ? 'Plex' : k === 'emby' ? 'Emby' : 'Jellyfin');
   const related = (details?.recommendations?.results.length ? details.recommendations.results : details?.similar?.results ?? [])
     .map((r) => fromTmdb(r, (r.media_type as 'movie' | 'tv' | undefined) ?? type)).slice(0, 20);
 
