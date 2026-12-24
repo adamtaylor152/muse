@@ -187,3 +187,46 @@ test('the decision endpoint reads a file it has not seen, and answers for this c
   assert.equal((await app.inject({ method: 'POST', url: '/api/playback/decision', headers: users.ana!.headers, payload: { fileId: clip, profile: chrome, audioStreamIndex: 7 } })).statusCode, 400);
   assert.equal((await app.inject({ method: 'POST', url: '/api/playback/decision', headers: users.ana!.headers, payload: { fileId: clip } })).statusCode, 400);
 });
+
+test('what to play: the film, or the episode this person is on, with where they left off and what comes next', { skip }, async () => {
+  const play = async (workId: string, who = 'ana', unit?: string) => {
+    const r = await get(`/api/video/play/${workId}${unit ? `?unit=${unit}` : ''}`, who);
+    return r.statusCode === 200 ? r.json() : r.statusCode;
+  };
+  const workOf = async (fileId: string) => (await db.query(`select work_id from file where id = $1`, [fileId])).rows[0].work_id as string;
+  const filmWork = await workOf(clip);
+  assert.deepEqual(await play(filmWork), { workId: filmWork, kind: 'movie', title: 'Test pattern', year: null, unit: null, file: { id: clip, durationMs: (await play(filmWork)).file.durationMs }, positionMs: 0, watched: false, next: null });
+  await db.query(`insert into watch_state (user_id, work_id, position_ms, duration_ms) values ($1, $2, 42000, 90000)`, [users.ana!.id, filmWork]);
+  assert.equal((await play(filmWork)).positionMs, 42000);
+  const shared = await workOf(film);
+  await db.query(`insert into watch_state (user_id, work_id, position_ms) values ($1, $2, 7000)`, [users.ana!.id, shared]);
+  assert.deepEqual([(await play(shared)).positionMs, (await play(shared, 'kid')).positionMs], [7000, 0], 'each person has their own place');
+  assert.equal(await play(await workOf(adult), 'kid'), 404, 'above their rating cap');
+  assert.equal(await play(crypto.randomUUID()), 404);
+
+  // A series: three episodes and a special have files, one episode has none.
+  const { rows: [show] } = await db.query(`insert into work (kind, title, year, added_at) values ('series', 'Colour Bars', 2024, now()) returning id`);
+  const ep: Record<string, string> = {};
+  for (const [s, e, has] of [[1, 1, true], [1, 2, true], [1, 3, false], [2, 1, true], [0, 1, true]] as const) {
+    const { rows: [u] } = await db.query(`insert into unit (work_id, kind, title, numbering) values ($1, 'episode', $2, $3) returning id`, [show.id, `S${s}E${e}`, { aired: { season: s, episode: e } }]);
+    ep[`${s}x${e}`] = u.id;
+    if (has) await db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 10, $3)`, [show.id, join(dir, `bars-${s}-${e}.mkv`), [u.id]]);
+  }
+  const at = async (unit?: string) => { const t = await play(show.id, 'ana', unit); return [t.unit?.title, t.positionMs, t.watched, t.next?.season ?? null, t.next?.episode ?? null, Boolean(t.file)]; };
+  assert.deepEqual(await at(), ['S1E1', 0, false, 1, 2, true], 'nothing seen: the first episode, not the special');
+  const seen = (unit: string, watched: boolean, positionMs: number, daysAgo = 0) => db.query(
+    `insert into watch_state (user_id, work_id, unit_id, watched, position_ms, updated_at) values ($1, $2, $3, $4, $5, now() - make_interval(days => $6))
+     on conflict (user_id, item_id) do update set watched = excluded.watched, position_ms = excluded.position_ms, updated_at = excluded.updated_at`, [users.ana!.id, show.id, unit, watched, positionMs, daysAgo]);
+  await seen(ep['1x1']!, true, 0);
+  assert.deepEqual(await at(), ['S1E2', 0, false, 2, 1, true], 'the first one not seen yet; the episode without a file is skipped for what comes next');
+  await seen(ep['1x2']!, false, 30_000);
+  assert.deepEqual(await at(), ['S1E2', 30_000, false, 2, 1, true], 'the one they are partway through');
+  await seen(ep['1x2']!, true, 0);
+  assert.deepEqual(await at(), ['S2E1', 0, false, null, null, true], 'the last episode has nothing after it');
+  assert.deepEqual(await at(ep['1x1']), ['S1E1', 0, true, 1, 2, true], 'an episode asked for by name, even if seen');
+  assert.deepEqual(await at(ep['0x1']), ['S0E1', 0, false, null, null, true], 'a special does not lead into the series');
+  assert.deepEqual(await at(ep['1x3']), ['S1E3', 0, false, null, null, false], 'an episode with no file says so');
+  assert.equal(await play(show.id, 'ana', crypto.randomUUID()), 404);
+  await seen(ep['2x1']!, true, 0);
+  assert.deepEqual((await at()).slice(0, 1), ['S0E1'], 'everything seen but the special');
+});

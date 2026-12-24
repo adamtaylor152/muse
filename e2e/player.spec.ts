@@ -1,0 +1,158 @@
+// Muse's own player, in a real browser: play, seek, resume, subtitle tracks, the next episode, and the plain message
+// for a file the browser cannot play. The clips are made here (a test pattern and a tone), in formats the test browser
+// plays without licensed codecs: VP9 and Opus.
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, test, type Page } from '@playwright/test';
+import { hashPassword } from '../apps/server/src/auth.ts';
+import { resolveBin } from '../apps/server/src/bins.ts';
+
+test.describe.configure({ mode: 'serial' });
+
+const username = 'e2e_viewer';
+const password = `e2e-player-${crypto.randomUUID()}`; // throwaway account in a throwaway database
+let dir: string;
+let film: string;
+let show: string;
+let surround: string;
+
+test.beforeAll(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'muse-e2e-player-'));
+  const ffmpeg = resolveBin('ffmpeg');
+  const pattern = ['-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=12:duration=30'];
+  const tone = (hz: number) => ['-f', 'lavfi', '-i', `sine=frequency=${hz}:duration=30`];
+  const vp9 = ['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-g', '12', '-b:v', '150k'];
+  const make = (name: string, args: string[]) => { execFileSync(ffmpeg, ['-v', 'error', '-y', ...args, join(dir, name)]); return join(dir, name); };
+  const srt = (say: string) => Array.from({ length: 7 }, (_, i) => `${i + 1}\n00:00:${String(i * 4 + 1).padStart(2, '0')},000 --> 00:00:${String(i * 4 + 4).padStart(2, '0')},000\n${say} ${i + 1}\n`).join('\n');
+  await writeFile(join(dir, 'in.srt'), srt('English line'));
+  const episode = (n: number) => make(`Show S01E0${n}.mkv`, [...pattern, ...tone(440), ...tone(880), '-i', join(dir, 'in.srt'), '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s',
+    ...vp9, '-c:a', 'libopus', '-c:s', 'srt', '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=fra', '-metadata:s:s:0', 'language=eng']);
+  const files = {
+    film: make('Film.webm', [...pattern, ...tone(440), ...vp9, '-c:a', 'libopus']),
+    e1: episode(1), e2: episode(2),
+    surround: make('Surround.mkv', [...pattern, ...tone(440), ...vp9, '-c:a', 'ac3']),
+  };
+  await writeFile(join(dir, 'Show S01E01.es.srt'), srt('Línea en español'));
+
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  await db.query(`insert into app_user (username, password_hash, roles) values ($1, $2, '{request}')`, [username, await hashPassword(password)]);
+  const work = async (kind: string, title: string) => (await db.query(`insert into work (kind, title, year, added_at) values ($1, $2, 2024, now()) returning id`, [kind, title])).rows[0].id as string;
+  const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
+  film = await work('movie', 'Test Pattern');
+  await add(film, files.film);
+  surround = await work('movie', 'Surround Test');
+  await add(surround, files.surround);
+  show = await work('series', 'Colour Bars');
+  for (const [n, path] of [[1, files.e1], [2, files.e2]] as const) {
+    const { rows: [u] } = await db.query(`insert into unit (work_id, kind, title, numbering) values ($1, 'episode', $2, $3) returning id`, [show, `Part ${n}`, { aired: { season: 1, episode: n } }]);
+    await add(show, path, u.id);
+  }
+  await db.end();
+});
+test.afterAll(async () => rm(dir, { recursive: true, force: true }));
+
+async function open(page: Page, path: string) {
+  const res = await page.request.post('/api/auth/login', { data: { username, password } });
+  expect(res.ok(), `login failed with ${res.status()}`).toBeTruthy();
+  await page.goto(`/#/play/${path}`);
+}
+const video = (page: Page) => page.locator('video.pl-video');
+const time = (page: Page) => video(page).evaluate((v: HTMLVideoElement) => v.currentTime);
+/** Playing for real: the clock moves. A browser that will not start by itself gets the key a person would press. */
+async function playing(page: Page) {
+  await expect(video(page)).toHaveJSProperty('readyState', 4);
+  if (await video(page).evaluate((v: HTMLVideoElement) => v.paused)) await page.keyboard.press('k');
+  const from = await time(page);
+  await expect.poll(() => time(page)).toBeGreaterThan(from + 0.3);
+}
+
+test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ page }) => {
+  await open(page, film);
+  await expect(page.locator('.pl-title')).toContainText('Test Pattern');
+  await playing(page);
+  await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
+
+  const before = await time(page);
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => time(page)).toBeGreaterThan(before + 9);
+  await page.keyboard.press('5'); // half way
+  await expect.poll(() => time(page)).toBeGreaterThan(14.5);
+  expect(await time(page)).toBeLessThan(20);
+
+  const bar = page.getByRole('slider', { name: 'Seek' });
+  const box = (await bar.boundingBox())!;
+  await page.mouse.click(box.x + box.width * 0.2, box.y + box.height / 2);
+  await expect.poll(() => time(page)).toBeLessThan(9);
+  expect(await time(page)).toBeGreaterThan(5);
+  await expect(bar).toHaveAttribute('aria-valuetext', /of 0:30/);
+
+  await page.keyboard.press(' ');
+  await expect(video(page)).toHaveJSProperty('paused', true);
+  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible();
+});
+
+test('leaving part way and coming back resumes there, natively', async ({ page }) => {
+  await open(page, film);
+  await playing(page);
+  await page.keyboard.press('4'); // 12 seconds in
+  await expect.poll(() => time(page)).toBeGreaterThan(12);
+  await page.keyboard.press('k'); // pausing reports where it stopped
+  await expect.poll(async () => (await (await page.request.get(`/api/works/${film}/watch-state`)).json()).positionMs).toBeGreaterThan(11_000);
+
+  await page.reload();
+  await expect(page.getByText(/Resumed at 0:1\d/)).toBeVisible();
+  expect(await time(page)).toBeGreaterThan(11);
+  await page.getByRole('button', { name: 'Start from the beginning' }).click();
+  await expect.poll(() => time(page)).toBeLessThan(5);
+});
+
+test('subtitle tracks switch, and the choice carries to the next episode', async ({ page }) => {
+  await open(page, show);
+  await expect(page.locator('.pl-title')).toContainText('S1 · E1 — Part 1');
+  await playing(page);
+  await page.getByRole('button', { name: 'Audio, subtitles and speed' }).click();
+  const menu = page.getByRole('dialog', { name: 'Audio, subtitles and speed' });
+  // Two audio tracks. A browser that cannot switch between them says so instead of offering a dead button.
+  await expect(menu.getByRole('menuitemradio', { name: /English.*Opus/ })).toHaveAttribute('aria-checked', 'true');
+  if (!(await video(page).evaluate((v) => 'audioTracks' in v))) {
+    await expect(menu.getByRole('menuitemradio', { name: /French/ })).toBeDisabled();
+    await expect(menu.getByText('plays only a file’s first audio track')).toBeVisible();
+  }
+  await expect(menu.getByRole('menuitemradio', { name: 'Off' })).toHaveAttribute('aria-checked', 'true');
+
+  await menu.getByRole('menuitemradio', { name: /Spanish/ }).click();
+  await page.keyboard.press('1'); // 3 seconds in: the first line is on screen
+  await expect(page.locator('.pl-cues')).toContainText('Línea en español 1');
+  await menu.getByRole('menuitemradio', { name: /English.*In the video/ }).click();
+  await expect(page.locator('.pl-cues')).toContainText('English line');
+  await expect(page.locator('.pl-cues')).not.toContainText('español');
+  await menu.getByRole('menuitemradio', { name: 'Off' }).click();
+  await expect(page.locator('.pl-cues')).toBeEmpty();
+  await menu.getByRole('menuitemradio', { name: /English.*In the video/ }).click();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+
+  // The end of the episode offers the next one; taking it keeps the subtitle language and marks this one watched.
+  await video(page).evaluate((v: HTMLVideoElement) => { v.currentTime = v.duration - 1; });
+  await expect(page.getByText(/Up next in \d+/)).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Play now' }).click();
+  await expect(page.locator('.pl-title')).toContainText('S1 · E2 — Part 2');
+  await playing(page);
+  await page.keyboard.press('1');
+  await expect(page.locator('.pl-cues')).toContainText('English line');
+  const state = await (await page.request.get(`/api/works/${show}/watch-state`)).json();
+  expect(state.units.find((u: { episode: number }) => u.episode === 1)?.watched).toBe(true);
+});
+
+test('a file the browser cannot play says why instead of failing', async ({ page }) => {
+  await open(page, surround);
+  await expect(page.getByRole('heading', { name: 'This can’t be played in this browser yet' })).toBeVisible();
+  await expect(page.getByText('The sound is Dolby Digital, which this browser cannot play.')).toBeVisible();
+  await expect(page.locator('video')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Go back' })).toBeVisible();
+});

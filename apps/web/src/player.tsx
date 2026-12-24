@@ -4,6 +4,7 @@
 import './player.css';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { api } from './api.ts';
 import { browserProfile } from './player-profile.ts';
 
@@ -74,7 +75,8 @@ const I = {
 // ---------- The page ----------
 export function Player() {
   const { id, unit } = useParams({ strict: false }) as { id: string; unit?: string };
-  return <PlayerView key={`${id}/${unit ?? ''}`} workId={id} unitId={unit} />;
+  // Into the body, not the page: the player covers the whole window, the app's own header included.
+  return createPortal(<PlayerView key={`${id}/${unit ?? ''}`} workId={id} unitId={unit} />, document.body);
 }
 
 type Loaded = { target?: Target; decision?: Decision; subs: Sub[]; links: PlayLink[]; error?: string };
@@ -94,10 +96,9 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
         const target = await api<Target>(`/video/play/${workId}${unitId ? `?unit=${unitId}` : ''}`);
         const links = await api<PlayLink[]>(`/works/${workId}/play`).catch(() => []);
         if (!target.file) { if (live) setLoad({ target, subs: [], links }); return; }
-        const [decision, subs] = await Promise.all([
-          api<Decision>('/playback/decision', { json: { fileId: target.file.id, profile: browserProfile() } }),
-          api<Sub[]>(`/video/files/${target.file.id}/subtitles`).catch(() => []),
-        ]);
+        // One after the other: the decision reads a file Muse has not looked inside yet, and its subtitle tracks come from that.
+        const decision = await api<Decision>('/playback/decision', { json: { fileId: target.file.id, profile: browserProfile() } });
+        const subs = await api<Sub[]>(`/video/files/${target.file.id}/subtitles`).catch(() => []);
         if (live) setLoad({ target, decision, subs, links });
       } catch (e) {
         if (live) setLoad({ subs: [], links: [], error: (e as Error).message });
@@ -269,9 +270,17 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   const hidden = idle && !s.paused && !menu && countdown === null;
 
   useEffect(() => {
+    const v = video.current;
     const onFull = () => setFull(document.fullscreenElement === root.current);
+    const onPip = () => setInPip(document.pictureInPictureElement === v);
     document.addEventListener('fullscreenchange', onFull);
-    return () => document.removeEventListener('fullscreenchange', onFull);
+    v?.addEventListener('enterpictureinpicture', onPip);
+    v?.addEventListener('leavepictureinpicture', onPip);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFull);
+      v?.removeEventListener('enterpictureinpicture', onPip);
+      v?.removeEventListener('leavepictureinpicture', onPip);
+    };
   }, []);
 
   // ----- Actions -----
@@ -411,7 +420,6 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
         onSeeked={() => { sync(); report('progress'); }}
         onEnded={() => { sync(); report('stop'); if (next && autoNext) setCountdown(UP_NEXT_SEC); }}
         onError={() => setFailed(video.current?.error?.message || 'The browser reported a playback error.')}
-        {...{ onEnterPictureInPicture: () => setInPip(true), onLeavePictureInPicture: () => setInPip(false) }}
       >
         {textSubs.map((t) => <track key={t.id} data-id={t.id} kind="subtitles" src={rel(t.url!)} srcLang={t.language ?? 'und'} label={languageName(t.language)} />)}
       </video>
