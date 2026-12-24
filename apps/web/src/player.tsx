@@ -74,6 +74,8 @@ const setPref = (key: string, value: string) => { try { localStorage.setItem(`mu
 /** A track's language as the server keeps a choice by it, or undefined where the track does not say. */
 const choiceCode = (l: string | null | undefined) => (l && /^[a-z]{2,3}$/.test(l) && l !== 'und' ? l : undefined);
 const SUB_STEP = 0.25, SUB_MOST = 30;
+/** How many times a stream that broke off is started again before the player says so (about 15 seconds in all). */
+const RETRIES = 5;
 function deviceId() {
   let id = pref('device');
   if (!id) {
@@ -121,6 +123,8 @@ type Loaded = { target?: Target; decision?: Decision; subs: Sub[]; links: PlayLi
 
 function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   const [load, setLoad] = useState<Loaded>({ subs: [], links: [] });
+  // Asked for again after it stopped: opened afresh, at the place it had reached.
+  const [again, setAgain] = useState<{ n: number; at?: number }>({ n: 0 });
   // The app underneath is out of reach of Tab and screen readers while the player covers it.
   useEffect(() => {
     const app = document.getElementById('root');
@@ -141,6 +145,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
         const target = await api<Target>(`/video/play/${workId}${unitId ? `?unit=${unitId}` : ''}`);
         // Other places to play it, for when this player cannot: not Muse itself.
         const links = (await api<(PlayLink & { kind?: string })[]>(`/works/${workId}/play`).catch(() => [])).filter((l) => l.kind !== 'muse');
+        if (again.at) target.positionMs = Math.round(again.at * 1000);
         if (!target.file) { if (live) setLoad({ target, subs: [], links }); return; }
         // One after the other: the decision reads a file Muse has not looked inside yet, and its subtitle tracks come from that.
         const decision = await api<Decision>('/playback/decision', { json: { fileId: target.file.id, profile: browserProfile(), deviceId: deviceId() } });
@@ -151,7 +156,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
       }
     })();
     return () => { live = false; };
-  }, [workId, unitId]);
+  }, [workId, unitId, again]);
 
   // The player owns the whole window while it is open.
   useEffect(() => {
@@ -182,11 +187,12 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
       />
     );
   }
-  return <Stage target={target as Target & { file: NonNullable<Target['file']> }} decision={decision} subs={subs} links={links} onClose={close} />;
+  return <Stage target={target as Target & { file: NonNullable<Target['file']> }} decision={decision} subs={subs} links={links} onClose={close}
+    onAgain={(at) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at })); }} />;
 }
 
 /** Why there is nothing to watch, and where else it can be watched. From a queue, the next one in it is a button away. */
-function Blocked({ title, heading, lines, note, links, onClose, at }: { title?: string; heading: string; lines: string[]; note?: string; links: PlayLink[]; onClose: () => void; at?: { workId: string; unitId?: string } }) {
+function Blocked({ title, heading, lines, note, links, onClose, onAgain, at }: { title?: string; heading: string; lines: string[]; note?: string; links: PlayLink[]; onClose: () => void; onAgain?: () => void; at?: { workId: string; unitId?: string } }) {
   const navigate = useNavigate();
   const queue = useQueue();
   const place = at ? placeOf(queue, at.workId, at.unitId) : -1;
@@ -199,9 +205,10 @@ function Blocked({ title, heading, lines, note, links, onClose, at }: { title?: 
         {lines.length > 0 && <ul>{lines.map((l) => <li key={l}>{l}</li>)}</ul>}
         {note && <p className="pl-blocked-note">{note}</p>}
         <div className="pl-actions">
+          {onAgain && <button type="button" className="pl-btn pl-btn-primary" onClick={onAgain}>Try again</button>}
           {links.map((l) => <a key={l.url} className="pl-btn pl-btn-primary" href={l.url} target="_blank" rel="noreferrer">Play on {l.server}</a>)}
           {queued && <button type="button" className="pl-btn" onClick={() => { setQueue({ ...queue!, index: place + 1 }); void navigate({ ...playLink(queued), replace: true }); }}>Skip to {queueLabel(queued)}</button>}
-          <button type="button" className={`pl-btn${links.length ? '' : ' pl-btn-primary'}`} onClick={onClose}>Go back</button>
+          <button type="button" className={`pl-btn${links.length || onAgain ? '' : ' pl-btn-primary'}`} onClick={onClose}>Go back</button>
         </div>
       </div>
     </div>
@@ -278,13 +285,15 @@ function Seek({ fileId, time, duration, buffered, chapters, onSeek }: { fileId: 
 // ---------- The player itself ----------
 type AudioTrackList = { length: number; [i: number]: { enabled: boolean } };
 
-function Stage({ target, decision, subs, links, onClose }: { target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void }) {
+function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void; onAgain: (atSec: number) => void }) {
   const navigate = useNavigate();
   const root = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const cueBox = useRef<HTMLDivElement>(null);
   const [s, setS] = useState({ paused: true, time: 0, duration: (target.file.durationMs ?? 0) / 1000, buffered: 0, volume: 1, muted: false, rate: 1, waiting: true, started: false, ended: false, loaded: false });
-  const [failed, setFailed] = useState<{ heading: string; line: string; note?: string }>();
+  const [failed, setFailed] = useState<{ heading: string; line: string; note?: string; again?: boolean }>();
+  // The stream broke off and is being started again: said on screen while it is.
+  const [recovering, setRecovering] = useState<false | 'again' | 'offline'>(false);
   const [idle, setIdle] = useState(false);
   const [menu, setMenu] = useState<false | 'settings' | 'cast'>(false);
   const [full, setFull] = useState(false);
@@ -460,6 +469,8 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     let live = true;
     let stop: (() => void) | undefined;
     let id: string | undefined;
+    clearTimeout(retryTimer.current);
+    retryTimer.current = undefined;
     loadedFor.current = ''; // a source set anew is a new start, even one named as the last was (back from a cast device)
     const drop = () => { if (id) dropping.current = api(`/video/transcodes/${id}`, { method: 'DELETE', keepalive: true }).catch(() => undefined); };
     // The open session follows the player to its new source, so history says how it was really played.
@@ -515,11 +526,35 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     // The source string says everything that decides what is loaded; the handlers read the latest state themselves.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source, attempt, target.file.id, Boolean(failed)]);
-  const streamFailed = (e: StreamError) => {
-    // The stream ended on the server (it went unused, or the server restarted): start another where this one stopped.
-    if ([404, 409, 503].includes(e.status ?? 0) && retries.current++ < 3) setAttempt((a) => a + 1);
-    else setFailed({ heading: 'This stopped playing', line: e.message, note: 'Muse was converting this file for your browser and the stream broke off. Going back and playing it again starts a new one.' });
+  // ----- Carrying on after the stream breaks off -----
+  // The connection dropped, the converter died, the server restarted or let the stream go: the same thing is loaded
+  // again where it stopped, a few times with a growing pause between, before the player says it cannot go on.
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const offline = useRef(false);
+  const lost = (line: string) => () => setFailed({ heading: 'This stopped playing', line, note: 'Muse tried to carry on from the same place and could not. Your place is kept.', again: true });
+  const recover = (giveUp: () => void) => {
+    // Not a stream Muse ended on purpose (that says why and waits to be asked), and not one a cast device is
+    // fetching: starting again would end the stream under the device.
+    if (halted) return;
+    if (casting) return giveUp();
+    if (retryTimer.current !== undefined) return; // one break is often reported twice, by the stream and by the <video>
+    if (loads.current > 0) {
+      resumeAt.current = at.current.time;
+      wasPlaying.current = !at.current.paused;
+    }
+    // With no connection the tries are not counted, and it tries the moment there is one. (It still tries now and
+    // then meanwhile: a browser can say it is offline while Muse is on this very machine.)
+    offline.current = !navigator.onLine;
+    if (!offline.current && retries.current >= RETRIES) { setRecovering(false); return giveUp(); }
+    setRecovering(offline.current ? 'offline' : 'again');
+    retryTimer.current = setTimeout(() => setAttempt((a) => a + 1), offline.current ? 8000 : Math.min(500 * 2 ** retries.current++, 8000));
   };
+  useEffect(() => {
+    const back = () => { if (!offline.current) return; offline.current = false; setRecovering((r) => r && 'again'); setAttempt((a) => a + 1); };
+    window.addEventListener('online', back);
+    return () => { window.removeEventListener('online', back); clearTimeout(retryTimer.current); };
+  }, []);
+  const streamFailed = (e: StreamError) => recover(lost(e.message));
   const cannotStart = (e: Error) => {
     const was = good.current;
     // A change the server would not make (a quality, another audio track, subtitles drawn in): say why and carry on as before.
@@ -529,8 +564,11 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
       if (was.burn !== burn) setSubId(was.subId);
       return;
     }
+    // The request never reached Muse, or this is a try after the stream broke and the server is not back yet.
+    if (e instanceof TypeError || (e instanceof ApiError && retries.current > 0 && e.status >= 500)) return recover(lost(e instanceof ApiError ? e.message : 'Muse could not be reached.'));
     const code = e instanceof ApiError ? (e.body as { code?: string } | undefined)?.code : undefined;
     setFailed({
+      again: code !== 'playback-policy',
       heading: code === 'playback-policy' ? 'This can’t be played on your account' : code === 'transcode-busy' ? 'The server is busy' : 'This could not be played',
       line: e.message,
       note: code === 'transcode-busy' ? 'This file has to be converted for your browser, and the server is converting as many as it is set to. Try again when someone else has finished.' : undefined,
@@ -546,6 +584,8 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   }, []);
   useEffect(() => { wake(); return () => clearTimeout(idleTimer.current); }, [wake, s.paused, menu]);
   const [focusInside, setFocusInside] = useState(false);
+  const tap = useRef({ touch: false, hidden: false, at: 0, side: 0 });
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const hidden = idle && !s.paused && !menu && countdown === null && !focusInside;
 
   useEffect(() => {
@@ -887,6 +927,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
     // Once for each source: a decoder that restarts itself announces the same stream again, and that is not a new start.
     if (loadedFor.current === `${source}#${attempt}`) return sync();
     loadedFor.current = `${source}#${attempt}`;
+    setRecovering(false);
     const first = loads.current++ === 0;
     good.current = { quality, autoKbps, audioIdx, audioConvert, burn, subId };
     if (casting) {
@@ -904,7 +945,7 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
   };
 
   if (failed) {
-    return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading={failed.heading} lines={[failed.line]} note={failed.note} links={links} onClose={onClose} />;
+    return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading={failed.heading} lines={[failed.line]} note={failed.note} links={links} onClose={onClose} onAgain={failed.again ? () => onAgain(at.current.time) : undefined} />;
   }
 
   // The qualities on offer: the file's own, automatic, and each step below the file's bitrate (and the one in use, whatever it is).
@@ -922,20 +963,47 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
       onBlur={() => setFocusInside(false)}>
       <video
         ref={video} className="pl-video" playsInline preload="auto"
-        onClick={toggle} onDoubleClick={fullscreen}
-        onLoadedMetadata={onLoaded} onTimeUpdate={sync} onDurationChange={sync} onProgress={sync} onVolumeChange={sync} onRateChange={sync}
+        onPointerDown={(e) => { tap.current = { touch: e.pointerType === 'touch', hidden, at: tap.current.at, side: tap.current.side }; }}
+        onClick={(e) => {
+          if (menu) return setMenu(false); // a click beside an open menu puts it away
+          if (!tap.current.touch) return toggle();
+          // A finger: a tap brings the controls up or puts them away, and two quick taps on one side of the picture skip
+          // back or on. Playing and pausing is the button's job, which a finger cannot hit by accident.
+          const box = e.currentTarget.getBoundingClientRect();
+          const side = e.clientX < box.left + box.width / 3 ? -1 : e.clientX > box.right - box.width / 3 ? 1 : 0;
+          const twice = side !== 0 && side === tap.current.side && e.timeStamp - tap.current.at < 350;
+          tap.current = { ...tap.current, at: twice ? 0 : e.timeStamp, side };
+          clearTimeout(hideTimer.current);
+          if (twice) { skip(side < 0 ? -prefs.skipBackSeconds : prefs.skipForwardSeconds); wake(); }
+          // (On a side it waits to see whether a second tap follows, so skipping does not make the controls blink.)
+          else if (!tap.current.hidden) hideTimer.current = setTimeout(() => setIdle(true), side ? 350 : 0);
+          tap.current.touch = false; // the next click says for itself what made it
+        }}
+        onDoubleClick={() => { if (!tap.current.touch) fullscreen(); }}
+        onLoadedMetadata={onLoaded}
+        // The tries are given back once it has played well past where it broke: a stream that breaks at the same
+        // point every time runs out of them instead of being started again for ever.
+        onTimeUpdate={(e) => { if (retries.current && e.currentTarget.currentTime > resumeAt.current + 10) retries.current = 0; sync(); }}
+        onDurationChange={sync} onProgress={sync} onVolumeChange={sync} onRateChange={sync}
         onWaiting={sync} onCanPlay={sync} onSeeking={sync}
         onPlaying={() => {
           sync();
           // Playing again after a pause says so at once, so a session Muse ended meanwhile is heard of now, not mid-scene.
           if (session.current) report('progress'); else begin();
           if (!creditsCountdown.current) setCountdown(null);
-          retries.current = 0;
+          setRecovering(false);
         }}
         onPause={() => { sync(); if (!video.current?.ended) report('pause'); }}
         onSeeked={() => { sync(); report('progress'); }}
         onEnded={() => { sync(); report('stop'); if (next && autoNext) setCountdown(UP_NEXT_SEC); }}
-        onError={() => setFailed({ heading: 'This browser could not play this file', line: video.current?.error?.message || 'The browser reported a playback error.', note: 'The file looked playable but the browser gave up on it. It may be damaged, or use a variant of its format this browser does not handle.' })}
+        onError={() => {
+          const error = video.current?.error;
+          const cannot = () => setFailed({ heading: 'This browser could not play this file', line: error?.message || 'The browser reported a playback error.', note: 'The file looked playable but the browser gave up on it. It may be damaged, or use a variant of its format this browser does not handle.', again: true });
+          // A file that was playing and then could not be fetched is the connection's doing, not the file's. (A browser
+          // reports a fetch that fails at the start as a file it cannot play, so after the first load that counts too.)
+          if (error?.code === MediaError.MEDIA_ERR_NETWORK || (error?.code !== MediaError.MEDIA_ERR_DECODE && (loads.current > 0 || retries.current > 0))) recover(lost('The connection to Muse was lost.'));
+          else cannot();
+        }}
       >
         {textSubs.map((t) => <track key={t.id} data-id={t.id} kind="subtitles" src={rel(t.url!)} srcLang={t.language ?? 'und'} label={languageName(t.language)} />)}
       </video>
@@ -976,7 +1044,8 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
         </div>
       </header>
 
-      {notice && (
+      {recovering && <p className="pl-notice" role="status">{recovering === 'offline' ? 'You are offline. This carries on when the connection is back.' : 'The stream stopped. Trying again from the same place…'}</p>}
+      {notice && !recovering && (
         <p className="pl-notice" role="status">
           {notice}
           {notice.startsWith('Resumed') && <button type="button" onClick={() => { seekTo(0); setNotice(undefined); }}>Start from the beginning</button>}
@@ -1151,14 +1220,14 @@ function Stage({ target, decision, subs, links, onClose }: { target: Target & { 
           <button type="button" className="pl-icon" onClick={() => skip(-prefs.skipBackSeconds)} aria-label={`Back ${prefs.skipBackSeconds} seconds`} title={`Back ${prefs.skipBackSeconds} seconds (←)`}>{I.back(prefs.skipBackSeconds)}</button>
           <button type="button" className="pl-icon" onClick={() => skip(prefs.skipForwardSeconds)} aria-label={`Forward ${prefs.skipForwardSeconds} seconds`} title={`Forward ${prefs.skipForwardSeconds} seconds (→)`}>{I.forward(prefs.skipForwardSeconds)}</button>
           {next && <button type="button" className="pl-icon" onClick={goNext} aria-label={place >= 0 ? 'Next in the queue' : 'Next episode'} title={`Next: ${next.label} (N)`}>{I.next}</button>}
-          <button type="button" className="pl-icon" onClick={mute} aria-label={s.muted ? 'Unmute' : 'Mute'} title="Mute (M)">{s.muted || s.volume === 0 ? I.muted : I.volume}</button>
+          <button type="button" className="pl-icon pl-wide" onClick={mute} aria-label={s.muted ? 'Unmute' : 'Mute'} title="Mute (M)">{s.muted || s.volume === 0 ? I.muted : I.volume}</button>
           <input className="pl-volume" type="range" min={0} max={1} step={0.01} value={s.muted ? 0 : s.volume} onChange={(e) => setVolume(Number(e.target.value))} aria-label="Volume" />
           <p className="pl-time"><span>{clock(s.time)}</span> / {clock(s.duration)}</p>
           <span className="pl-gap" />
           {s.rate !== 1 && <span className="pl-rate">{s.rate}×</span>}
           {(airplay.offered() || chromecastOffered()) && <button type="button" className="pl-icon" onClick={() => setMenu((m) => (m === 'cast' ? false : 'cast'))} aria-label="Play on another screen" aria-haspopup="dialog" aria-expanded={menu === 'cast'} aria-pressed={Boolean(casting)} title="Play on another screen">{I.cast}</button>}
           <button type="button" className="pl-icon" onClick={() => setMenu((m) => (m === 'settings' ? false : 'settings'))} aria-label="Quality, audio, subtitles and speed" aria-haspopup="dialog" aria-expanded={menu === 'settings'} title="Quality, audio, subtitles and speed">{I.tracks}</button>
-          {canPip && <button type="button" className="pl-icon" onClick={pip} aria-label="Picture-in-picture" title="Picture-in-picture (P)">{I.pip}</button>}
+          {canPip && <button type="button" className="pl-icon pl-wide" onClick={pip} aria-label="Picture-in-picture" title="Picture-in-picture (P)">{I.pip}</button>}
           <button type="button" className="pl-icon" onClick={fullscreen} aria-label={full ? 'Leave full screen' : 'Full screen'} title="Full screen (F)">{full ? I.window : I.full}</button>
         </div>
       </footer>

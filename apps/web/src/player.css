@@ -10,7 +10,7 @@
   user-select: none;
 }
 .pl[data-hidden] { cursor: none; }
-.pl-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.pl-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; touch-action: manipulation; }
 .pl-loading { position: absolute; inset: 0; margin: 0; display: grid; place-items: center; color: var(--muted); font-size: 0.95rem; letter-spacing: 0.02em; pointer-events: none; }
 
 /* Bands */
@@ -38,7 +38,10 @@
 .pl-rate { font-size: 0.8rem; color: var(--muted); padding: 0 0.4rem; }
 
 .pl-volume { width: 84px; height: 20px; margin: 0 0.3rem 0 0.1rem; accent-color: var(--text); cursor: pointer; }
-@media (max-width: 640px) { .pl-volume { display: none; } }
+
+/* Around a notch and the home indicator. */
+.pl-top { padding-top: max(0.6rem, env(safe-area-inset-top)); padding-left: max(0.6rem, env(safe-area-inset-left)); padding-right: max(1rem, env(safe-area-inset-right)); }
+.pl-bar { padding-bottom: max(0.5rem, env(safe-area-inset-bottom)); padding-left: max(0.6rem, env(safe-area-inset-left)); padding-right: max(0.6rem, env(safe-area-inset-right)); }
 
 /* Seek bar: a line across the top edge of the bottom band; the playhead is a tick, as on an editing timeline. */
 .pl-seek { position: relative; height: 22px; margin: -11px 0.4rem 0; cursor: pointer; touch-action: none; }
@@ -178,3 +181,28 @@
 .pl-blocked li { padding-left: 0.9rem; border-left: 2px solid var(--wanted); font-size: 1rem; line-height: 1.45; }
 .pl-blocked-note { margin: 0; font-size: 0.9rem; line-height: 1.5; color: var(--muted); }
 .pl-blocked .pl-actions { margin-top: 0.6rem; }
+
+/* A phone held upright: the time gets its own line above the buttons, the sound is the phone's own buttons, and the
+   menus are sheets across the bottom. Fingers get targets of 44px whatever the width. */
+@media (pointer: coarse) {
+  .pl-icon { width: 44px; height: 44px; }
+  .pl-seek { height: 34px; margin-top: -17px; }
+  .pl-seek-track, .pl-seek:hover .pl-seek-track, .pl-seek:focus-visible .pl-seek-track { top: 15px; height: 4px; }
+  .pl-seek-head { top: 9px; }
+  .pl-menu section > button, .pl-check { min-height: 44px; }
+  .pl-speeds button { height: 44px; }
+  .pl-timing button, .pl-marker-acts button, .pl-notice button { padding: 0.7rem 0.3rem; }
+}
+@media (max-width: 640px) and (pointer: coarse) { .pl-wide { display: none; } }
+@media (max-width: 640px) {
+  .pl-volume { display: none; }
+  .pl-icon { flex: 0 1 auto; min-width: 30px; }
+  .pl-row { position: relative; padding-top: 1.35rem; }
+  .pl-time { position: absolute; left: 0.4rem; top: 0; margin: 0; font-size: 0.8rem; }
+  .pl:not([data-hidden]) .pl-cues { bottom: calc(116px + 2%); }
+  .pl-menu { left: 0; right: 0; bottom: 0; width: auto; max-height: 72%; border-width: 1px 0 0; border-radius: 0; padding-bottom: env(safe-area-inset-bottom); z-index: 1; }
+  .pl-notice { left: 0.6rem; right: 0.6rem; bottom: 184px; max-width: none; }
+  .pl-skip, .pl-upnext { right: 0.6rem; bottom: 128px; }
+  .pl-info { left: 0.6rem; right: 0.6rem; }
+  .pl-menu small { white-space: normal; text-align: right; }
+}
