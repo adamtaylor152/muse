@@ -22,6 +22,14 @@ The machine-readable version is generated from the routes' own validation schema
 
 Until the first account exists MUSE runs open (setup mode); after that every call needs a session or key, except the public paths: `/api/auth/*`, `/api/health`, `/api/webhooks/media` (which checks its own secret).
 
+Three refusals can come from any route, each 403 with a `code`:
+
+| `code` | When | What to do |
+|---|---|---|
+| `needs-https` | A password or PIN was sent over plain HTTP from the internet (`/api/auth/setup`, `/api/auth/login`, `/api/auth/mobile/login`, `/api/auth/invite/:token`, `/api/auth/jellyfin`, `/api/me/password`, `/api/me/jellyfin`, `/api/profiles/:id/switch`). Not applied on the home network. | Use the `https://` address. `MUSE_PLAIN_HTTP_SIGN_IN=allow` turns the rule off. |
+| `setup-host` | Setup mode, and the request's `Host` is not a name the home network would use (an address, `localhost`, a name with no dot, a home suffix such as `.local` or `.lan`, `.ts.net`, or the host of `MUSE_PUBLIC_URL` / `MUSE_LAN_URL`). `/api/health` is exempt. | Set up from the server's address, or set `MUSE_PUBLIC_URL`. |
+| `cross-site` | A request that is not a `GET`, sent by a browser page on another site (`Sec-Fetch-Site: cross-site` or `same-site`), with no `Authorization` or `X-Api-Key` header. | Send the API key or token in a header. Apps and scripts, which send no `Sec-Fetch-Site`, are not affected. |
+
 ### Who may call what
 
 - **Reads (`GET`)**: any signed-in user. Some routes return less, or refuse, for non-admins.

@@ -1,6 +1,6 @@
 // Ask each provider once: TMDB responses are kept in Postgres, images on disk.
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -310,6 +310,30 @@ export async function cachedImage(dir: string, url: string, fetchImpl: typeof fe
     if (img.status !== 404) hadTransientError = true;
   }
   return hadTransientError ? { status: 502 } : { status: 404 };
+}
+
+/**
+ * Keeps the image cache under `maxBytes` (run daily): when it is over, the images not read for longest go until it is
+ * a tenth under. An image removed is downloaded again the next time it is shown. Returns what was removed.
+ */
+export async function pruneImageCache(dir: string, maxBytes: number): Promise<{ files: number; bytes: number }> {
+  const all: { path: string; size: number; used: number }[] = [];
+  for (const sub of await readdir(dir).catch(() => [] as string[])) {
+    for (const name of await readdir(join(dir, sub)).catch(() => [] as string[])) {
+      const path = join(dir, sub, name);
+      const st = await stat(path).catch(() => null);
+      // atime where the disk keeps it, else when it was written; a `.part` still being written is left alone.
+      if (st?.isFile() && !name.endsWith('.part')) all.push({ path, size: st.size, used: Math.max(st.atimeMs, st.mtimeMs) });
+    }
+  }
+  let total = all.reduce((n, f) => n + f.size, 0);
+  const gone = { files: 0, bytes: 0 };
+  if (total <= maxBytes) return gone;
+  for (const f of all.sort((a, b) => a.used - b.used)) {
+    if (total <= maxBytes * 0.9) break;
+    if (await unlink(f.path).then(() => true, () => false)) { total -= f.size; gone.files++; gone.bytes += f.size; }
+  }
+  return gone;
 }
 
 export type Omdb = { Response?: string; imdbRating?: string; imdbVotes?: string; Metascore?: string; Ratings?: { Source: string; Value: string }[] };

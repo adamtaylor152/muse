@@ -165,6 +165,21 @@ export function isRemote(req: FastifyRequest): boolean {
 }
 
 /**
+ * Did this request cross the internet unencrypted? True for plain HTTP straight from a public address (a port opened
+ * on the router), and for a named proxy that says the viewer reached it over plain HTTP from outside. A proxy that
+ * says nothing about the scheme is given the benefit of the doubt: most end TLS themselves.
+ */
+export function plainFromOutside(req: FastifyRequest): boolean {
+  if (req.protocol === 'https') return false;
+  const peer = req.ip ?? '';
+  const trusted = trustedProxies();
+  if (trusted && inList(trusted, peer)) {
+    return String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]!.trim().toLowerCase() === 'http' && isRemote(req);
+  }
+  return !inList(HOME, peer);
+}
+
+/**
  * The address a request really came from, for limits counted per address and for what the owner is shown. The
  * connection's own address, unless that is a reverse proxy the owner named in MUSE_TRUSTED_PROXIES: then the last
  * address in X-Forwarded-For that is not one of those proxies (the proxy must set that header itself), or, with

@@ -8,7 +8,7 @@ import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
 import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { enqueue, getSetting, metadataCooldownRemainingMs, pruneJobs, setMetadataCooldown, setSetting, transientRateLimitDelaySec, type Handler } from './jobs.ts';
-import { pruneApiCache } from '@muse/cache';
+import { imageDir, pruneApiCache, pruneImageCache } from '@muse/cache';
 import { parse } from '@muse/parser';
 import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, resolveTvdbClient, runMuseIdLinkTick, syncEpisodes, syncTvdbOrderings, verifyTmdbDeletionSafe } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
@@ -101,6 +101,9 @@ export function coreHandlers(
     'prune-jobs': async () => {
       await pruneJobs(db);
       await pruneApiCache(db);
+      // Posters and covers, 5 GB unless MUSE_IMAGE_CACHE_MAX_MB says otherwise (0 = no limit).
+      const imageMb = Number(process.env.MUSE_IMAGE_CACHE_MAX_MB ?? 5000);
+      if (imageMb > 0) await pruneImageCache(imageDir(), imageMb * 1024 * 1024).catch(() => undefined);
       await pruneLibraryImportSessions(db);
       await pruneOrphanStagedImports(db);
       await db.query(`delete from session where expires_at < now()`).catch(() => undefined);
