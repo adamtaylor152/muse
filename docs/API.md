@@ -114,7 +114,7 @@ Gives the server its own HTTPS name on the LAN (`<id>.lan.muse360.tv`, same port
 | POST | `/api/auth/local-https/claim` | Public, HTTPS only. `{ code }`: trades a hand-off code for a session cookie. 400 over plain HTTP or for a used/expired code. |
 
 ### Server certificate (`server-cert.ts`)
-The server makes one long-lived key and a self-signed certificate (20 years; renewed around the same key a year before it ends), keeps the key sealed, and shows the certificate to TLS clients that connect by address on the usual port. Clients that name the local HTTPS host get that certificate instead. Apps pin it at pairing: see "Connecting from outside" under the Muse Playback API.
+The server makes one long-lived key and a self-signed certificate (20 years; renewed around the same key a year before it ends), keeps the key sealed, and shows the certificate to TLS clients that connect by address on the usual port. Clients that name the local HTTPS host get that certificate instead. If the secret key that sealed it changes (a restore onto another machine), the stored key is kept, the server says so in its log and runs with a temporary certificate that paired apps refuse; putting the old secret key back restores the pinned one. Apps pin it at pairing: see "Connecting from outside" under the Muse Playback API.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -519,6 +519,14 @@ The API that Muse's own TV and mobile apps are built against. Everything an app 
 The person can rename the device or sign it out on the Devices page (`/api/devices`); a signed-out device's tokens and signed addresses stop working at once.
 
 **Connecting from outside.** The server answers TLS on its usual port with its own self-signed certificate when a client connects by address. Nothing vouches for that certificate except pairing: an app that learned `server.certificate` at home connects with `https://<address>:<port>`, turns off the usual certificate checks for that connection only, and accepts it only if the certificate shown has that fingerprint. `sha256` is the SHA-256 of the certificate (lower-case hex); `spkiSha256` is the SHA-256 of its public key (base64) and stays the same when the certificate is renewed, so pin that one. On a mismatch, do not connect and do not send the token. A phone pairing by QR code gets the same value as `pin` in the code (base64url of `spkiSha256`) and as `certificate` in the answers of `POST /api/music/mobile/pair` and `POST /api/auth/mobile/pair/redeem`. `GET /api/v1/auth/server-certificate` (public) gives `{ sha256, spkiSha256, notAfter, pem }` for showing or checking, but take the fingerprint to trust from pairing, done on the home network, never from this route over a network you do not trust. A browser cannot do this, so the web app away from home still needs a domain or Tailscale.
+
+Rules for an app that holds a pin:
+- Check it yourself: in the TLS library's own trust callback, with host name checking off, compare the SHA-256 of the public key the server shows with `spkiSha256`. The certificate is self-signed, has no name in it and lasts 20 years, so the platform's usual validation always fails; pinning helpers that run after that validation (Android's network security configuration, OkHttp's `CertificatePinner` on its own) never get a say.
+- Never fall back to plain HTTP outside the home. The port answers plain HTTP too, for the home network; someone in the path can make TLS fail to push an app there. With a pin held, a connection that is not on the home network is TLS with the pin or nothing, and the token is sent over nothing else.
+- The pin from the QR code wins over `certificate` in a pairing answer: the answer came over the home network, the code came off the screen. Redeem the pairing code over the pinned connection when the code has a `pin`.
+- A sign-in answer with no `server.certificate` (an older server, or one whose certificate could not be read) means no connection from outside by address: do not treat a missing pin as "no check needed".
+- Pairing by a code typed on a TV happens over the home network in the clear, so it trusts that network at that moment: someone already in the home network then could hand the device another fingerprint (and could take its token besides). The QR code does not have that weakness.
+- The server shows this certificate to a client that names no host or any host but the local HTTPS one, so the pin holds whether the app connects by address or by the owner's own domain name pointed at the port.
 
 **2. Browse.**
 

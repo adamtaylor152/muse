@@ -127,13 +127,17 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
  * A client that names a server (a browser on the local HTTPS name) gets `secureContext`'s certificate; one that
  * connects by address, or when there is none, gets `own` (the server's own certificate, which apps pin).
  */
-export function acceptTlsOnSamePort(server: Server, secureContext: () => tls.SecureContext | undefined, own?: { key: string; cert: string }) {
+export function acceptTlsOnSamePort(server: Server, secureContext: () => tls.SecureContext | undefined, own?: { key: string; cert: string }, lanHost?: () => string | null | undefined) {
   const plain = server.listeners('connection') as ((s: Socket) => void)[];
   server.removeAllListeners('connection');
   const toHttp = (s: Socket) => { for (const l of plain) l.call(server, s); };
   // A client that walks away mid-handshake (it does not trust the certificate, or it is a scanner) says nothing more:
   // ten seconds, not Node's two minutes, before its socket is closed.
-  const tlsServer = tls.createServer({ ...own, handshakeTimeout: 10_000, SNICallback: (_name, cb) => cb(null, secureContext()) }, toHttp);
+  // With `lanHost`, the local HTTPS certificate goes only to a client that asked for that name. Any other name (the
+  // owner's own domain or a dynamic-DNS name pointed at the port) and no name at all get `own`: an app that pinned
+  // the server's certificate at pairing must see that one however it found its way here.
+  const forName = (name: string) => (!lanHost || name.toLowerCase() === lanHost()?.toLowerCase() ? secureContext() : undefined);
+  const tlsServer = tls.createServer({ key: own?.key, cert: own?.cert, handshakeTimeout: 10_000, SNICallback: (name, cb) => cb(null, forName(name)) }, toHttp);
   tlsServer.on('tlsClientError', (_err, s) => s.destroy());
   server.on('connection', (sock: Socket) => {
     // A socket that never says anything shouldn't sit here forever.

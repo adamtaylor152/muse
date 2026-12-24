@@ -51,20 +51,43 @@ export const certificateInfo = (pem: string): CertificateInfo => {
 type Stored = { key?: string; cert?: string };
 export type ServerCert = Awaited<ReturnType<typeof serverCert>>;
 
-/** This server's key and certificate (settings key `serverCert`, the key sealed), made the first time they are asked for. */
-export async function serverCert(db: pg.Pool) {
-  let stored = (await getSetting<Stored>(db, 'serverCert')) ?? {};
+/**
+ * This server's key and certificate (settings key `serverCert`, the key sealed), made the first time they are asked
+ * for. The key is the server's identity to every paired app, so it is only ever replaced when there is none.
+ */
+export async function serverCert(db: pg.Pool, log: (msg: string) => void = console.error) {
+  // Read as text and opened here: the database layer opens sealed values as it reads them (secrets.ts), and one it
+  // cannot open would fail the read, and with it the start of the server.
+  const raw = (await db.query<{ raw: string }>(`select value::text as raw from setting where key = 'serverCert'`)).rows[0]?.raw;
+  const stored: Stored = raw ? JSON.parse(raw) : {};
+  const newKey = () => generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const around = (key: string) => {
+    const cert = selfSigned(key, 'Muse server', new Date(Date.now() - DAY), new Date(Date.now() + YEARS * 365 * DAY));
+    return { key, cert, info: certificateInfo(cert) };
+  };
   let key: string | undefined;
-  try {
-    key = stored.key ? unseal(stored.key) : undefined;
-    // A year before it runs out, apps are still holding the old one: keep the key (its fingerprint stays) and renew around it.
-    if (key && stored.cert && Date.parse(certificateInfo(stored.cert).notAfter) - Date.now() > 365 * DAY) return { key, cert: stored.cert, info: certificateInfo(stored.cert) };
-  } catch { key = undefined; /* unreadable (the secret key changed): start again; apps will have to pair again */ }
-  key ??= generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
-  const cert = selfSigned(key, 'Muse server', new Date(Date.now() - DAY), new Date(Date.now() + YEARS * 365 * DAY));
-  stored = { key: seal(key), cert };
-  await setSetting(db, 'serverCert', stored);
-  return { key, cert, info: certificateInfo(cert) };
+  if (stored.key) {
+    try {
+      key = unseal(stored.key);
+      createPrivateKey(key);
+    } catch {
+      // The secret that sealed it is not the one in use (a restore onto another machine, a wrong MUSE_SECRET_KEY).
+      // The stored key is left alone: with the right secret back, the same certificate is back. Until then this run
+      // gets a certificate of its own, which paired apps will rightly refuse.
+      log('The server certificate’s key could not be opened: the secret key (MUSE_SECRET_KEY or secret.key) is not the one that sealed it. Using a temporary certificate for this run; apps that paired before will not connect from outside until the old secret key is put back, or they pair again after the stored certificate is removed.');
+      return around(newKey());
+    }
+  }
+  if (key && stored.cert) {
+    try {
+      const info = certificateInfo(stored.cert);
+      // A year before it runs out, apps are still holding the old one: keep the key (its fingerprint stays) and renew around it.
+      if (Date.parse(info.notAfter) - Date.now() > 365 * DAY) return { key, cert: stored.cert, info };
+    } catch { /* the certificate is unreadable but the key is fine: sign a new one around it, and pins still match */ }
+  }
+  const made = around(key ?? newKey());
+  await setSetting(db, 'serverCert', { key: seal(made.key), cert: made.cert } satisfies Stored);
+  return made;
 }
 
 export function serverCertRoutes(app: FastifyInstance, { cert }: { cert: () => Promise<ServerCert> }) {

@@ -268,7 +268,8 @@ export function buildApp({
   profileRoutes(app, { db });
   deviceRoutes(app, { db });
   let ownCert: Promise<ServerCert> | undefined;
-  const cert = () => (ownCert ??= givenCert ? Promise.resolve(givenCert) : serverCert(db));
+  // A failure is not kept: the next request tries again.
+  const cert = () => (ownCert ??= (givenCert ? Promise.resolve(givenCert) : serverCert(db)).catch((err) => { ownCert = undefined; throw err; }));
   serverCertRoutes(app, { cert });
   deviceSignInRoutes(app, { db, cert });
   clientApiRoutes(app, { db });

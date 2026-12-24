@@ -187,7 +187,7 @@ function buildLyricsUrl(artist: string, title: string, fileId: string): string {
 
 export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cert }: { db: pg.Pool; aggregatorUrl?: string | null; cert?: () => Promise<ServerCert> }) {
   /** The server's own certificate as an app pins it (server-cert.ts). */
-  const certificatePin = async () => { const info = (await cert?.())?.info; return info && { sha256: info.sha256, spkiSha256: info.spkiSha256 }; };
+  const certificatePin = async () => { const info = (await cert?.().catch(() => undefined))?.info; return info && { sha256: info.sha256, spkiSha256: info.spkiSha256 }; };
   let cachedServerId: string | null = null;
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 

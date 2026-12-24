@@ -80,7 +80,9 @@ test('a server keeps one certificate, hands its fingerprint to a device at pairi
 
   // On the wire: the same port answers plain HTTP and TLS, and TLS by address shows the pinned certificate.
   await app.listen({ port: 0, host: '127.0.0.1' });
-  acceptTlsOnSamePort(app.server, () => undefined, renewed);
+  const lanKey = newKey();
+  const lanCert = selfSigned(lanKey, 'local https', new Date(Date.now() - 1e6), new Date(Date.now() + 1e10));
+  acceptTlsOnSamePort(app.server, () => tls.createSecureContext({ key: lanKey, cert: lanCert }), renewed, () => 'abc.lan.example');
   const port = (app.server.address() as AddressInfo).port;
   const plain = await new Promise<number>((resolve, reject) => { http.get({ host: '127.0.0.1', port, path: '/api/v1/health', agent: false }, (res) => { res.resume(); resolve(res.statusCode!); }).on('error', reject); });
   assert.equal(plain, 200, 'plain HTTP still answers');
@@ -98,5 +100,36 @@ test('a server keeps one certificate, hands its fingerprint to a device at pairi
   assert.match(secure.answer, /^HTTP\/1\.1 200 /, 'the API answers over the pinned connection');
   // Another server at that address (or someone in between) would show another certificate, with another fingerprint.
   assert.notEqual(certificateInfo(selfSigned(newKey(), 'Muse server', new Date(Date.now() - 1e6), new Date(Date.now() + 1e10))).sha256, secure.shown);
+  // Which certificate a client sees goes by the name it asks for: the local HTTPS name gets that certificate; the
+  // owner's own domain pointed at this port gets the pinned one, like a connection by address.
+  // (Each connection asks for a page and is closed by the server: one dropped mid-handshake is held for ten seconds.)
+  const shownTo = (servername: string) => new Promise<string>((resolve, reject) => {
+    const sock = tls.connect({ host: '127.0.0.1', port, servername, rejectUnauthorized: false }, () => {
+      const shown = sock.getPeerX509Certificate()!.fingerprint256.replaceAll(':', '').toLowerCase();
+      sock.on('data', () => undefined).on('end', () => resolve(shown));
+      sock.write('GET /api/v1/health HTTP/1.1\r\nHost: muse\r\nConnection: close\r\n\r\n');
+    }).on('error', reject);
+  });
+  assert.deepEqual([await shownTo('home.example.org'), await shownTo('abc.lan.example'), await shownTo('ABC.lan.example')], [pin.sha256, certificateInfo(lanCert).sha256, certificateInfo(lanCert).sha256]);
   await app.close();
+
+});
+
+test('a damaged certificate is signed again around the same key; a key that cannot be opened is kept, not replaced', { skip }, async () => {
+  const first = await serverCert(db);
+  // A certificate that cannot be read is signed again around the same key: what apps pinned still matches.
+  await db.query(`update setting set value = jsonb_set(value, '{cert}', '"not a certificate"') where key = 'serverCert'`);
+  const resigned = await serverCert(db);
+  assert.equal(resigned.info.spkiSha256, first.info.spkiSha256);
+  // The secret key changed (a restore onto another machine): the stored key is not thrown away. The server starts,
+  // says so, and shows a certificate apps will refuse, until the old secret is back.
+  const kept = (await db.query(`select value::text as raw from setting where key = 'serverCert'`)).rows[0].raw as string;
+  await db.query(`update setting set value = jsonb_set(value, '{key}', '"v1:${Buffer.alloc(64, 7).toString('base64')}"') where key = 'serverCert'`);
+  const said: string[] = [];
+  const temporary = await serverCert(db, (m) => said.push(m));
+  assert.notEqual(temporary.info.spkiSha256, first.info.spkiSha256);
+  assert.match(said.join(), /could not be opened.*temporary certificate/);
+  assert.match((await db.query(`select value::text as raw from setting where key = 'serverCert'`)).rows[0].raw, /"v1:BwcH/, 'nothing was written over');
+  await db.query(`update setting set value = $1::jsonb where key = 'serverCert'`, [kept]);
+  assert.equal((await serverCert(db)).info.sha256, resigned.info.sha256, 'the old secret back, the pinned certificate back');
 });

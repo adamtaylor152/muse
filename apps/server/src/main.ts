@@ -163,7 +163,7 @@ const port = Number(process.env.PORT ?? 4000);
 const host = process.env.HOST ?? '127.0.0.1';
 await app.listen({ port, host });
 // TLS on the same port: the local HTTPS name for browsers, and the server's own certificate for apps that pinned it at pairing.
-acceptTlsOnSamePort(app.server, () => lanTls?.secureContext(), ownCert);
+acceptTlsOnSamePort(app.server, () => lanTls?.secureContext(), ownCert, () => lanTls?.status().host);
 console.log(`MUSE server on http://localhost:${port}${tmdb ? '' : ' (no TMDB_API_KEY and the metadata cache is off: discovery and adding are disabled)'}`);
 process.send?.({ type: 'ready', port, host });
 

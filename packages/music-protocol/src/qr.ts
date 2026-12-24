@@ -12,13 +12,13 @@ function sanitizeHttpOrigin(raw: string | null | undefined): string | null {
   }
 }
 
+// A SHA-256 in base64url: 43 characters.
+const PIN = /^[A-Za-z0-9_-]{43}$/;
+
 /**
  * Builds the canonical deep-link URI encoded into Muse Web's "Pair Mobile App" QR code:
  * `musemusic://pair?code=<CODE>&lan=<LAN_URL>&public=<PUBLIC_URL>&name=<NAME>&serverId=<ID>&pin=<PIN>`
  */
-// A SHA-256 in base64url: 43 characters.
-const PIN = /^[A-Za-z0-9_-]{43}$/;
-
 export function buildMobilePairingUri(payload: MobilePairingPayload): string {
   const code = payload.code.trim().toUpperCase();
   if (!/^[A-Z0-9-]{6,32}$/.test(code)) {

@@ -122,7 +122,8 @@ export function deviceSignInRoutes(app: FastifyInstance, { db, cert }: { db: pg.
       await c.query('commit');
       for (const e of earlier) authEvents.emit('session-revoked', e.hash);
       await recordAuthEvent(db, { userId: user.id, kind: 'sign-in', device: row.deviceName, address: authClientIp(req) });
-      const pin = (await cert?.())?.info;
+      // The sign-in is already done by now: a certificate that cannot be read costs the device its pin, not its token.
+      const pin = (await cert?.().catch(() => undefined))?.info;
       return {
         status: 'approved', deviceId: device!.id,
         accessToken, accessExpiresAt: new Date(device!.accessExpiresAt).toISOString(),
