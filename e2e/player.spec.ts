@@ -158,31 +158,26 @@ test('a file the browser cannot play says why instead of failing', async ({ page
   await expect(page.getByRole('button', { name: 'Go back' })).toBeVisible();
 });
 
-test('Play buttons: the continue-watching shelf, and an episode from its season page', async ({ page }) => {
+test('Play buttons: an episode from its season page, for someone who is not an admin', async ({ page }) => {
   const res = await page.request.post('/api/auth/login', { data: { username, password } });
   expect(res.ok()).toBeTruthy();
-  // Finishing episode 1 puts the show on Home's shelf with episode 2 next (these clips are too short to count as
-  // "part way through"); the card starts the player on that episode.
-  const detail = await (await page.request.get(`/api/works/${show}`)).json();
-  const first = detail.seasons[0].episodes[0].id as string;
-  for (const watched of [false, true]) expect((await page.request.put(`/api/works/${show}/watched`, { data: { watched, unitId: first } })).ok()).toBeTruthy();
-  // Through the show's own page first: this made-up show has no TMDB id for Home to look it up by.
   await page.goto(`/#/work/${show}/season/1`);
-  await expect(page.getByRole('link', { name: 'Play episode 1: Part 1' })).toBeVisible();
-  await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Home' }).click();
-  const card = page.getByRole('link', { name: /^Play Colour Bars/ });
-  await expect(card).toHaveAttribute('aria-label', /Next: S1 E2/);
-  await card.click();
+  await page.getByRole('link', { name: 'Play episode 2: Part 2' }).click();
   await expect(page.locator('.pl-title')).toContainText('S1 · E2 — Part 2');
   await playing(page);
 
-  // People who are not admins get the same button on each episode they can play.
-  await page.goto(`/#/work/${show}/season/1`);
-  await page.getByRole('link', { name: 'Play episode 1: Part 1' }).click();
-  await expect(page.locator('.pl-title')).toContainText('S1 · E1 — Part 1');
-  await playing(page);
+  // What Home's shelf is told: finishing episode 1 leaves episode 2 next, and Muse can play it.
+  // ponytail: the shelf card itself is checked in the seeded preview; this made-up show has no TMDB id for Home to find it by.
+  const detail = await (await page.request.get(`/api/works/${show}`)).json();
+  const [first, second] = detail.seasons[0].episodes.map((e: { id: string }) => e.id);
+  await page.goto('/#/tv'); // leaving the player reports where episode 2 stopped
+  await expect(page.locator('.pl-video')).toHaveCount(0);
+  await expect.poll(async () => {
+    for (const watched of [false, true]) await page.request.put(`/api/works/${show}/watched`, { data: { watched, unitId: first } });
+    return (await (await page.request.get('/api/me/continue')).json()).find((c: { workId: string }) => c.workId === show);
+  }).toMatchObject({ kind: 'next', unitId: second, playable: true });
 
-  // The person's own choice of player is kept on the server.
+  // The person's own choice of player is kept on the server, and Muse comes first until they change it.
   expect((await (await page.request.get('/api/me/play-target')).json()).target).toBe('muse');
   expect((await (await page.request.get(`/api/works/${show}/play`)).json())[0]).toMatchObject({ kind: 'muse' });
 });
