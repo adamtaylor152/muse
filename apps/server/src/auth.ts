@@ -195,12 +195,33 @@ export async function startSession(db: pg.Pool, reply: FastifyReply, userId: str
 const userCount = async (db: Q) => (await db.query<{ n: number }>(`select count(*)::int as n from app_user`)).rows[0]!.n;
 
 type Q = Pick<pg.PoolClient, 'query'>;
+/** Setting: `{ libraryIds?: uuid[], playback?: {...} }`, what an account made by signing in starts with. No `libraryIds` = every library. */
+const SIGN_IN_DEFAULTS = 'sign-in-defaults';
 const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
 
 /** Creates an account. Plex usernames may clash with local ones, so those get a number added instead of taking over the other account. */
-async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; oidcSub?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null }) {
+async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; oidcSub?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null; bySignIn?: boolean }) {
   let name = u.username;
   for (let i = 2; !u.exactUsername && (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [name])).rowCount; i++) name = `${u.username}${i}`;
+  // An account nobody invited (a Plex share, a Jellyfin or single sign-on account signing in for the first time)
+  // starts with what the admin chose for such accounts (SIGN_IN_DEFAULTS), in the one statement that makes it: there
+  // is no moment at which it has more.
+  if (u.bySignIn && !u.roles.includes('admin')) {
+    const { rows: [made] } = await db.query<{ id: string }>(
+      `with d as (select coalesce((select value from setting where key = '${SIGN_IN_DEFAULTS}'), '{}'::jsonb) as v),
+       made as (
+         insert into app_user (username, email, plex_id, jellyfin_id, oidc_sub, avatar, password_hash, roles, rating_cap, playback, library_access)
+         select $1, $2, $3, $4, $5, $6, $7, $8, $9, coalesce(d.v->'playback', '{}'::jsonb), case when jsonb_typeof(d.v->'libraryIds') = 'array' then 'selected' else 'all' end from d
+         returning id),
+       libs as (
+         insert into user_library (user_id, library_id)
+         select made.id, l.id from made, library l
+         where l.id::text in (select jsonb_array_elements_text(case when jsonb_typeof(d.v->'libraryIds') = 'array' then d.v->'libraryIds' else '[]'::jsonb end) from d))
+       select id from made`,
+      [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.oidcSub ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null],
+    );
+    return made!.id;
+  }
   const { rows: [r] } = await db.query<{ id: string }>(
     `insert into app_user (username, email, plex_id, jellyfin_id, oidc_sub, avatar, password_hash, roles, rating_cap) values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning id`,
     [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.oidcSub ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null],
@@ -803,7 +824,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         const ownerToken = await accountToken(db);
         const shared = ownerToken ? (await plexPeople(ownerToken)).some((p) => p.id === pu.id) : false;
         if (!shared) return reply.code(403).send({ error: 'This Plex account doesn’t have access to the server. Ask the owner to share it with you, or for an invite link.' });
-        id = (await linkByEmail(db, pu)) ?? (await addUser(db, { ...plexAccount, roles: ['request', 'create_issues'] }));
+        id = (await linkByEmail(db, pu)) ?? (await addUser(db, { ...plexAccount, roles: ['request', 'create_issues'], bySignIn: true }));
       }
     }
     if (!id) return reply.code(500).send({ error: 'Could not resolve Plex account' });
@@ -1080,7 +1101,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const pu = await plexUser(token, { fetch: f });
     const cap = plexRatingCap(profile);
     let id = (await db.query<{ id: string }>(`select id from app_user where plex_id = $1`, [String(pu.id)])).rows[0]?.id;
-    id ??= (await linkByEmail(db, pu)) ?? (await addUser(db, { username: pu.username || profile.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? profile.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: cap }));
+    id ??= (await linkByEmail(db, pu)) ?? (await addUser(db, { username: pu.username || profile.username, email: pu.email ?? null, plexId: String(pu.id), avatar: pu.thumb ?? profile.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: cap, bySignIn: true }));
     // Plex's restriction tightens the limit here and never loosens it: a limit an admin set in Muse stays, or a
     // child could raise their own by switching to themselves with their own PIN.
     const { rows: [target] } = await db.query<{ roles: string[]; cap: string | null; parental: Parental | null }>(`select roles, rating_cap as cap, parental from app_user where id = $1`, [id]);
@@ -1212,9 +1233,10 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
           return redeemed ?? 'invite-gone';
         }
         try {
-          const id = await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap });
-          // As on import: someone the server limits to chosen libraries starts with none here, until an admin chooses.
-          if (!auth.user.isAdmin && auth.user.enableAllFolders === false) await db.query(`update app_user set library_access = 'selected' where id = $1`, [id]);
+          const id = await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, bySignIn: true });
+          // As on import: someone the server limits to chosen libraries starts with none here, until an admin chooses
+          // (whatever the admin's choice for new accounts gives: fewer, never more).
+          if (!auth.user.isAdmin && auth.user.enableAllFolders === false) await setLibraryAccess(db, id, 'selected', []);
           return id;
         } catch (e) {
           if ((e as { code?: string }).code === '23505') {
@@ -1392,6 +1414,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
         email: typeof claims.email === 'string' ? claims.email : null,
         oidcSub: String(claims.sub),
         roles: cfg.defaultRoles ?? ['request', 'create_issues'],
+        bySignIn: true,
       });
       u = { id: createdId };
     }
@@ -1408,6 +1431,31 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const key = randomBytes(24).toString('base64url');
     await db.query(`update app_user set api_key = $2 where id = $1`, [req.user.id, hashToken(key)]);
     return { apiKey: key };
+  });
+
+  /**
+   * What an account starts with when nobody invited it: someone the Plex owner shares with, or a Jellyfin or single
+   * sign-on account, signing in for the first time. An invitation carries its own libraries and rules instead.
+   */
+  app.get('/api/settings/sign-in-defaults', async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can see this' });
+    const d = await getSetting<{ libraryIds?: string[]; playback?: StoredPolicy }>(db, SIGN_IN_DEFAULTS);
+    return { libraryIds: d?.libraryIds ?? null, playback: d?.playback ?? {} };
+  });
+  app.put<{ Body: { libraryIds?: string[] | null; playback?: StoredPolicy } }>('/api/settings/sign-in-defaults', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: {
+      libraryIds: { type: ['array', 'null'], maxItems: 500, uniqueItems: true, items: { type: 'string', format: 'uuid' } }, playback: policySchema,
+    } } },
+  }, async (req, reply) => {
+    if (!can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change this' });
+    const rules = cleanPolicy(req.body.playback ?? {});
+    if (typeof rules === 'string') return reply.code(400).send({ error: rules });
+    const libraryIds = req.body.libraryIds ?? null;
+    if (libraryIds?.length && (await db.query(`select 1 from library where id = any ($1::uuid[])`, [libraryIds])).rowCount !== libraryIds.length) {
+      return reply.code(400).send({ error: 'One of those libraries does not exist' });
+    }
+    await setSetting(db, SIGN_IN_DEFAULTS, { ...(libraryIds ? { libraryIds } : {}), playback: rules });
+    return { libraryIds, playback: rules };
   });
 
   /** Saved library views (filters + sort), per person. */

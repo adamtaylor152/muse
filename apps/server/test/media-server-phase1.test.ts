@@ -184,6 +184,36 @@ test('Phase 1: Jellyfin sign-in supports first-run admin, username collision suf
   assert.equal(third.statusCode, 200);
   const { rows: [u3] } = await db.query<{ rating_cap: string | null }>(`select rating_cap from app_user where jellyfin_id = 'jf-teen'`);
   assert.equal(u3?.rating_cap, 'PG-13');
+
+  // What an account made by signing in starts with is the admin's to choose. Until they do: every library, no rules.
+  const admin = { cookie: String(first.headers['set-cookie']).split(';')[0]! };
+  const teenCookie = { cookie: String(third.headers['set-cookie']).split(';')[0]! };
+  const access = async (jellyfinId: string) => (await db.query<{ access: string; playback: Record<string, unknown>; libs: string[] }>(
+    `select library_access as access, playback, array(select library_id::text from user_library where user_id = u.id) as libs from app_user u where jellyfin_id = $1`, [jellyfinId])).rows[0]!;
+  assert.deepEqual(await access('jf-teen'), { access: 'all', playback: {}, libs: [] });
+  const { rows: [lib] } = await db.query<{ id: string }>(`insert into library (name, kind) values ('Guests', 'movie') returning id`);
+  const put = (headers: Record<string, string>, payload: unknown) => app.inject({ method: 'PUT', url: '/api/settings/sign-in-defaults', headers, payload: payload as object });
+  assert.equal((await put(teenCookie, { libraryIds: [] })).statusCode, 403);
+  assert.equal((await app.inject({ url: '/api/settings/sign-in-defaults', headers: teenCookie })).statusCode, 403);
+  assert.equal((await put(admin, { libraryIds: ['00000000-0000-4000-8000-000000000000'] })).statusCode, 400, 'a library that does not exist');
+  assert.equal((await put(admin, { playback: { maxStreams: 99 } })).statusCode, 400, 'a rule out of range');
+  assert.deepEqual((await put(admin, { libraryIds: [lib!.id], playback: { remote: false } })).json(), { libraryIds: [lib!.id], playback: { remote: false } });
+  assert.deepEqual((await app.inject({ url: '/api/settings/sign-in-defaults', headers: admin })).json(), { libraryIds: [lib!.id], playback: { remote: false } });
+  activeUser = { Id: 'jf-guest', Name: 'guest', Policy: { IsAdministrator: false } };
+  assert.equal((await app.inject({ method: 'POST', url: '/api/auth/jellyfin', payload: { username: 'guest', password: 'pw' } })).statusCode, 200);
+  assert.deepEqual(await access('jf-guest'), { access: 'selected', playback: { remote: false }, libs: [lib!.id] });
+  // Someone Jellyfin limits to chosen folders gets fewer than the default, never more: none, until the admin chooses.
+  activeUser = { Id: 'jf-limited', Name: 'limited', Policy: { IsAdministrator: false, EnableAllFolders: false } as any };
+  assert.equal((await app.inject({ method: 'POST', url: '/api/auth/jellyfin', payload: { username: 'limited', password: 'pw' } })).statusCode, 200);
+  assert.deepEqual(await access('jf-limited'), { access: 'selected', playback: { remote: false }, libs: [] });
+  // People already here keep what they had, and a library removed since is skipped (fewer, never more).
+  assert.deepEqual(await access('jf-teen'), { access: 'all', playback: {}, libs: [] });
+  await db.query(`delete from library where id = $1`, [lib!.id]);
+  activeUser = { Id: 'jf-later', Name: 'later', Policy: { IsAdministrator: false } };
+  assert.equal((await app.inject({ method: 'POST', url: '/api/auth/jellyfin', payload: { username: 'later', password: 'pw' } })).statusCode, 200);
+  assert.deepEqual(await access('jf-later'), { access: 'selected', playback: { remote: false }, libs: [] });
+  // Every library again.
+  assert.deepEqual((await put(admin, { libraryIds: null })).json(), { libraryIds: null, playback: {} });
   await app.close();
 });
 
