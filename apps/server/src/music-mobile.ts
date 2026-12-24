@@ -287,15 +287,16 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
     },
   ): Promise<MobileAuthSessionResponse> {
     // Revoke any previous active session for the same (owner_key, client_device_id) so re-pairing stays 1:1.
-    const prev = await client.query<{ access_token_hash: string }>(
+    const prev = await client.query<{ id: string; access_token_hash: string }>(
       `update mobile_device set revoked_at = now()
         where owner_key = $1 and client_device_id = $2 and revoked_at is null
-        returning access_token_hash`,
+        returning id, access_token_hash`,
       [opts.ownerKey, opts.clientDeviceId],
     );
     for (const r of prev.rows) {
       authEvents.emit('session-revoked', r.access_token_hash);
     }
+    await endPairedStreams(client, prev.rows.map((r) => r.id));
 
     const accessToken = `muse_ma_${randomBytes(32).toString('base64url')}`;
     const refreshToken = `muse_mr_${randomBytes(32).toString('base64url')}`;
@@ -314,7 +315,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
          $1, $2, $3, $4, $5, $6, $7, $8,
          now() + make_interval(days => $9),
          now() + make_interval(days => $10),
-         (select id from mobile_device where id = $11 and revoked_at is null)
+         $11
        )
        returning id, access_expires_at, refresh_expires_at`,
       [
@@ -515,6 +516,17 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
         await client.query('rollback');
         return reply.code(401).send({ error: 'Pairing code is invalid, expired, or already used' });
       }
+      // A code an app made pairs only while that app is still signed in, and never the app itself again: signing the
+      // same device in anew ends its earlier sign-in, which would leave the new one tied to nothing. The app's row is
+      // locked until this commits, so it cannot be signed out in between and miss the device being made here.
+      if (pairRow.made_by_device) {
+        const { rows: [maker] } = await client.query<{ owner_key: string; client_device_id: string; revoked_at: string | null }>(
+          `select owner_key, client_device_id, revoked_at from mobile_device where id = $1 for update`, [pairRow.made_by_device]);
+        if (!maker || maker.revoked_at || (maker.owner_key === pairRow.owner_key && maker.client_device_id === req.body.clientDeviceId)) {
+          await client.query('rollback');
+          return reply.code(401).send({ error: 'Pairing code is invalid, expired, or already used' });
+        }
+      }
 
       let user: User | null = null;
       if (pairRow.user_id) {
@@ -608,8 +620,9 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
             returning access_token_hash`,
           [dev.token_family],
         );
-        // Someone else holds this device's tokens: the stream addresses made for its person end too.
-        if (dev.user_id) await client.query(`update app_user set links_reset_at = now() where id = $1`, [dev.user_id]);
+        // Someone else holds this device's tokens: the stream addresses made for its person end too. Only when this
+        // ended something: an old token of a device long gone must not be a way to stop someone's playback at will.
+        if (dev.user_id && revoked.rowCount) await client.query(`update app_user set links_reset_at = now() where id = $1`, [dev.user_id]);
         await client.query('commit');
         for (const r of revoked.rows) authEvents.emit('session-revoked', r.access_token_hash);
         await endPairedStreams(db, [dev.id]);
@@ -631,6 +644,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
           await client.query(`update mobile_device set revoked_at = now() where id = $1`, [dev.id]);
           await client.query('commit');
           authEvents.emit('session-revoked', dev.access_token_hash);
+          await endPairedStreams(db, [dev.id]);
           return reply.code(401).send({ error: 'User account no longer exists' });
         }
         user = u;
@@ -640,6 +654,7 @@ export function musicMobileRoutes(app: FastifyInstance, { db, aggregatorUrl, cer
           await client.query(`update mobile_device set revoked_at = now() where id = $1`, [dev.id]);
           await client.query('commit');
           authEvents.emit('session-revoked', dev.access_token_hash);
+          await endPairedStreams(db, [dev.id]);
           return reply.code(401).send({ error: 'Sign in and re-pair this device now that accounts are enabled' });
         }
       }

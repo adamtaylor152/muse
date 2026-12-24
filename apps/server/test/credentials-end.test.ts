@@ -6,7 +6,7 @@ import { after, before, test } from 'node:test';
 import type { FastifyInstance, InjectOptions } from 'fastify';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
-import { hashPassword } from '../src/auth.ts';
+import { hashPassword, signOutExpiredDevices } from '../src/auth.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -63,8 +63,20 @@ test('an API key, a calendar link and an app password end with a password change
   assert.deepEqual(await works(bobs, 'bob'), [401, 401, 'failed']);
   assert.equal(await ok(bobCookie), 401);
 
-  // Made again from a browser, they work again.
+  // Made again from a browser, they work again; an admin setting someone's password ends theirs, not the admin's.
   mine = await make(amyCookie);
+  bobCookie = await signIn('bob');
+  bobs = await make(bobCookie);
+  kidCookie = await signIn('kid');
+  kids = await make(kidCookie);
+  const idOf = async (name: string) => (await db.query(`select id from app_user where username = $1`, [name])).rows[0].id as string;
+  const patch = (id: string, body: object) => app.inject({ method: 'PATCH', url: `/api/users/${id}`, headers: amyCookie, payload: body });
+  assert.equal((await patch(await idOf('bob'), { password: 'a new password for bob' })).statusCode, 200);
+  assert.deepEqual(await works(bobs, 'bob'), [401, 401, 'failed']);
+  assert.deepEqual(await works(mine, 'amy'), [200, 200, 'ok']);
+  // Signing a profile out everywhere ends the profile's, and leaves the account's.
+  assert.equal((await call('POST', `/api/users/${await idOf('kid')}/sign-out`, amyCookie)).statusCode, 200);
+  assert.deepEqual(await works(kids, 'kid'), [401, 401, 'failed']);
   assert.deepEqual(await works(mine, 'amy'), [200, 200, 'ok']);
 });
 
@@ -98,8 +110,43 @@ test('a phone paired from an app ends with that app, however the app ends', { sk
   const log = (await db.query<{ kind: string }>(`select kind from auth_event where device = 'phone-a' order by id`)).rows.map((e) => e.kind);
   assert.equal(log.at(-1), 'sign-out');
 
-  // A code made by an app that has since been signed out pairs nothing that outlives it.
-  const code = (await call('POST', '/api/music/mobile/pair', bearer(b), {})).json().code as string;
+  assert.equal((await call('POST', '/api/auth/mobile/refresh', {}, { refreshToken: paired.refreshToken })).statusCode, 401);
+  assert.equal((await call('POST', '/api/auth/logout', bearer(a))).statusCode, 401, 'a token that is no longer good is told so');
+
+  // A code made by an app that has since ended pairs nothing, however the app ended.
+  const redeem = (code: string, clientDeviceId: string) => call('POST', '/api/auth/mobile/pair/redeem', {}, { code, clientDeviceId, deviceName: clientDeviceId, platform: 'ios' });
+  const codeFrom = async (t: { accessToken: string }) => (await call('POST', '/api/music/mobile/pair', bearer(t), {})).json().code as string;
+  let code = await codeFrom(b);
   assert.equal((await call('DELETE', `/api/devices/${b.deviceId}`, amy)).statusCode, 200);
-  assert.equal((await call('POST', '/api/auth/mobile/pair/redeem', {}, { code, clientDeviceId: 'late', deviceName: 'late', platform: 'ios' })).statusCode, 401);
+  assert.equal((await redeem(code, 'late')).statusCode, 401, 'removed on the Devices page');
+  const c = await pair(amy, 'phone-c');
+  const c2 = (await call('POST', '/api/auth/mobile/refresh', {}, { refreshToken: c.refreshToken })).json() as { accessToken: string };
+  code = await codeFrom(c2);
+  assert.equal((await call('POST', '/api/auth/mobile/refresh', {}, { refreshToken: c.refreshToken })).statusCode, 401);
+  assert.equal((await redeem(code, 'late-2')).statusCode, 401, 'ended by a replayed refresh token');
+  // The replay again, now that nothing is left to end, does not reset the person's stream addresses a second time.
+  const at = async () => (await db.query<{ at: Date }>(`select links_reset_at as at from app_user where username = 'amy'`)).rows[0]!.at.getTime();
+  const was = await at();
+  assert.equal((await call('POST', '/api/auth/mobile/refresh', {}, { refreshToken: c.refreshToken })).statusCode, 401);
+  assert.equal(await at(), was);
+
+  // An app cannot pair itself again to shed the app it came from: the same device signing in from its own code is refused.
+  const d = await pair(amy, 'phone-d');
+  const dChild = await pair(bearer(d), 'phone-d-child');
+  assert.equal((await redeem(await codeFrom(dChild), 'phone-d-child')).statusCode, 401);
+  assert.equal(await ok(bearer(dChild)), 200, 'and it is left as it was');
+  const again = await pair(bearer(dChild), 'phone-d-grandchild');
+  // An app whose sign-in runs out (deleted without signing out) is signed out for good, with what it paired.
+  await db.query(`update mobile_device set refresh_expires_at = now() - interval '1 minute' where id = $1`, [d.deviceId]);
+  assert.deepEqual([await ok(bearer(dChild)), await ok(bearer(again))], [200, 200], 'until the daily sweep');
+  await signOutExpiredDevices(db);
+  assert.deepEqual([await ok(bearer(dChild)), await ok(bearer(again))], [401, 401]);
+
+  // A device row removed outright (its profile deleted) takes what it paired with it.
+  const e = await pair(amy, 'phone-e');
+  const eChild = await pair(bearer(e), 'phone-e-child');
+  const unused = await codeFrom(e);
+  await db.query(`delete from mobile_device where id = $1`, [e.deviceId]);
+  assert.equal(await ok(bearer(eChild)), 401);
+  assert.equal((await redeem(unused, 'late-3')).statusCode, 401);
 });

@@ -82,10 +82,13 @@ exactly as an id that does not exist.
   or Jellyfin account, switching Plex Home profile, and making an API key, an OpenSubsonic app password or a calendar
   link. What is left is under "Knowingly left open".
 - A device removed on the Devices page is signed out at once; its tokens and its event stream stop. So does every
-  device paired from it (and from those). The same happens when an app signs itself out, when an old refresh token is
-  used again, and when the device is signed in again.
+  device paired from it (and from those), and any pairing code it made that nobody has used. The same happens when an
+  app signs itself out, when an old refresh token is used again, when the device is signed in again, and (within a
+  day) when its sign-in runs out. A code an app made pairs only while that app is signed in, and cannot be used to
+  sign that same app in again.
 - A password change, and "sign out everywhere", end every browser and app of the account and its profiles except the
-  browser used, and also their API keys, calendar links and OpenSubsonic app passwords. Make those again afterwards.
+  one used to do it, and also their API keys, calendar links and OpenSubsonic app passwords, all together or not at
+  all. Make those again afterwards.
 - Tokens other services give Muse (Plex, Jellyfin, indexers, download clients) are stored encrypted with AES-256-GCM;
   the key is kept outside the database, in `secret.key` in the config folder or in `MUSE_SECRET_KEY` when that is
   set, so a database backup alone does not reveal them. Keep whichever you use: without it those tokens cannot be
@@ -120,7 +123,13 @@ exactly as an id that does not exist.
   travel in the address because their clients require it. A reverse proxy in front of Muse will log them. Use HTTPS
   and treat proxy logs as sensitive.
 - **A signed-in app can pair another device** (the QR code). Someone holding a stolen app token can do the same until
-  that app is signed out; what it paired is signed out with it.
+  that app is signed out; what it paired is signed out with it. Devices paired from an app before this was added
+  (0.11) are not tied to it: remove them on the Devices page.
+- **Linked sign-ins survive a password change.** A Plex, Jellyfin or single sign-on account linked to a person, and a
+  profile's PIN, are not ended by a password change or "sign out everywhere". Someone who had the password could
+  have linked an account of their own: check Settings, Account after changing a leaked password.
+- **Addresses given to speakers** (Sonos, DLNA, AirPlay and the like) carry a token for one track for six hours and
+  are not tied to a person, so they do not end when the person is signed out.
 - **Other overlay networks look like home.** ZeroTier, WireGuard, a Tailscale subnet router and any VPN or NAT that
   gives the viewer a private address are treated as the home network.
 - **ffmpeg runs outside scanning and playing** (subtitle extraction to a file, the optimizer, music conversion) are

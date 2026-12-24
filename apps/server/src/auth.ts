@@ -146,17 +146,28 @@ export const authClientIp = (req: FastifyRequest): string => clientAddress(req);
  * OpenSubsonic app password, and those of the managed profiles under it (a lost tablet left on a child's profile must
  * not outlive the account's password).
  */
-export async function revokeHousehold(db: pg.Pool, accountId: string, keepTokenHash: string) {
-  const { rows } = await db.query<{ id: string }>(`select id from app_user where id = $1 or parent_id = $1`, [accountId]);
+export async function revokeHousehold(pool: pg.Pool, accountId: string, keepTokenHash: string) {
+  const { rows } = await pool.query<{ id: string }>(`select id from app_user where id = $1 or parent_id = $1`, [accountId]);
   const ids = rows.map((r) => r.id);
-  // Leftovers first: a TV sign-in approved but not collected must be gone before the tokens are swept, or one collected in between would survive.
-  await revokeLeftovers(db, ids);
-  await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
-  await db.query(`update mobile_device set revoked_at = now() where user_id = any ($1::uuid[]) and revoked_at is null and access_token_hash <> $2`, [ids, keepTokenHash]);
-  // The ways in that are not a session: an API key, a calendar link and an OpenSubsonic app password. Each is made
-  // again from Muse in a browser. Someone who changes a password because it leaked expects all of them to stop.
-  await db.query(`update app_user set api_key = null, calendar_token_hash = null where id = any ($1::uuid[])`, [ids]);
-  await db.query(`delete from setting where key = any ($1::text[])`, [ids.map((id) => `subsonic-cred:${id}`)]);
+  // All of it or none: sessions ended with a key left working is the state this exists to prevent.
+  const db = await pool.connect();
+  try {
+    await db.query('begin');
+    // Leftovers first: a TV sign-in approved but not collected must be gone before the tokens are swept, or one collected in between would survive.
+    await revokeLeftovers(db, ids);
+    await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
+    await db.query(`update mobile_device set revoked_at = now() where user_id = any ($1::uuid[]) and revoked_at is null and access_token_hash <> $2`, [ids, keepTokenHash]);
+    // The ways in that are not a session: an API key, a calendar link and an OpenSubsonic app password. Each is made
+    // again from Muse in a browser. Someone who changes a password because it leaked expects all of them to stop.
+    await db.query(`update app_user set api_key = null, calendar_token_hash = null where id = any ($1::uuid[])`, [ids]);
+    await db.query(`delete from setting where key = any ($1::text[])`, [ids.map((id) => `subsonic-cred:${id}`)]);
+    await db.query('commit');
+  } catch (e) {
+    await db.query('rollback').catch(() => undefined);
+    throw e;
+  } finally {
+    db.release();
+  }
   for (const id of ids) authEvents.emit('user-revoked', id);
 }
 
@@ -172,6 +183,10 @@ export async function endPairedStreams(db: Q, deviceIds: string[]) {
      select access_token_hash as hash from fam`, [deviceIds]);
   for (const r of rows) authEvents.emit('session-revoked', r.hash);
 }
+
+/** An app whose sign-in has run out is signed out for good, which ends what it paired (migration 0073). Run daily. */
+export const signOutExpiredDevices = (db: Q) =>
+  db.query(`update mobile_device set revoked_at = now() where revoked_at is null and refresh_expires_at <= now()`);
 
 /**
  * What a signed-out device could still use to get back in or keep playing: app pairing codes its person made but
@@ -791,7 +806,11 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
          select user_id as "userId", name, user_agent as agent from gone`, [tokenHash]);
       authEvents.emit('session-revoked', tokenHash);
       if (gone) await recordAuthEvent(db, { userId: gone.userId, kind: 'sign-out', device: gone.name ?? describeAgent(gone.agent), address: authClientIp(req) });
-    } else if (req.mobileDeviceId) {
+    }
+    // An app's token that is no longer good (run out, or already signed out) ends nothing here: say so, so the app
+    // gets a new one and asks again instead of believing it signed out.
+    if (!cookie && /^bearer /i.test(req.headers.authorization ?? '') && !req.user) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (req.mobileDeviceId) {
       // An app signing out ends its own device (and what it paired), as removing it on the Devices page does.
       const { rows: [gone] } = await db.query<{ hash: string; userId: string | null; name: string }>(
         `update mobile_device set revoked_at = now() where id = $1 and revoked_at is null

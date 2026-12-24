@@ -9,6 +9,7 @@ import { getConfig } from './config.ts';
 import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { enqueue, getSetting, metadataCooldownRemainingMs, pruneJobs, setMetadataCooldown, setSetting, transientRateLimitDelaySec, type Handler } from './jobs.ts';
 import { pruneApiCache } from '@muse/cache';
+import { signOutExpiredDevices } from './auth.ts';
 import { parse } from '@muse/parser';
 import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, resolveTvdbClient, runMuseIdLinkTick, syncEpisodes, syncTvdbOrderings, verifyTmdbDeletionSafe } from './library.ts';
 import { runImportJob, syncImportSources } from './routes-import.ts';
@@ -104,6 +105,7 @@ export function coreHandlers(
       await pruneLibraryImportSessions(db);
       await pruneOrphanStagedImports(db);
       await db.query(`delete from session where expires_at < now()`).catch(() => undefined);
+      await signOutExpiredDevices(db).catch(() => undefined);
       await db.query(
         `delete from tracked_download where state in ('imported', 'ignored', 'failed') and updated_at < now() - interval '30 days'`,
       ).catch(() => undefined);
