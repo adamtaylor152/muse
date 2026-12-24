@@ -949,9 +949,10 @@ export function extractFolderMeta(rawName: string, kind: ImportKind, sampleFile?
     const candidateYear = Number(last[1]);
     if (candidateYear >= 1900 && candidateYear <= maxYear) {
       year = candidateYear;
-      // A lone all-caps token after "(year)" is a tag, never part of the title ("Film (2010) TAG").
+      // A lone all-caps token or a "-Suffix" after "(year)" is a tag, never part of the title
+      // ("Film (2010) TAG", "Film (2010) -Tag").  "Film (2010) - Final Cut" is left for the edition rules.
       const tail = work.slice(last.index + last[0].length);
-      work = (work.slice(0, last.index) + ' ' + (/^\s*(?=[A-Z0-9.-]*[A-Z])[A-Z0-9][A-Z0-9.-]{1,11}\s*$/.test(tail) ? '' : tail)).trim();
+      work = (work.slice(0, last.index) + ' ' + (/^\s*(?:(?=[A-Z0-9.-]*[A-Z])[A-Z0-9][A-Z0-9.-]{1,11}|-[A-Za-z0-9][A-Za-z0-9.]{1,11})\s*$/.test(tail) ? '' : tail)).trim();
     }
   }
 
