@@ -272,7 +272,7 @@ export async function runRetention(db: pg.Pool, fetchImpl?: Fetch, nowMs = Date.
        and not exists (
          select 1 from request r join app_user u on u.id = r.user_id
          where r.work_id = w.id and r.status = 'available' and coalesce(u.plex_id, u.jellyfin_id) is not null
-           and not exists (select 1 from play_history h where h.work_id = w.id and h.account in (u.plex_id, u.jellyfin_id) and h.complete)
+           and not exists (select 1 from play_history h where h.work_id = w.id and h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text) and h.complete)
        )`,
     [excludedTags],
   );

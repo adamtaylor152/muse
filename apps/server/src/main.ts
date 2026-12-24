@@ -89,6 +89,7 @@ const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, a
   { kind: 'scan-all', everyMs: 12 * HOUR },
   { kind: 'index-streams', everyMs: HOUR / 2 }, // stream rows and keyframes for files that lack them; keeps itself going while any wait
   { kind: 'check-queue', everyMs: 30_000 },
+  { kind: 'reap-playback', everyMs: 60_000 }, // end native playback sessions whose player went quiet
   { kind: 'check-pending', everyMs: 60_000 },
   { kind: 'rss-sync', everyMs: 60_000 }, // runs at the interval set in Settings → Release searching
   { kind: 'empty-recycle-bin', everyMs: 24 * HOUR },

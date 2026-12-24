@@ -1,0 +1,225 @@
+// Native playback sessions: a client playing a file through Muse starts a session, reports progress, and stops it.
+// Each session also writes play_event rows (no media server, account 'muse:<user id>'), so history, watchers and stats
+// read one place whether a stream ran on Muse, Plex or Jellyfin.
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type pg from 'pg';
+import { can } from './auth.ts';
+import { withinAllowed } from './library.ts';
+import { refreshPlaysSoon } from './plays.ts';
+import { allowedRatings } from './routes-people.ts';
+
+export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
+export type PlaybackSession = {
+  id: string; userId: string; fileId: string | null; workId: string | null; unitId: string | null;
+  state: PlaybackState; positionMs: number; durationMs: number | null;
+  decision: 'direct play' | 'direct stream' | 'transcode';
+  audioStreamIndex: number | null; subtitleStreamIndex: number | null;
+  device: { id?: string; name?: string; platform?: string; app?: string; version?: string };
+  startedAt: string; updatedAt: string; stoppedAt: string | null;
+};
+type Report = {
+  state?: PlaybackState; positionMs?: number; durationMs?: number; decision?: PlaybackSession['decision'];
+  audioStreamIndex?: number | null; subtitleStreamIndex?: number | null;
+};
+
+/** A session with no report for this long is taken to have ended (the player crashed or lost its connection). */
+export const STALE_AFTER_SEC = 180;
+/** While nothing changes, a session still writes a play_event this often, so Now Playing and watch time stay current. */
+const EVENT_EVERY_SEC = 30;
+
+/** Most sessions one person may have open at once (several devices, not a runaway client). */
+export const MAX_OPEN_SESSIONS = 10;
+
+// The same row shape under two names: `s.` columns for a plain read, and bare columns from a CTE of playback_session rows.
+const cols = (t: string) => `${t}id, ${t}user_id as "userId", ${t}file_id as "fileId", ${t}work_id as "workId", ${t}unit_id as "unitId", ${t}state,
+  ${t}position_ms as "positionMs", ${t}duration_ms as "durationMs", ${t}decision,
+  ${t}audio_stream_idx as "audioStreamIndex", ${t}subtitle_stream_idx as "subtitleStreamIndex",
+  jsonb_strip_nulls(jsonb_build_object('id', ${t}player->'id', 'name', ${t}player->'title', 'platform', ${t}player->'platform', 'app', ${t}player->'product', 'version', ${t}player->'version')) as device,
+  ${t}started_at as "startedAt", ${t}updated_at as "updatedAt", ${t}stopped_at as "stoppedAt"`;
+const COLS = cols('s.');
+
+/**
+ * Writes the state of the sessions in CTE `from` as play_event rows, in the same statement that changed them, so a
+ * session and its events never disagree. Titles are read from the library at that moment. `at` is the event's time.
+ */
+const eventInsert = (from: string, where: string, at: string) => `
+  insert into play_event (server_id, session, item_key, account, account_name, account_thumb, media_type, title, show_title, album_title, season, episode,
+    work_id, unit_id, state, position_ms, duration_ms, decision, player, source, at)
+  select null, s.id::text, coalesce(s.unit_id, s.work_id, s.file_id, s.id)::text, 'muse:' || s.user_id::text, au.username, au.avatar,
+    case w.kind when 'movie' then 'movie' when 'series' then 'episode' else 'track' end,
+    coalesce(case when w.kind <> 'movie' then u.title end, w.title, 'Unknown title'),
+    case when w.kind = 'series' then w.title end, case when w.kind = 'album' then w.title end,
+    case when w.kind = 'series' then (u.numbering->'aired'->>'season')::int end,
+    case when w.kind = 'series' then (u.numbering->'aired'->>'episode')::int end,
+    s.work_id, s.unit_id, s.state, s.position_ms, s.duration_ms, s.decision, s.player, 'live', ${at}
+  from ${from} s join app_user au on au.id = s.user_id
+    left join work w on w.id = s.work_id left join unit u on u.id = s.unit_id
+  where ${where}`;
+
+/**
+ * Applies one client report. A play_event is written when the state changes or every EVENT_EVERY_SEC, not per report,
+ * so a player may report as often as it likes. Returns undefined when the session is not there (or not theirs), and the
+ * stopped session untouched when it has already ended.
+ */
+export async function reportPlayback(db: pg.Pool, sessionId: string, userId: string | null, r: Report): Promise<(PlaybackSession & { ended?: true }) | undefined> {
+  const { rows: [session] } = await db.query<PlaybackSession>(
+    `with upd as (
+       update playback_session s set
+         state = coalesce($3, s.state),
+         -- The scanned length wins; a client's own figure only fills in when the file has none.
+         position_ms = least(coalesce($4, s.position_ms), coalesce(s.duration_ms, $5, 2147483647)),
+         duration_ms = coalesce(s.duration_ms, $5),
+         decision = coalesce($6, s.decision),
+         audio_stream_idx = case when $7 then $8 else s.audio_stream_idx end,
+         subtitle_stream_idx = case when $9 then $10 else s.subtitle_stream_idx end,
+         updated_at = now(),
+         stopped_at = case when $3 = 'stopped' then now() end,
+         event_at = case when coalesce($3, s.state) <> s.state or s.event_at < now() - make_interval(secs => $11) then now() else s.event_at end
+       where s.id = $1 and ($2::uuid is null or s.user_id = $2) and s.stopped_at is null
+       returning s.*
+     ), ev as (${eventInsert('upd', 's.event_at = now()', 'now()')})
+     select ${cols('')} from upd`,
+    [sessionId, userId, r.state ?? null, r.positionMs ?? null, r.durationMs ?? null, r.decision ?? null,
+      r.audioStreamIndex !== undefined, r.audioStreamIndex ?? null, r.subtitleStreamIndex !== undefined, r.subtitleStreamIndex ?? null, EVENT_EVERY_SEC],
+  );
+  if (!session) {
+    const { rows: [ended] } = await db.query<PlaybackSession>(
+      `select ${COLS} from playback_session s where s.id = $1 and ($2::uuid is null or s.user_id = $2)`, [sessionId, userId],
+    );
+    return ended && { ...ended, ended: true };
+  }
+  if (session.state === 'stopped') await refreshPlaysSoon(db);
+  return session;
+}
+
+/** Ends the open sessions matching `where` (over `s`), each with its stopped event as of `at`. */
+async function endSessions(db: pg.Pool, where: string, args: unknown[], at: 'now()' | 's.updated_at'): Promise<number> {
+  const { rowCount } = await db.query(
+    `with upd as (
+       update playback_session s set state = 'stopped', stopped_at = ${at}, event_at = now()
+        where s.stopped_at is null and ${where} returning s.*
+     ), ev as (${eventInsert('upd', 'true', at === 'now()' ? 'now()' : 's.stopped_at')})
+     select 1 from upd`,
+    args,
+  );
+  if (rowCount) await refreshPlaysSoon(db);
+  return rowCount ?? 0;
+}
+
+/**
+ * Ends sessions whose player went quiet, as of its last report, so they do not sit in Now Playing or count as watching.
+ * Also drops sessions that ended over 30 days ago: their plays live on in play_event.
+ */
+export async function reapStalePlayback(db: pg.Pool): Promise<number> {
+  await db.query(`delete from playback_session where stopped_at < now() - interval '30 days'`);
+  return endSessions(db, `s.updated_at < now() - make_interval(secs => $1)`, [STALE_AFTER_SEC], 's.updated_at');
+}
+
+const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
+const ms = { type: 'integer', minimum: 0, maximum: 2_000_000_000 } as const;
+const streamIdx = { type: ['integer', 'null'], minimum: 0, maximum: 9999 } as const;
+const short = { type: 'string', maxLength: 120 } as const;
+const reportProps = {
+  positionMs: ms, durationMs: { ...ms, minimum: 1 }, decision: { enum: ['direct play', 'direct stream', 'transcode'] },
+  audioStreamIndex: streamIdx, subtitleStreamIndex: streamIdx,
+} as const;
+/** `optional`: the request may come with no body at all (pause and stop need say nothing). */
+const reportBody = (extra: Record<string, unknown> = {}, optional = false) =>
+  ({ type: optional ? ['object', 'null'] : 'object', additionalProperties: false, properties: { ...reportProps, ...extra } }) as const;
+
+export function playbackRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  type StartBody = Report & { fileId: string; unitId?: string; state?: Exclude<PlaybackState, 'stopped'>; device?: PlaybackSession['device'] };
+
+  /** Start playing a file. Answers with the session to report against. */
+  app.post<{ Body: StartBody }>('/api/playback/sessions', {
+    schema: { body: { type: 'object', required: ['fileId'], additionalProperties: false, properties: {
+      ...reportProps,
+      fileId: { type: 'string', format: 'uuid' }, unitId: { type: 'string', format: 'uuid' },
+      state: { enum: ['playing', 'paused', 'buffering'] },
+      device: { type: 'object', additionalProperties: false, properties: { id: short, name: short, platform: short, app: short, version: short } },
+    } } },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    const b = req.body;
+    // The file must be one this person may see; a multi-episode file plays as its first episode unless told otherwise.
+    const { rows: [file] } = await db.query<{ workId: string; unitId: string | null; durationMs: number | null }>(
+      `select f.work_id as "workId", f.duration_ms::float8 as "durationMs",
+              case when $2::uuid is null then f.unit_ids[1] when $2 = any (f.unit_ids) then $2 end as "unitId"
+         from file f join work w on w.id = f.work_id
+        where f.id = $1 and ${withinAllowed('$3')}`,
+      [b.fileId, b.unitId ?? null, allowedRatings(req.user.ratingCap)],
+    );
+    if (!file) return reply.code(404).send({ error: 'File not found' });
+    if (b.unitId && !file.unitId) return reply.code(400).send({ error: 'That episode or track is not in this file' });
+    const duration = file.durationMs && file.durationMs < 2_000_000_000 ? Math.round(file.durationMs) : b.durationMs ?? null;
+    const d = b.device ?? {};
+    // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
+    if (d.id) await endSessions(db, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, d.id], 'now()');
+    await reapStalePlayback(db);
+    const { rows: [open] } = await db.query<{ n: number }>(`select count(*)::int as n from playback_session where user_id = $1 and stopped_at is null`, [req.user.id]);
+    if (open!.n >= MAX_OPEN_SESSIONS) return reply.code(429).send({ error: 'Too many playback sessions are open. Stop one first.' });
+    const player = { id: d.id, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip };
+    const { rows: [s] } = await db.query<PlaybackSession>(
+      `with ins as (
+         insert into playback_session (user_id, file_id, work_id, unit_id, state, position_ms, duration_ms, decision, audio_stream_idx, subtitle_stream_idx, player)
+         values ($1, $2, $3, $4, $5, least($6::int, coalesce($7::int, 2147483647)), $7, $8, $9, $10, $11)
+         returning *
+       ), ev as (${eventInsert('ins', 'true', 'now()')})
+       select ${cols('')} from ins`,
+      [req.user.id, b.fileId, file.workId, file.unitId, b.state ?? 'playing', b.positionMs ?? 0, duration, b.decision ?? 'direct play',
+        b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player)],
+    );
+    return reply.code(201).send(s);
+  });
+
+  /** Sessions playing now: your own, or everyone's for an admin with `?all=true`. */
+  app.get<{ Querystring: { all?: boolean } }>('/api/playback/sessions', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { all: { type: 'boolean' } } } },
+  }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    await reapStalePlayback(db);
+    const everyone = Boolean(req.query.all) && can(req.user, 'admin');
+    return (await db.query<PlaybackSession>(
+      `select ${COLS} from playback_session s where s.stopped_at is null and ($1::uuid is null or s.user_id = $1) order by s.started_at desc`,
+      [everyone ? null : req.user.id],
+    )).rows;
+  });
+
+  app.get<{ Params: { id: string } }>('/api/playback/sessions/:id', { schema: { params: uuidParam } }, async (req, reply) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    const { rows: [s] } = await db.query<PlaybackSession>(
+      `select ${COLS} from playback_session s where s.id = $1 and ($2::uuid is null or s.user_id = $2)`,
+      [req.params.id, can(req.user, 'admin') ? null : req.user.id],
+    );
+    return s ?? reply.code(404).send({ error: 'Playback session not found' });
+  });
+
+  const report = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, r: Report, anyOwner = false) => {
+    if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
+    const s = await reportPlayback(db, req.params.id, anyOwner && can(req.user, 'admin') ? null : req.user.id, r);
+    if (!s) return reply.code(404).send({ error: 'Playback session not found' });
+    if (s.ended) {
+      const { ended: _ended, ...session } = s;
+      // Stopping twice is fine; anything else on a finished session tells the player to start a new one.
+      return r.state === 'stopped' ? session : reply.code(409).send({ error: 'This playback session has ended. Start a new one.', session });
+    }
+    return s;
+  };
+
+  /** Where playback is now. `state` moves between playing, paused and buffering (resuming is a progress report with `playing`). */
+  app.post<{ Params: { id: string }; Body: Report }>('/api/playback/sessions/:id/progress', {
+    schema: { params: uuidParam, body: { ...reportBody({ state: { enum: ['playing', 'paused', 'buffering'] } }), required: ['positionMs'] } },
+  }, (req, reply) => report(req, reply, req.body));
+
+  app.post<{ Params: { id: string }; Body?: Report }>('/api/playback/sessions/:id/pause', {
+    schema: { params: uuidParam, body: reportBody({}, true) },
+  }, (req, reply) => report(req, reply, { ...req.body, state: 'paused' }));
+
+  /** Ends the session. An admin may end anyone's. */
+  app.post<{ Params: { id: string }; Body?: Report }>('/api/playback/sessions/:id/stop', {
+    schema: { params: uuidParam, body: reportBody({}, true) },
+  }, (req, reply) => report(req, reply, { ...req.body, state: 'stopped' }, true));
+
+  /** Nothing changed, but the player is still there (paused on a menu, say). Without a report for three minutes a session ends. */
+  app.post<{ Params: { id: string } }>('/api/playback/sessions/:id/heartbeat', { schema: { params: uuidParam } }, (req, reply) => report(req, reply, {}));
+}
