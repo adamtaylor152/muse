@@ -226,6 +226,20 @@ async function indexKeyframes(db: pg.Pool, file: { id: string; path: string; pro
   return true;
 }
 
+/**
+ * A file's keyframe times for its video stream, or null when they cannot be had.
+ * ponytail: a file the background pass has not reached is read now, while the player waits (see defaultKeyframeRunner).
+ */
+export async function keyframesOf(db: pg.Pool, file: { id: string; path: string }): Promise<{ streamIdx: number; ptsMs: number[] } | null> {
+  const read = async () => (await db.query<{ streamIdx: number; ptsMs: number[] }>(`select stream_idx as "streamIdx", pts_ms as "ptsMs" from file_keyframes where file_id = $1`, [file.id])).rows[0] ?? null;
+  const have = await read();
+  if (have) return have;
+  const { rows: [f] } = await db.query<{ probedAt: string | null }>(`select streams_probed_at::text as "probedAt" from file where id = $1`, [file.id]);
+  if (!f?.probedAt || !keyframeIndexEnabled()) return null;
+  await indexKeyframes(db, { ...file, probedAt: f.probedAt }, defaultKeyframeRunner);
+  return read();
+}
+
 export type StreamSweep = { probed: number; keyframed: number; failed: number; remaining: number };
 
 /**

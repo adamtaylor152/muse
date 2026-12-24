@@ -192,6 +192,7 @@ The API hides indexer and client secrets; reading the database or a backup fills
 | `MUSE_FFMPEG`, `MUSE_FFPROBE`, `MUSE_FFPLAY`, `MUSE_7Z`, `MUSE_UNRAR` | Explicit single-executable path overrides (take precedence over `MUSE_BIN_DIR` and `PATH`; `MUSE_FFPROBE=off` disables probing, including the per-stream track rows and keyframe index that `ffprobe` fills at scan time and in the background `index-streams` job) |
 | `MUSE_FFMPEG_CHECK` | Docker image only: set to `off` to skip the startup `muse-ffmpeg-check` log lines (bundled ffmpeg encoders and GPU usability; see [FFMPEG.md](FFMPEG.md)) |
 | `MUSE_KEYFRAME_INDEX` | `off` skips the background keyframe index (it reads every video file once, newest first, one file at a time); track rows are still filled |
+| `MUSE_TRANSCODE_DIR` | Folder for video being converted while it plays (HLS segments). Default: `muse-transcode` in the system temp folder. Each server process uses a subfolder named after its process id, removes it when it stops, and at start removes those left by processes that are gone. A stream keeps about two minutes of video ahead of the player and one behind |
 | `PG_BIN`, `MUSE_PG_BIN` | Directory containing the PostgreSQL client tools `pg_dump` and `pg_restore` (takes precedence over bundled PostgreSQL tools and `PATH`) |
 | `MUSE_DESKTOP` | Set to `1` by Muse 360 Desktop to tailor native-host diagnostics and hardlink guidance |
 | `MUSE_WORKER` | `off` serves the UI and API only: no jobs, searches, downloads or folder watching |
