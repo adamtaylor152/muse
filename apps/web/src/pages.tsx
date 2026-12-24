@@ -1,3 +1,4 @@
+import { PlayInfo } from './play-info.tsx';
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { queueLabel, type QueueRow } from './activity.tsx';
@@ -1090,8 +1091,8 @@ export function Title() {
           ))}
           <div className="hero-actions">
             {/* The first is the person's own choice of player (Settings → Player); the rest stay beside it. */}
-            {play?.map((l, i) => l.kind === 'muse'
-              ? <Link key={l.url} className={`pill ${i ? 'pill-glass' : 'pill-white'} pill-lg`} to="/play/$id" params={{ id: entry!.id }}><Icon.play /> {playLabel}</Link>
+            {entry && play?.map((l, i) => l.kind === 'muse'
+              ? <Link key={l.url} className={`pill ${i ? 'pill-glass' : 'pill-white'} pill-lg`} to="/play/$id" params={{ id: entry.id }}><Icon.play /> {playLabel}</Link>
               : <a key={l.url} className={`pill ${i ? 'pill-glass' : 'pill-white'} pill-lg`} href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {servers > 1 ? l.server : serverName(l.kind)}</a>)}
             {stream && <a className="pill pill-white pill-lg" href={info!.watch!.link} target="_blank" rel="noreferrer"><Icon.play /> Watch on {stream.provider_name}</a>}
             {/* Play says "ready to watch" by itself; the plain label is for a title no media server has. */}
@@ -1106,6 +1107,7 @@ export function Title() {
             )}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove} title="Remove from library">Remove</button>}
           </div>
+          {entry && inMuse && <PlayInfo workId={entry.id} />}
         </div>
       </div>
       {watching && about?.trailer && (
