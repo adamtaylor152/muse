@@ -150,6 +150,24 @@ export function isRemote(req: FastifyRequest): boolean {
   return true;
 }
 
+/**
+ * The address a request really came from, for limits counted per address and for what the owner is shown. The
+ * connection's own address, unless that is a reverse proxy the owner named in MUSE_TRUSTED_PROXIES: then the last
+ * address in X-Forwarded-For that is not one of those proxies (the proxy must set that header itself), or, with
+ * MUSE_TRUST_CLOUDFLARE=1, Cloudflare's CF-Connecting-IP. A forwarding header from anyone else is not believed:
+ * anyone can send one, and so choose whose count their wrong tries go on.
+ */
+export function clientAddress(req: Pick<FastifyRequest, 'ip' | 'headers'>): string {
+  const peer = (req.ip ?? '').trim();
+  const trusted = trustedProxies();
+  if (!trusted || !inList(trusted, peer)) return peer || 'unknown';
+  const cf = req.headers['cf-connecting-ip'];
+  if (process.env.MUSE_TRUST_CLOUDFLARE === '1' && typeof cf === 'string' && isIP(cf.trim())) return cf.trim();
+  const chain = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter((a) => isIP(a.replace(/^::ffff:/i, '')) !== 0);
+  for (let n = chain.length - 1; n >= 0; n--) if (!inList(trusted, chain[n]!)) return chain[n]!;
+  return peer || 'unknown';
+}
+
 /** Route templates that play something, and those that download. The guard refuses them by policy before any handler runs. */
 const PLAY_ROUTES = new Set([
   'GET /api/video/files/:id/stream', 'POST /api/video/files/:id/stream-url', 'GET /api/video/files/:id/subtitles', 'GET /api/video/files/:id/subtitles/:track',

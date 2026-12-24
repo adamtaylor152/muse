@@ -11,7 +11,7 @@ import { accountToken, plexClientId as installClientId, saveJellyfinToken, saveP
 import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
-import { cleanPolicy, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
+import { cleanPolicy, clientAddress, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
 import { canAccessFile, canAccessWork, canUseMusic, capLabel, cleanParental, idCheckFor, isLibraryRestricted, isRatingLimit, overCap, restrictedMayCall, scopeFor, type Parental } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
@@ -116,27 +116,7 @@ export function createAuthRateLimiter(maxAttempts: number, windowMs: number) {
   };
 }
 
-export function authClientIp(req: FastifyRequest): string {
-  const peer = (req.ip || '').trim();
-  const isLocalPeer = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1'
-    || peer.startsWith('10.') || peer.startsWith('192.168.') || /^::ffff:(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(peer)
-    || /^172\.(1[6-9]|2\d|3[01])\./.test(peer);
-  if (isLocalPeer) {
-    if ((req.headers['cf-ray'] || process.env.MUSE_TRUST_CLOUDFLARE === '1') && typeof req.headers['cf-connecting-ip'] === 'string') {
-      const cf = req.headers['cf-connecting-ip'].trim();
-      if (cf && isIP(cf)) return cf;
-    }
-    if (typeof req.headers['x-forwarded-for'] === 'string') {
-      const parts = req.headers['x-forwarded-for'].split(',').map((s) => s.trim()).filter((ip) => Boolean(ip) && isIP(ip) !== 0);
-      for (let i = parts.length - 1; i >= 0; i--) {
-        const ip = parts[i]!;
-        if (!/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$)/.test(ip)) return ip;
-      }
-      if (parts.length) return parts[parts.length - 1]!;
-    }
-  }
-  return peer || 'unknown';
-}
+export const authClientIp = (req: FastifyRequest): string => clientAddress(req);
 
 /**
  * Signs out an account everywhere but `keepTokenHash`: its browsers and apps, and those on the managed profiles under

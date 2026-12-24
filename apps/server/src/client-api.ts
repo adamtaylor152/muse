@@ -89,10 +89,8 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   const shelves = async (req: FastifyRequest) => {
     if (!req.user) return { resume: [], next: [] };
     type Line = { workId: string; kind: 'resume' | 'next'; unitId: string | null; season: number | null; episode: number | null; episodeTitle: string | null; positionMs: number | null; durationMs: number | null; playable: boolean };
-    // ponytail: continueWatching returns the person's newest 20; someone whose recent history is mostly titles now hidden
-    // from them gets a short row. Give it the scope if that is ever noticed.
-    const lines = ((await continueWatching(db, req.user.id)) as Line[]).filter((l) => l.playable);
-    // continueWatching is the person's own history; what they may still see is decided here, by the central check.
+    const lines = ((await continueWatching(db, req.user.id, scopeFor(req.user))) as Line[]).filter((l) => l.playable);
+    // The cards apply the central check again: it is what decides, whatever the history query left in.
     const seen = new Map((await cards(req, `w.id = any ($3::uuid[])`, [lines.map((l) => l.workId)], 'w.id', 50)).map((c) => [c.id, c]));
     const items = lines.filter((l) => seen.has(l.workId)).map((l) => ({
       kind: l.kind,

@@ -133,6 +133,9 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
           : 'This profile is locked after too many wrong tries. Sign out and sign in again to unlock it.' });
       }
     }
+    // Addresses signed for the person being left (video.ts) stop working, as they do when a device is signed out:
+    // a TV handed to a child's profile must not keep playing by a link made as the account holder.
+    await db.query(`update app_user set links_reset_at = now() where id = $1`, [me.id]);
     if (req.mobileDeviceId) {
       // The app keeps its token, which now belongs to the profile; anything it had open as the last person ends.
       await db.query(`update mobile_device set user_id = $2 where id = $1`, [req.mobileDeviceId, target.id]);

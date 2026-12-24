@@ -9,6 +9,7 @@ import { accountToken } from './identity.ts';
 import { getRetentionConfig, rescueFromRetention } from './retention.ts';
 import { connect, withPlex } from './routes-mediaserver.ts';
 import { sanitizeErrorMessage } from './secrets.ts';
+import { scopeFor } from './access.ts';
 import { continueWatching, foldPeerPlays, latestPlayEventId } from './watch-state.ts';
 
 type ServerRow = Parameters<typeof withPlex>[1];
@@ -995,7 +996,7 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
    */
   app.get('/api/me/continue', async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
-    return continueWatching(db, req.user.id);
+    return continueWatching(db, req.user.id, scopeFor(req.user));
   });
 
   app.get('/api/me/sharing', async (req, reply) => {
