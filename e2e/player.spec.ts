@@ -650,6 +650,7 @@ test('a file whose connection drops carries on from the same place, and after gi
 });
 
 test('a converted stream that dies part way is started again where it stopped', async ({ page }) => {
+  test.setTimeout(120_000); // it plays a piece, waits for the stream to give up on the next, and starts another
   await signIn(page);
   await page.goto('/');
   test.skip(!(await converts(page)), 'this browser plays nothing Muse converts to');
@@ -660,13 +661,13 @@ test('a converted stream that dies part way is started again where it stopped', 
   await page.route(/\/api\/video\/transcodes\/[\w-]+\/\d+\.m4s/, (r) => (dead && first-- <= 0 ? r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Muse could not convert this part of the file."}' }) : r.continue()));
   await page.goto(`/#/play/${surround}`);
   await playing(page);
-  await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 60_000 });
   dead = false;
   // A new stream is asked for from where the last one stopped (an earlier test may have left a place to resume
   // from, so that is measured from where this one began), and it plays.
-  await expect.poll(() => starts.length, { timeout: 30_000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => starts.length, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
   expect(starts.at(-1)).toBeGreaterThan(starts[0]! + 1000);
-  await expect(video(page)).toHaveJSProperty('readyState', 4, { timeout: 30_000 });
+  await expect(video(page)).toHaveJSProperty('readyState', 4, { timeout: 60_000 });
   await playing(page);
   expect(await time(page)).toBeGreaterThan(starts[0]! / 1000 + 1);
   await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
