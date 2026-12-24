@@ -171,13 +171,14 @@ export function isRemote(req: FastifyRequest): boolean {
  * says nothing about the scheme is given the benefit of the doubt: most end TLS themselves.
  */
 export function plainFromOutside(req: FastifyRequest): boolean {
-  if (req.protocol === 'https') return false;
   const peer = req.ip ?? '';
   const trusted = trustedProxies();
+  // A named proxy first: what it says about the viewer's connection counts, not how the proxy reached Muse.
   if (trusted && inList(trusted, peer)) {
     // The last value is the one the named proxy wrote; earlier ones came with the request.
     return String(req.headers['x-forwarded-proto'] ?? '').split(',').at(-1)!.trim().toLowerCase() === 'http' && isRemote(req);
   }
+  if (req.protocol === 'https') return false;
   // A private network such as Tailscale is somewhere else, but what crosses it is encrypted.
   return !inList(HOME, peer) && !inList(OVERLAY, peer);
 }

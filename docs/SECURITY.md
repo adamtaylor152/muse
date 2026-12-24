@@ -127,7 +127,7 @@ exactly as an id that does not exist.
 - Sign-in, TV codes, pairing, sign-in starts with other services, and wrong passwords on `/rest` are rate limited, and
   the sign-in limiter itself holds a bounded number of keys. Limits are kept in memory and start again with the server.
 - Request bodies are limited to 1 MiB unless a route says otherwise. Each person may hold 20 live event streams.
-- A request must arrive in full within an hour, and the server holds at most 2000 connections
+- A request must arrive in full within an hour (`MUSE_REQUEST_TIMEOUT_MINUTES`), and the server holds at most 2000 connections
   (`MUSE_MAX_CONNECTIONS`). A slow reader of a response is not timed out, since a film can take hours to send.
 - The image cache is cut back to its limit once a day, least recently used first (`MUSE_IMAGE_CACHE_MAX_MB`,
   5000 by default, 0 for no limit).

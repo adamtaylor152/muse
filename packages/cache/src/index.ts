@@ -322,12 +322,17 @@ export async function cachedImage(dir: string, url: string, fetchImpl: typeof fe
  */
 export async function pruneImageCache(dir: string, maxBytes: number): Promise<{ files: number; bytes: number }> {
   const all: { path: string; size: number; used: number }[] = [];
-  for (const name of await readdir(dir, { recursive: true }).catch(() => [] as string[])) {
-    const path = join(dir, name);
-    const st = await stat(path).catch(() => null);
-    // A hit marks the file (above); a `.part` still being written is left alone.
-    if (st?.isFile() && !name.endsWith('.part')) all.push({ path, size: st.size, used: Math.max(st.atimeMs, st.mtimeMs) });
-  }
+  // Walked by hand: a link is neither followed nor removed, so nothing outside the folder can be reached through one.
+  const walk = async (folder: string): Promise<void> => {
+    for (const e of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+      const path = join(folder, e.name);
+      if (e.isDirectory()) { await walk(path); continue; }
+      // A hit marks the file (above); a `.part` still being written is left alone.
+      const st = e.isFile() && !e.name.endsWith('.part') ? await stat(path).catch(() => null) : null;
+      if (st) all.push({ path, size: st.size, used: Math.max(st.atimeMs, st.mtimeMs) });
+    }
+  };
+  await walk(dir);
   let total = all.reduce((n, f) => n + f.size, 0);
   const gone = { files: 0, bytes: 0 };
   if (total <= maxBytes) return gone;

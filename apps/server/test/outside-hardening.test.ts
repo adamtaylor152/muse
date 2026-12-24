@@ -1,7 +1,7 @@
 // What the server refuses because of where a request came from: a name that is not the server's during first-run
 // setup, a password over plain HTTP from the internet, and a change sent by a page on another site.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, stat, utimes, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, stat, symlink, utimes, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -68,6 +68,7 @@ test('a password is not taken over plain HTTP from the internet', { skip }, asyn
     assert.equal((await via('https', '203.0.113.9')).statusCode, 200);
     assert.equal((await via('http', '203.0.113.9')).statusCode, 403);
     assert.equal((await via('http', '192.168.1.7')).statusCode, 200, 'plain HTTP at home is as before');
+    assert.equal((await app.inject({ method: 'POST', url: '/api/auth/login', payload: body, remoteAddress: '10.0.0.2', headers: { 'x-forwarded-for': '203.0.113.9', 'x-forwarded-proto': 'http', 'x-forwarded-ssl': 'on' } } as InjectOptions)).statusCode, 403);
     assert.equal((await login('10.0.0.2', { 'x-forwarded-for': '203.0.113.9' })).statusCode, 200, 'a proxy that does not say is not second-guessed');
   } finally { delete process.env.MUSE_TRUSTED_PROXIES; }
   // A proxy nobody named cannot be told apart from a viewer at home; and a header alone does not make a request safe.
@@ -102,9 +103,16 @@ test('the image cache is kept under its limit, oldest read first', async () => {
       const when = new Date(Date.now() - age * 86_400_000);
       await utimes(join(dir, name), when, when);
     }
+    // A folder and a file that are links to somewhere else: neither followed nor removed.
+    const outside = await mkdtemp(join(tmpdir(), 'muse-not-images-'));
+    await writeFile(join(outside, 'keep'), Buffer.alloc(5000));
+    await symlink(outside, join(dir, 'cc'));
+    await symlink(join(outside, 'keep'), join(dir, 'aa', 'linked'));
     assert.deepEqual(await pruneImageCache(dir, 5000), { files: 0, bytes: 0 }, 'under the limit: nothing goes');
     assert.deepEqual(await pruneImageCache(dir, 700), { files: 2, bytes: 800 }, 'down to a tenth under the limit');
     const left = async (n: string) => stat(join(dir, n)).then(() => true, () => false);
     assert.deepEqual([await left('aa/old'), await left('aa/mid'), await left('bb/new'), await left('bb/writing.part')], [false, false, true, true]);
+    assert.equal((await stat(join(outside, 'keep'))).size, 5000, 'what a link points at is not the cache’s to remove');
+    await rm(outside, { recursive: true, force: true });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

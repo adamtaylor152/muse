@@ -149,9 +149,9 @@ export function buildApp({
   remoteAccess?: RemoteAccess;
 }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
-  // A request must arrive whole within an hour (a large backup being uploaded is the slow case); Fastify's own
+  // A request must arrive whole within an hour, or MUSE_REQUEST_TIMEOUT_MINUTES (a large backup being uploaded is the slow case); Fastify's own
   // default is no limit, which lets a client hold a connection open by sending a body one byte at a time.
-  const app = Fastify({ requestTimeout: 60 * 60_000, rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
+  const app = Fastify({ requestTimeout: (Number(process.env.MUSE_REQUEST_TIMEOUT_MINUTES) || 60) * 60_000, rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
 
   // Every route's own validation schema doubles as the public API description at /api/openapi.json.
   const routes: { method: string | string[]; url: string; schema?: Record<string, unknown> }[] = [];
