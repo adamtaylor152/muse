@@ -19,16 +19,17 @@ const GB = 1024 ** 3;
 
 // ---------- Releases ----------
 type Variant = { tags: string; group: string; gb: [number, number]; movieOnly?: boolean; tvOnly?: boolean; lang?: string };
-// Group names are made up.
+// Group names are made up, and no streaming service is named.
+// ponytail: sizes are a tenth of a feature film's, because the demo's films are mostly shorts; the fakes don't know runtimes.
 const VARIANTS: Variant[] = [
   { tags: '2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.7.1.Atmos', group: 'MERIDIAN', gb: [55, 75], movieOnly: true },
   { tags: '2160p.BluRay.x265.10bit.HDR10.DTS-HD.MA.5.1', group: 'KESTREL', gb: [18, 30] },
-  { tags: '2160p.AMZN.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265', group: 'LUMEN', gb: [12, 22] },
-  { tags: '2160p.NF.WEB-DL.DDP5.1.HDR10Plus.H.265', group: 'ATLAS', gb: [10, 16], tvOnly: true },
+  { tags: '2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265', group: 'LUMEN', gb: [12, 22] },
+  { tags: '2160p.WEB-DL.DDP5.1.HDR10Plus.H.265', group: 'ATLAS', gb: [10, 16], tvOnly: true },
   { tags: '1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1', group: 'MERIDIAN', gb: [25, 35], movieOnly: true },
   { tags: '1080p.BluRay.x264.DTS-HD.MA.5.1', group: 'NORTHWIND', gb: [10, 16] },
-  { tags: '1080p.AMZN.WEB-DL.DDP5.1.H.264', group: 'QUILL', gb: [5, 8] },
-  { tags: '1080p.ATVP.WEB-DL.DDP5.1.Atmos.H.264', group: 'LUMEN', gb: [4, 7] },
+  { tags: '1080p.WEB-DL.DD5.1.H.264', group: 'QUILL', gb: [5, 8] },
+  { tags: '1080p.WEB-DL.DDP5.1.Atmos.H.264', group: 'LUMEN', gb: [4, 7] },
   { tags: '1080p.WEBRip.x265.10bit.AAC5.1', group: 'PIXELFOX', gb: [1.6, 3] },
   { tags: 'REPACK.1080p.WEB-DL.DDP5.1.H.264', group: 'QUILL', gb: [4, 7] },
   { tags: '1080p.BluRay.x264.DTS', group: 'HALCYON', gb: [8, 12], lang: 'GERMAN.DL' },
@@ -37,7 +38,6 @@ const VARIANTS: Variant[] = [
   { tags: '720p.HDTV.x264', group: 'TIDEWATER', gb: [0.8, 1.6], tvOnly: true },
   { tags: '720p.WEB-DL.DD5.1.H.264', group: 'QUILL', gb: [1.5, 3] },
   { tags: '480p.DVDRip.XviD.MP3', group: 'OLDREEL', gb: [0.7, 1.4] },
-  { tags: 'HDCAM.x264.AAC', group: 'CAMBOY', gb: [1, 2], movieOnly: true },
   { tags: '2160p.WEB-DL.AV1.Opus.5.1', group: 'ATLAS', gb: [6, 10] },
 ];
 
@@ -61,7 +61,7 @@ function releases(q: string, season?: number, ep?: number, kind?: 'movie' | 'tv'
   const pool = VARIANTS.filter((v) => !(tv ? v.movieOnly : v.tvOnly));
   return pool.filter(() => r() > 0.22).map((v) => {
     const pack = season !== undefined && ep === undefined;
-    const size = (v.gb[0] + r() * (v.gb[1] - v.gb[0])) * GB * (pack ? 8 : tv ? 0.35 : 1);
+    const size = (v.gb[0] + r() * (v.gb[1] - v.gb[0])) * GB * (pack ? 8 : tv ? 0.35 : 0.1);
     const seeders = Math.round(r() ** 2 * 900);
     return {
       title: [name + suffix, v.lang, v.tags].filter(Boolean).join('.') + `-${v.group}`,
@@ -102,7 +102,7 @@ const save = () => writeFileSync(STATE, JSON.stringify(state, null, 1));
 function sizeFromName(name: string) {
   const tv = /S\d{2}E\d{2}/i.test(name);
   const v = VARIANTS.find((x) => name.includes(x.tags)) ?? VARIANTS[6]!;
-  return Math.round((v.gb[0] + v.gb[1]) / 2 * GB * (tv ? 0.35 : /\.S\d{2}\./.test(name) ? 3 : 1));
+  return Math.round((v.gb[0] + v.gb[1]) / 2 * GB * (tv ? 0.35 : /\.S\d{2}\./.test(name) ? 3 : 0.1));
 }
 
 function add(client: Download['client'], id: string, name: string) {
@@ -230,8 +230,8 @@ function plexTv(path: string, method: string, body: string, res: ServerResponse,
 }
 
 mkdirSync(DOWNLOADS, { recursive: true });
-const plexFilm = ([key, title, year, tmdb]: (typeof PLEX_FILMS)[number]) => ({
-  ratingKey: key, type: 'movie', title, year, duration: 7_200_000, Guid: [{ id: `tmdb://${tmdb}` }], Media: [{ Part: [{ file: filmFile(title, year) }] }],
+const plexFilm = ([key, title, year, tmdb, minutes]: (typeof PLEX_FILMS)[number]) => ({
+  ratingKey: key, type: 'movie', title, year, duration: minutes * 60_000, Guid: [{ id: `tmdb://${tmdb}` }], Media: [{ Part: [{ file: filmFile(title, year) }] }],
 });
 
 createServer(async (req, res) => {

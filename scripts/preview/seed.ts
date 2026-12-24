@@ -41,7 +41,7 @@ type Have = { name: string; days: number; gb: number };
 /** A show that exists only here: no metadata provider knows it, so it is written straight into the library. */
 type MadeUp = { title: string; year: number; overview: string; minutes: number; seasons: string[][] };
 type Title = { type: TmdbType; tmdbId?: number; madeUp?: MadeUp; days: number; file?: Have; seasons?: Record<number, { name: string; episodes: number[] | 'all'; days: number; gb: number }> ; download?: boolean };
-const HARBOUR = 'Harbour Lights';
+const QUAY = 'Lantern Quay';
 const BAKERY = 'The Night Bakery';
 const TITLES: Title[] = [
   // Movies: 4K, 1080p, one that could be better (720p), an older small one, one missing, one downloading, one more missing.
@@ -52,15 +52,15 @@ const TITLES: Title[] = [
   { type: 'movie', tmdbId: 358332, days: 6 },
   { type: 'movie', tmdbId: 133701, days: 1, download: true },
   { type: 'movie', tmdbId: 891761, days: 3 },
-  // TV: one complete in 4K, one partly there (some missing, some downloading), one with later episodes still to air.
-  { type: 'tv', tmdbId: 33050, days: 60, seasons: { 1: { name: 'Pioneer.One.S{S}E{E}.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-LUMEN', episodes: 'all', days: 55, gb: 6 } } },
+  // TV: one complete, one partly there (some missing, some downloading), one with later episodes still to air.
+  { type: 'tv', tmdbId: 33050, days: 60, seasons: { 1: { name: 'Pioneer.One.S{S}E{E}.1080p.WEB-DL.AAC2.0.H.264-LUMEN', episodes: 'all', days: 55, gb: 1.2 } } },
   { type: 'tv', days: 30, download: true,
-    madeUp: { title: HARBOUR, year: 2022, minutes: 48, overview: 'The night ferry stops running, and a harbour town of four hundred people has to decide who it trusts.',
+    madeUp: { title: QUAY, year: 2022, minutes: 48, overview: 'The night ferry stops running, and a harbour town of four hundred people has to decide who it trusts.',
       seasons: [['Slack Water', 'The Pilot Book', 'Salt on the Glass', 'What the Tide Brought', 'Dead Reckoning', 'The Long Splice', 'Lee Shore', 'Half Ebb', 'Standing Orders'],
         ['Fair Weather', 'The Breakwater', 'Ground Swell', 'A Light to Starboard', 'Kedge', 'Night Orders', 'Under the Lee', 'Neaps', 'Spring Tide', 'Home Waters']] },
     seasons: {
-      1: { name: 'Harbour.Lights.S{S}E{E}.1080p.WEB-DL.DDP5.1.Atmos.H.264-LUMEN', episodes: 'all', days: 28, gb: 3.5 },
-      2: { name: 'Harbour.Lights.S{S}E{E}.1080p.WEB-DL.DDP5.1.Atmos.H.264-LUMEN', episodes: [1, 2, 3, 4, 5, 6], days: 9, gb: 3.6 },
+      1: { name: 'Lantern.Quay.S{S}E{E}.1080p.WEB-DL.DDP5.1.Atmos.H.264-LUMEN', episodes: 'all', days: 28, gb: 3.5 },
+      2: { name: 'Lantern.Quay.S{S}E{E}.1080p.WEB-DL.DDP5.1.Atmos.H.264-LUMEN', episodes: [1, 2, 3, 4, 5, 6], days: 9, gb: 3.6 },
     } },
   { type: 'tv', days: 14,
     madeUp: { title: BAKERY, year: 2023, minutes: 29, overview: 'A bakery that opens at midnight, the people who work it, and the regulars who have nowhere better to be.',
@@ -122,7 +122,7 @@ for (const who of ['sam', 'jordan']) {
 await db.query(`insert into root_folder (path, kind) values ($1, 'movie'), ($2, 'series'), ($3, 'music')`, [MOVIES, TV, MUSIC]);
 await db.query(
   `insert into indexer (name, implementation, settings, priority) values
-     ('Usenet Central', 'newznab', $1, 10), ('Open Tracker', 'torznab', $2, 25)`,
+     ('Usenet Central', 'newznab', $1, 10), ('Meridian Tracker', 'torznab', $2, 25)`,
   // The full /api path: the server takes a URL ending in /newznab or /torznab as the endpoint itself and adds nothing.
   [{ url: `${FAKES}/newznab/api`, apiKey: 'preview' }, { url: `${FAKES}/torznab/api`, apiKey: 'preview' }],
 );
@@ -190,13 +190,13 @@ for (const t of TITLES) {
 }
 
 // ---------- Duplicate copies (Activity → Library health → Duplicate copies) ----------
-// An older 720p Sita Sings the Blues beside the 1080p one, and a second Harbour Lights S01E01. An old Sintel rip only
+// An older 720p Sita Sings the Blues beside the 1080p one, and a second Lantern Quay S01E01. An old Sintel rip only
 // Plex knows about is added with the Plex server below.
 const fileOf = async (title: string, episode?: [number, number]) => (await db.query<{ work_id: string; path: string; unit_ids: string[] }>(
   `select f.work_id, f.path, f.unit_ids from file f join work w on w.id = f.work_id and w.title = $1
    left join unit u on u.id = f.unit_ids[1] where $2::int is null or ((u.numbering->'aired'->>'season')::int = $2 and (u.numbering->'aired'->>'episode')::int = $3) limit 1`,
   [title, episode?.[0] ?? null, episode?.[1] ?? null])).rows[0];
-for (const [title, ep, name, gb] of [['Sita Sings the Blues', undefined, 'Sita.Sings.the.Blues.2008.720p.WEB-DL.DD5.1.H.264-GROUP', 3.1], [HARBOUR, [1, 1], 'Harbour.Lights.S01E01.720p.HDTV.x264-GROUP', 0.9]] as const) {
+for (const [title, ep, name, gb] of [['Sita Sings the Blues', undefined, 'Sita.Sings.the.Blues.2008.720p.WEB-DL.DD5.1.H.264-GROUP', 3.1], [QUAY, [1, 1], 'Lantern.Quay.S01E01.720p.HDTV.x264-GROUP', 0.9]] as const) {
   const f = await fileOf(title, ep as [number, number] | undefined);
   if (!f) continue;
   const path = join(resolve(f.path, '..'), `${name}.mkv`);
@@ -270,7 +270,7 @@ const { rows: [plex] } = await db.query<{ id: string }>(`insert into media_serve
 const sintel = await fileOf('Sintel');
 if (sintel) {
   const old = join(ROOT, 'library/Old Rips/Sintel 2010 480p DVDRip.avi');
-  fakeFile(old, 1.4 * GB);
+  fakeFile(old, 0.2 * GB);
   await db.query(`insert into media_item (server_id, key, section_key, type, title, year, files, work_id, match) values ($1, 'old-sintel', '1', 'movie', 'Sintel', 2010, $2, $3, 'matched')`,
     [plex!.id, [sintel.path, old], sintel.work_id]);
 }
@@ -286,13 +286,13 @@ for (const [tmdbId, minutes] of Object.entries(MOVIE_MINUTES)) {
      join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.value = $1 group by w.id`, [tmdbId]);
   if (m) movies.push({ key: `m${tmdbId}`, title: m.title, minutes, workId: m.id, since: m.since, until: WATCHED_UNTIL[Number(tmdbId)] });
 }
-const OTHER = PLEX_FILMS.map(([key, title], i) => ({ key, title, minutes: 100 + ((i * 17) % 60), since: 400 }));
+const OTHER = PLEX_FILMS.map(([key, title, , , minutes]) => ({ key, title, minutes, since: 400 }));
 // Plex's copy of them, not matched to the library yet, so MUSE offers to add them (Settings, Home's note).
 await db.query(
   `insert into media_item (server_id, key, section_key, type, title, year, duration_ms, guids, files, match)
-   select $1, x.key, '1', 'movie', x.title, x.year, 7200000, jsonb_build_array(jsonb_build_object('provider', 'tmdb', 'namespace', 'movie', 'value', x.tmdb::text)), array[x.file], 'unmatched'
-   from jsonb_to_recordset($2::jsonb) as x(key text, title text, year int, tmdb int, file text)`,
-  [plex!.id, JSON.stringify(PLEX_FILMS.map(([key, title, year, tmdb]) => ({ key, title, year, tmdb, file: filmFile(title, year) })))]);
+   select $1, x.key, '1', 'movie', x.title, x.year, x.minutes * 60000, jsonb_build_array(jsonb_build_object('provider', 'tmdb', 'namespace', 'movie', 'value', x.tmdb::text)), array[x.file], 'unmatched'
+   from jsonb_to_recordset($2::jsonb) as x(key text, title text, year int, tmdb int, minutes int, file text)`,
+  [plex!.id, JSON.stringify(PLEX_FILMS.map(([key, title, year, tmdb, minutes]) => ({ key, title, year, tmdb, minutes, file: filmFile(title, year) })))]);
 await raise(db, { kind: 'media-server-unmatched', tone: 'info', title: `${PLEX_FILMS.length} titles on Living Room Plex aren’t matched to the library`,
   detail: 'Add them to the library (as not wanted, so nothing downloads), match them by hand in Settings → Plex and Jellyfin → Unmatched, or fix the match in Plex and sync again.',
   actions: [{ label: 'Add them to the library', action: 'media-import' }, { label: 'Sync again', action: 'media-sync' }, { label: 'Ignore', action: 'dismiss' }], dedupeKey: `ms-unmatched:${plex!.id}` });
@@ -377,11 +377,11 @@ const firstTime = (p: (typeof WATCH)[number], it: Item) => events.splice(0, even
 const movie = (tmdbId: number) => movies.find((m) => m.key === `m${tmdbId}`);
 if (movie(45745)) { firstTime(WATCH[0]!, movie(45745)!); sit(WATCH[0]!, movie(45745)!, 1, 20.5, 0.45); }
 if (movie(20529)) { firstTime(byName('riley'), movie(20529)!); sit(byName('riley'), movie(20529)!, 2, 21, 0.3); }
-const harbour = shows.find((s) => s[0]!.show === HARBOUR);
-if (harbour?.at(-1)) { firstTime(byName('sam'), harbour.at(-1)!); sit(byName('sam'), harbour.at(-1)!, 0.2, new Date().getHours() - 1, 0.4); }
+const quay = shows.find((s) => s[0]!.show === QUAY);
+if (quay?.at(-1)) { firstTime(byName('sam'), quay.at(-1)!); sit(byName('sam'), quay.at(-1)!, 0.2, new Date().getHours() - 1, 0.4); }
 // Requests that came through: asked for, downloaded, then watched by the person who asked.
 // Recent ones too, so the 30-day view has some (each asker watched it; one still hasn't).
-for (const [tmdbId, who, days, watched] of [[20529, 'sam', 95, true], [33050, 'jordan', 62, true], [9761, 'alex', 305, true], [HARBOUR, 'riley', 29, true], [BAKERY, 'jordan', 14, true], [45745, 'alex', 40, false]] as const) {
+for (const [tmdbId, who, days, watched] of [[20529, 'sam', 95, true], [33050, 'jordan', 62, true], [9761, 'alex', 305, true], [QUAY, 'riley', 29, true], [BAKERY, 'jordan', 14, true], [45745, 'alex', 40, false]] as const) {
   const work = await workByTmdb(tmdbId);
   if (!work) continue;
   await db.query(`insert into request (work_id, user_id, status, decided_at, created_at) values ($1, $2, 'available', $3, $4)`, [work, people.get(who), ago(days - 1), ago(days)]);
@@ -419,7 +419,7 @@ await librarySnapshot(db);
 // ---------- Watchlists ----------
 // What the owner and Sam mean to watch; one came over from Seerr. Posters come from TMDB like any other title.
 const WATCHLISTS: [string, TmdbType, number, 'muse' | 'seerr', number][] = [
-  [owner, 'movie', 20529, 'muse', 1], [owner, 'movie', 717986, 'muse', 3], [owner, 'movie', 15493, 'seerr', 20], [owner, 'movie', 498482, 'muse', 6], [owner, 'movie', 420577, 'muse', 9],
+  [owner, 'movie', 20529, 'muse', 1], [owner, 'movie', 717986, 'muse', 3], [owner, 'movie', 1062079, 'seerr', 20], [owner, 'movie', 498482, 'muse', 6], [owner, 'movie', 420577, 'muse', 9],
   [nm('sam'), 'movie', 20529, 'muse', 2], [nm('sam'), 'movie', 717986, 'muse', 4],
 ];
 for (const [who, type, id, source, daysAgo] of WATCHLISTS) {
@@ -632,7 +632,7 @@ if (ownerRow) {
 }
 
 // A couple of files in a folder to try Import files on.
-fakeFile(join(ROOT, 'incoming/Cosmos.Laundromat.2015.1080p.BluRay.x264.DTS-NORTHWIND/Cosmos.Laundromat.2015.1080p.BluRay.x264.DTS-NORTHWIND.mkv'), 9 * GB);
+fakeFile(join(ROOT, 'incoming/Cosmos.Laundromat.2015.1080p.BluRay.x264.DTS-NORTHWIND/Cosmos.Laundromat.2015.1080p.BluRay.x264.DTS-NORTHWIND.mkv'), 0.9 * GB);
 fakeFile(join(ROOT, 'incoming/The.Night.Bakery.S02E04.1080p.WEB-DL.DDP5.1.H.264-QUILL.mkv'), 1.8 * GB);
 
 await db.end();

@@ -62,7 +62,7 @@ export const defaultTemplates: Record<EventType, Template> = {
 const SAMPLES: Record<'movie' | 'series' | 'album', NotifyEvent> = {
   movie: { type: 'test', kind: 'movie', title: 'Sintel', year: 2010, quality: 'Bluray-1080p' },
   series: { type: 'test', kind: 'series', title: 'Pioneer One', year: 2010, episode: 'S01E01', quality: 'WEB-DL 2160p' },
-  album: { type: 'test', kind: 'album', title: 'Random Access Memories', year: 2013, quality: 'FLAC' },
+  album: { type: 'test', kind: 'album', title: 'Cylinders', year: 2012, quality: 'FLAC' },
 };
 
 /** A realistic example event for previewing templates of the given type. */
