@@ -1380,6 +1380,8 @@ a.row-title:hover { text-decoration: underline; }
 /* Advanced: closed by default, a plain disclosure rather than a card. */
 /* A library row: its folders sit under its name, each with where it could move to. */
 .settings .row.library-row { flex-wrap: wrap; }
+.library-wide { flex-basis: 100%; margin: 0; }
+.library-move { display: inline-flex; align-items: center; gap: 8px; }
 .library-folders { flex-basis: 100%; margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
 .library-folder { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; font-size: 13px; }
 .library-folder code { overflow-wrap: anywhere; color: var(--muted); }

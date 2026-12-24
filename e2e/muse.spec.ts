@@ -52,13 +52,15 @@ test('libraries can be added, renamed and removed, and a folder moves between th
   await expect(family).toContainText('0 titles in 0 folders');
   // The folder added earlier sits in the default Movies library; move it over and back.
   await page.getByLabel(/from Movies to another library/).selectOption({ label: 'Family films' });
+  await page.getByRole('button', { name: 'Move', exact: true }).click();
   await expect(family).toContainText('in 1 folder');
   await expect(family.getByRole('button', { name: 'Remove' })).toHaveCount(0); // not while it holds a folder
   await family.getByRole('button', { name: 'Rename' }).click();
   await page.getByLabel('Name').fill('Kids films');
-  await page.getByRole('button', { name: 'Rename', exact: true }).last().click();
+  await family.locator('form').getByRole('button', { name: 'Rename', exact: true }).click();
   const kids = page.locator('.library-row', { has: page.locator('.row-title', { hasText: 'Kids films' }) });
   await page.getByLabel(/from Kids films to another library/).selectOption({ label: 'Movies' });
+  await kids.getByRole('button', { name: 'Move', exact: true }).click();
   await expect(kids).toContainText('in 0 folders');
   page.once('dialog', (d) => void d.accept());
   await kids.getByRole('button', { name: 'Remove' }).click();

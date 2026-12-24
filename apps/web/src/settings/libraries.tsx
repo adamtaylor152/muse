@@ -7,12 +7,14 @@ import { Empty, Form, LoadError, Panel, StatusPill } from '../settings-primitive
 type Kind = 'movie' | 'series' | 'music';
 type Library = { id: string; name: string; kind: Kind; isDefault: boolean; works: number; folders?: { id: string; path: string }[] };
 const KINDS: [Kind, string][] = [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']];
+const NOUN: Record<Kind, string> = { movie: 'movies', series: 'TV shows', music: 'music' };
 const count = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 /** One folder of a library, with the libraries it could move to. */
 function FolderLine({ folder, library, others, done }: { folder: { id: string; path: string }; library: Library; others: Library[]; done: () => void }) {
   const id = useId();
   const [busy, setBusy] = useState(false);
+  const [to, setTo] = useState('');
   const move = async (libraryId: string) => {
     const to = others.find((l) => l.id === libraryId);
     if (!to) return;
@@ -23,6 +25,7 @@ function FolderLine({ folder, library, others, done }: { folder: { id: string; p
       done();
     } catch (e) {
       toast((e as Error).message);
+      done(); // the list may be out of date: a library removed elsewhere, say
     } finally {
       setBusy(false);
     }
@@ -33,10 +36,13 @@ function FolderLine({ folder, library, others, done }: { folder: { id: string; p
       {others.length > 0 && (
         <>
           <label className="sr-only" htmlFor={id}>Move {folder.path} from {library.name} to another library</label>
-          <select id={id} value="" disabled={busy} onChange={(e) => void move(e.target.value)}>
-            <option value="">Move to…</option>
-            {others.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-          </select>
+          <span className="library-move">
+            <select id={id} value={to} onChange={(e) => setTo(e.target.value)}>
+              <option value="">Move to…</option>
+              {others.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+            </select>
+            <button type="button" className="pill pill-glass pill-sm" disabled={!to || busy} onClick={() => void move(to)}>{busy ? 'Moving…' : 'Move'}</button>
+          </span>
         </>
       )}
     </li>
@@ -53,7 +59,9 @@ export function Libraries() {
   const loose = [{ label: 'Movies', href: '#/movies', n: movies.data?.total ?? 0 }, { label: 'TV', href: '#/tv', n: shows.data?.total ?? 0 }, { label: 'Music', href: '#/music', n: music.data?.total ?? 0 }].filter((x) => x.n > 0);
   const looseTotal = loose.reduce((n, x) => n + x.n, 0);
   const [open, setOpen] = useState<{ form: 'new' } | { form: 'rename' | 'folder'; id: string }>();
-  const done = () => { setOpen(undefined); reload(); void reloadLibrary(); };
+  const refresh = () => { reload(); void reloadLibrary(); };
+  const done = () => { setOpen(undefined); refresh(); };
+  const toggle = (form: 'rename' | 'folder', id: string) => setOpen(open && open.form === form && open.id === id ? undefined : { form, id });
 
   const remove = async (l: Library) => {
     if (!confirm(`Remove the library “${l.name}”? Its titles and files are not touched.`)) return;
@@ -81,7 +89,7 @@ export function Libraries() {
               { name: 'name', label: 'Name', placeholder: 'Family films', required: true },
               { name: 'kind', label: 'Holds', type: 'select', options: KINDS, hint: 'This cannot be changed later: a library’s folders are scanned as this kind.' },
             ]}
-            onSubmit={async (v) => { await api('/libraries', { json: { name: v.name, kind: v.kind || 'movie' } }); toast(`Added ${v.name}. Add a folder to it next.`); done(); }}
+            onSubmit={async (v) => { await api('/libraries', { json: { name: v.name!.trim(), kind: v.kind || 'movie' } }); toast(`Added ${v.name!.trim()}. Add a folder to it next.`); done(); }}
           />
         </div>
       )}
@@ -90,7 +98,7 @@ export function Libraries() {
         return (
           <div key={kind} className="settings-stack">
             <h4 className="settings-subhead">{label}</h4>
-            {libs.length === 0 ? <Empty>No {label.toLowerCase()} library yet. One is made when you add a folder of this kind.</Empty> : (
+            {libs.length === 0 ? <Empty>No {NOUN[kind]} library yet. One is made when you add a folder of this kind.</Empty> : (
               <ul className="rows">
                 {libs.map((l) => {
                   const folders = l.folders ?? [];
@@ -108,34 +116,36 @@ export function Libraries() {
                         </small>
                       </div>
                       <div className="row-actions">
-                        <button className="pill pill-glass pill-sm" aria-expanded={open?.form === 'folder' && open.id === l.id} onClick={() => setOpen({ form: 'folder', id: l.id })}>Add a folder</button>
-                        <button className="pill pill-glass pill-sm" aria-expanded={open?.form === 'rename' && open.id === l.id} onClick={() => setOpen({ form: 'rename', id: l.id })}>Rename</button>
+                        <button className="pill pill-glass pill-sm" aria-expanded={open?.form === 'folder' && open.id === l.id} onClick={() => toggle('folder', l.id)}>Add a folder</button>
+                        <button className="pill pill-glass pill-sm" aria-expanded={open?.form === 'rename' && open.id === l.id} onClick={() => toggle('rename', l.id)}>Rename</button>
                         {/* The server refuses to remove a library that still has folders, so say so instead of offering it. */}
                         {folders.length === 0 && <button className="pill pill-glass pill-sm pill-danger" onClick={() => void remove(l)}>Remove</button>}
                       </div>
                       {folders.length > 0 ? (
                         <ul className="library-folders" aria-label={`Folders in ${l.name}`}>
-                          {folders.map((f) => <FolderLine key={f.id} folder={f} library={l} others={others} done={done} />)}
+                          {folders.map((f) => <FolderLine key={f.id} folder={f} library={l} others={others} done={refresh} />)}
                         </ul>
                       ) : (
-                        <p className="settings-note library-folders">No folders yet, so nothing is scanned into this library.</p>
+                        <p className="settings-note library-wide">No folders yet, so nothing is scanned into this library.</p>
                       )}
-                      {folders.length > 0 && !l.isDefault && <p className="settings-note library-folders">To remove this library, move its folders to another one first.</p>}
+                      {folders.length > 0 && !l.isDefault && <p className="settings-note library-wide">To remove this library, move its folders to another one first.</p>}
                       {open && open.form !== 'new' && open.id === l.id && (
-                        <div className="settings-subcard library-folders">
+                        <div className="settings-subcard library-wide">
                           {open.form === 'rename' ? (
                             <Form
+                              key="rename"
                               submit="Rename"
                               onCancel={() => setOpen(undefined)}
                               initial={{ name: l.name }}
                               fields={[{ name: 'name', label: 'Name', required: true }]}
-                              onSubmit={async (v) => { await api(`/libraries/${l.id}`, { method: 'PATCH', json: { name: v.name } }); toast(`Renamed to ${v.name}.`); done(); }}
+                              onSubmit={async (v) => { await api(`/libraries/${l.id}`, { method: 'PATCH', json: { name: v.name!.trim() } }); toast(`Renamed to ${v.name!.trim()}.`); done(); }}
                             />
                           ) : (
                             <Form
+                              key="folder"
                               submit="Add folder"
                               onCancel={() => setOpen(undefined)}
-                              fields={[{ name: 'path', label: 'Folder', placeholder: '/media/family-films', required: true, mono: true, hint: `The full path as Muse 360 sees it. It is scanned as ${label.toLowerCase()} straight away.` }]}
+                              fields={[{ name: 'path', label: 'Folder', placeholder: '/media/family-films', required: true, mono: true, hint: `The full path as Muse 360 sees it. It is scanned as ${NOUN[kind]} straight away.` }]}
                               onSubmit={async (v) => { await api('/root-folders', { json: { path: v.path, kind, libraryId: l.id } }); toast(`Added ${v.path} to ${l.name}. Scanning it now.`); done(); }}
                             />
                           )}
