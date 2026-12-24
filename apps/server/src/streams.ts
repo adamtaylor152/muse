@@ -99,7 +99,7 @@ export function parseStreams(raw: FfprobeOutput): FileStream[] {
   return out;
 }
 
-const STREAM_COLS = `idx, kind, codec, profile, level, language, title, is_default as "isDefault", is_forced as "isForced",
+export const STREAM_COLS = `idx, kind, codec, profile, level, language, title, is_default as "isDefault", is_forced as "isForced",
   bit_rate::float8 as "bitRate", width, height, bit_depth as "bitDepth", frame_rate as "frameRate", pix_fmt as "pixFmt",
   color_transfer as "colorTransfer", color_primaries as "colorPrimaries", hdr, dv_profile as "dvProfile",
   channels, channel_layout as "channelLayout", sample_rate as "sampleRate", atmos, is_text as "isText",
