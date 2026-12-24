@@ -1,0 +1,162 @@
+import { useId, useState } from 'react';
+import { api, useApi } from '../api.ts';
+import { reloadLibrary, toast } from '../library.ts';
+import { Empty, Form, LoadError, Panel, StatusPill } from '../settings-primitives.tsx';
+
+// ---------- Libraries: named groups of folders of one kind ----------
+type Kind = 'movie' | 'series' | 'music';
+type Library = { id: string; name: string; kind: Kind; isDefault: boolean; works: number; folders?: { id: string; path: string }[] };
+const KINDS: [Kind, string][] = [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']];
+const count = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/** One folder of a library, with the libraries it could move to. */
+function FolderLine({ folder, library, others, done }: { folder: { id: string; path: string }; library: Library; others: Library[]; done: () => void }) {
+  const id = useId();
+  const [busy, setBusy] = useState(false);
+  const move = async (libraryId: string) => {
+    const to = others.find((l) => l.id === libraryId);
+    if (!to) return;
+    setBusy(true);
+    try {
+      await api(`/root-folders/${folder.id}`, { method: 'PATCH', json: { libraryId } });
+      toast(`Moved ${folder.path} to ${to.name}.`);
+      done();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <li className="library-folder">
+      <code>{folder.path}</code>
+      {others.length > 0 && (
+        <>
+          <label className="sr-only" htmlFor={id}>Move {folder.path} from {library.name} to another library</label>
+          <select id={id} value="" disabled={busy} onChange={(e) => void move(e.target.value)}>
+            <option value="">Move to…</option>
+            {others.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+          </select>
+        </>
+      )}
+    </li>
+  );
+}
+
+export function Libraries() {
+  const { data, error, reload } = useApi<Library[]>('/libraries', ['activity']);
+  // Titles with no folder belong to no library; the count comes from the same filter the library pages use.
+  const noFolder = (type: string) => `/library/page?type=${type}&rootFolderId=none&limit=1`;
+  const movies = useApi<{ total: number }>(noFolder('movie'), ['activity']);
+  const shows = useApi<{ total: number }>(noFolder('tv'), ['activity']);
+  const music = useApi<{ total: number }>(noFolder('music'), ['activity']);
+  const loose = [{ label: 'Movies', href: '#/movies', n: movies.data?.total ?? 0 }, { label: 'TV', href: '#/tv', n: shows.data?.total ?? 0 }, { label: 'Music', href: '#/music', n: music.data?.total ?? 0 }].filter((x) => x.n > 0);
+  const looseTotal = loose.reduce((n, x) => n + x.n, 0);
+  const [open, setOpen] = useState<{ form: 'new' } | { form: 'rename' | 'folder'; id: string }>();
+  const done = () => { setOpen(undefined); reload(); void reloadLibrary(); };
+
+  const remove = async (l: Library) => {
+    if (!confirm(`Remove the library “${l.name}”? Its titles and files are not touched.`)) return;
+    try {
+      await api(`/libraries/${l.id}`, { method: 'DELETE' });
+      toast(`Removed ${l.name}.`);
+      done();
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  };
+
+  return (
+    <Panel
+      title="Libraries" bare
+      actions={open?.form !== 'new' && <button className="pill pill-white" onClick={() => setOpen({ form: 'new' })}>Add a library</button>}
+    >
+      {open?.form === 'new' && (
+        <div className="settings-subcard">
+          <strong>Add a library</strong>
+          <Form
+            submit="Add library"
+            onCancel={() => setOpen(undefined)}
+            fields={[
+              { name: 'name', label: 'Name', placeholder: 'Family films', required: true },
+              { name: 'kind', label: 'Holds', type: 'select', options: KINDS, hint: 'This cannot be changed later: a library’s folders are scanned as this kind.' },
+            ]}
+            onSubmit={async (v) => { await api('/libraries', { json: { name: v.name, kind: v.kind || 'movie' } }); toast(`Added ${v.name}. Add a folder to it next.`); done(); }}
+          />
+        </div>
+      )}
+      {!data ? (error ? <LoadError what="your libraries" error={error} retry={reload} /> : null) : KINDS.map(([kind, label]) => {
+        const libs = data.filter((l) => l.kind === kind);
+        return (
+          <div key={kind} className="settings-stack">
+            <h4 className="settings-subhead">{label}</h4>
+            {libs.length === 0 ? <Empty>No {label.toLowerCase()} library yet. One is made when you add a folder of this kind.</Empty> : (
+              <ul className="rows">
+                {libs.map((l) => {
+                  const folders = l.folders ?? [];
+                  const others = libs.filter((o) => o.id !== l.id);
+                  return (
+                    <li key={l.id} className="row library-row">
+                      <div className="row-main">
+                        <span className="row-title">
+                          {l.name}
+                          {l.isDefault && <StatusPill tone="info">Default</StatusPill>}
+                        </span>
+                        <small className="muted">
+                          {count(l.works, 'title', 'titles')} in {count(folders.length, 'folder', 'folders')}
+                          {l.isDefault && '. Folders added without choosing a library go here.'}
+                        </small>
+                      </div>
+                      <div className="row-actions">
+                        <button className="pill pill-glass pill-sm" aria-expanded={open?.form === 'folder' && open.id === l.id} onClick={() => setOpen({ form: 'folder', id: l.id })}>Add a folder</button>
+                        <button className="pill pill-glass pill-sm" aria-expanded={open?.form === 'rename' && open.id === l.id} onClick={() => setOpen({ form: 'rename', id: l.id })}>Rename</button>
+                        {/* The server refuses to remove a library that still has folders, so say so instead of offering it. */}
+                        {folders.length === 0 && <button className="pill pill-glass pill-sm pill-danger" onClick={() => void remove(l)}>Remove</button>}
+                      </div>
+                      {folders.length > 0 ? (
+                        <ul className="library-folders" aria-label={`Folders in ${l.name}`}>
+                          {folders.map((f) => <FolderLine key={f.id} folder={f} library={l} others={others} done={done} />)}
+                        </ul>
+                      ) : (
+                        <p className="settings-note library-folders">No folders yet, so nothing is scanned into this library.</p>
+                      )}
+                      {folders.length > 0 && !l.isDefault && <p className="settings-note library-folders">To remove this library, move its folders to another one first.</p>}
+                      {open && open.form !== 'new' && open.id === l.id && (
+                        <div className="settings-subcard library-folders">
+                          {open.form === 'rename' ? (
+                            <Form
+                              submit="Rename"
+                              onCancel={() => setOpen(undefined)}
+                              initial={{ name: l.name }}
+                              fields={[{ name: 'name', label: 'Name', required: true }]}
+                              onSubmit={async (v) => { await api(`/libraries/${l.id}`, { method: 'PATCH', json: { name: v.name } }); toast(`Renamed to ${v.name}.`); done(); }}
+                            />
+                          ) : (
+                            <Form
+                              submit="Add folder"
+                              onCancel={() => setOpen(undefined)}
+                              fields={[{ name: 'path', label: 'Folder', placeholder: '/media/family-films', required: true, mono: true, hint: `The full path as Muse 360 sees it. It is scanned as ${label.toLowerCase()} straight away.` }]}
+                              onSubmit={async (v) => { await api('/root-folders', { json: { path: v.path, kind, libraryId: l.id } }); toast(`Added ${v.path} to ${l.name}. Scanning it now.`); done(); }}
+                            />
+                          )}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        );
+      })}
+      {looseTotal > 0 && (
+        <div className="callout callout-warn">
+          <p>
+            <strong>{count(looseTotal, 'title is', 'titles are')} in no library.</strong> A title joins a library through its folder, and {looseTotal === 1 ? 'this one has' : 'these have'} none yet.
+            Open {loose.map((x, i) => <span key={x.href}>{i > 0 && (i === loose.length - 1 ? ' or ' : ', ')}<a href={x.href}>{x.label}</a> ({x.n.toLocaleString()})</span>)}, filter by “No root folder”, select the titles and choose a folder for them.
+          </p>
+        </div>
+      )}
+    </Panel>
+  );
+}

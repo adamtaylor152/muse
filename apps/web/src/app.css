@@ -1378,6 +1378,12 @@ a.row-title:hover { text-decoration: underline; }
 .settings .switch input { flex: none; min-height: 0; height: 26px; align-self: center; }
 .settings .switch input:checked { box-shadow: none; }
 /* Advanced: closed by default, a plain disclosure rather than a card. */
+/* A library row: its folders sit under its name, each with where it could move to. */
+.settings .row.library-row { flex-wrap: wrap; }
+.library-folders { flex-basis: 100%; margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.library-folder { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; font-size: 13px; }
+.library-folder code { overflow-wrap: anywhere; color: var(--muted); }
+.library-folder select { width: auto; min-width: 150px; height: 34px; }
 /* "More" on a row: the actions used least, in a small menu under the button. */
 .row-more { position: relative; }
 .row-more > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; }
