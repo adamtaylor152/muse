@@ -7,13 +7,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { getSetting } from './jobs.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
-import { decidePlayback, type CapabilityProfile } from './playback-decision.ts';
+import { capToQuality, decidePlayback, type CapabilityProfile } from './playback-decision.ts';
 import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
 import { DEVICE, pickAudio, pickSubtitle, preferencesFor } from './playback-preferences.ts';
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
 import { isSealed, seal, unseal } from './secrets.ts';
-import { probeFileStreams, STREAM_COLS, type FileStream } from './streams.ts';
+import { keyframeIndexEnabled, probeFileStreams, STREAM_COLS, type FileStream } from './streams.ts';
 
 const VIDEO_MIME: Record<string, string> = {
   '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.mkv': 'video/x-matroska', '.webm': 'video/webm',
@@ -247,19 +247,23 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const preferences = await preferencesFor(db, req.user?.id, req.body.deviceId);
     // A track asked for outright decides. Otherwise decide as the file stands, then move to the preferred language
     // only if this client can play that track as it is and switch to it: a preference never makes a file need converting.
-    let decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted });
+    // Converting copies the picture only with a keyframe index to cut it by: there is one, or one is made on first play.
+    const canCopyVideo = keyframeIndexEnabled() || Boolean((await db.query(`select 1 from file_keyframes where file_id = $1`, [file.id])).rowCount);
+    let decision = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: wanted, canCopyVideo });
     const preferred = wanted == null ? pickAudio(streams, preferences) : null;
     if (preferred != null && preferred !== decision.audioStreamIndex && decision.audio.find((a) => a.index === preferred)?.selectable) {
-      const withPreferred = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: preferred });
+      const withPreferred = decidePlayback(file, streams, req.body.profile, { audioStreamIndex: preferred, canCopyVideo });
       if (withPreferred.reasons.length <= decision.reasons.length) decision = withPreferred;
     }
     const selected = { audioStreamIndex: decision.audioStreamIndex, subtitleStreamIndex: pickSubtitle(streams, preferences, decision.audioStreamIndex) };
     const [remote, kbps] = [isRemote(req), fileKbps(file)];
-    const policed = applyPolicy(decision, policyOf(req.user), { remote, kbps });
-    // The quality they chose for where they are. It never turns a file that plays into one that does not: a client
-    // that can get a converted stream asks for one at or below `maxKbps` when `over` is true.
+    const policy = policyOf(req.user);
+    let policed = applyPolicy(decision, policy, { remote, kbps });
+    // The quality they chose for where they are: a file above it is converted to fit. It never turns a file that plays
+    // into one that is refused (converting turned off for them), and a lower limit on their account comes first.
     const maxKbps = remote ? preferences.remoteQualityKbps : preferences.homeQualityKbps;
     const quality = { maxKbps, over: maxKbps != null && kbps != null && kbps > maxKbps };
+    if (quality.over && policy.transcode && !(remote && policy.maxRemoteBitrateKbps != null && policy.maxRemoteBitrateKbps <= maxKbps!)) policed = capToQuality(policed, maxKbps!, kbps);
     return { fileId: file.id, workId: file.workId, durationMs: file.durationMs, ...policed, selected, quality, preferences };
   });
 }

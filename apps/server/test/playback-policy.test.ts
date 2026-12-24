@@ -171,7 +171,7 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   await set(annId, { maxRemoteBitrateKbps: null, transcode: false });
   assert.equal((await call('POST', '/api/playback/decision', ann, { fileId, profile: chrome })).json().refusal, null);
   const needsWork = (await call('POST', '/api/playback/decision', ann, { fileId, profile: { ...chrome, containers: ['webm'] } })).json();
-  assert.deepEqual([needsWork.decision, /converting is turned off/.test(needsWork.refusal)], ['transcode', true]);
+  assert.deepEqual([needsWork.decision, /converting is turned off/.test(needsWork.refusal)], ['remux', true]);
   assert.deepEqual((await db.query(`select playback from app_user where id = $1`, [annId])).rows[0].playback, { play: true, remote: true, transcode: false }, 'a null limit is removed, not stored');
   await set(annId, { transcode: null });
   assert.deepEqual((await db.query(`select playback from app_user where id = $1`, [annId])).rows[0].playback, { play: true, remote: true }, 'null puts a rule back to its default');

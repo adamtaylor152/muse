@@ -8,7 +8,7 @@ import { BlockList, isIP } from 'node:net';
 import type { FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import type { User } from './auth.ts';
-import type { PlaybackDecision } from './playback-decision.ts';
+import { capBitrate, type PlaybackDecision } from './playback-decision.ts';
 
 export type PlaybackPolicy = {
   /** May play video and music at all. */
@@ -225,17 +225,14 @@ export type PolicedDecision = PlaybackDecision & {
  */
 export function applyPolicy(decision: PlaybackDecision, policy: PlaybackPolicy, ctx: { remote: boolean; kbps: number | null }): PolicedDecision {
   let d = decision;
-  if (ctx.remote && policy.maxRemoteBitrateKbps != null && (ctx.kbps == null || ctx.kbps > policy.maxRemoteBitrateKbps)) {
-    d = {
-      ...d, decision: 'transcode', needs: 'video',
-      reasons: [...d.reasons, {
-        code: 'bitrate-limit', needs: 'video',
-        message: ctx.kbps == null ? UNKNOWN_BITRATE
-          : `This plays at about ${mbps(ctx.kbps)}, over the ${mbps(policy.maxRemoteBitrateKbps)} limit on your account for watching away from home.`,
-      }],
-    };
+  if (ctx.remote && policy.maxRemoteBitrateKbps != null) {
+    d = capBitrate(d, policy.maxRemoteBitrateKbps, ctx.kbps, {
+      code: 'bitrate-limit',
+      message: ctx.kbps == null ? UNKNOWN_BITRATE
+        : `This plays at about ${mbps(ctx.kbps)}, over the ${mbps(policy.maxRemoteBitrateKbps)} limit on your account for watching away from home.`,
+    });
   }
-  const refusal = d.decision === 'transcode' && !policy.transcode
+  const refusal = d.decision !== 'direct play' && !policy.transcode
     ? 'This needs converting to play on this device, and converting is turned off for your account.'
     : null;
   return { ...d, refusal };

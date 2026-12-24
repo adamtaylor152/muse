@@ -19,20 +19,37 @@ export type CapabilityProfile = {
  * `remux` (new container, streams copied), `audio` (re-encode sound only) or `video` (re-encode the picture).
  */
 export type DecisionReason = {
-  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'bitrate-limit';
+  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'bitrate-limit' | 'quality';
   needs: 'remux' | 'audio' | 'video';
   streamIndex?: number;
   message: string;
 };
 
+/** What converting does to each stream: copied as it is, or re-encoded (the picture to H.264, the sound to stereo AAC). */
+export type Conversion = {
+  video: 'copy' | 'h264';
+  /** Null when the file has no sound. */
+  audio: 'copy' | 'aac' | null;
+  /** For a re-encoded picture: its height and the most it may use, in kbps. */
+  height: number | null;
+  videoKbps: number | null;
+};
+
 export type PlaybackDecision = {
-  decision: 'direct play' | 'transcode';
-  /** Empty for direct play. */
+  /**
+   * How the file reaches this client. `direct play`: as it is. `remux`: a new container, every stream copied.
+   * `transcode audio`: the picture copied, the sound re-encoded. `transcode`: the picture re-encoded.
+   */
+  decision: 'direct play' | 'remux' | 'transcode audio' | 'transcode';
+  /** Why it cannot direct play. Empty for direct play. */
   reasons: DecisionReason[];
   /** The cheapest change that would make it playable: null for direct play. */
   needs: 'remux' | 'audio' | 'video' | null;
+  /** What converting the file for this client does. Null for a file with no picture Muse can read. */
+  convert: Conversion | null;
   container: string;
   videoStreamIndex: number | null;
+  videoHeight: number | null;
   audioStreamIndex: number | null;
   /** Each audio track, and whether this client could play it as the file stands. */
   audio: { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean }[];
@@ -69,11 +86,45 @@ export function containerOf(path: string): string {
 
 const RANK = { remux: 1, audio: 2, video: 3 } as const;
 
+/** Codecs that can be copied into the stream Muse converts to (fragmented MP4) as they are. */
+const COPY_VIDEO = ['h264', 'hevc', 'av1'];
+const COPY_AUDIO = ['aac', 'ac3', 'eac3'];
+export const AUDIO_KBPS = 192;
+/** The picture height that suits a bitrate. */
+export const heightFor = (kbps: number) => (kbps >= 8000 ? 1080 : kbps >= 4000 ? 720 : kbps >= 2000 ? 480 : 360);
+
+// ponytail: a re-encoded picture is H.264 at 1080p or less, sound that cannot be copied becomes stereo AAC. HEVC out and 5.1 AAC when a client asks.
+const encodeAt = (sourceHeight: number | null, maxKbps: number | null) => {
+  const height = Math.min(sourceHeight ?? 1080, heightFor(maxKbps ?? 12_000));
+  return { video: 'h264' as const, height: height - (height % 2), videoKbps: Math.max(300, (maxKbps ?? 12_000) - AUDIO_KBPS) };
+};
+const named = (c: Conversion): PlaybackDecision['decision'] => (c.video === 'h264' ? 'transcode' : c.audio === 'aac' ? 'transcode audio' : 'remux');
+
+/**
+ * Holds a decision to a bitrate: a file above `maxKbps` (or of unknown bitrate) has its picture re-encoded to fit,
+ * for the reason given. A decision that already re-encodes is re-encoded smaller.
+ */
+export function capBitrate<D extends PlaybackDecision>(d: D, maxKbps: number, fileKbps: number | null, reason: Pick<DecisionReason, 'code' | 'message'>): D {
+  const smaller = d.convert && { ...d.convert, ...encodeAt(d.videoHeight, maxKbps) };
+  // Under the limit as it stands: nothing changes, except that a picture re-encoded for another reason is kept under it too.
+  if (fileKbps != null && fileKbps <= maxKbps) return d.convert?.video === 'h264' ? { ...d, convert: smaller } : d;
+  return { ...d, decision: 'transcode', needs: 'video', reasons: [...d.reasons, { ...reason, needs: 'video' }], convert: smaller };
+}
+
+const mbps = (kbps: number) => `${(kbps / 1000).toFixed(kbps < 10_000 ? 1 : 0)} Mbps`;
+/** The same for a quality the viewer chose themselves. */
+export const capToQuality = <D extends PlaybackDecision>(d: D, maxKbps: number, fileKbps: number | null): D => capBitrate(d, maxKbps, fileKbps, {
+  code: 'quality',
+  message: fileKbps == null ? `Muse has not measured this file yet, so it is converted to the ${mbps(maxKbps)} chosen for this device.`
+    : `This plays at about ${mbps(fileKbps)}, more than the ${mbps(maxKbps)} chosen for this device.`,
+});
+
 /**
  * Decides for one file. `audioStreamIndex` is the track the viewer asked for; without it, the track the client would
  * play on its own (the default one if it can switch tracks, else the first). With no stream rows the file could not be read, and the honest answer is that Muse does not know.
+ * `canCopyVideo: false` says the file has no keyframe index to cut a copied picture by, so converting re-encodes it.
  */
-export function decidePlayback(file: { path: string }, streams: FileStream[], profile: CapabilityProfile, opts: { audioStreamIndex?: number | null } = {}): PlaybackDecision {
+export function decidePlayback(file: { path: string }, streams: FileStream[], profile: CapabilityProfile, opts: { audioStreamIndex?: number | null; canCopyVideo?: boolean } = {}): PlaybackDecision {
   const container = containerOf(file.path);
   const reasons: DecisionReason[] = [];
   const video = streams.find((s) => s.kind === 'video') ?? null;
@@ -116,12 +167,20 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
   }
 
   const needs = reasons.reduce<PlaybackDecision['needs']>((worst, r) => (!worst || RANK[r.needs] > RANK[worst] ? r.needs : worst), null);
+  // What converting does: copy what this client can play and the stream can carry, re-encode the rest.
+  const copyVideo = video && needs !== 'video' && opts.canCopyVideo !== false && COPY_VIDEO.includes(video.codec ?? '');
+  const copyAudio = audio && !reasons.some((r) => r.needs === 'audio') && COPY_AUDIO.includes(audio.codec ?? '') && audioOk(audio);
+  const convert: Conversion | null = video
+    ? { ...(copyVideo ? { video: 'copy', height: null, videoKbps: null } : encodeAt(video.height, null)), audio: audio ? (copyAudio ? 'copy' : 'aac') : null }
+    : null;
   return {
-    decision: reasons.length ? 'transcode' : 'direct play',
+    decision: !reasons.length ? 'direct play' : convert ? named(convert) : 'transcode',
     reasons,
     needs,
+    convert,
     container,
     videoStreamIndex: video?.idx ?? null,
+    videoHeight: video?.height ?? null,
     audioStreamIndex: audio?.idx ?? null,
     audio: audios.map((s) => ({
       index: s.idx, codec: s.codec, language: s.language, title: s.title, channels: s.channels, isDefault: s.isDefault,

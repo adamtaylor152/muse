@@ -11,8 +11,8 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
-import type { CapabilityProfile } from '../src/playback-decision.ts';
-import { createTranscoder, evenSegments, ffmpegArgs, heightFor, keyframeSegments, playlist, type TranscodePlan } from '../src/transcode.ts';
+import { heightFor, type CapabilityProfile } from '../src/playback-decision.ts';
+import { createTranscoder, evenSegments, ffmpegArgs, keyframeSegments, playlist, type TranscodePlan } from '../src/transcode.ts';
 import { skip as noDb, testDb } from './db.ts';
 
 const run = promisify(execFile);
@@ -158,6 +158,44 @@ test('a re-encoded picture: equal segments, H.264 at the height asked for, in st
   await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
 });
 
+test('a playback session records how and why its stream is converted, and the stream ends with the session', { skip }, async () => {
+  const t = (await begin(copied)).json() as { id: string; playlist: string; decision: string; reasons: { code: string }[] };
+  assert.deepEqual([t.decision, t.reasons.map((r) => r.code)], ['transcode audio', ['container', 'audio-codec']]);
+  const start = (who: string, body: object) => call('POST', '/api/playback/sessions', who, { fileId: copied, ...body });
+  assert.equal((await start('ben', { transcodeId: t.id })).json().code, 'transcode-gone', 'someone else’s stream');
+  assert.equal((await call('POST', '/api/playback/sessions', 'ana', { fileId: encoded, transcodeId: t.id })).statusCode, 404, 'a stream of another file');
+  // What the client says about the decision does not matter: the stream knows.
+  const s = (await start('ana', { transcodeId: t.id, decision: 'direct play' })).json();
+  assert.deepEqual([s.decision, s.decisionReasons], ['direct stream', ['container', 'audio-codec']]);
+  const { rows: [event] } = await db.query(`select decision from play_event where session = $1 order by at desc limit 1`, [s.id]);
+  assert.equal(event.decision, 'direct stream', 'and so do history and stats');
+
+  // A change of quality: a new stream, the same session.
+  await db.query(`update file set size = 10000000 where id = $1`, [copied]); // 4 Mbps
+  const low = (await begin(copied, 'ana', { maxKbps: 700 })).json() as { id: string; decision: string; reasons: { code: string }[] };
+  assert.deepEqual([low.decision, low.reasons.map((r) => r.code)], ['transcode', ['container', 'audio-codec', 'quality']]);
+  await db.query(`update file set size = 1000 where id = $1`, [copied]);
+  const moved = (await call('POST', `/api/playback/sessions/${s.id}/progress`, 'ana', { positionMs: 1000, transcodeId: low.id })).json();
+  assert.deepEqual([moved.decision, moved.decisionReasons], ['transcode', ['container', 'audio-codec', 'quality']]);
+  assert.equal((await call('POST', `/api/playback/sessions/${s.id}/progress`, 'ben', { positionMs: 1000, transcodeId: low.id })).statusCode, 404);
+  const direct = (await call('POST', `/api/playback/sessions/${s.id}/progress`, 'ana', { positionMs: 2000, decision: 'direct play' })).json();
+  assert.deepEqual([direct.decision, direct.decisionReasons], ['direct play', []]);
+
+  // The session ends (the viewer, an admin or a rule stopped it): its streams end with it.
+  assert.equal((await call('GET', `/api/video/transcodes/${low.id}/0.m4s`, 'ana')).statusCode, 200);
+  await call('POST', `/api/playback/sessions/${s.id}/stop`, 'ana');
+  for (const id of [t.id, low.id]) assert.equal((await call('GET', `/api/video/transcodes/${id}/index.m3u8`, 'ana')).json().code, 'transcode-gone');
+
+  // A stream no session plays gives out a player's first buffer and no more, so the stream limit cannot be sidestepped.
+  const free = (await begin(copied)).json() as { id: string };
+  for (let i = 0; i < 12; i++) assert.equal((await call('GET', `/api/video/transcodes/${free.id}/0.m4s`, 'ana')).statusCode, 200);
+  const held = await call('GET', `/api/video/transcodes/${free.id}/0.m4s`, 'ana');
+  assert.deepEqual([held.statusCode, held.json().code], [409, 'no-session']);
+  assert.equal((await start('ana', { transcodeId: free.id })).statusCode, 201);
+  assert.equal((await call('GET', `/api/video/transcodes/${free.id}/0.m4s`, 'ana')).statusCode, 200);
+  await call('DELETE', `/api/video/transcodes/${free.id}`, 'ana');
+});
+
 test('who may convert: the person it was started for, while their rules and access allow it, up to the server’s limit', { skip }, async () => {
   assert.equal((await call('POST', '/api/video/transcodes', undefined, { fileId: copied, profile: chrome })).statusCode, 401);
   assert.equal((await begin(crypto.randomUUID())).statusCode, 404);
@@ -181,7 +219,9 @@ test('who may convert: the person it was started for, while their rules and acce
   const busy = await begin(encoded, 'ben');
   assert.deepEqual([busy.statusCode, busy.json().code], [503, 'transcode-busy']);
   await db.query(`update setting set value = '{"maxConcurrent":2}' where key = 'transcoder'`);
-  const bens = (await begin(encoded, 'ben')).json() as { id: string; playlist: string };
+  const bensMade = await begin(encoded, 'ben');
+  assert.equal(bensMade.statusCode, 201, bensMade.body);
+  const bens = bensMade.json() as { id: string; playlist: string };
 
   // Converting turned off for a person: no new stream, and the one they have ends.
   await db.query(`update app_user set playback = '{"transcode":false}' where id = $1`, [users.ben!.id]);
