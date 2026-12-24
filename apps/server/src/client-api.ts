@@ -226,7 +226,7 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       payload: { fileId: target.file.id, profile, ...tracks, ...(deviceId ? { deviceId } : {}) },
     });
     if (answer.statusCode !== 200) return reply.code(answer.statusCode).send(answer.json());
-    const decision = answer.json() as { decision: string; reasons: DecisionReason[]; refusal?: string | null; convert?: object | null; bitrateKbps?: number | null; canEncode?: boolean; mayConvert?: boolean };
+    const decision = answer.json() as { decision: string; reasons: DecisionReason[]; refusal?: string | null; convert?: object | null; bitrateKbps?: number | null; canEncode?: boolean; mayConvert?: boolean; selected?: { audioStreamIndex: number | null }; quality?: { maxKbps: number | null; over: boolean } };
     const startPositionMs = target.watched ? 0 : target.positionMs;
     const base = { ...what, fileId: target.file.id, durationMs: target.file.durationMs, startPositionMs, decision };
     if (decision.refusal) return { ...base, playable: false, reason: 'refused', message: decision.refusal };
@@ -236,12 +236,16 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     // A converted stream when the decision says the file is converted for this client (it cannot play it as it is, or
     // the person's saved quality is below it), or when this request asks for a quality below the file's.
     const lower = maxKbps != null && decision.bitrateKbps != null && decision.bitrateKbps > maxKbps && !!decision.canEncode && !!decision.mayConvert;
+    // What the decision settled on goes to the stream, which knows nothing of saved choices: the quality this person
+    // saved for where they are (when the request names none), and the audio track they prefer (when it names none).
+    const quality = maxKbps ?? (decision.quality?.over ? decision.quality.maxKbps : null);
+    const audio = audioStreamIndex !== undefined ? audioStreamIndex : decision.selected?.audioStreamIndex;
     // (`convert` alone says what converting would do, and is there for a file that direct plays too.)
     if ((decision.decision !== 'direct play' && decision.convert) || lower) {
       // Started by the one route that starts them, as this same caller: its rules, its limit on how many run at once.
       const made = await app.inject({
         method: 'POST', url: '/api/video/transcodes', headers: forward, remoteAddress: req.ip || '0.0.0.0',
-        payload: { fileId: target.file.id, profile, ...tracks, ...(maxKbps != null ? { maxKbps } : {}), startMs: req.body.startMs ?? startPositionMs },
+        payload: { fileId: target.file.id, profile, ...tracks, ...(audio != null ? { audioStreamIndex: audio } : {}), ...(quality != null ? { maxKbps: quality } : {}), startMs: req.body.startMs ?? startPositionMs },
       });
       if (made.statusCode === 201) {
         const t = made.json() as { id: string; video: string; audio: string | null; height: number | null; videoKbps: number | null; audioStreamIndex: number | null; burnSubtitleStreamIndex: number | null; decision: string };
@@ -257,8 +261,8 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       // No room to convert right now, or nothing Muse can make for this client. A file that plays as it is still plays.
       if (!asItIs) {
         if (made.statusCode === 409) return { ...base, playable: false, reason: 'needs-converting', message: (made.json() as { error?: string }).error ?? 'This device cannot play this file, and Muse cannot convert it for this device.' };
-        const retry = made.headers['retry-after'];
-        return reply.code(made.statusCode).headers(retry ? { 'retry-after': retry } : {}).send(made.json());
+        // Every converting slot taken: say when to ask again. Anything else is passed on as it came.
+        return reply.code(made.statusCode).headers(made.statusCode === 503 ? { 'retry-after': String(made.headers['retry-after'] ?? 5) } : {}).send(made.json());
       }
     }
     if (!asItIs) return { ...base, playable: false, reason: 'needs-converting', message: decision.reasons.find((r) => r.code === 'client' || r.code === 'dolby-vision')?.message ?? 'This device cannot play this file, and Muse cannot convert it for this device.' };

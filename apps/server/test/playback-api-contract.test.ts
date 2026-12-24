@@ -307,7 +307,21 @@ test('a client that cannot play a file as it is gets a converted stream: start, 
   assert.ok(direct.decision.bitrateKbps > 200, `the pattern is ${direct.decision.bitrateKbps} kbps`);
   const less = await post('/api/v1/playback/plan', { titleId: oldSound, profile: plays, maxKbps: 200 });
   assert.deepEqual([less.stream.type, less.stream.how, less.stream.video], ['hls', 'transcode', 'h264']);
+  assert.ok(less.stream.videoKbps <= 300, 'the picture is made at the lowest bitrate there is');
+  // Somebody else's stream is not there for the asking: the same answer as one that never was.
+  await db.query(`insert into app_user (username, password_hash, roles) values ('visitor', $1, '{request}')`, [await hashPassword('a password')]);
+  const visitor = String((await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'visitor', password: 'a password' } })).headers['set-cookie']).split(';')[0]!;
+  assert.equal((await app.inject({ url: less.stream.url, headers: { cookie: visitor } })).statusCode, 404);
+  assert.equal((await app.inject({ method: 'DELETE', url: less.stream.stopUrl, headers: { cookie: visitor } })).statusCode, 404);
   await app.inject({ method: 'DELETE', url: less.stream.stopUrl, headers: tv });
+
+  // ----- the quality the person saved is the quality of the stream, with nothing asked for in the plan -----
+  assert.equal((await app.inject({ method: 'PATCH', url: '/api/v1/me/playback-preferences', headers: tv, payload: { homeQualityKbps: 200, remoteQualityKbps: 200 } })).statusCode, 200);
+  const saved = await post('/api/v1/playback/plan', { titleId: oldSound, profile: plays });
+  assert.deepEqual([saved.stream.type, saved.stream.how, saved.stream.video], ['hls', 'transcode', 'h264'], 'not a copy at the full bitrate');
+  assert.ok(saved.stream.videoKbps <= 300, `made at ${saved.stream.videoKbps} kbps`);
+  await app.inject({ method: 'DELETE', url: saved.stream.stopUrl, headers: tv });
+  await app.inject({ method: 'PATCH', url: '/api/v1/me/playback-preferences', headers: tv, payload: { homeQualityKbps: null, remoteQualityKbps: null } });
 
   // ----- converting turned off for the person: the plan says so in words and gives no address -----
   await db.query(`update app_user set playback = '{"transcode": false}' where username = 'couch'`);
