@@ -43,9 +43,9 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     name: '4K remux with HDR',
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
-    tagline: 'Untouched 4K disc copies with lossless sound. The largest files.',
-    description: 'Prefers untouched 4K disc copies with Dolby Vision that falls back to HDR10 and lossless Dolby TrueHD Atmos or DTS-HD MA sound. Blocks 3D, upscaled video and raw disc images.',
-    highlights: ['4K remux, then Blu-ray', 'Lossless Atmos or DTS-HD MA', 'Dolby Vision only with HDR10', 'Blocks 3D and upscales'],
+    tagline: 'Untouched 4K disc copies with lossless audio. The largest files.',
+    description: 'Prefers untouched 4K disc copies with Dolby Vision that falls back to HDR10 and lossless Dolby TrueHD Atmos or DTS-HD MA audio. Blocks 3D, upscaled video and raw disc images.',
+    highlights: ['4K remux or Blu-ray', 'Lossless Atmos or DTS-HD MA', 'Dolby Vision only with HDR10', 'Blocks 3D and upscales'],
     target: {
       name: '4K remux with HDR',
       kind: 'video',
@@ -62,7 +62,7 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
       customRules: [
         ...COMMON_VIDEO_TRAP_RULES,
         { pattern: '\\bIMAX(?:[\\s._-]?Enhanced)?\\b', rule: 'prefer', label: 'Prefer IMAX Enhanced' },
-        { pattern: '\\bHybrid\\b', rule: 'prefer', label: 'Prefer Dolby Vision with HDR10' },
+        { pattern: '\\bHybrid\\b', rule: 'prefer', label: 'Prefer hybrid releases (Dolby Vision and HDR10)' },
       ],
     },
   },
@@ -72,8 +72,8 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
     tagline: '4K HDR from streaming services, without the size of a remux.',
-    description: 'Prefers 4K releases taken from streaming services and 4K Blu-ray encodes, with Dolby Digital Plus Atmos or TrueHD sound. Turns down remuxes and Dolby Vision releases that have no HDR10 to fall back to.',
-    highlights: ['4K streaming or Blu-ray', 'Major streaming services', 'No remux-sized files', 'Blocks 3D and Dolby Vision only'],
+    description: 'Prefers 4K releases taken from streaming services and 4K Blu-ray encodes, with Dolby Digital Plus Atmos or TrueHD audio. Blocks remuxes and Dolby Vision releases with no HDR10 fallback.',
+    highlights: ['4K streaming or Blu-ray', 'Major streaming services', 'No remux-sized files', 'Blocks 3D and Dolby Vision without HDR10'],
     target: {
       name: '4K streaming quality',
       kind: 'video',
@@ -100,8 +100,8 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     version: BUILTIN_PACKS_VERSION,
     category: 'movies-tv',
     tagline: '1080p that plays directly on every TV and phone.',
-    description: 'Balances picture quality and disk space: 1080p releases from streaming services and Blu-ray, with sound most players handle without converting. Blocks low-quality sources and raw disc images.',
-    highlights: ['1080p streaming or Blu-ray', 'Sound that plays directly', 'Major streaming services', 'Blocks low-quality sources'],
+    description: 'Balances picture quality and disk space: 1080p releases from streaming services and Blu-ray, with audio most players handle without converting. Blocks low-quality sources and raw disc images.',
+    highlights: ['1080p streaming or Blu-ray', 'Audio that plays directly', 'Major streaming services', 'Blocks low-quality sources'],
     target: {
       name: '1080p streaming and Blu-ray',
       kind: 'video',
@@ -123,9 +123,9 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     name: 'Anime with dual audio',
     version: BUILTIN_PACKS_VERSION,
     category: 'anime',
-    tagline: 'Anime with both Japanese and dubbed sound, and no burned-in subtitles.',
+    tagline: 'Anime that prefers Japanese plus a dub, and blocks burned-in subtitles.',
     description: 'For anime libraries: prefers releases with both the original Japanese and a dubbed track, and uncensored ones. Blocks burned-in subtitles and avoids dub-only releases.',
-    highlights: ['Japanese and dubbed sound', 'Prefers uncensored', 'Blocks burned-in subtitles', 'Avoids dub-only'],
+    highlights: ['Prefers Japanese and dubbed audio', 'Prefers uncensored', 'Blocks burned-in subtitles', 'Avoids dub-only'],
     target: {
       name: 'Anime with dual audio',
       kind: 'video',
@@ -151,8 +151,8 @@ export const BUILTIN_QUALITY_PACKS: readonly QualityPack[] = [
     version: BUILTIN_PACKS_VERSION,
     category: 'music',
     tagline: 'Lossless music only, hi-res first.',
-    description: 'Accepts only lossless releases from digital or CD sources (24-bit FLAC, FLAC, ALAC or WAV), so MP3, AAC and Opus never qualify. Avoids vinyl rips and blocks bootlegs.',
-    highlights: ['FLAC, ALAC or WAV only', '24-bit hi-res first', 'Blocks lossy formats', 'Avoids bootlegs'],
+    description: 'Accepts only lossless releases (FLAC, including 24-bit, ALAC or WAV), so MP3, AAC and Opus never qualify. Prefers digital and CD sources, avoids vinyl rips and blocks bootlegs.',
+    highlights: ['FLAC, ALAC or WAV only', '24-bit hi-res first', 'Blocks lossy formats', 'Blocks bootlegs'],
     target: {
       name: 'Lossless and hi-res music',
       kind: 'music',
@@ -177,7 +177,13 @@ const VALID_CRITERIA = new Set<string>(DEFAULT_ORDER);
 const VALID_CATEGORIES = new Set(['movies-tv', 'anime', 'music']);
 
 /** Validates and normalizes a remote Aggregator pack so malformed entries cannot break UI or quality evaluation. */
-function normalizePack(raw: unknown, fallbackVersion: string): QualityPack | null {
+/** A rule keeps the aggregator's pattern and verdict; its label is Muse's wherever Muse ships a rule with the same pattern. */
+function ownWords(theirs: QualityTarget, ours: QualityTarget): QualityTarget {
+  const label = new Map((ours.customRules ?? []).map((r) => [r.pattern, r.label]));
+  return { ...theirs, name: ours.name, ...(theirs.customRules ? { customRules: theirs.customRules.map((r) => ({ ...r, label: label.get(r.pattern) ?? r.label })) } : {}) };
+}
+
+export function normalizePack(raw: unknown, fallbackVersion: string): QualityPack | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== 'string' || !r.id.trim() || typeof r.name !== 'string' || !r.name.trim()) return null;
@@ -207,14 +213,14 @@ function normalizePack(raw: unknown, fallbackVersion: string): QualityPack | nul
   const id = r.id.trim();
   const own = BUILTIN_QUALITY_PACKS.find((p) => p.id === id);
   return {
-    id: r.id.trim(),
+    id,
     name: own?.name ?? r.name.trim(),
     version,
     category,
     tagline: own?.tagline ?? (typeof r.tagline === 'string' ? r.tagline : ''),
     description: own?.description ?? (typeof r.description === 'string' ? r.description : ''),
     highlights: own?.highlights ?? highlights,
-    target: { ...(t as QualityTarget), ...(own ? { name: own.target.name } : {}) },
+    target: own ? ownWords(t as QualityTarget, own.target) : (t as QualityTarget),
   };
 }
 

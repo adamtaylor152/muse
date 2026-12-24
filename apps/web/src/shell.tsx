@@ -662,14 +662,14 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
 
   const runTask = (kind: string) => async () => {
     await api(`/system/tasks/${encodeURIComponent(kind)}/run`, { method: 'POST' });
-    toast('Started. It runs in the background.');
+    toast('Queued. It runs in the background.');
   };
   const adminActions: PaletteEntry[] = admin ? [
-    { kind: 'action', id: 'act-rss', label: 'Check for new releases now', sub: 'Run background task', run: runTask('rss-sync') },
+    { kind: 'action', id: 'act-rss', label: 'Check indexers for new releases now', sub: 'Run background task', run: runTask('rss-sync') },
     { kind: 'action', id: 'act-scan', label: 'Scan all library folders', sub: 'Run background task', run: runTask('scan-all') },
     { kind: 'action', id: 'act-media', label: 'Sync with Plex, Jellyfin and Emby', sub: 'Run background task', run: runTask('media-sync') },
     { kind: 'action', id: 'act-subs', label: 'Download missing subtitles', sub: 'Run background task', run: runTask('fetch-subtitles') },
-    { kind: 'action', id: 'act-franchises', label: 'Check franchises for new films', sub: 'Run background task', run: runTask('sync-franchises') },
+    { kind: 'action', id: 'act-franchises', label: 'Check franchises for new movies', sub: 'Run background task', run: runTask('sync-franchises') },
   ] : [];
 
   const playerActions: PaletteEntry[] = playingTrack ? [

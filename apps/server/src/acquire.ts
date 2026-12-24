@@ -2691,7 +2691,7 @@ export const NAMING_PRESETS: Record<string, { label: string; description: string
   },
   muse: {
     label: 'Names with a Muse id',
-    description: 'Adds the Muse id to each folder and file, so Muse always knows which title a file belongs to, even after a rename.',
+    description: 'Adds the Muse id to each folder and file, so Muse always knows which title a file belongs to, even if the title or year in the name changes.',
     format: {
       movieFolder: '{title} ({year}) {muse-{museId}}',
       movieFile: '{title} ({year}) {muse-{museId}} [{quality}]',
@@ -2705,7 +2705,7 @@ export const NAMING_PRESETS: Record<string, { label: string; description: string
   },
   mediainfo: {
     label: 'Names with full media details',
-    description: 'Adds the resolution, HDR, video and sound formats, channels, edition and release group to the file name.',
+    description: 'Adds the quality, video and audio formats, channels, edition and release group to the file name.',
     format: {
       movieFolder: '{title} ({year}) {tmdb-{tmdbId}}',
       movieFile: '{title} ({year}) {edition-{edition}} [{quality} {videoCodec} {audioCodec} {audioChannels}]-{releaseGroup}',
