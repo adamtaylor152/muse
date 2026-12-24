@@ -5,7 +5,7 @@ import { fromArrProfile, parseMusic, preset, PRESETS, testTarget, type ArrCustom
 import { parse } from '@muse/parser';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { addToBlocklist, applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, removeFromClient, DEFAULT_NAMING, downloadRemotePath, findPreviewReleases, findReleases, grab, grabPendingNow, indexerFor, invalidateDownloadClientCache, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, qualityLabel, queueSnapshot, renamePlan, type Decision, type IntegrationRow, type NamingFormat, type PathMapping, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
+import { addToBlocklist, applyDownloadThrottle, applyLibraryRename, applyRename, autoMatchCategories, cancelPending, canSafelyDeleteDownloadData, clientFor, removeFromClient, DEFAULT_NAMING, downloadRemotePath, effectiveRemoveCompleted, findPreviewReleases, findReleases, grab, grabPendingNow, indexerFor, invalidateDownloadClientCache, libraryRenamePlan, localPath, NAMING_PRESETS, notifyHook, pathMappings, previewNaming, pushRelease, qualityLabel, queueSnapshot, renamePlan, type Decision, type IntegrationRow, type NamingFormat, type PathMapping, type PushReleaseInput, type StreamThrottleState, unitsFor as unitsForSeason } from './acquire.ts';
 import { getDownloadsOverview, importTrackedDownload, syncTrackedDownloads } from './tracked-downloads.ts';
 import { can } from './auth.ts';
 import { recordIndexerOutcome, resetIndexerHealth } from './indexer-health.ts';
@@ -107,7 +107,11 @@ function integrationRoutes(app: FastifyInstance, db: pg.Pool, table: 'indexer' |
     return (await db.query(`select ${cols} from ${table} order by name`)).rows.map((r) => ({
       ...r,
       settings: redactIntegrationUrls(redact(r.settings) as Record<string, unknown>),
-      options: redactIntegrationUrls({ ...defaults, ...r.options }),
+      options: redactIntegrationUrls(
+        table === 'download_client'
+          ? { ...defaults, ...r.options, removeCompleted: effectiveRemoveCompleted(r) }
+          : { ...defaults, ...r.options },
+      ),
     }));
   });
 

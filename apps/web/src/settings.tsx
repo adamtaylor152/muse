@@ -1449,6 +1449,12 @@ const CLIENT_OPTION_FIELDS: Field[] = [
   { name: 'removeCompleted', label: 'Remove downloads once imported and done seeding', type: 'checkbox', hint: 'Also deletes the downloaded files; the library copy stays.' },
 ];
 
+const USENET_CLIENT_OPTION_FIELDS: Field[] = [
+  { name: 'priority', label: 'Priority', type: 'number', hint: '1 is tried first among clients for the same kind of download (1–50).' },
+  { name: 'addPaused', label: 'Add downloads paused', type: 'checkbox' },
+  { name: 'removeCompleted', label: 'Remove completed jobs from history after import', type: 'checkbox', hint: 'Keeps SABnzbd/NZBGet history clean once Muse imports the files.' },
+];
+
 const CLIENTS: [string, string, 'user' | 'key' | 'password', string][] = [
   ['qbittorrent', 'qBittorrent', 'user', 'http://192.168.1.10:8080'],
   ['transmission', 'Transmission', 'user', 'http://192.168.1.10:9091'],
@@ -1511,7 +1517,12 @@ function Clients() {
         healthById={healthById}
         onMapped={refreshHealthAndMappings}
         resetCacheKey={mappingRefreshKey}
-        options={(r) => (r.implementation === 'slskd' ? CLIENT_OPTION_FIELDS.filter((f) => f.name !== 'addPaused') : CLIENT_OPTION_FIELDS)}
+        options={(r) => {
+          const impl = r.implementation.toLowerCase();
+          if (impl === 'slskd') return CLIENT_OPTION_FIELDS.filter((f) => f.name !== 'addPaused');
+          if (impl === 'sabnzbd' || impl === 'nzbget') return USENET_CLIENT_OPTION_FIELDS;
+          return CLIENT_OPTION_FIELDS;
+        }}
         editFields={(r) => {
           const mode = CLIENTS.find((c) => c[0] === r.implementation)?.[2] ?? 'user';
           const curCats = (r.options?.categories && typeof r.options.categories === 'object')

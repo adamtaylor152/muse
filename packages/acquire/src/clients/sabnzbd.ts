@@ -441,8 +441,14 @@ export class SabnzbdClient implements DownloadClient {
 
   async remove(id: string, deleteData: boolean): Promise<void> {
     const params = { name: 'delete', value: id, del_files: deleteData ? '1' : '0' };
-    const out = await this.api<{ nzo_ids?: string[] }>({ mode: 'queue', ...params });
-    if (out.nzo_ids?.includes(id)) return;
+    try {
+      const out = await this.api<{ nzo_ids?: string[] }>({ mode: 'queue', ...params });
+      if (out.nzo_ids?.includes(id)) return;
+    } catch (err) {
+      // Auth/transport errors should fail immediately; queue-delete returning status:false for a history ID falls through to history delete.
+      const msg = err instanceof Error ? err.message : '';
+      if (/api key|nzb key|can't reach|timed out/i.test(msg)) throw err;
+    }
     // archive=0 deletes for good; otherwise SABnzbd 4.3+ moves the job to its Archive.
     await this.api({ mode: 'history', ...params, ...(deleteData ? { archive: '0' } : {}) });
   }

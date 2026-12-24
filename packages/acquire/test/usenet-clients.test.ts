@@ -160,6 +160,27 @@ test('SABnzbd: paused jobs with a bad-release label fail with the label; deletin
   assert.deepEqual(calls.filter((c) => c.name === 'speedlimit').map((c) => c.value), ['300K', '5000K']);
 });
 
+test('SABnzbd: remove() falls through to history delete when queue delete returns status:false, but surfaces auth errors', async () => {
+  const calls: Record<string, string>[] = [];
+  const stub = stubFetch((req) => {
+    const p = Object.fromEntries(new URL(req.url).searchParams);
+    calls.push(p);
+    if (p.mode === 'queue' && p.name === 'delete') return json({ status: false, error: 'Job not in queue' });
+    if (p.mode === 'history' && p.name === 'delete') return json({ status: true });
+    return json({ status: true });
+  });
+  const sab = new SabnzbdClient({ url: 'http://sab:8080', apiKey: 'k', fetch: stub.fetch });
+  await sab.remove('SABnzbd_nzo_done1', false);
+  assert.deepEqual(calls.map((c) => c.mode), ['queue', 'history']);
+  assert.equal(calls[1]!.value, 'SABnzbd_nzo_done1');
+
+  const badAuth = stubFetch(() => json({ status: false, error: 'API Key Incorrect' }));
+  await assert.rejects(
+    () => new SabnzbdClient({ url: 'http://sab:8080', apiKey: 'bad', fetch: badAuth.fetch }).remove('h1', false),
+    /API key rejected/,
+  );
+});
+
 test('NZBGet: good duplicates are not failures, skipped URL fetches fail, progress ignores paused pars, throttle restores', async () => {
   const rates: number[] = [];
   const stub = stubFetch(async (req) => {

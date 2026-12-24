@@ -536,9 +536,18 @@ export class NewznabIndexer {
   async search(query: SearchQuery): Promise<IndexerRelease[]> {
     const caps = await this.caps();
     const params = this.buildSearchParams(query, caps);
-    const primary = parseReleases(await this.get(params), this.protocol, this.name);
-    // Sonarr/Radarr parity: when an ID-based search returns 0 results, fall back to a text query if a title was provided.
     const usedId = Boolean(params.tvdbid || params.tmdbid || params.imdbid);
+    let primary: IndexerRelease[];
+    try {
+      primary = parseReleases(await this.get(params), this.protocol, this.name);
+    } catch (err) {
+      if (err instanceof IndexerError && err.kind === 'param' && usedId && query.q?.trim()) {
+        primary = [];
+      } else {
+        throw err;
+      }
+    }
+    // Sonarr/Radarr parity: when an ID-based search returns 0 results (or a param error), fall back to a text query if a title was provided.
     if (primary.length === 0 && usedId && query.q?.trim()) {
       const textParams = this.buildSearchParams(query, caps, { forceText: true });
       if (textParams.q) {

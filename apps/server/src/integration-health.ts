@@ -397,6 +397,7 @@ export async function checkClientDirectories(
       });
     }
 
+    const isUsenetClient = ['sabnzbd', 'nzbget'].includes(clientRow.implementation.toLowerCase());
     let hardlinkStatus: DirectoryCheck['hardlinkStatus'] = 'unknown';
     if (dev !== null && existingRoots.length > 0) {
       const diffRoots = existingRoots.filter((r) => r.dev !== dev);
@@ -404,20 +405,23 @@ export async function checkClientDirectories(
         hardlinkStatus = 'same-filesystem';
       } else {
         hardlinkStatus = 'different-filesystem';
-        diagnostics.push({
-          code: 'download-dir-cross-fs',
-          severity: hardlinkOnly ? 'error' : 'warning',
-          title: hardlinkOnly
-            ? `Hardlink-only mode will fail for ${clientRow.name}`
-            : `${clientRow.name} downloads are on a different filesystem from your library`,
-          detail: `${localPath} is on a different drive/mount than ${diffRoots.map((r) => r.path).join(', ')}. `
-            + (hardlinkOnly
-              ? 'Imports will fail while Hardlink-only mode is enabled.'
-              : 'Imports will copy files instead of hardlinking, doubling disk usage while seeding.'),
-          suggestion: inContainer
-            ? 'Mount one shared parent volume (e.g. /data) into both Muse and the download client containers.'
-            : 'Put your download folder and library folders on the same drive/volume for instant hardlinks.',
-        });
+        // Usenet imports move files (and delete the source) rather than seeding/hardlinking.
+        if (!isUsenetClient) {
+          diagnostics.push({
+            code: 'download-dir-cross-fs',
+            severity: hardlinkOnly ? 'error' : 'warning',
+            title: hardlinkOnly
+              ? `Hardlink-only mode will fail for ${clientRow.name}`
+              : `${clientRow.name} downloads are on a different filesystem from your library`,
+            detail: `${localPath} is on a different drive/mount than ${diffRoots.map((r) => r.path).join(', ')}. `
+              + (hardlinkOnly
+                ? 'Imports will fail while Hardlink-only mode is enabled.'
+                : 'Imports will copy files instead of hardlinking, doubling disk usage while seeding.'),
+            suggestion: inContainer
+              ? 'Mount one shared parent volume (e.g. /data) into both Muse and the download client containers.'
+              : 'Put your download folder and library folders on the same drive/volume for instant hardlinks.',
+          });
+        }
       }
     }
 

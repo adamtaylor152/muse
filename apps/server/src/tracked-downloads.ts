@@ -14,7 +14,7 @@ import { explainFailure } from './explain.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { evaluatePreImportQuality } from './import-decision.ts';
 import { evaluateHitAndRun } from './indexer-health.ts';
-import { enqueue, getSetting, logActivity, publish, raise, resolve } from './jobs.ts';
+import { enqueue, getSetting, logActivity, logHook, publish, raise, resolve } from './jobs.ts';
 import { mapMusicFiles } from './music.ts';
 import {
   applySelfHealedPathMapping,
@@ -403,7 +403,9 @@ export async function syncTrackedDownloads(db: pg.Pool, f?: Fetch): Promise<{ po
             if (!hnr.protected) {
               const { rows: workFiles } = await db.query<{ path: string }>(`select path from file where work_id = $1`, [g.work_id]);
               const deleteData = canSafelyDeleteDownloadData(mappings, row.id, item, workFiles.map((wf) => wf.path), rootPaths);
-              await removeFromClient(db, cli, row, item.id, deleteData, item, mappings).catch(() => undefined);
+              await removeFromClient(db, cli, row, item.id, deleteData, item, mappings).catch((err: unknown) => {
+                logHook.record?.('warn', 'downloads', `Could not remove completed job ${item.id} from ${row.name}: ${err instanceof Error ? err.message : String(err)}`);
+              });
             }
           }
           continue;
@@ -1047,7 +1049,9 @@ export async function importTrackedDownload(
           options: td.client_options ?? undefined,
           enabled: td.client_enabled,
         }, opts?.fetch);
-        await cli.remove(td.client_item_id, false).catch(() => undefined);
+        await cli.remove(td.client_item_id, false).catch((err: unknown) => {
+          logHook.record?.('warn', 'downloads', `Could not remove completed job ${td.client_item_id} from ${td.client_name}: ${err instanceof Error ? err.message : String(err)}`);
+        });
       }
 
       await db.query(

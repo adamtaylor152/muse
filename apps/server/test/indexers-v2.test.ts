@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { IndexerError, isLiveFetch, markLiveFetch, NewznabIndexer, type IndexerRelease } from '@muse/acquire';
-import { activeIndexers, addToBlocklist, findReleases, grab, wrapIndexerFetch } from '../src/acquire.ts';
+import { activeIndexers, addToBlocklist, findReleases, grab, resolveIndexerCategories, wrapIndexerFetch, type IntegrationRow } from '../src/acquire.ts';
+import { buildApp } from '../src/app.ts';
 import { listIndexerHealth, recordIndexerOutcome } from '../src/indexer-health.ts';
 import { syncProwlarrIndexers } from '../src/indexer-ops.ts';
 import { setSetting } from '../src/jobs.ts';
@@ -361,6 +362,74 @@ test('Prowlarr sync stores disabledTill and activeIndexers skips the indexer unt
     await syncProwlarrIndexers(t.db, { force: true, fetch: prowlarrFetch });
     assert.deepEqual((await activeIndexers(t.db, 'automatic')).map((i) => i.name), ['Backoff'], 'back once the backoff clears');
   } finally {
+    await t.drop();
+  }
+});
+
+test('resolveIndexerCategories uses media-kind defaults (2000/5000/3000) when custom categories are blank (MUSE-139)', () => {
+  const base = (over: Partial<IntegrationRow> = {}): IntegrationRow => ({
+    id: '00000000-0000-0000-0000-000000000001',
+    name: 'NZBgeek',
+    implementation: 'newznab',
+    settings: { url: 'https://api.nzbgeek.info', apiKey: 'k' },
+    options: {},
+    enabled: true,
+    ...over,
+  });
+
+  // Newznab without cached caps still defaults to standard parent categories by media kind.
+  assert.deepEqual(resolveIndexerCategories(base(), 'series'), [5000]);
+  assert.deepEqual(resolveIndexerCategories(base(), 'movie'), [2000]);
+  assert.deepEqual(resolveIndexerCategories(base(), 'album'), [3000]);
+  assert.equal(resolveIndexerCategories(base(), null), undefined, 'RSS/unscoped searches stay broad');
+
+  // With caps: matches parent category when present, or subcategories when only subcats exist (e.g. anime trackers).
+  const animeCaps = {
+    modes: {
+      search: { available: true, supportedParams: ['q'] },
+      tvsearch: { available: true, supportedParams: ['q', 'season', 'ep'] },
+      movie: { available: false, supportedParams: [] },
+      music: { available: false, supportedParams: [] },
+    },
+    categories: [{ id: 5070, name: 'TV/Anime', subcategories: [] }],
+  };
+  assert.deepEqual(resolveIndexerCategories(base({ implementation: 'torznab', caps: animeCaps }), 'series'), [5070]);
+  assert.equal(resolveIndexerCategories(base({ implementation: 'torznab', caps: animeCaps }), 'movie'), undefined, 'do not force unsupported categories when caps list none in range');
+
+  // Custom configured categories still win and scope to the active media range when applicable.
+  assert.deepEqual(resolveIndexerCategories(base({ options: { categories: [2040, 5040, 5045] } }), 'series'), [5040, 5045]);
+  assert.deepEqual(resolveIndexerCategories(base({ options: { categories: [2040, 5040] } }), null), [2040, 5040]);
+});
+
+test('POST /api/indexers/test-search sends default media-kind cat=5000 to Newznab TV searches (MUSE-139)', { skip }, async () => {
+  const t = await testDb('indexers_v2_diag_cat');
+  const seenUrls: string[] = [];
+  const fakeFetch: typeof fetch = (async (input) => {
+    const u = new URL(String(input));
+    seenUrls.push(u.toString());
+    if (u.searchParams.get('t') === 'caps') {
+      return new Response(CAPS_XML, { status: 200, headers: { 'content-type': 'application/xml' } });
+    }
+    return new Response(EMPTY_RSS, { status: 200, headers: { 'content-type': 'application/xml' } });
+  }) as typeof fetch;
+  const app = buildApp({ db: t.db, fetch: fakeFetch });
+  try {
+    await t.db.query(
+      `insert into indexer (name, implementation, settings, options, enabled)
+       values ('NZBgeek', 'newznab', $1, '{}', true)`,
+      [JSON.stringify({ url: 'https://api.nzbgeek.info', apiKey: 'k' })],
+    );
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/indexers/test-search',
+      payload: { query: 'Severance', kind: 'series' },
+    });
+    assert.equal(res.statusCode, 200);
+    const searchUrl = seenUrls.map((u) => new URL(u)).find((u) => u.searchParams.get('t') === 'tvsearch');
+    assert.ok(searchUrl, 'expected tvsearch request');
+    assert.equal(searchUrl.searchParams.get('cat'), '5000', 'diagnostic TV search must send cat=5000');
+  } finally {
+    await app.close();
     await t.drop();
   }
 });

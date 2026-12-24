@@ -169,3 +169,24 @@ test('a size of 0 means unknown: the next source gets a turn, and all-zero stays
   assert.equal(await sizeFrom(sized('0', '0')), undefined, 'every source 0 is unknown, never "fits"');
   assert.equal(await sizeFrom(sized('11,000,000,000', '0')), 11e9);
 });
+
+test('NewznabIndexer falls back to text query when ID search returns a param error (200-203)', async () => {
+  const seen: string[] = [];
+  const stub = stubFetch((req) => {
+    const u = new URL(req.url);
+    seen.push(u.toString());
+    if (u.searchParams.get('t') === 'caps') return new Response(CAPS, { headers: { 'content-type': 'application/xml' } });
+    if (u.searchParams.get('tvdbid')) {
+      return new Response('<error code="201" description="Incorrect parameter"/>', { headers: { 'content-type': 'application/xml' } });
+    }
+    return new Response(FEED, { headers: { 'content-type': 'application/xml' } });
+  });
+  const idx = new NewznabIndexer({ url: 'https://api.nzbgeek.info', apiKey: 'k', kind: 'newznab', fetch: stub.fetch });
+  const hits = await idx.search({ type: 'tvsearch', q: 'Severance', tvdbId: 371980, season: 2, categories: [5000] });
+  assert.equal(hits.length, 1);
+  assert.equal(seen.length, 3, 'caps + failed ID query + text fallback');
+  const fallback = new URL(seen[2]!);
+  assert.equal(fallback.searchParams.get('q'), 'Severance');
+  assert.equal(fallback.searchParams.get('tvdbid'), null);
+  assert.equal(fallback.searchParams.get('cat'), '5000');
+});
