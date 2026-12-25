@@ -615,7 +615,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
   const unopened = useRef({ source: '', times: 0 });
   const cannotOpen = async (line: string) => {
     const gone = lost('The connection to Muse was lost.'), trying = `${source}#${attempt}`;
-    if (loadedFor.current.replace(/#\d+$/, '') === source || retries.current === 0) return recover(gone);
+    if (loadedFor.current.replace(/#\d+$/, '') === source || (retries.current === 0 && navigator.onLine)) return recover(gone); // (offline, tries are not counted, and Muse may be on this very machine)
     const there = await fetch(`api/video/files/${target.file.id}/stream`, { headers: { range: 'bytes=0-0' }, signal: AbortSignal.timeout(10_000) }).then((r) => r.ok, () => false);
     if (tryingNow.current !== trying) return; // closed, tried again, or something else chosen, meanwhile
     unopened.current = { source, times: there ? (unopened.current.source === source ? unopened.current.times : 0) + 1 : 0 };
@@ -1030,6 +1030,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
     // Once for each source: a decoder that restarts itself announces the same stream again, and that is not a new start.
     if (loadedFor.current === `${source}#${attempt}`) return sync();
     loadedFor.current = `${source}#${attempt}`;
+    unopened.current.times = 0;
     setRecovering(false);
     const first = loads.current++ === 0;
     good.current = { quality, autoKbps, audioIdx, audioConvert, burn, subId };
@@ -1052,7 +1053,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
     : s.duration >= PARTS_FROM_SEC ? Array.from({ length: PARTS }, (_, i) => ({ startMs: Math.round((s.duration * 1000 * i) / PARTS), endMs: Math.round((s.duration * 1000 * (i + 1)) / PARTS), title: null })) : [];
 
   if (failed) {
-    return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading={failed.heading} lines={[failed.line]} note={failed.note} links={links} onClose={onClose} onAgain={failed.again ? () => onAgain(at.current.time, undefined, good.current) : undefined} />;
+    return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading={failed.heading} lines={[failed.line]} note={failed.note} links={links} onClose={onClose} onAgain={failed.again ? () => onAgain(at.current.time, undefined, { quality, audioIdx, audioConvert, subId }) : undefined} />;
   }
 
   // The qualities on offer: the file's own, automatic, and each step below the file's bitrate (and the one in use, whatever it is).

@@ -53,17 +53,17 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(copy, /-c:v copy -tag:v hvc1 -bsf:v noise=drop='lt\(pts\*tb,7\.498\)' -c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts\*tb,7\.498\)'/, 'and what comes before it is dropped');
   assert.match(copy, /-hls_time 0\.001 .*-hls_fmp4_init_filename init\.4\.mp4 .*-start_number 3 \/t\/run\.4\.m3u8$/, 'files are numbered by group of pictures');
   assert.match(ffmpegArgs({ path: '/m/film.mkv', plan, segments: s, dir: '/t' }, 0, 1).join(' '), /-c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts,0\)'/, 'from the start, the sound’s run-up before zero is left out');
-  // A re-encoded picture's last frame is held to the end of the file; the rest is checked without that part.
+  // A re-encoded picture's last frame is held to the end of the file, and it stops there (-t); the rest is checked without those parts.
   const HOLD = ',tpad=stop_mode=clone:stop_duration=60,trim=end=';
-  const args = (...a: Parameters<typeof ffmpegArgs>) => ffmpegArgs(...a).map((x) => x.replace(/,tpad=[^,]*,trim=end=[\d.]+/, ''));
+  const args = (...a: Parameters<typeof ffmpegArgs>) => ffmpegArgs(...a).map((x) => x.replace(/,tpad=[^,]*,trim=end=[\d.]+/, '')).filter((x, i, all) => x !== '-t' && all[i - 1] !== '-t');
   assert.ok(ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ').includes(`scale=-2:720${HOLD}60.000`));
   const encode = args({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
   assert.doesNotMatch(encode, /-ss |noise=drop='lt\(pts\*tb/);
-  assert.match(encode, /-c:v libx264 .*-maxrate 3808k .*scale=-2:720 .*-force_key_frames expr:gte\(t,n_forced\*2\) -c:a aac -ac 2 .*-hls_time 2 /);
+  assert.match(encode, /-c:v libx264 .*-maxrate 3808k .*scale=-2:720 .*-force_key_frames expr:gte\(t,n_forced\*2\)\*lt\(n_forced,30\) -c:a aac -ac 2 .*-hls_time 2 /);
   // A hardware encoder: its own arguments before the input and in place of libx264, the same cuts; never for a copy.
   const hard = (id: 'videotoolbox' | 'nvenc' | 'qsv' | 'vaapi', video: 'h264' | 'copy' = 'h264') =>
     args({ path: '/m/film.mkv', plan: { ...plan, video, audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, id).join(' ');
-  assert.match(hard('videotoolbox'), /^-nostdin -v error -hwaccel videotoolbox .*-c:v h264_videotoolbox .*-b:v 3046k -maxrate 3808k -bufsize 7616k -g 600 -vf scale=-2:720,format=yuv420p -force_key_frames expr:gte\(t,n_forced\*2\) /);
+  assert.match(hard('videotoolbox'), /^-nostdin -v error -hwaccel videotoolbox .*-c:v h264_videotoolbox .*-b:v 3046k -maxrate 3808k -bufsize 7616k -g 600 -vf scale=-2:720,format=yuv420p -force_key_frames expr:gte\(t,n_forced\*2\)\*lt\(n_forced,30\) /);
   // Many Macs have no AV1 decoder: it is read in software there, and still encoded in hardware.
   const av1 = args({ path: '/m/film.mkv', plan: { ...plan, videoCodec: 'av1', video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, 'videotoolbox').join(' ');
   assert.match(av1, /^-nostdin -v error -copyts .*-c:v h264_videotoolbox /);
@@ -236,7 +236,7 @@ test('a re-encoded picture: equal segments, H.264 at the height asked for, in st
   assert.equal(first.packets, 2 * 24);
   const last = await startsOf(t.id, 12);
   near(last.video, 24, 0.05);
-  assert.equal(last.packets, 2 * 24);
+  assert.ok(last.packets === 48 || last.packets === 49, `${last.packets} pictures`); // its sound runs a few hundredths past the picture, which is held to there
   await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
 });
 
@@ -253,6 +253,30 @@ test('a picture that ends before its sound is held to the end, so one run makes 
   const runs = (await readdir(dir, { recursive: true })).filter((f) => f.includes(t.id) && /init\.\d+\.mp4$/.test(f));
   assert.equal(runs.length, 1, runs.join(' '));
   await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
+});
+
+test('a last sliver, and a file longer than it says, stay inside the playlist', { skip }, async () => {
+  const make = async (picture: number, sound: number, stated: number) => {
+    const name = `end-${picture}-${stated}.mkv`;
+    await run(resolveBin('ffmpeg'), ['-v', 'error', '-f', 'lavfi', '-i', `testsrc2=size=320x180:rate=24:duration=${picture}`, '-f', 'lavfi', '-i', `sine=frequency=440:duration=${sound}`, '-c:v', 'mpeg2video', '-c:a', 'ac3', join(dir, name)]);
+    const segments = evenSegments(stated);
+    const plan: TranscodePlan = { videoStreamIndex: 0, audioStreamIndex: 1, video: 'h264', audio: 'aac', videoCodec: 'mpeg2video', audioCodec: 'ac3', height: 180, videoKbps: 500, tonemap: false, burnSubtitleStreamIndex: null };
+    const ends: number[][] = [];
+    for (const from of [0, 2]) {
+      const out = await mkdtemp(join(dir, 'end-'));
+      await run(resolveBin('ffmpeg'), ffmpegArgs({ path: join(dir, name), plan, segments, dir: out }, from, 1));
+      const files = (await readdir(out)).filter((f) => f.endsWith('.m4s')).map((f) => Number(f.split('.')[0])).sort((a, b) => a - b);
+      assert.deepEqual(files, segments.first.slice(from), `from ${from}: a file for each segment and no more`);
+      const whole = join(out, 'last.mp4');
+      await writeFile(whole, Buffer.concat([await readFile(join(out, 'init.1.mp4')), await readFile(join(out, `${files.at(-1)}.m4s`))]));
+      const { stdout } = await run(resolveBin('ffprobe'), ['-v', 'error', '-show_entries', 'packet=stream_index,pts_time', '-of', 'json', whole]);
+      const { packets } = JSON.parse(stdout) as { packets: { stream_index: number; pts_time: string }[] };
+      ends.push([0, 1].map((n) => Math.max(...packets.filter((p) => p.stream_index === n).map((p) => Number(p.pts_time)))));
+    }
+    return ends;
+  };
+  for (const [picture, sound] of await make(7.8, 8.4, 8.4)) { near(picture!, 8.4, 0.1); near(sound!, 8.4, 0.1); }
+  for (const [picture, sound] of await make(14, 14, 9)) { near(picture!, 9, 0.1); near(sound!, 9, 0.1); }
 });
 
 test('a playback session records how and why its stream is converted, and the stream ends with the session', { skip }, async () => {
