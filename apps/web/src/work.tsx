@@ -2,6 +2,7 @@
 import { PlayInfo, playedFile, playClock, tracksText, versionText, type FileStreams } from './play-info.tsx';
 import { Icon, localDay } from './ui.tsx';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
+import { ShuffleShow } from './play-queue.tsx';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type React from 'react';
 import { ago, api, bytes, useApi } from './api.ts';
@@ -452,6 +453,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                     </button>
                   )}
                 </>}
+                {s.episodes.filter((ep) => ep.hasFile).length > 1 && <ShuffleShow workId={workId} name={e.title} season={s.number} className="pill pill-glass pill-sm" />}
                 {me && s.episodes.length > 0 && (s.episodes.every((ep) => mine.has(ep.id))
                   ? <button className="link-btn" onClick={() => mark({ watched: false, season: s.number })}>Mark season unwatched</button>
                   : <button className="link-btn" onClick={() => mark({ watched: true, season: s.number })}>Mark season watched</button>)}

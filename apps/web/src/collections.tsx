@@ -7,7 +7,7 @@ import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { tmdbImg, type Item } from './data.ts';
 import { toast, type Entry } from './library.ts';
-import { playLink, setQueue, type QueueItem } from './play-queue.tsx';
+import { playLink, setQueue, shuffled, type QueueItem } from './play-queue.tsx';
 import { Icon, PosterCard, useFocusBack } from './ui.tsx';
 
 type Member = { id: string; kind: 'movie' | 'series'; title: string; year: number | null; posterPath: string | null; tmdbId: string | null; playable: boolean };
@@ -281,6 +281,7 @@ export function CollectionPage() {
           {c.items.some((m) => m.playable) && (
             <button className="pill pill-white" onClick={() => playAll(c.name, c.items.map((m) => ({ workId: m.id, title: m.title, playable: m.playable })))}><Icon.play /> Play all</button>
           )}
+          {c.items.filter((m) => m.playable).length > 1 && <button className="pill pill-glass" onClick={() => playAll(c.name, shuffled(c.items.map((m) => ({ workId: m.id, title: m.title, playable: m.playable }))))}>Shuffle</button>}
           {c.editable && <button className="pill pill-glass" onClick={toggleEdit}>{editingNow ? 'Done' : 'Edit'}</button>}
         </div>
       </div>
@@ -357,6 +358,7 @@ export function PlaylistPage() {
         </div>
         <div className="col-actions">
           {p.items.some((i) => i.playable) && <button className="pill pill-white" onClick={() => playAll(p.name, p.items.map(queueItem))}><Icon.play /> Play</button>}
+          {p.items.filter((i) => i.playable).length > 1 && <button className="pill pill-glass" onClick={() => playAll(p.name, shuffled(p.items.map(queueItem)))}>Shuffle</button>}
           {name === undefined && <button className="pill pill-glass" onClick={() => setName(p.name)}>Rename</button>}
         </div>
       </div>

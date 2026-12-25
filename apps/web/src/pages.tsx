@@ -2,6 +2,7 @@ import { PlayInfo } from './play-info.tsx';
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { queueLabel, type QueueRow } from './activity.tsx';
+import { ShuffleShow } from './play-queue.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { AddToButton } from './collections.tsx';
@@ -1157,6 +1158,7 @@ export function Title() {
             {stream && <a className="pill pill-white pill-lg" href={info!.watch!.link} target="_blank" rel="noreferrer"><Icon.play /> Watch on {stream.provider_name}</a>}
             {/* Play says "ready to watch" by itself; the plain label is for a title no media server has. */}
             {status === 'available' && entry ? play && !play.length && <PrimaryAction item={item} large /> : <PrimaryAction item={item} large />}
+            {entry && inMuse && type === 'tv' && <ShuffleShow workId={entry.id} name={entry.title} className="pill pill-glass pill-lg" />}
             <WatchlistButton item={item} />
             {entry && <AddToButton workId={entry.id} />}
             {about?.trailer && <button className="pill pill-glass pill-lg" onClick={() => setWatching(true)}><Icon.play /> Watch trailer</button>}

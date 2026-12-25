@@ -6,8 +6,9 @@ import './player.css';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { api, ApiError } from './api.ts';
+import { api, ApiError, bytes } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
+import { SLEEP_MINUTES, setSleep, useSleep } from './play-sleep.ts';
 import { currentQueue, placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue, useQueueEndsWithPlayer } from './play-queue.tsx';
 import { airplay, castTo, chromecastOffered, loadCastSender, RECEIVER_PROFILE, type CastLink, type Remote } from './player-cast.ts';
 import { browserProfile } from './player-profile.ts';
@@ -20,6 +21,7 @@ type Target = {
   positionMs: number; watched: boolean;
   extra?: boolean; // a trailer or other extra of the title: it has no watched state of its own
   next: { unitId: string; season: number; episode: number; title: string | null } | null;
+  versions?: { fileId: string; label: string; size: number }[];
 };
 type AudioTrack = { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean };
 /** The person's playback choices (Settings → Audio and subtitles), as the decision returns them for this device. */
@@ -147,7 +149,7 @@ type Chosen = { quality: Quality; audioIdx: number | null; audioConvert: boolean
 function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   const [load, setLoad] = useState<Loaded>({ subs: [], links: [] });
   // Asked for again after it stopped: opened afresh, at the place it had reached.
-  const [again, setAgain] = useState<{ n: number; at?: number; refused?: 'file' | 'streams'; chosen?: Chosen }>({ n: 0 });
+  const [again, setAgain] = useState<{ n: number; at?: number; refused?: 'file' | 'streams'; chosen?: Chosen; file?: string }>({ n: 0 });
   // The app underneath is out of reach of Tab and screen readers while the player covers it.
   useEffect(() => {
     const app = document.getElementById('root');
@@ -165,7 +167,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
     let live = true;
     (async () => {
       try {
-        const target = await api<Target>(`/video/play/${workId}${unitId ? `?unit=${unitId}` : ''}`);
+        const target = await api<Target>(`/video/play/${workId}?${new URLSearchParams({ ...(unitId ? { unit: unitId } : {}), ...(again.file ? { file: again.file } : {}) })}`);
         // Other places to play it, for when this player cannot: not Muse itself.
         const links = (await api<(PlayLink & { kind?: string })[]>(`/works/${workId}/play`).catch(() => [])).filter((l) => l.kind !== 'muse');
         if (again.at) target.positionMs = Math.round(again.at * 1000);
@@ -211,7 +213,8 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
     );
   }
   return <Stage target={target as Target & { file: NonNullable<Target['file']> }} decision={decision} subs={subs} links={links} onClose={close}
-    refused={again.refused} chosen={again.chosen} onAgain={(at, refused, chosen) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at, refused, chosen })); }} />;
+    refused={again.refused} chosen={again.chosen} onAgain={(at, refused, chosen) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at, refused, chosen, file: target.file!.id })); }}
+    onVersion={(file, at) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at, file })); }} />;
 }
 
 /** Why there is nothing to watch, and where else it can be watched. From a queue, the next one in it is a button away. */
@@ -314,7 +317,7 @@ function Seek({ previews, time, duration, buffered, chapters, onSeek }: { previe
 // ---------- The player itself ----------
 type AudioTrackList = { length: number; [i: number]: { enabled: boolean } };
 
-function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgain }: { refused?: 'file' | 'streams'; chosen?: Chosen; target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void; onAgain: (atSec: number, refused?: 'file' | 'streams', chosen?: Chosen) => void }) {
+function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgain, onVersion }: { onVersion: (fileId: string, atSec: number) => void; refused?: 'file' | 'streams'; chosen?: Chosen; target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void; onAgain: (atSec: number, refused?: 'file' | 'streams', chosen?: Chosen) => void }) {
   const navigate = useNavigate();
   const root = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -722,7 +725,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
           // The film ran out on the device: finished, as when it ends here.
           if (s.duration > 0 && at.current.time >= s.duration - 3) {
             report('stop');
-            if (next && autoNext) setCountdown(UP_NEXT_SEC);
+            follow();
           }
           // Back in this browser where the device left off, paused.
           remote.current = undefined;
@@ -788,6 +791,21 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
     setQueue({ ...q, index });
     void navigate({ ...playLink(item), replace: true });
   }, [navigate]);
+  // ----- The sleep timer: pauses at its time, or lets this title end without moving on -----
+  const sleep = useSleep();
+  const sleepAtEnd = sleep?.minutes === null;
+  useEffect(() => {
+    if (!sleep?.at || !s.started) return; // (not while the next episode is still opening: it would start after being paused)
+    const timer = setTimeout(() => {
+      setSleep(undefined);
+      setCountdown(null);
+      if (remote.current) { if (!remote.current.paused()) remote.current.toggle(); } else video.current?.pause();
+      setNotice('Paused by the sleep timer');
+    }, Math.max(0, sleep.at - Date.now()));
+    return () => clearTimeout(timer);
+  }, [sleep, s.started]);
+  // At the end of a title nothing follows by itself, and the timer has done its work.
+  const follow = () => { if (sleepAtEnd) { setSleep(undefined); setNotice('Stopped by the sleep timer'); } else if (next && autoNext) setCountdown(UP_NEXT_SEC); };
   const next = place >= 0 ? (queued ? { label: queueLabel(queued) } : null) : target.next ? { label: episodeLabel(target.next) } : null;
   const goNext = useCallback(() => {
     if (place >= 0) jumpTo(place + 1);
@@ -807,7 +825,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
     if (creditsCountdown.current && !s.ended && !(segment && leadsOn(segment))) { creditsCountdown.current = false; setCountdown(null); }
     if (!segment || menu || prefs[SEGMENT[segment.kind].choice] !== 'auto' || autoSkipped.current.has(segment.kind)) return;
     autoSkipped.current.add(segment.kind); // once: going back to watch it does not skip it again
-    if (leadsOn(segment)) { if (autoNext) { creditsCountdown.current = true; setCountdown(UP_NEXT_SEC); } return; }
+    if (leadsOn(segment)) { if (autoNext && !sleepAtEnd) { creditsCountdown.current = true; setCountdown(UP_NEXT_SEC); } return; }
     if (!resumeChecked.current && target.positionMs > segment.startMs) return; // resumed inside it: they left off here, and the button is there
     skippedFrom.current = segment.startMs / 1000;
     seekTo(segment.endMs / 1000);
@@ -1071,7 +1089,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
         }}
         onPause={() => { sync(); if (!video.current?.ended) report('pause'); }}
         onSeeked={() => { sync(); report('progress'); }}
-        onEnded={() => { sync(); report('stop'); if (next && autoNext) setCountdown(UP_NEXT_SEC); }}
+        onEnded={() => { sync(); report('stop'); follow(); }}
         onError={() => {
           const error = video.current?.error;
           const line = error?.message || 'The browser reported a playback error.';
@@ -1237,6 +1255,23 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
               </div>
             )}
             {subs.some((t) => t.isImage) && <p className="pl-menu-note">{canBurn ? 'Picture subtitles (from discs) are drawn into the video, so choosing one converts it as it plays.' : 'Picture subtitles (from discs) have to be drawn into the video, which Muse cannot do for this browser or on your account.'}</p>}
+          </section>
+          {target.versions && !casting && <section role="radiogroup" aria-labelledby="pl-menu-version">
+            <h2 id="pl-menu-version">Version</h2>
+            {target.versions.map((v) => (
+              <button key={v.fileId} type="button" role="radio" aria-checked={v.fileId === target.file.id} onClick={() => { if (v.fileId !== target.file.id) onVersion(v.fileId, loads.current > 0 ? at.current.time : resumeAt.current); }}>
+                <i>{v.fileId === target.file.id && I.check}</i><span>{v.label}</span><small>{bytes(v.size)}</small>
+              </button>
+            ))}
+          </section>}
+          <section role="radiogroup" aria-labelledby="pl-menu-sleep">
+            <h2 id="pl-menu-sleep">Sleep timer</h2>
+            <div className="pl-speeds">
+              <button type="button" role="radio" aria-checked={!sleep} onClick={() => setSleep(undefined)}>Off</button>
+              {SLEEP_MINUTES.map((m) => <button key={m} type="button" role="radio" aria-checked={sleep?.minutes === m} aria-label={`${m} minutes`} onClick={() => setSleep(m)}>{m}</button>)}
+            </div>
+            <button type="button" role="radio" aria-checked={sleepAtEnd} onClick={() => setSleep(null)}><i>{sleepAtEnd && I.check}</i><span>At the end of this {target.unit ? 'episode' : target.extra ? 'video' : 'film'}</span></button>
+            <p className="pl-menu-note" role="status">{sleep?.at ? `Pauses at ${new Date(sleep.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.` : 'Minutes until it pauses.'}</p>
           </section>
           <section>
             <h2>Speed</h2>

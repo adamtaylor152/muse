@@ -1,7 +1,11 @@
 // The play queue for Muse's own video player: what plays after the film or episode on screen. A collection's or a
 // playlist's Play fills it; the player moves through it and lets the person rearrange what is still to come.
 // ponytail: kept in this tab (sessionStorage), not on the server; a queue that follows a person across devices when someone asks.
-import { useEffect, useSyncExternalStore } from 'react';
+import { useNavigate } from '@tanstack/react-router';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { api } from './api.ts';
+import { toast } from './library.ts';
+import { setSleep } from './play-sleep.ts';
 
 export type QueueItem = { workId: string; unitId?: string | null; title: string; sub?: string | null };
 export type PlayQueue = { name: string; items: QueueItem[]; index: number };
@@ -32,6 +36,13 @@ export const playLink = (i: QueueItem) =>
   (i.unitId ? { to: '/play/$id/$unit' as const, params: { id: i.workId, unit: i.unitId } } : { to: '/play/$id' as const, params: { id: i.workId } });
 export const queueLabel = (i: QueueItem) => (i.sub ? `${i.title}: ${i.sub}` : i.title);
 
+/** The same items in a random order (every order as likely as any other). */
+export function shuffled<T>(items: T[]): T[] {
+  const a = [...items];
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j]!, a[i]!]; }
+  return a;
+}
+
 /** The queue as it is now, for a handler that must not be rebuilt each time the queue changes. */
 export const currentQueue = () => queue;
 
@@ -46,11 +57,11 @@ export function placeOf(q: PlayQueue | null, workId: string, unitId?: string) {
   return q && at && same(at, workId, unitId) ? q.index : -1;
 }
 
-/** The queue ends when the person leaves the player. Moving between its items stays inside the player, and keeps it. */
+/** The queue (and a sleep timer) ends when the person leaves the player. Moving between its items stays inside the player, and keeps it. */
 export function useQueueEndsWithPlayer() {
   useEffect(() => () => {
     // After the move, not during it: the address is what says whether this was a move to the next item or a way out.
-    setTimeout(() => { if (!location.hash.startsWith('#/play/')) setQueue(null); }, 0);
+    setTimeout(() => { if (!location.hash.startsWith('#/play/')) { setQueue(null); setSleep(undefined); } }, 0);
   }, []);
 }
 
@@ -72,6 +83,7 @@ export function QueueSection({ place, onJump }: { place: number; onJump: (index:
   return (
     <section className="pl-queue" aria-labelledby="pl-menu-queue">
       <h2 id="pl-menu-queue">Queue: {q.name}</h2>
+      {q.items.length - place > 2 && <button type="button" onClick={() => setQueue({ ...q, items: [...q.items.slice(0, place + 1), ...shuffled(q.items.slice(place + 1))], index: place })}><i /><span>Shuffle what is still to come</span></button>}
       <ol>
         {q.items.map((it, i) => (
           <li key={`${it.workId}/${it.unitId ?? ''}/${i}`} aria-current={i === place ? 'true' : undefined}>
@@ -92,4 +104,22 @@ export function QueueSection({ place, onJump }: { place: number; onJump: (index:
       </ol>
     </section>
   );
+}
+
+/** Plays a show's episodes in a random order: every one Muse has a file for, specials aside, or those of one season. */
+export function ShuffleShow({ workId, name, season, className }: { workId: string; name: string; season?: number; className: string }) {
+  const navigate = useNavigate();
+  const [busy, setBusy] = useState(false);
+  const play = async () => {
+    setBusy(true);
+    try {
+      const { seasons } = await api<{ seasons: { number: number; episodes: { id: string; number: number; title: string | null; hasFile: boolean }[] }[] }>(`/works/${workId}`);
+      const items = shuffled(seasons.filter((s) => (season === undefined ? s.number > 0 : s.number === season)).flatMap((s) => s.episodes.filter((e) => e.hasFile)
+        .map((e): QueueItem => ({ workId, unitId: e.id, title: name, sub: `S${s.number} E${e.number}${e.title ? ` ${e.title}` : ''}` }))));
+      if (!items.length) return toast('Muse has no file to play for these yet.');
+      setQueue({ name: `${name}, shuffled`, items, index: 0 });
+      void navigate(playLink(items[0]!));
+    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
+  };
+  return <button type="button" className={className} disabled={busy} onClick={() => void play()}>{season === undefined ? 'Shuffle' : 'Shuffle season'}</button>;
 }
