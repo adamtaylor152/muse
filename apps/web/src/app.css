@@ -7145,3 +7145,9 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 @media (max-width: 560px) {
   .move-in-part li { grid-template-columns: minmax(0, 1fr); gap: 0; }
 }
+
+/* Settings → Health and tasks: when each task runs, beside its Run now button. */
+.settings .row-actions:has(.task-when) { align-items: center; gap: 8px; }
+.task-when { display: flex; flex-wrap: wrap; gap: 8px; }
+.task-when select { width: 250px; max-width: 100%; }
+.task-when input[type='time'] { width: auto; }
