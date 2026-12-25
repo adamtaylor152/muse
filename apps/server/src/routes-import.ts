@@ -538,8 +538,10 @@ export async function applySeerrData(
       const username = u.username || u.plexUsername || u.email || u.displayName;
       // Someone already here keeps what they have. A new person starts with what the admin chose for accounts nobody
       // invited (the sign-in defaults), as one who signs in for the first time does, not with every library.
+      // Nobody becomes someone who runs this server by being brought over: an admin gives those roles here, by hand.
+      const roles = u.roles.filter((r) => !['admin', 'manage_users', 'manage_settings'].includes(r));
       const { rows: [had] } = await db.query<{ id: string }>(`update app_user set email = coalesce(email, $2) where username = $1 returning id`, [username, u.email ?? null]);
-      users.set(u.sourceId, had?.id ?? await addUser(db, { username, email: u.email ?? null, plexId: u.plexId ? String(u.plexId) : undefined, jellyfinId: u.jellyfinUserId ?? undefined, roles: u.roles, exactUsername: true, uninvited: true }));
+      users.set(u.sourceId, had?.id ?? await addUser(db, { username, email: u.email ?? null, plexId: u.plexId ? String(u.plexId) : undefined, jellyfinId: u.jellyfinUserId ?? undefined, roles, exactUsername: true, uninvited: true }));
       usersCount++;
       processed++;
     }

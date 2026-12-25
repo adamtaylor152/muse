@@ -24,7 +24,7 @@ const plan: ImportPlan = {
   ],
   downloadClients: [{ sourceId: 1, name: 'qBit', implementation: 'QBittorrent', enabled: true, settings: { host: 'qbit', port: 8080, useSsl: false, urlBase: '', username: 'admin', password: 'secret', tvCategory: 'tv' }, tags: [] }],
   qualityProfiles: [], customFormats: [], tags: [], exclusions: [],
-  users: [{ sourceId: 5, displayName: 'Sam', email: 'sam@example.test', plexId: 42, roles: ['request', 'auto_approve'], permissions: 0 }],
+  users: [{ sourceId: 5, displayName: 'Sam', email: 'sam@example.test', plexId: 42, roles: ['request', 'auto_approve', 'admin', 'manage_users', 'manage_settings'], permissions: 0 }],
   requests: [{ sourceId: 9, kind: 'movie', aliases: [{ provider: 'tmdb', namespace: 'movie', value: '550' }], status: 'pending', is4k: false, requestedBy: 5 }],
   issues: [], warnings: [],
   watchlist: [{ user: 5, kind: 'movie', title: 'Fight Club', aliases: [{ provider: 'tmdb', namespace: 'movie', value: '550' }] }],
@@ -60,6 +60,7 @@ test('applying an import is idempotent and keeps seasons, files, secrets status,
   assert.equal(req.username, 'sam@example.test');
   assert.equal(req.added_at, null, 'a pending request is not in the library');
   assert.deepEqual((await db.query(`select library_access as access, plex_id as plex from app_user`)).rows, [{ access: 'selected', plex: '42' }], 'one account, with the sign-in defaults');
+  assert.deepEqual((await db.query(`select roles from app_user`)).rows, [{ roles: ['request', 'auto_approve'] }], 'nobody is made an admin by being brought over');
   await db.query(`delete from setting where key = 'sign-in-defaults'`);
 });
 

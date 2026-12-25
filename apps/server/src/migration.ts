@@ -99,7 +99,7 @@ async function people({ db, fetch: f, row, apply, jf }: Ctx): Promise<Line[]> {
   return done.people.map((p): Line => p.action === 'add' ? { action: 'add', text: `${p.name}: a new person in Muse 360, linked to their ${on} account. ${p.limited
     ? `${on} limited which libraries they saw, so they start with none here: choose theirs under People.`
     : `They may request titles and report problems, and see every library here, whatever ${on} shared with them: limit that under People.`}${p.limits
-    ? ` ${on}’s limits by tag, and its hiding of unrated titles under a rating limit, come with them.` : ''}` }
+    ? ` ${on}’s limits by tag, or its hiding of unrated titles under a rating limit, come with them.` : ''}` }
     : p.action === 'clash' ? { action: 'skip', text: `${p.name}: Muse 360 already has an account with this name that is not linked to ${on}. Nothing was changed, because a name alone does not show it is the same person: link it under People, then run this again to bring their watched titles and playlists.` }
     : p.action === 'link' ? { action: 'update', text: `${p.name}: already in Muse 360, now linked to their ${on} account.` }
       : { action: 'keep', text: `${p.name}: already in Muse 360 and linked.` });

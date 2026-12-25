@@ -54,7 +54,8 @@ exactly as an id that does not exist.
 - Every run that reads a library file is limited to the `file` protocol, so a crafted file cannot make it fetch from
   the network: reading a file when it is scanned (its streams, tags, keyframes, intro and credits), conversion, scrub
   previews, subtitles (shown or extracted to a file), the optimizer, and music (loudness, conversion, tags and cover
-  art). So is drawing badges on a poster. External subtitle files are also size-limited and given a fixed format.
+  art). So is drawing badges on a poster. The music fingerprinter and the subtitle aligners open media themselves, so
+  a file is first checked to be media, not a playlist. External subtitle files are also size-limited and given a fixed format.
 - Converted video is written under a folder only the server's user can read, in a subfolder with a random name. The
   default folder, in the shared temporary folder, is used only when it is a real folder of the server's own; otherwise
   a private one is. At start the server removes, from the converting folder, every entry named like its own
@@ -185,5 +186,6 @@ exactly as an id that does not exist.
 - **Imports** do not bring Plex's per-friend library shares (the dry run says so). A person new to Muse comes from
   Jellyfin or Emby with their blocked and allowed tags (the dry run says so); one already in Muse keeps the limits
   they have here. "Block unrated" has an effect only under a rating limit, where Muse hides unrated titles anyway:
-  someone with that rule and no rating limit sees unrated titles here. Check each imported person's limits.
+  someone with that rule and no rating limit sees unrated titles here. At most 100 tags of 60 letters are kept. Check each
+  imported person's limits.
 - A paused ffmpeg can outlive a server that crashed, until the machine restarts.

@@ -32,17 +32,19 @@ const SECRET_TEXT_PATTERNS: [RegExp, string][] = [
   [/(\/api(?:\/v1)?\/video\/signed\/[^?\s"']+\?)[^\s"']+/gi, '$1[REDACTED]'],
   [/(\/rest\/[\w.]+\?)[^\s"']+/gi, '$1[REDACTED]'],
   [/([?&](?:apikey|api_key|key|token|access_token|refresh_token|x-plex-token|password|pass|secret|sig|signature|st|code)=)[^&\s]+/gi, '$1[REDACTED]'],
+  // A signed address inside another address: nothing after its encoded `?` is kept (its parameters are one letter each).
+  [/(video%(?:25)*2Fsigned%(?:25)*2F(?:(?!%(?:25)*3F)[^\s"'&])+%(?:25)*3F)[^&\s"']+/gi, '$1[REDACTED]'],
   // The same inside an address that is itself a value in another address or message, so percent-encoded
   // (`%3Fsig%3D...%26token%3D...`), once or more than once (`%253F`).
   [/(%(?:25)*(?:3F|26)(?:apikey|api_key|key|token|access_token|refresh_token|x-plex-token|password|pass|secret|sig|signature|st|code)%(?:25)*3D)(?:(?!%(?:25)*26)[^&\s"'])+/gi, '$1[REDACTED]'],
   // Tokens as they appear in a JSON body or an object printed into a message.
   // The value runs to the quote it opened with, so an apostrophe inside a password does not end it early.
-  [/(["']?(?:accessToken|refreshToken|access_token|refresh_token|apiKey|api_key|clientSecret|client_secret|secret|deviceCode|userCode|password|token)["']?\s*:\s*)(["'])(?:(?!\2).)+/gi, '$1$2[REDACTED]'],
+  [/(["']?(?:accessToken|refreshToken|access_token|refresh_token|apiKey|api_key|clientSecret|client_secret|secret|deviceCode|userCode|password|token|x-api-key)["']?\s*[:=]\s*)(["'])(?:(?!\2).)+/gi, '$1$2[REDACTED]'],
   // The same names with a bare value in running text: `token=abc`, `api_key=abc`, `apikey: abc`. A value that opens
   // with a quote was dealt with above, and one already redacted is left as it is.
-  [/\b([\w-]{0,24}(?:token|api_?key|password|passwd|secret)\s*[=:]\s*)(?!["'[])[^\s&,;"']+/gi, '$1[REDACTED]'],
+  [/\b([\w-]{0,24}(?:token|api_?key|password|passwd|secret)["']?\s*[=:]\s*)(?!["'[])[^\s&,;"']+/gi, '$1[REDACTED]'],
   [/((?:https?|postgres(?:ql)?):\/\/)[^:@\s/]+:[^@\s/]+@/gi, '$1[REDACTED]@'],
-  [/\b((?:set-)?cookie)\s*[:=]\s*[^\r\n]+/gi, '$1=[REDACTED]'],
+  [/\b((?:set-)?cookie)["']?\s*[:=]\s*[^\r\n]+/gi, '$1=[REDACTED]'],
   [/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]'],
   // Whatever scheme follows `Authorization:` (Bearer, Basic, a media server's own with `Token="..."`), to the end of the line.
   [/(authorization)\s*[:=]\s*[^\r\n]+/gi, '$1=[REDACTED]'],

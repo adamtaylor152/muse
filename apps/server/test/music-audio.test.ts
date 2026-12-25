@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
-import { resolveBin } from '../src/bins.ts';
+import { assertPlainMedia, resolveBin } from '../src/bins.ts';
 import { migrate } from '../src/migrate.ts';
 import {
   analyzeAudioFile,
@@ -20,6 +20,7 @@ import {
   parseEbur128Summary,
   resolveTranscodeSpec,
 } from '../src/music-audio.ts';
+import { buildFfmpegSurgeryArgs } from '../src/music-surgery.ts';
 import { testDb } from './db.ts';
 
 const execFileP = promisify(execFile);
@@ -268,6 +269,12 @@ test('a library file that is really a playlist is not followed to another file o
       assert.deepEqual([got?.trackLufs ?? null, got?.durationSec || 0], [null, 0], `${name}: nothing was read from what it points at`);
     }
     assert.equal(asked, 0, 'nothing was fetched');
+    // Tools that open media themselves are not given such a file at all; real sound is let through.
+    for (const name of ['local.m3u8', 'remote.m3u8']) await assert.rejects(assertPlainMedia(join(tmp, name)), name);
+    await assertPlainMedia(real);
+    assert.equal(asked, 0, 'nothing was fetched');
+    const args = buildFfmpegSurgeryArgs('embed-cover', { path: '/m/a.flac' } as Parameters<typeof buildFfmpegSurgeryArgs>[1], '/m/out.flac', { coverPath: '/m/cover.jpg' });
+    for (const [i, arg] of args.entries()) if (arg === '-i') assert.deepEqual(args.slice(i - 2, i), ['-protocol_whitelist', 'file'], `input ${args[i + 1]} is held to local files`);
   } finally {
     web.close();
     await rm(tmp, { recursive: true, force: true });

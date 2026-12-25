@@ -1041,6 +1041,10 @@ const toUser = (u: Record<string, any>): JellyfinUser => {
     ? pol.MaxParentalRatingScore
     : pol.MaxParentalRatingScore?.Value;
   const maxRating = pol.MaxParentalRating ?? scoreVal;
+  // Emby can turn its list of tags around: with this set, only titles carrying one of them are shown.
+  const inclusive = pol.IsTagBlockingModeInclusive === true;
+  const blocked = inclusive ? [] : tags(pol.BlockedTags);
+  const only = inclusive ? [...tags(pol.IncludeTags), ...tags(pol.BlockedTags)] : tags(pol.AllowedTags);
   return {
     id: u.Id,
     name: u.Name,
@@ -1049,8 +1053,8 @@ const toUser = (u: Record<string, any>): JellyfinUser => {
     ...(pol.EnableAllFolders !== undefined ? { enableAllFolders: Boolean(pol.EnableAllFolders) } : {}),
     ...(Array.isArray(pol.EnabledFolders) ? { enabledFolders: pol.EnabledFolders.map(String) } : {}),
     ...(typeof maxRating === 'number' && Number.isFinite(maxRating) ? { maxParentalRating: maxRating } : {}),
-    ...(tags(pol.BlockedTags).length ? { blockedTags: tags(pol.BlockedTags) } : {}),
-    ...(tags(pol.AllowedTags).length ? { allowedTags: tags(pol.AllowedTags) } : {}),
+    ...(blocked.length ? { blockedTags: blocked } : {}),
+    ...(only.length ? { allowedTags: only } : {}),
     ...(Array.isArray(pol.BlockUnratedItems) && pol.BlockUnratedItems.some((k: unknown) => k === 'Movie' || k === 'Series') ? { blockUnrated: true } : {}),
     ...(typeof pol.MaxActiveSessions === 'number' && Number.isFinite(pol.MaxActiveSessions) ? { maxActiveSessions: pol.MaxActiveSessions } : {}),
     ...(pol.EnableVideoPlaybackTranscoding !== undefined ? { enableVideoPlaybackTranscoding: Boolean(pol.EnableVideoPlaybackTranscoding) } : {}),
