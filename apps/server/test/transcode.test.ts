@@ -577,12 +577,22 @@ test('scrub previews: asking for them makes them, the background pass makes the 
   await probeFileStreams(db, { id: encoded, path: join(dir, 'encoded.mkv') });
   const orphan = join(dir, 'cache', 'trickplay', crypto.randomUUID());
   await mkdir(orphan, { recursive: true });
+  assert.deepEqual(await sweepTrickplay(db, { go: async () => false }), { made: 0, remaining: true }, 'told to stop, it stops before the next file');
+  assert.deepEqual(await sweepTrickplay(db, { added: Date.now() }), { made: 0, remaining: false }, 'no library here asks for it as files are added');
   const swept = await sweepTrickplay(db);
   assert.ok(swept.made >= 1 && !swept.remaining, JSON.stringify(swept));
   // Twenty-six seconds: a third picture for the last six, though the keyframes may stop before them.
   assert.deepEqual([(await trickplayOf({ id: encoded, size: 1000 }))?.sheets, (await trickplayOf({ id: encoded, size: 1000 }))?.count], [1, 3]);
   assert.equal(await trickplayOf({ id: encoded, size: 2000 }), null, 'made from the file as it was: not used once the file has changed');
   assert.equal(existsSync(orphan), false);
+  // A library set to never makes no new ones, and keeps those it has.
+  const { rows: [lib] } = await db.query(`insert into library (name, kind, options) values ('No pictures', 'movie', '{"previews": "never"}') returning id`);
+  const { rows: [root] } = await db.query(`insert into root_folder (path, kind, library_id) values ('/no-pictures', 'movie', $1) returning id`, [lib.id]);
+  const { rows: [had] } = await db.query(`select id, root_folder_id as root from work where id = (select work_id from file where id = $1)`, [encoded]);
+  await db.query(`update work set root_folder_id = $2 where id = $1`, [had.id, root.id]);
+  await sweepTrickplay(db);
+  assert.equal((await trickplayOf({ id: encoded, size: 1000 }))?.sheets, 1);
+  await db.query(`update work set root_folder_id = $2 where id = $1`, [had.id, had.root]);
   assert.deepEqual(await sweepTrickplay(db), { made: 0, remaining: false }, 'nothing is made twice');
 
   // A file that cannot be read is marked, so it is not tried on every play (nor by the next pass), and says that none are coming.

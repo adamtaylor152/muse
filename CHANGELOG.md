@@ -28,7 +28,7 @@ what everyone has watched, and no longer needs Plex or Jellyfin beside it, thoug
 - First run works for someone with only folders of files. Scans can be watched as they run.
 - Collections, playlists and a play queue of Muse 360's own.
 - Watched, resume and next up are kept by Muse 360, with Plex and Jellyfin kept in step.
-- Moving in from Plex, Jellyfin or Emby, with a dry run that says what would happen.
+- Moving in from Plex, Jellyfin or Emby, with a dry run that says what would happen: folders, people and the libraries they see, watched marks, ratings, collections and playlists.
 - Home can be built from the titles in your library, and each person chooses which rows it shows and in what order.
 - An admin can fix a wrong match, edit a title's details and choose its artwork, and move a misfiled file, from its page.
   What was typed stays through refreshes.
