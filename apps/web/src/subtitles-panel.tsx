@@ -19,7 +19,7 @@ type SubFileRow = {
   sidecars: Sidecar[];
 };
 type SubListRes = { configured: boolean; source?: 'aggregator' | 'direct'; languages: string[]; files: SubFileRow[] };
-type SubCandidate = {
+export type SubCandidate = {
   id: string;
   provider: 'opensubtitles' | 'subdl' | 'podnapisi' | 'animetosho';
   fileId?: number;
@@ -33,13 +33,13 @@ type SubCandidate = {
   fromTrusted: boolean;
 };
 
-const LANG_OPTIONS: [string, string][] = [
+export const LANG_OPTIONS: [string, string][] = [
   ['en', 'English'], ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'],
   ['ja', 'Japanese'], ['pt', 'Portuguese'], ['it', 'Italian'], ['ko', 'Korean'],
   ['nl', 'Dutch'], ['sv', 'Swedish'], ['pl', 'Polish'], ['zh', 'Chinese'],
 ];
 
-const PROVIDER_LABELS: Record<SubCandidate['provider'], string> = {
+export const PROVIDER_LABELS: Record<SubCandidate['provider'], string> = {
   opensubtitles: 'OpenSubtitles',
   subdl: 'Subdl',
   podnapisi: 'Podnapisi',

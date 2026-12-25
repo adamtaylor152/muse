@@ -6,7 +6,7 @@ import { copyFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { hashPassword, hashToken } from '../apps/server/src/auth.ts';
 import { resolveBin } from '../apps/server/src/bins.ts';
@@ -20,6 +20,7 @@ const password = `e2e-player-${crypto.randomUUID()}`; // throwaway account in a 
 let session: Parameters<BrowserContext['addCookies']>[0];
 let dir: string;
 let film: string;
+let filmPath: string;
 let show: string;
 let surround: string;
 let marked: string;
@@ -72,6 +73,7 @@ test.beforeAll(async ({ browserName }) => {
   const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
   film = await work('movie', 'Test Pattern');
   await add(film, files.film);
+  filmPath = files.film;
   // An extra of the film, larger than the film itself: it must be listed as an extra and never be what Play starts.
   copyFileSync(files.film, join(dir, 'Making of-featurette.mkv'));
   await db.query(`insert into file (work_id, path, size, extra) values ($1, $2, 5000, 'featurette')`, [film, join(dir, 'Making of-featurette.mkv')]);
@@ -253,7 +255,7 @@ test('subtitle tracks switch and can be moved in time, and the choice carries to
     await expect(menu.getByRole('radio', { name: /French/ })).toBeDisabled();
     await expect(menu.getByText('This browser plays only what a file holds as it is')).toBeVisible();
   }
-  await expect(menu.getByRole('radio', { name: 'Off' })).toHaveAttribute('aria-checked', 'true');
+  await expect(menu.getByRole('radiogroup', { name: 'Subtitles' }).getByRole('radio', { name: 'Off' })).toHaveAttribute('aria-checked', 'true');
 
   await menu.getByRole('radio', { name: /Spanish/ }).click();
   await page.keyboard.press('1'); // 3 seconds in: the first line is on screen
@@ -287,7 +289,7 @@ test('subtitle tracks switch and can be moved in time, and the choice carries to
   await menu.getByRole('radio', { name: /English.*In the video/ }).click();
   await expect(page.locator('.pl-cues')).toContainText('English line');
   await expect(page.locator('.pl-cues')).not.toContainText('español');
-  await menu.getByRole('radio', { name: 'Off' }).click();
+  await menu.getByRole('radiogroup', { name: 'Subtitles' }).getByRole('radio', { name: 'Off' }).click();
   await expect(page.locator('.pl-cues')).toBeEmpty();
   await menu.getByRole('radio', { name: /English.*In the video/ }).click();
   await page.keyboard.press('Escape');
@@ -341,7 +343,7 @@ test('a file the browser cannot play says why instead of failing', async ({ page
     await playing(page);
     expect(await time(page)).toBeGreaterThan(14);
     await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
-    await page.getByRole('radiogroup', { name: 'Subtitles' }).getByRole('radio', { name: 'Off' }).click();
+    await page.getByRole('radiogroup', { name: 'Subtitles' }).getByRole('radiogroup', { name: 'Subtitles' }).getByRole('radio', { name: 'Off' }).click();
     await expect(drawn).toHaveCount(0);
     return;
   }
@@ -881,4 +883,59 @@ test('a season is shuffled into a queue of all its episodes', async ({ page }) =
   const queue = page.locator('.pl-queue');
   await expect(queue.getByRole('heading')).toHaveText('Queue: Colour Bars, shuffled');
   expect((await queue.locator('li').allInnerTexts()).map((t) => /Part (\d)/.exec(t)?.[1]).sort()).toEqual(['1', '2']);
+});
+
+test.describe('with nothing between the page and its requests', () => {
+// (After a reload the app's service worker makes the requests, and WebKit does not show those to the test.)
+test.use({ serviceWorkers: 'block' });
+test('an admin finds subtitles online from the player, and they show at once; nobody else is offered it', async ({ page }) => {
+  await open(page, film);
+  await playing(page);
+  const menu = page.getByRole('button', { name: 'Quality, audio, subtitles and speed' });
+  await menu.click();
+  await expect(page.getByRole('button', { name: 'Find subtitles online' })).toHaveCount(0);
+
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  // The provider is stood in for; the file its download leaves beside the video is real, and Muse finds and sends it.
+  const asked: string[] = [];
+  let there = false;
+  await page.route('**/api/works/*/subtitles/search?*', (r) => {
+    asked.push(new URL(r.request().url()).searchParams.get('language')!);
+    return r.fulfill({ json: { results: asked.length === 1 ? [] : [{ id: 'opensubtitles:1', provider: 'opensubtitles', release: 'Test Pattern', language: 'fr', format: 'srt', hearingImpaired: true, downloadCount: 1200, ratings: 0, fromTrusted: true }] } });
+  });
+  await page.route('**/api/works/*/subtitles/download', async (r) => {
+    const body = r.request().postDataJSON() as { force?: boolean; candidateId: string };
+    if (there && !body.force) return r.fulfill({ status: 409, json: { error: 'Subtitle file already exists. Confirm to replace it.', exists: true } });
+    await writeFile(join(dir, `${basename(filmPath).replace(/\.\w+$/, '')}.fr.srt`), `1\n00:00:00,000 --> 00:00:30,000\n${there ? 'Deuxième' : 'Première'} version\n`);
+    there = true;
+    return r.fulfill({ json: { ok: true } });
+  });
+  try {
+    await db.query(`update app_user set roles = '{admin}' where username = $1`, [username]);
+    await page.reload();
+    await playing(page);
+    await menu.click();
+    await page.getByRole('button', { name: 'Find subtitles online' }).click();
+    const find = page.getByRole('group', { name: 'Find subtitles online' });
+    await expect(find.getByRole('status')).toHaveText('None found in this language.');
+    await find.getByRole('combobox', { name: 'Find in' }).selectOption('fr');
+    await expect(find.getByRole('status')).toHaveText('1 found');
+    expect(asked).toEqual(['en', 'fr']);
+    await find.getByRole('button', { name: /^Test Pattern/ }).click();
+    const chosen = page.getByRole('radiogroup', { name: 'Subtitles', exact: true }).getByRole('radio', { name: /^French/ });
+    await expect(chosen).toHaveAttribute('aria-checked', 'true');
+    await expect(page.locator('.pl-cues')).toContainText('Première version');
+    // A second one for the same language is asked about first, and is what shows once it has replaced the first.
+    await page.getByRole('button', { name: 'Find subtitles online' }).click();
+    await find.getByRole('button', { name: /^Test Pattern/ }).click();
+    await find.getByRole('button', { name: 'Replace it' }).click();
+    await expect(page.locator('.pl-cues')).toContainText('Deuxième version');
+  } finally {
+    await db.query(`update app_user set roles = '{request}' where username = $1`, [username]);
+    await db.end();
+    await rm(join(dir, `${basename(filmPath).replace(/\.\w+$/, '')}.fr.srt`), { force: true });
+  }
+});
 });

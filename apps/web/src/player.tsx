@@ -8,6 +8,7 @@ import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPoi
 import { createPortal } from 'react-dom';
 import { api, ApiError, bytes } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
+import { FindSubtitles } from './play-subtitles.tsx';
 import { SLEEP_MINUTES, setSleep, useSleep } from './play-sleep.ts';
 import { currentQueue, placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue, useQueueEndsWithPlayer } from './play-queue.tsx';
 import { airplay, castTo, chromecastOffered, loadCastSender, RECEIVER_PROFILE, type CastLink, type Remote } from './player-cast.ts';
@@ -213,6 +214,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
     );
   }
   return <Stage target={target as Target & { file: NonNullable<Target['file']> }} decision={decision} subs={subs} links={links} onClose={close}
+    onSubs={(now) => setLoad((l) => (l.target === target ? { ...l, subs: now } : l))}
     refused={again.refused} chosen={again.chosen} onAgain={(at, refused, chosen) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at, refused, chosen, file: target.file!.id })); }}
     onVersion={(file, at) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at, file })); }} />;
 }
@@ -317,7 +319,7 @@ function Seek({ previews, time, duration, buffered, chapters, onSeek }: { previe
 // ---------- The player itself ----------
 type AudioTrackList = { length: number; [i: number]: { enabled: boolean } };
 
-function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgain, onVersion }: { onVersion: (fileId: string, atSec: number) => void; refused?: 'file' | 'streams'; chosen?: Chosen; target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void; onAgain: (atSec: number, refused?: 'file' | 'streams', chosen?: Chosen) => void }) {
+function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgain, onVersion, onSubs }: { onSubs: (subs: Sub[]) => void; onVersion: (fileId: string, atSec: number) => void; refused?: 'file' | 'streams'; chosen?: Chosen; target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void; onAgain: (atSec: number, refused?: 'file' | 'streams', chosen?: Chosen) => void }) {
   const navigate = useNavigate();
   const root = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -861,6 +863,17 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
     setSubId(id);
     remember({ subtitleLanguage: id ? choiceCode(subs.find((t) => t.id === id)?.language) ?? null : 'off' });
   };
+  /** A subtitle file has been saved beside this video: it is listed, and shown. */
+  const subsSaved = async (language: string) => {
+    const now = await api<Sub[]>(`/video/files/${target.file.id}/subtitles`);
+    const mine = now.filter((t) => t.source === 'file' && t.url && sameLanguage(t.language, language));
+    const saved = mine.find((t) => !subs.some((old) => old.id === t.id)) ?? mine.find((t) => !t.isForced && !t.isHearingImpaired) ?? mine[0];
+    // (A replaced file keeps its address, and the browser keeps what it read from there: asked for as a new one.)
+    onSubs(now.map((t) => (t === saved ? { ...t, url: `${t.url}?v=${Date.now()}` } : t)));
+    if (!saved) return;
+    setSubId(saved.id);
+    remember({ subtitleLanguage: choiceCode(saved.language) ?? null });
+  };
   // Subtitles that run early or late against the picture: moved, for this file, in this browser.
   const [subOffset, setSubOffset] = useState(() => Number(pref(`subOffset.${target.file.id}`)) || 0);
   const moveSubs = (by: number) => {
@@ -930,7 +943,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
     };
     draw();
     return () => cancelAnimationFrame(frame);
-  }, [subId, subOffset]);
+  }, [subId, subOffset, chosenSub?.url]);
 
   // ----- Playback information: what is playing and how it is going, for when something looks wrong -----
   const [info, setInfo] = useState(false);
@@ -1099,7 +1112,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
           else recover(loads.current === 0 ? () => cannotDecode(line) : lost('The connection to Muse was lost.'));
         }}
       >
-        {textSubs.map((t) => <track key={t.id} data-id={t.id} kind="subtitles" src={rel(t.url!)} srcLang={t.language ?? 'und'} label={languageName(t.language)} />)}
+        {textSubs.map((t) => <track key={t.url} data-id={t.id} kind="subtitles" src={rel(t.url!)} srcLang={t.language ?? 'und'} label={languageName(t.language)} />)}
       </video>
       <div ref={cueBox} className="pl-cues" data-size={prefs.subtitleSize} data-color={prefs.subtitleColor} data-back={prefs.subtitleBackground} />
       {info && (() => {
@@ -1255,6 +1268,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
               </div>
             )}
             {subs.some((t) => t.isImage) && <p className="pl-menu-note">{canBurn ? 'Picture subtitles (from discs) are drawn into the video, so choosing one converts it as it plays.' : 'Picture subtitles (from discs) have to be drawn into the video, which Muse cannot do for this browser or on your account.'}</p>}
+            {admin && <FindSubtitles workId={target.workId} fileId={target.file.id} unit={target.unit} language={choiceCode(chosenSub?.language ?? pref('subLast')) ?? choiceCode(navigator.language.slice(0, 2))} onSaved={subsSaved} />}
           </section>
           {target.versions && !casting && <section role="radiogroup" aria-labelledby="pl-menu-version">
             <h2 id="pl-menu-version">Version</h2>

@@ -819,7 +819,7 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 |---|---|---|
 | GET, PUT | `/api/settings/subtitles` | Admin. Read or update subtitle policy (`enabled`, `languages`, `fix4kBurnIn`, `hearingImpaired`, `autoClean`) plus configured provider source (`aggregator` \| `direct` \| `none`). |
 | POST | `/api/subtitles/sync` | Admin. `{ workId?, limit? }`: scan library video files for missing preferred-language SRT sidecars and download them now. |
-| GET, POST | `/api/works/:id/subtitles/search` | Admin. Search multi-provider subtitles (`?language=&providers=&season=&episode=` on `GET`, or `{ language? }` on `POST`). |
+| GET, POST | `/api/works/:id/subtitles/search` | Admin (Muse's own player offers it to admins too, in its subtitles list). Search multi-provider subtitles (`?language=&providers=&season=&episode=` on `GET`, or `{ language? }` on `POST`). |
 | POST | `/api/works/:id/subtitles/download` | Admin. `{ candidateId? \| fileId?, targetFileId, language?, format?, force? }`: download a subtitle from the Aggregator cache (or direct OpenSubtitles `srt`/`vtt` fallback for `opensubtitles:<fileId>` when a local key is configured) next to a video file (`409` if file exists unless `force: true`). |
 | POST | `/api/works/:id/subtitles/shift` | Admin. `{ path, offsetMs }`: shift all cue timestamps in a sidecar `.srt`/`.vtt` by `offsetMs` atomically. |
 | POST | `/api/works/:id/subtitles/clean` | Admin. `{ path }`: strip hearing-impaired `[sound]`/`(cue)` tags, speaker prefixes, and watermark/ad lines from a sidecar `.srt` (`400` for non-`.srt`). |

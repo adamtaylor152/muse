@@ -162,6 +162,22 @@
 .pl-timing output { flex: 1; font-variant-numeric: tabular-nums; }
 .pl-timing button { padding: 0; background: none; border: 0; color: var(--text); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .pl-timing button:disabled { color: rgb(255 255 255 / 0.3); text-decoration: none; cursor: default; }
+.pl-find { margin: 0.4rem 0.9rem 0.6rem 2.6rem; font-size: 0.82rem; }
+.pl-find p { display: flex; align-items: center; gap: 0.6rem; margin: 0 0 0.35rem; }
+.pl-find label, .pl-find-said, .pl-find-replace span { color: var(--muted); }
+.pl-find-said:empty { display: none; }
+.pl-find select { flex: 1; min-width: 0; height: 32px; padding: 0 0.4rem; background: var(--surface-1); color: var(--text); border: 1px solid var(--pl-line); border-radius: 4px; font: inherit; }
+.pl-find p button, .pl-find-replace button { padding: 0; background: none; border: 0; color: var(--text); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.pl-find-replace { display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; margin-bottom: 0.5rem; line-height: 1.4; }
+.pl-find-replace span { flex-basis: 100%; }
+.pl-find ul { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--pl-line); }
+.pl-find li { border-bottom: 1px solid var(--pl-line); }
+.pl-find li:last-child { border-bottom: 0; }
+.pl-find li button { display: grid; gap: 0.1rem; width: 100%; padding: 0.45rem 0; background: none; border: 0; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.pl-find li button:hover:not(:disabled) span { text-decoration: underline; text-underline-offset: 3px; }
+.pl-find li button:disabled { color: var(--muted); cursor: default; }
+.pl-find li span { overflow-wrap: anywhere; line-height: 1.35; }
+.pl-find li small { white-space: normal; }
 .pl-info {
   position: absolute; top: 64px; left: 1rem; width: min(420px, calc(100% - 2rem)); margin: 0; padding: 0.7rem 0.9rem;
   background: var(--pl-band); border: 1px solid var(--pl-line); border-radius: 4px; font-size: 0.82rem; line-height: 1.45; pointer-events: none;
@@ -192,8 +208,9 @@
   .pl-seek-track, .pl-seek:hover .pl-seek-track, .pl-seek:focus-visible .pl-seek-track { top: 15px; height: 4px; }
   .pl-seek-head { top: 9px; }
   .pl-menu section > button, .pl-check { min-height: 44px; }
-  .pl-speeds button { height: 44px; }
-  .pl-timing button, .pl-marker-acts button, .pl-notice button { padding: 0.7rem 0.3rem; }
+  .pl-speeds button, .pl-find select { height: 44px; }
+  .pl-find li button { min-height: 44px; }
+  .pl-timing button, .pl-marker-acts button, .pl-notice button, .pl-find p button, .pl-find-replace button { padding: 0.7rem 0.3rem; }
 }
 @media (max-width: 640px) and (pointer: coarse) { .pl-wide { display: none; } }
 @media (max-width: 640px) {
