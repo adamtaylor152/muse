@@ -7167,6 +7167,6 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 }
 
 /* Settings → Health and tasks: when each task runs, on its own line under what the task does. */
-.task-when { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.task-when { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
 .task-when select { width: 270px; max-width: 100%; }
 .task-when input[type='time'] { width: auto; }

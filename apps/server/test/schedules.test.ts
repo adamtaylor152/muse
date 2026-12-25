@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { startWorker } from '../src/jobs.ts';
-import { isDue, runOwnSchedules, saveScheduleRule } from '../src/schedules.ts';
+import { isDue, mayCarryOn, runOwnSchedules, saveScheduleRule } from '../src/schedules.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -27,6 +27,20 @@ test('a task with its own schedule is due after its hours, or once at its time o
   assert.equal(isDue(night, at(9, 2, 30), at(10, 12)), false, 'a missed night is not made up for at noon');
   assert.equal(isDue(night, null, at(10, 12)), false, 'nor is a new rule');
   assert.equal(isDue({ at: '23:50' }, at(9, 23, 50), at(11, 0, 10)), true, 'just after midnight');
+
+  const hours = { at: '23:00', until: '06:00' };
+  assert.equal(isDue(hours, at(9, 23), at(11, 5, 30)), true, 'the server came back before the hours were over');
+  assert.equal(isDue(hours, at(10, 23), at(11, 5, 30)), false, 'started already tonight');
+  assert.equal(isDue(hours, at(9, 23), at(10, 6)), false, 'the hours are over');
+});
+
+test('a task that takes hours stops when its hours end, unless it was started by hand', { skip }, async () => {
+  const may = async (now: Date, payload = {}) => (await mayCarryOn(db, 'index-streams', payload, now)).ok;
+  assert.equal(await may(at(10, 12)), true, 'nothing set: as it always was');
+  await saveScheduleRule(db, 'index-streams', { at: '23:00', until: '06:00' });
+  assert.deepEqual([await may(at(10, 23, 30)), await may(at(11, 5, 59)), await may(at(11, 6)), await may(at(10, 12))], [true, true, false, false]);
+  assert.equal(await may(at(10, 12), { manual: true }), true);
+  await saveScheduleRule(db, 'index-streams', null);
 });
 
 test('the usual interval gives way to an admin’s own schedule, and comes back when it is reset', { skip }, async () => {
@@ -53,9 +67,9 @@ test('an admin sets when a task runs, within what the task allows', { skip }, as
   const task = async (kind: string) => (await app.inject({ url: '/api/system/status' })).json().tasks.find((t: { kind: string }) => t.kind === kind);
   assert.equal(await put('scan-all', { at: '02:30' }), 200);
   assert.deepEqual((await task('scan-all')).schedule, { at: '02:30' });
-  assert.equal(await put('analyze-audio', { at: '03:00' }), 200, 'analysis can move to the night too');
+  assert.equal(await put('analyze-audio', { at: '01:00', until: '07:00' }), 200, 'analysis can move to the night too');
   for (const [kind, bad] of [['scan-all', { at: '25:00' }], ['scan-all', { every: 0 }], ['scan-all', { every: 200 }], ['scan-all', {}], ['scan-all', { every: 2, off: true }],
-    ['search-missing', { every: 1 }], ['index-streams', { off: true }], ['rss-sync', { every: 2 }], ['not-a-task', { every: 2 }]] as const) assert.equal(await put(kind, bad), 400, `${kind} ${JSON.stringify(bad)}`);
+    ['search-missing', { every: 1 }], ['index-streams', { off: true }], ['rss-sync', { every: 2 }], ['analyze-audio', { at: '03:00' }], ['analyze-audio', { at: '03:00', until: '03:00' }], ['scan-all', { at: '03:00', until: '04:00' }], ['scan-all', { until: '04:00' }], ['release-radar', { every: 168 }], ['not-a-task', { every: 2 }]] as const) assert.equal(await put(kind, bad), 400, `${kind} ${JSON.stringify(bad)}`);
   assert.deepEqual((await task('scan-all')).schedule, { at: '02:30' }, 'a refused change leaves the old one');
   assert.equal((await app.inject({ method: 'DELETE', url: '/api/system/tasks/scan-all/schedule' })).statusCode, 204);
   assert.equal((await task('scan-all')).schedule, null);
