@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { setSetting } from '../src/jobs.ts';
-import { streamsOnServers } from '../src/playback-policy.ts';
+import { streamsAreCounted, streamsOnServers } from '../src/playback-policy.ts';
 import { importPlexHistory, ServerActivity, refreshPlays } from '../src/plays.ts';
 import { syncEpisodes } from '../src/library.ts';
 import { Tmdb } from '@muse/metadata';
@@ -226,7 +226,7 @@ test('one person’s streams are counted together, in Muse and on every connecte
   await policy({ concurrentLimit: 2, enforceConcurrent: true, dryRun: false });
   assert.equal((await start('tv')).status, 201, 'the same player starting again replaces its own');
   const refused = await start('phone');
-  assert.deepEqual([refused.status, refused.body.error], [429, 'You already have 2 streams playing, the most this server allows one person. Stop one to play here.']);
+  assert.deepEqual([refused.status, refused.body.error], [429, 'You already have 2 streams playing, the most this server allows one person (1 on Plex, Jellyfin or Emby). Stop one to play here.']);
   await policy({ concurrentLimit: 2, enforceConcurrent: true, dryRun: false, exemptUserIds: [aliceId] });
   assert.equal((await start('phone')).status, 201, 'someone who is never stopped');
   await db.query(`update playback_session set stopped_at = now() where player->>'id' = 'phone'`);
@@ -236,6 +236,20 @@ test('one person’s streams are counted together, in Muse and on every connecte
   sessions = [...sessions, { key: '32', rk: '201', user: '21', name: 'alice', state: 'playing', pos: 0, type: 'episode' }];
   await w.poll();
   assert.deepEqual(ended, ['s32']);
+  // Music is not a stream to limit, and a Muse session gone quiet (the app crashed, and she went on in Plex) does not count.
+  sessions = [sessions[0]!, { key: '34', rk: '10', user: '21', name: 'alice', state: 'playing', pos: 0, type: 'track' }];
+  await w.poll();
+  assert.deepEqual([ended, streamsOnServers(['21'])], [['s32'], 1]);
+  await db.query(`update playback_session set updated_at = now() - interval '2 minutes' where stopped_at is null`);
+  sessions = [sessions[0]!, { key: '35', rk: '201', user: '21', name: 'alice', state: 'playing', pos: 0, type: 'episode' }];
+  await w.poll();
+  assert.deepEqual(ended, ['s32']);
+  await db.query(`update playback_session set updated_at = now() where stopped_at is null`);
+  sessions = [sessions[0]!];
+  await w.poll();
+  // Reading a film without ever starting a session is not a way round the limit.
+  const someone = (roles: string[], uid = aliceId) => ({ id: uid, roles }) as never;
+  assert.deepEqual([await streamsAreCounted(db, someone([])), await streamsAreCounted(db, someone(['admin']))], [true, true]);
   // Someone else on the same server is not counted with her, and a server that is gone counts for nothing.
   sessions = [sessions[0]!, { key: '33', rk: '10', user: '77', name: 'bo', state: 'playing', pos: 0 }];
   await w.poll();

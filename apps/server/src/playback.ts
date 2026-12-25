@@ -6,10 +6,10 @@ import type pg from 'pg';
 import { can, PRINTABLE } from './auth.ts';
 import { withinAllowed } from './library.ts';
 import { enqueue, logActivity } from './jobs.ts';
-import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, refreshPlaysSoon, type PlaybackPolicy } from './plays.ts';
+import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, lookAgain, refreshPlaysSoon, type PlaybackPolicy } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
-import { HOURS_OVER, streamLimitRefusal, streamsOnServers, withinHours } from './playback-policy.ts';
+import { HOURS_OVER, hasStreamLimit, onServers, streamLimitRefusal, streamsOnServers, withinHours } from './playback-policy.ts';
 import type { Transcoder } from './transcode.ts';
 import { tellClients, type ClientEvent, type SessionEndReason } from './client-events.ts';
 
@@ -161,8 +161,8 @@ export async function reapStalePlayback(db: pg.Pool | pg.PoolClient, held?: Clie
  * The playback rules (Settings, Playback rules), for streams Muse plays itself: a stream left paused too long is
  * ended with the rule's message, which the player shows. In dry run nothing is ended; what would have been is written
  * to the activity log once per pause. People the rules exempt are left alone.
- * The limit on streams at once is each person's own rule (playback-policy.ts), checked when a session starts.
- * ponytail: the 4K transcode guard has nothing to guard until Muse transcodes; it joins here with the transcoder.
+ * The limits on streams at once are checked when a session starts (`overStreamPolicy`, and playback-policy.ts).
+ * ponytail: the 4K transcode guard covers the media servers only, not what Muse converts itself.
  */
 export async function enforcePlaybackPolicy(db: pg.Pool): Promise<number> {
   const policy = await getPlaybackPolicy(db).catch(() => DEFAULT_PLAYBACK_POLICY);
@@ -194,7 +194,7 @@ export async function enforcePlaybackPolicy(db: pg.Pool): Promise<number> {
 
 /**
  * The server-wide limit on one person's streams at once (Settings → Stream rules), for a stream about to start in Muse:
- * what they have open here and on the connected servers. A session on the same player is about to be replaced, so it does not count.
+ * what they have open here and on the connected servers. A managed profile is a person of its own. A session on the same player is about to be replaced, so it does not count.
  */
 async function overStreamPolicy(c: pg.PoolClient, policy: PlaybackPolicy, user: { id: string }, deviceId?: string): Promise<string | undefined> {
   if (!policy.enforceConcurrent || policy.concurrentLimit <= 0 || policy.exemptUserIds.includes(user.id)) return undefined;
@@ -202,8 +202,9 @@ async function overStreamPolicy(c: pg.PoolClient, policy: PlaybackPolicy, user: 
     `select array_remove(array[plex_id, jellyfin_id], null) as accounts,
             (select count(*) from playback_session s where s.user_id = u.id and s.stopped_at is null and ($2::text is null or s.player->>'id' is distinct from $2))::int as open
        from app_user u where id = $1`, [user.id, deviceId ?? null]);
-  const count = (u?.open ?? 0) + streamsOnServers(u?.accounts ?? []);
-  return count >= policy.concurrentLimit ? `You already have ${count} ${count === 1 ? 'stream' : 'streams'} playing, the most this server allows one person. Stop one to play here.` : undefined;
+  const elsewhere = streamsOnServers(u?.accounts ?? []);
+  const count = (u?.open ?? 0) + elsewhere;
+  return count >= policy.concurrentLimit ? `You already have ${count} ${count === 1 ? 'stream' : 'streams'} playing, the most this server allows one person${onServers(elsewhere)}. Stop one to play here.` : undefined;
 }
 
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
@@ -267,6 +268,11 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     // Counting, replacing the player's earlier session and adding the new one happen under one lock per household,
     // so two starts in the same instant cannot both slip under a limit on streams at once.
     const policy = await getPlaybackPolicy(db);
+    if (policy.enforceConcurrent || hasStreamLimit(req.user)) {
+      await lookAgain((await db.query<{ accounts: string[] }>(
+        `select array_remove(array[plex_id, jellyfin_id], null) as accounts from app_user where id = $1 or parent_id = $1`, [req.user.parentId ?? req.user.id])).rows.flatMap((r) => r.accounts));
+    }
+    let over: string | undefined;
     const c = await db.connect();
     let s: PlaybackSession | undefined;
     const ended: ClientEvent[] = []; // sessions ended in the transaction below: told once it has committed
@@ -275,7 +281,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
       await c.query(`select pg_advisory_xact_lock(hashtext('streams:' || $1))`, [req.user.parentId ?? req.user.id]);
       await reapStalePlayback(c, ended);
       // The person's limit (playback-policy.ts), checked before anything is ended: a refused start changes nothing.
-      const over = await overStreamPolicy(c, policy, req.user, deviceId);
+      over = await overStreamPolicy(c, policy, req.user, deviceId);
       const limit = (await streamLimitRefusal(c, req.user, deviceId)) ?? (policy.dryRun ? undefined : over);
       // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
       if (!limit && deviceId) await endSessions(c, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, deviceId], 'now()', undefined, 'replaced', ended);
@@ -298,7 +304,6 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
       ));
       await c.query('commit');
       ended.forEach(tellClients);
-      if (over && policy.dryRun) await logActivity(db, { kind: 'playback-policy', workId: file.workId, message: `[Dry run] Would not have let ${req.user.username} start another stream (${policy.concurrentLimit} at once)`, data: { trigger: 'concurrent limit', dryRun: true } });
       if (s) tellClients({ type: 'session.started', userId: s.userId, sessionId: s.id });
       if (stream && s) await transcoder!.attach(stream, s.id);
     } catch (e) {
@@ -307,6 +312,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     } finally {
       c.release();
     }
+    if (over && policy.dryRun) await logActivity(db, { kind: 'playback-policy', workId: file.workId, message: `[Dry run] Would not have let ${req.user.username} start another stream (${policy.concurrentLimit} at once)`, data: { trigger: 'concurrent limit', dryRun: true } }).catch(() => undefined);
     return reply.code(201).send(s);
   });
 

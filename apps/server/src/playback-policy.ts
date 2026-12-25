@@ -8,6 +8,7 @@ import { BlockList, isIP } from 'node:net';
 import type { FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import type { User } from './auth.ts';
+import { getSetting } from './jobs.ts';
 import { capBitrate, type PlaybackDecision } from './playback-decision.ts';
 
 export type PlaybackPolicy = {
@@ -272,6 +273,9 @@ export const serverStreams = new Map<string, { at: number; accounts: string[] }>
 export const streamsOnServers = (accounts: string[], except?: string, now = Date.now()): number =>
   [...serverStreams].reduce((n, [server, playing]) => (server === except || now - playing.at > 3 * 60_000 ? n : n + playing.accounts.filter((a) => accounts.includes(a)).length), 0);
 
+/** For a refusal: how many of the streams counted are not in Muse, where someone would look for them first. */
+export const onServers = (n: number) => (n ? ` (${n} on Plex, Jellyfin or Emby)` : '');
+
 /**
  * Why this person may not start another stream, or undefined. Their own limit counts their own open sessions; their
  * account's limit counts the whole household's (the account and its managed profiles). What they are watching on a
@@ -291,17 +295,25 @@ export async function streamLimitRefusal(db: pg.Pool | pg.PoolClient, user: (Hol
   );
   const { rows: linked } = await db.query<{ id: string; accounts: string[] }>(
     `select id, array_remove(array[plex_id, jellyfin_id], null) as accounts from app_user where id = $1 or parent_id = $1`, [user.parentId ?? user.id]);
-  n!.own += streamsOnServers(linked.find((u) => u.id === user.id)?.accounts ?? []);
-  n!.household += streamsOnServers(linked.flatMap((u) => u.accounts));
+  const mine = streamsOnServers(linked.find((u) => u.id === user.id)?.accounts ?? []), ours = streamsOnServers(linked.flatMap((u) => u.accounts));
+  n!.own += mine;
+  n!.household += ours;
   const full = (count: number, limit: number | null) => limit != null && count >= limit;
-  if (full(n!.own, own)) return `You are already playing on ${n!.own} ${n!.own === 1 ? 'device' : 'devices'}, the most this profile allows. Stop one to play here.`;
-  if (full(n!.household, household)) return `${n!.household} ${n!.household === 1 ? 'stream is' : 'streams are'} already playing on this account, the most it allows. Stop one to play here.`;
+  if (full(n!.own, own)) return `You are already playing on ${n!.own} ${n!.own === 1 ? 'device' : 'devices'}, the most this profile allows${onServers(mine)}. Stop one to play here.`;
+  if (full(n!.household, household)) return `${n!.household} ${n!.household === 1 ? 'stream is' : 'streams are'} already playing on this account, the most it allows${onServers(ours)}. Stop one to play here.`;
   return undefined;
 }
 
 /** Does a limit on streams at once apply to this person (their own, or their account's)? Admins have none. */
 export const hasStreamLimit = (user: Holder | undefined | null): boolean =>
   !!user && !user.roles.includes('admin') && (user.playback?.maxStreams ?? user.accountPlayback?.maxStreams ?? null) != null;
+
+/** As above, or the server-wide limit (plays.ts `PlaybackPolicy`), which holds for admins too unless they are exempt. */
+export async function streamsAreCounted(db: pg.Pool, user: (Holder & Pick<User, 'id'>) | undefined | null): Promise<boolean> {
+  if (!user || hasStreamLimit(user)) return !!user;
+  const p = await getSetting<{ concurrentLimit?: number; enforceConcurrent?: boolean; dryRun?: boolean; exemptUserIds?: string[] }>(db, 'playback.policy');
+  return p?.enforceConcurrent === true && p.dryRun === false && p.concurrentLimit !== 0 && !p.exemptUserIds?.includes(user.id);
+}
 
 /** How long a title may be read before a playback session has to be playing it: a player fills its buffer before the viewer presses play. */
 export const UNCOUNTED_MS = 5 * 60_000;
@@ -320,7 +332,7 @@ const readings = new Map<string, { first: number; last: number }>(); // househol
 export async function uncountedStreamRefusal(
   db: pg.Pool, user: (Holder & Pick<User, 'id'> & { parentId?: string | null }) | undefined | null, file: { id: string; workId: string }, now = Date.now(),
 ): Promise<{ error: string; code: 'no-session' } | undefined> {
-  if (!hasStreamLimit(user)) return undefined;
+  if (!(await streamsAreCounted(db, user))) return undefined;
   const key = `${user!.parentId ?? user!.id}:${file.workId}`;
   let reading = readings.get(key);
   if (!reading || now - reading.last > FORGET_MS) {
