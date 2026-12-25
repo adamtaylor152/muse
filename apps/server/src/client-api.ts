@@ -77,7 +77,7 @@ const listQuery = { type: 'object', additionalProperties: false, properties: { l
 const cursorOut = (offset: number) => Buffer.from(String(offset)).toString('base64url');
 const cursorIn = (raw: string | undefined) => { const n = raw ? Number(Buffer.from(raw, 'base64url').toString()) : 0; return Number.isSafeInteger(n) && n >= 0 && n <= 1_000_000 ? n : null; };
 // What the decision route reads of a request: the caller (auth.ts) and the path it came by (playback-policy.ts isRemote).
-const FORWARDED = ['authorization', 'cookie', 'x-api-key', 'x-forwarded-for', 'forwarded', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
+export const FORWARDED = ['authorization', 'cookie', 'x-api-key', 'x-forwarded-for', 'forwarded', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
 const SORT = { title: `lower(w.title), w.id`, added: `w.added_at desc, w.id`, year: `w.year desc nulls last, lower(w.title), w.id` } as const;
 
 export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {

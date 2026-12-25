@@ -41,7 +41,7 @@ export const CONFIG_FIELDS: Record<'media' | 'downloads' | 'indexing', { title: 
     lede: 'Limits that apply to every indexer.',
     fields: [
       { group: 'Schedule', name: 'rssIntervalMinutes', label: 'Check indexers for new releases every', type: 'number', unit: 'minutes', zero: 'Off', hint: 'Searches still run when you add a title.' },
-      { name: 'backgroundSearchesPerRun', label: 'Titles to search in the background every 6 hours', type: 'number', zero: 'Off', hint: 'Missing titles go first, then upgrades; keep it low so indexers don’t limit you.' },
+      { name: 'backgroundSearchesPerRun', label: 'Titles in each background search', type: 'number', zero: 'Off', hint: 'How often it runs is set under Health and tasks. Missing titles go first, then upgrades; keep it low so indexers don’t limit you.' },
       { name: 'movieAvailability', label: 'Start looking for a movie once it’s', type: 'select', options: [['released', 'Out on disc or streaming'], ['inCinemas', 'In cinemas (expect camcorder copies at first)'], ['announced', 'Announced (searches before anything exists)']] },
       { name: 'availabilityDaysEarly', label: 'Start looking early by', type: 'number', unit: 'days', zero: '0', hint: 'Good copies often appear a little before the official date.' },
       { group: 'Usenet', name: 'minimumAgeMinutes', label: 'Wait until a Usenet post is this old', type: 'number', unit: 'minutes', zero: 'No wait', hint: 'Gives new posts time to reach every server.', advanced: true },

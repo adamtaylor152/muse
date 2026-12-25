@@ -506,14 +506,14 @@ function FocusTracksView({
           </div>
 
           {error ? (
-            <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <div className="panel" style={{ padding: '1.25rem 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
               <span className="s-problem">{error}</span>
               <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
             </div>
           ) : !data ? (
             <p className="muted">Loading tracks…</p>
           ) : items.length === 0 ? (
-            <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
+            <div className="panel" style={{ padding: '1.5rem 0', textAlign: 'center' }}>
               {data.total === 0 ? (
                 <>
                   <p style={{ margin: '0 0 0.5rem', fontWeight: 600 }}>
@@ -793,13 +793,13 @@ function OfflineDownloadsView() {
       </div>
 
       {!off.supported ? (
-        <div className="panel" style={{ padding: '1rem 1.25rem', marginBottom: '1rem' }}>
+        <div className="panel" style={{ padding: '1rem 0', marginBottom: '1rem' }}>
           <p className="s-problem" style={{ margin: 0 }}>
             Offline caching requires a secure HTTPS (or localhost) context with browser Cache Storage enabled.
           </p>
         </div>
       ) : off.swStatus !== 'ready' && (
-        <div className="panel" style={{ padding: '0.9rem 1.15rem', marginBottom: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div className="panel" style={{ padding: '0.9rem 0', marginBottom: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <p className={off.swStatus === 'failed' ? 's-problem' : 'muted'} style={{ margin: 0, fontSize: 13 }}>
             {off.swStatus === 'needs-reload'
               ? 'Offline service worker is installed — reload once to take control and enable offline downloads.'
@@ -829,7 +829,7 @@ function OfflineDownloadsView() {
       </div>
 
       {off.budgetBytes > 0 && (
-        <div className="panel" style={{ padding: '0.8rem 1.15rem', marginBottom: '1.25rem' }}>
+        <div className="panel" style={{ padding: '0.8rem 0', marginBottom: '1.25rem' }}>
           <div className="toolbar" style={{ justifyContent: 'space-between', fontSize: 12.5 }}>
             <span>
               Offline storage budget · <strong>{bytes(totalBytes)}</strong> / {bytes(off.budgetBytes)}
@@ -855,7 +855,7 @@ function OfflineDownloadsView() {
       )}
 
       {off.outbox.length > 0 && (
-        <div className="panel" style={{ padding: '0.9rem 1.15rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div className="panel" style={{ padding: '0.9rem 0', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <div>
             <strong>{off.outbox.length} queued offline {off.outbox.length === 1 ? 'play' : 'plays'}</strong>
             <p className="muted" style={{ margin: '2px 0 0', fontSize: 12.5 }}>
@@ -873,7 +873,7 @@ function OfflineDownloadsView() {
       )}
 
       {off.activeJob && (
-        <div className="panel" style={{ padding: '0.9rem 1.15rem', marginBottom: '1.25rem' }}>
+        <div className="panel" style={{ padding: '0.9rem 0', marginBottom: '1.25rem' }}>
           <div className="toolbar" style={{ justifyContent: 'space-between' }}>
             <strong>Downloading “{off.activeJob.title}”…</strong>
             <span className="muted tabular-nums">{off.activeJob.done} / {off.activeJob.total} tracks</span>
@@ -888,7 +888,7 @@ function OfflineDownloadsView() {
       )}
 
       {bundles.length === 0 ? (
-        <div className="panel" style={{ padding: '1.75rem', textAlign: 'center' }}>
+        <div className="panel" style={{ padding: '1.75rem 0', textAlign: 'center' }}>
           <p className="muted" style={{ marginBottom: '0.9rem' }}>
             Nothing downloaded yet. Open Liked Songs, any Playlist, or any Album and tap <strong>↓ Offline</strong> — or pin your Liked Songs right now.
           </p>
@@ -1029,14 +1029,14 @@ function LikedSongsView() {
       )}
 
       {error ? (
-        <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <div className="panel" style={{ padding: '1.25rem 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
           <span className="s-problem">{error}</span>
           <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
         </div>
       ) : !data ? (
         <p className="muted">Loading liked songs…</p>
       ) : filtered.length === 0 ? (
-        <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
+        <div className="panel" style={{ padding: '1.5rem 0', textAlign: 'center' }}>
           <p className="muted">{all.length === 0 ? 'Tap ♡ on any track in the Focus Library, playlists, or player bar to build your Liked Songs.' : 'No liked songs match your filter.'}</p>
         </div>
       ) : (
@@ -1139,7 +1139,7 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
 
   if (error) {
     return (
-      <div className="panel" style={{ padding: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+      <div className="panel" style={{ padding: '1.25rem 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
         <span className="s-problem">{error}</span>
         <button type="button" className="pill pill-glass pill-sm" onClick={reload}>Retry</button>
       </div>
@@ -1317,7 +1317,7 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
       </div>
 
       {pl.tracks.length === 0 ? (
-        <div className="panel" style={{ padding: '1.5rem', textAlign: 'center' }}>
+        <div className="panel" style={{ padding: '1.5rem 0', textAlign: 'center' }}>
           <p className="muted">This playlist is empty. Add songs from Focus Library, albums, or save your current Play Queue.</p>
         </div>
       ) : (

@@ -192,13 +192,17 @@ async function shutdown(signal: string) {
   const hardExit = setTimeout(() => process.exit(1), 8000);
   hardExit.unref();
   try {
-    // The router's port goes back while the database is still there to note it. Not worth holding up a stop for long.
-    await Promise.race([reach.stop(), new Promise((r) => setTimeout(r, 4000).unref())]).catch(() => undefined);
-    await stopImportQueue();
-    await stopWorker();
+    // All at once, so nothing slow here keeps the server from closing its connections and ending its conversions in the
+    // time there is. The database goes last: each of these may still have something to note in it. The router's port is
+    // given back, but not worth holding up a stop for long.
     stopActivity();
     unwatch();
-    await app.close();
+    await Promise.all([
+      app.close(),
+      Promise.race([reach.stop(), new Promise((r) => setTimeout(r, 4000).unref())]).catch(() => undefined),
+      stopImportQueue(),
+      stopWorker(),
+    ]);
     await db.end();
   } catch (err) {
     console.error('Shutdown error:', (err as Error).message);
