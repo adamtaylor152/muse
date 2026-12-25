@@ -10,7 +10,7 @@ Last checked 2026-12-25.
 | A clean install | By hand on 2026-12-24: the image built from `main`, an empty database, first run in a browser and through the API, a library of generated clips, a scan, direct play, a converted stream made by the image's own ffmpeg, subtitles, scrub previews, a profile with a rating limit, and a TV signed in by code. |
 | Backup and restore | The same day, both ways: from the Settings page, and with `pg_restore` into an empty database. Sign-ins and a paired TV still worked afterwards. |
 | Upgrading from 0.9 and 0.10 | Automated (`upgrade-from-0-9.test.ts`). Both releases have the same database. Every table is filled, the upgrade is run, every row is compared, and old sign-ins, keys and limits are used. The background work after an upgrade is not part of it. |
-| Load | Automated (`load.test.ts`): 8 people, 200 browse and 200 play requests a round, more conversions than allowed. Open files (169, then 175) and memory (45, then 40 MB) did not grow over five rounds. This is minutes of work, not weeks. |
+| Load | Automated (`load.test.ts`): 8 people, 200 browse and 200 play requests a round, more conversions than allowed. Open files (26, then 28) and memory (38, then 39 MB) did not grow over five rounds. This is minutes of work, not weeks. |
 | Conversions clean up | Automated: seeks, quality changes and abandoned streams leave no ffmpeg and no files. |
 | Limits and permissions | Automated, and each change was reviewed separately for ways round them. What is known to be open is listed in [SECURITY.md](SECURITY.md#knowingly-left-open). |
 | Hardware converting on a Mac | By hand on an Apple silicon Mac (VideoToolbox). |

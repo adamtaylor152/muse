@@ -72,4 +72,6 @@ These may change what you are used to:
 - Until the first account exists, the server answers only to local names and addresses.
 - Someone with a limit on streams at once can no longer get round it with an app that does not report what it plays.
 - A change to the server sent from another website's page is refused.
+- Only an admin sets the address behind the server's local HTTPS name. On a new server, others use plain HTTP at home until
+  an admin has opened Muse 360 once at its home address.
 - The image cache is limited to 5 GB (`MUSE_IMAGE_CACHE_MAX_MB`).
