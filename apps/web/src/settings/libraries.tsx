@@ -6,7 +6,8 @@ import { Empty, Form, LoadError, Panel, SettingRow, SettingSwitch, StatusPill } 
 
 // ---------- Libraries: named groups of folders of one kind ----------
 type Kind = 'movie' | 'series' | 'music';
-type Options = { showOnHome?: boolean; showInSearch?: boolean; scan?: 'live' | 'periodic' | 'manual' };
+type Analysis = 'never' | 'scheduled' | 'added';
+type Options = { showOnHome?: boolean; showInSearch?: boolean; scan?: 'live' | 'periodic' | 'manual'; previews?: Analysis; markers?: Analysis };
 type Library = { id: string; name: string; kind: Kind; isDefault: boolean; works: number; options?: Options; folders?: { id: string; path: string }[] };
 const KINDS: [Kind, string][] = [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']];
 const NOUN: Record<Kind, string> = { movie: 'movies', series: 'TV shows', music: 'music' };
@@ -53,14 +54,17 @@ function FolderLine({ folder, library, others, done }: { folder: { id: string; p
 
 const SCAN: [NonNullable<Options['scan']>, string][] = [['live', 'As soon as files change'], ['periodic', 'Only with the regular scan'], ['manual', 'Only when I scan it']];
 
+const ANALYSIS: [Analysis, string][] = [['scheduled', 'With the regular task'], ['added', 'With the task, and when added'], ['never', 'Never']];
+const isAnalysis = (v: unknown): v is Analysis => ANALYSIS.some(([a]) => a === v);
+
 /** How one library behaves. Each choice is saved as it is made. */
 function LibraryOptions({ library, done }: { library: Library; done: () => void }) {
   const options = library.options ?? {};
   const [busy, setBusy] = useState(false);
   const save = async (change: Options, said: string) => {
     // The whole object is replaced, so send what is there now; a value from before these were checked is left behind.
-    const { showOnHome, showInSearch, scan, ...rest } = options;
-    const kept = { ...(typeof showOnHome === 'boolean' && { showOnHome }), ...(typeof showInSearch === 'boolean' && { showInSearch }), ...(SCAN.some(([v]) => v === scan) && { scan }) };
+    const { showOnHome, showInSearch, scan, previews, markers, ...rest } = options;
+    const kept = { ...(typeof showOnHome === 'boolean' && { showOnHome }), ...(typeof showInSearch === 'boolean' && { showInSearch }), ...(SCAN.some(([v]) => v === scan) && { scan }), ...(isAnalysis(previews) && { previews }), ...(isAnalysis(markers) && { markers }) };
     setBusy(true);
     try {
       await api(`/libraries/${library.id}`, { method: 'PATCH', json: { options: { ...rest, ...kept, ...change } } });
@@ -72,6 +76,16 @@ function LibraryOptions({ library, done }: { library: Library; done: () => void 
       done();
     }
   };
+  const analysis = (key: 'previews' | 'markers', label: string, hint: string, noun: string) => (
+    <SettingRow label={label} hint={`${hint} The task’s hours are under Health and tasks.`}
+      control={(ids) => (
+        <select {...ids} value={options[key] ?? 'scheduled'} disabled={busy} onChange={(e) => void save({ [key]: e.target.value }, {
+          never: `${library.name} gets no new ${noun}.`, scheduled: `${library.name} gets its ${noun} with the regular task.`, added: `${library.name} gets its ${noun} as titles are added.`,
+        }[e.target.value as Analysis])}>
+          {ANALYSIS.map(([v, text]) => <option key={v} value={v}>{text}</option>)}
+        </select>
+      )} />
+  );
   return (
     <div className="settings-list">
       <SettingSwitch label="Show on Home" hint="Its titles appear in Recently added, in the Films and Shows rows and among suggestions. What someone is part way through, episodes coming up and collections stay on Home either way."
@@ -84,6 +98,8 @@ function LibraryOptions({ library, done }: { library: Library; done: () => void 
             {SCAN.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
           </select>
         )} />
+      {library.kind !== 'music' && analysis('previews', 'Seek and chapter pictures', 'The small pictures over the seek bar and beside each chapter. Making them reads every file once. Those already made stay.', 'pictures')}
+      {library.kind === 'series' && analysis('markers', 'Find intros and credits', 'Listens to each season’s episodes for the parts they share, for Skip intro and the next episode. Those already found stay.', 'intros and credits')}
     </div>
   );
 }

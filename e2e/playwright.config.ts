@@ -28,8 +28,8 @@ export default defineConfig({
   // Everything runs in Chromium. The player runs in Firefox and WebKit as well: playing video is where browsers differ.
   projects: [
     { name: 'chromium', use: { browserName: 'chromium' } },
-    { name: 'firefox', testMatch: /(player|formats)\.spec\.ts/, use: { browserName: 'firefox' } },
-    { name: 'webkit', testMatch: /(player|formats)\.spec\.ts/, use: { browserName: 'webkit' } },
+    { name: 'firefox', testMatch: /player(-formats)?\.spec\.ts/, use: { browserName: 'firefox' } },
+    { name: 'webkit', testMatch: /player(-formats)?\.spec\.ts/, use: { browserName: 'webkit' } },
   ],
   webServer: [
     { command: 'node e2e/mocks.ts', cwd: '..', port: port + 100, env: { E2E_MOCK_PORT: String(port + 100) }, reuseExistingServer: false },

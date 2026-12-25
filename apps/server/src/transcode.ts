@@ -112,6 +112,7 @@ export function playlist(s: Segments): string {
  * start would. A copied stream starts at the keyframe exactly: the seek lands on it or before it, and packets before
  * it are dropped.
  */
+const HOLD_LAST_SEC = 60;
 /** How fast libx264 works, fastest first: slower gives a better picture at the same size. */
 export const PRESETS = ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium'] as const;
 export type Preset = (typeof PRESETS)[number];
@@ -131,7 +132,10 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
   const width = burn != null ? 2 * Math.round((plan.sourceWidth && plan.sourceHeight ? plan.sourceWidth / plan.sourceHeight : 16 / 9) * height / 2) : null;
   const mapped = Boolean(plan.tonemap && tonemap);
   const chain = [`scale=${width ?? -2}:${height}`, ...(mapped ? [TONEMAP] : [])].join(',');
-  const last = hw ? `,${hw.filter}` : '';
+  // Many files' pictures end a second or more before their sound. ffmpeg cuts segments only where there is a picture, so
+  // the last one is held to the end; without it every segment after it would cost a run of its own.
+  // ponytail: up to a minute, and not for a run that starts after the last picture; those segments are made one by one.
+  const last = `,tpad=stop_mode=clone:stop_duration=${HOLD_LAST_SEC},trim=end=${segments.durationSec.toFixed(3)}${hw ? `,${hw.filter}` : ''}`;
   // An image subtitle track is a picture the size of its own canvas: fitted inside the film's picture and laid over
   // the middle, so a canvas taller than a wide film keeps every line on screen.
   const filters = copy ? []

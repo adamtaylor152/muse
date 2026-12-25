@@ -53,15 +53,19 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(copy, /-c:v copy -tag:v hvc1 -bsf:v noise=drop='lt\(pts\*tb,7\.498\)' -c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts\*tb,7\.498\)'/, 'and what comes before it is dropped');
   assert.match(copy, /-hls_time 0\.001 .*-hls_fmp4_init_filename init\.4\.mp4 .*-start_number 3 \/t\/run\.4\.m3u8$/, 'files are numbered by group of pictures');
   assert.match(ffmpegArgs({ path: '/m/film.mkv', plan, segments: s, dir: '/t' }, 0, 1).join(' '), /-c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts,0\)'/, 'from the start, the sound’s run-up before zero is left out');
-  const encode = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
+  // A re-encoded picture's last frame is held to the end of the file; the rest is checked without that part.
+  const HOLD = ',tpad=stop_mode=clone:stop_duration=60,trim=end=';
+  const args = (...a: Parameters<typeof ffmpegArgs>) => ffmpegArgs(...a).map((x) => x.replace(/,tpad=[^,]*,trim=end=[\d.]+/, ''));
+  assert.ok(ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ').includes(`scale=-2:720${HOLD}60.000`));
+  const encode = args({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
   assert.doesNotMatch(encode, /-ss |noise=drop='lt\(pts\*tb/);
   assert.match(encode, /-c:v libx264 .*-maxrate 3808k .*scale=-2:720 .*-force_key_frames expr:gte\(t,n_forced\*2\) -c:a aac -ac 2 .*-hls_time 2 /);
   // A hardware encoder: its own arguments before the input and in place of libx264, the same cuts; never for a copy.
   const hard = (id: 'videotoolbox' | 'nvenc' | 'qsv' | 'vaapi', video: 'h264' | 'copy' = 'h264') =>
-    ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video, audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, id).join(' ');
+    args({ path: '/m/film.mkv', plan: { ...plan, video, audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, id).join(' ');
   assert.match(hard('videotoolbox'), /^-nostdin -v error -hwaccel videotoolbox .*-c:v h264_videotoolbox .*-b:v 3046k -maxrate 3808k -bufsize 7616k -g 600 -vf scale=-2:720,format=yuv420p -force_key_frames expr:gte\(t,n_forced\*2\) /);
   // Many Macs have no AV1 decoder: it is read in software there, and still encoded in hardware.
-  const av1 = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, videoCodec: 'av1', video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, 'videotoolbox').join(' ');
+  const av1 = args({ path: '/m/film.mkv', plan: { ...plan, videoCodec: 'av1', video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, 'videotoolbox').join(' ');
   assert.match(av1, /^-nostdin -v error -copyts .*-c:v h264_videotoolbox /);
   assert.match(hard('nvenc'), /-c:v h264_nvenc .*-forced-idr 1 .*-vf scale=-2:720,format=yuv420p /);
   assert.match(hard('qsv'), /-c:v h264_qsv .*-forced_idr 1 .*-vf scale=-2:720,format=nv12 /);
@@ -70,13 +74,13 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.doesNotMatch(hard('videotoolbox', 'copy'), /videotoolbox/);
 
   // The software encoder works at the speed chosen in Settings; a hardware encoder has no such choice.
-  const at = (hardware: 'videotoolbox' | null) => ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, hardware, true, 'fast').join(' ');
+  const at = (hardware: 'videotoolbox' | null) => args({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, hardware, true, 'fast').join(' ');
   assert.match(at(null), /-c:v libx264 -preset fast /);
   assert.doesNotMatch(at('videotoolbox'), /-preset/);
 
   // HDR is tone-mapped after it is made smaller, where this ffmpeg can; image subtitles are fitted to the picture and laid over it.
   const filtered = (more: Partial<TranscodePlan>, hardware: 'vaapi' | null = null, tonemap = true) =>
-    ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808, ...more }, segments: evenSegments(60), dir: '/t' }, 0, 1, hardware, tonemap).join(' ');
+    args({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808, ...more }, segments: evenSegments(60), dir: '/t' }, 0, 1, hardware, tonemap).join(' ');
   assert.match(filtered({ tonemap: true }), / -vf scale=-2:720,zscale=pin=bt2020:min=bt2020nc:p=bt2020:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p -pix_fmt yuv420p -sc_threshold 0 -color_primaries bt709 -color_trc bt709 -colorspace bt709 /);
   assert.match(filtered({ tonemap: true }, 'vaapi'), / -vf scale=-2:720,zscale=\S+,format=yuv420p,format=nv12,hwupload /);
   assert.doesNotMatch(filtered({ tonemap: true }, null, false), /zscale/, 'an ffmpeg without zimg');
@@ -85,11 +89,11 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(burned, / -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -map \[out\] -map 0:2 .* -filter_complex \[0:0\]scale=1728:720\[v\];\[1:4\]scale=1728:720:force_original_aspect_ratio=decrease\[s\];\[v\]\[s\]overlay=\(W-w\)\/2:\(H-h\)\/2\[out\] -pix_fmt yuv420p /);
   assert.doesNotMatch(burned, / -vf | -map 0:0 | -color_trc /);
   // A run that starts later reads the subtitles from half a minute before it (or the start of the file).
-  const later = (from: number) => ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808, burnSubtitleStreamIndex: 4 }, segments: evenSegments(120), dir: '/t' }, from, 1).join(' ');
+  const later = (from: number) => args({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808, burnSubtitleStreamIndex: 4 }, segments: evenSegments(120), dir: '/t' }, from, 1).join(' ');
   assert.match(later(6), / -ss 12\.000 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -ss 0\.000 -copyts /);
   assert.match(later(30), / -ss 60\.000 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -ss 30\.000 -copyts /);
   assert.match(filtered({ burnSubtitleStreamIndex: 4, tonemap: true }, 'vaapi'), /\[0:0\]scale=1280:720,zscale\S+format=yuv420p\[v\];.*overlay=\S+,format=nv12,hwupload\[out\]/, 'no size known: 16:9');
-  assert.doesNotMatch(ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, burnSubtitleStreamIndex: 4, tonemap: true }, segments: keyframeSegments([0, 5000], 60), dir: '/t' }, 0, 1).join(' '), /filter_complex|zscale/, 'a copied picture is left alone');
+  assert.doesNotMatch(args({ path: '/m/film.mkv', plan: { ...plan, burnSubtitleStreamIndex: 4, tonemap: true }, segments: keyframeSegments([0, 5000], 60), dir: '/t' }, 0, 1).join(' '), /filter_complex|zscale/, 'a copied picture is left alone');
 });
 
 test('hardware: the choice picks from what was found, and an encoder that failed is left alone until detected again', async () => {
@@ -122,6 +126,7 @@ let dir: string;
 let copied: string;
 let long: string;
 let encoded: string;
+let shortPicture: string;
 const users: Record<string, { id: string; headers: { cookie: string } }> = {};
 
 before(async () => {
@@ -135,6 +140,7 @@ before(async () => {
   await run(resolveBin('ffmpeg'), [...lavfi(20), '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '55', '-c:a', 'ac3', join(dir, 'copied.mkv')]);
   await run(resolveBin('ffmpeg'), [...lavfi(26), '-c:v', 'mpeg2video', '-c:a', 'ac3', join(dir, 'encoded.mkv')]);
   await run(resolveBin('ffmpeg'), [...lavfi(90), '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '55', '-c:a', 'aac', join(dir, 'long.mkv')]);
+  await run(resolveBin('ffmpeg'), ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24:duration=8', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=13.3', '-c:v', 'mpeg2video', '-c:a', 'ac3', join(dir, 'short.mkv')]);
   for (const name of ['ana', 'ben']) {
     const { rows: [u] } = await db.query(`insert into app_user (username, password_hash, roles) values ($1, $2, '{request}') returning id`, [name, await hashPassword('a password')]);
     const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: name, password: 'a password' } });
@@ -146,6 +152,7 @@ before(async () => {
   copied = await file('Test pattern', 'copied.mkv');
   encoded = await file('Another test pattern', 'encoded.mkv');
   long = await file('A long test pattern', 'long.mkv');
+  shortPicture = await file('A picture that ends first', 'short.mkv');
 });
 after(async () => {
   if (skip) return;
@@ -230,6 +237,21 @@ test('a re-encoded picture: equal segments, H.264 at the height asked for, in st
   const last = await startsOf(t.id, 12);
   near(last.video, 24, 0.05);
   assert.equal(last.packets, 2 * 24);
+  await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
+});
+
+test('a picture that ends before its sound is held to the end, so one run makes every segment', { skip }, async () => {
+  const t = (await begin(shortPicture, 'ana', { maxKbps: 700 })).json() as { id: string };
+  const list = (await call('GET', `/api/video/transcodes/${t.id}/index.m3u8`, 'ana')).body;
+  assert.equal([...list.matchAll(/#EXTINF/g)].length, 7);
+  for (let i = 0; i < 7; i++) {
+    const s = await startsOf(t.id, i);
+    near(s.video, i * 2, 0.05);
+    near(s.audio, i * 2, 0.1);
+    assert.ok(i === 6 ? s.packets >= 24 && s.packets <= 32 : s.packets === 48, `segment ${i} has ${s.packets} pictures`);
+  }
+  const runs = (await readdir(dir, { recursive: true })).filter((f) => f.includes(t.id) && /init\.\d+\.mp4$/.test(f));
+  assert.equal(runs.length, 1, runs.join(' '));
   await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
 });
 
@@ -555,12 +577,22 @@ test('scrub previews: asking for them makes them, the background pass makes the 
   await probeFileStreams(db, { id: encoded, path: join(dir, 'encoded.mkv') });
   const orphan = join(dir, 'cache', 'trickplay', crypto.randomUUID());
   await mkdir(orphan, { recursive: true });
+  assert.deepEqual(await sweepTrickplay(db, { go: async () => false }), { made: 0, remaining: true }, 'told to stop, it stops before the next file');
+  assert.deepEqual(await sweepTrickplay(db, { added: Date.now() }), { made: 0, remaining: false }, 'no library here asks for it as files are added');
   const swept = await sweepTrickplay(db);
   assert.ok(swept.made >= 1 && !swept.remaining, JSON.stringify(swept));
   // Twenty-six seconds: a third picture for the last six, though the keyframes may stop before them.
   assert.deepEqual([(await trickplayOf({ id: encoded, size: 1000 }))?.sheets, (await trickplayOf({ id: encoded, size: 1000 }))?.count], [1, 3]);
   assert.equal(await trickplayOf({ id: encoded, size: 2000 }), null, 'made from the file as it was: not used once the file has changed');
   assert.equal(existsSync(orphan), false);
+  // A library set to never makes no new ones, and keeps those it has.
+  const { rows: [lib] } = await db.query(`insert into library (name, kind, options) values ('No pictures', 'movie', '{"previews": "never"}') returning id`);
+  const { rows: [root] } = await db.query(`insert into root_folder (path, kind, library_id) values ('/no-pictures', 'movie', $1) returning id`, [lib.id]);
+  const { rows: [had] } = await db.query(`select id, root_folder_id as root from work where id = (select work_id from file where id = $1)`, [encoded]);
+  await db.query(`update work set root_folder_id = $2 where id = $1`, [had.id, root.id]);
+  await sweepTrickplay(db);
+  assert.equal((await trickplayOf({ id: encoded, size: 1000 }))?.sheets, 1);
+  await db.query(`update work set root_folder_id = $2 where id = $1`, [had.id, had.root]);
   assert.deepEqual(await sweepTrickplay(db), { made: 0, remaining: false }, 'nothing is made twice');
 
   // A file that cannot be read is marked, so it is not tried on every play (nor by the next pass), and says that none are coming.

@@ -21,7 +21,7 @@ export const logHook: { record?: (level: 'info' | 'warn' | 'error', source: stri
 const PRIORITY: Record<string, number> = {
   'check-queue': 10, 'import-download': 10, 'apply-import': 10, 'scan-folder': 10,
   'backfill-metadata': -4, 'refresh-metadata': -5, 'identify-artist': -10, 'sync-albums': -10, 'sync-episodes': -11, 'sync-album-tracks': -11,
-  'probe-work': -15, 'index-streams': -16, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
+  'probe-work': -15, 'index-streams': -16, 'analyze-video': -17, 'analyze-audio-file': -12, 'analyze-audio': -18, 'spotify-import': -14,
 };
 
 /** Video metadata job kinds that run serially so concurrent workers don't race each other. */
@@ -163,6 +163,7 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
            and not (kind = any ($1::text[]))
            and not (kind = any ($2::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($2::text[])))
            and not (kind = any ($3::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($3::text[])))
+           and not (kind = 'analyze-video' and exists (select 1 from job r where r.status = 'running' and r.kind = 'analyze-video')) -- one at a time: a pass waiting for another would hold a worker
            and not (kind = 'refresh-metadata' and exists (select 1 from job r where r.kind = 'backfill-metadata' and (r.status = 'running' or (r.status = 'queued' and r.run_after <= now() + interval '10 seconds'))))
          order by priority desc, run_after, id for update skip locked limit 1
        )
