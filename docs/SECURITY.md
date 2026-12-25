@@ -58,7 +58,8 @@ exactly as an id that does not exist.
   default folder, in the shared temporary folder, is used only when it is a real folder of the server's own; otherwise
   a private one is. At start the server removes, from the converting folder, every entry named like its own
   (a process number, as `1234` or `1234.0`) whose process is no longer running, and any under its own process number from before it started. An ffmpeg such a
-  server left running or paused is ended too. It does not check who made the folders, so a
+  server left running or paused is ended too, where `ps` can say for certain that it is one (not on Windows, nor when
+  `MUSE_TRANSCODE_DIR` is a relative path). It does not check who made the folders, so a
   folder named in `MUSE_TRANSCODE_DIR` must be for one Muse server and nothing else.
 - A backup file written during a restore is readable by the server's user only.
 

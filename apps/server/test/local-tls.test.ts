@@ -111,6 +111,32 @@ test('the address: set by an admin only, the first one too, and two at once end 
   }
 });
 
+test('a name that changes while its certificate is being made gets one of its own', { skip }, async () => {
+  const own = await testDb('localtlsrename');
+  let host = 'old.lan.muse360.tv', release!: () => void;
+  const slow = new Promise<void>((r) => { release = r; });
+  let orders = 0;
+  const agg = {
+    async json(path: string, body: { csr?: string }) {
+      if (path === '/v1/local-tls/address') return { host };
+      const cert = signCsr(body.csr!);
+      if (++orders === 1) await slow;
+      return { host, cert, expiresAt: new Date(Date.now() + 90 * 86_400_000).toISOString() };
+    },
+  } as unknown as Aggregator;
+  try {
+    const lt = localTls(own.db, agg, { log: () => undefined });
+    const first = lt.report('192.168.1.50', true);
+    while (!orders) await new Promise((r) => setTimeout(r, 20));
+    host = HOST;
+    const second = lt.report('192.168.1.51', true);
+    while (lt.status().host !== HOST) await new Promise((r) => setTimeout(r, 20));
+    release();
+    await Promise.all([first, second]);
+    assert.deepEqual([orders, lt.status()], [2, { host: HOST, ready: true }], 'the old name’s certificate is thrown away and one is ordered for the new name');
+  } finally { await own.drop(); }
+});
+
 test('report → name and certificate from the aggregator; the hand-off code signs the browser in once', { skip }, async () => {
   const asked: { path: string; body: unknown }[] = [];
   const agg = {

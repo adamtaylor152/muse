@@ -71,31 +71,49 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
       try { ctx = tls.createSecureContext({ key: unseal(state.key), cert: state.cert }); } catch (err) { log(`Local HTTPS: stored certificate unusable (${(err as Error).message})`); }
     }
   };
-  const save = async (next: Stored) => {
-    state = next;
-    await setSetting(db, 'localTls', next);
+  /** One change at a time, each made to what the last one left, and only believed once it is stored. */
+  let saving: Promise<unknown> = Promise.resolve();
+  const save = (change: (s: Stored) => Stored) => {
+    const done = saving.then(async () => {
+      const next = change(state);
+      if (next === state) return;
+      await setSetting(db, 'localTls', next);
+      state = next;
+    });
+    saving = done.catch(() => undefined);
+    return done;
   };
 
   /** Fetches or renews the certificate when there's a name and it's missing or due. */
   const ensureCert = () => (busy ??= (async () => {
-    if (!agg || !state.host) return;
-    if (ctx && state.expiresAt && Date.parse(state.expiresAt) - Date.now() > RENEW_BEFORE_MS) return;
+    // Again when the name changed while its certificate was being made: that one is for a name that is no longer ours.
+    for (let i = 0; i < 3 && !(await orderCert()); i++);
+  })().catch((err) => log(`Local HTTPS: certificate not renewed (${(err as Error).message})`)).finally(() => { busy = undefined; }));
+  /** True when there is nothing more to do. */
+  const orderCert = async (): Promise<boolean> => {
+    const { host } = state;
+    const still = (change: Partial<Stored>) => save((s) => (s.host === host ? { ...s, ...change } : s));
+    if (!agg || !host) return true;
+    if (ctx && state.expiresAt && Date.parse(state.expiresAt) - Date.now() > RENEW_BEFORE_MS) return true;
     let keyPem = state.key ? unseal(state.key) : undefined;
     if (!keyPem) {
       keyPem = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
-      await save({ ...state, key: seal(keyPem) });
+      await still({ key: seal(keyPem) });
     }
     // Keep the CSR: ECDSA signatures differ every time, and the aggregator serves its stored certificate only for the same CSR.
     let csr = state.csr;
     if (!csr) {
-      csr = makeCsr(state.host, keyPem);
-      await save({ ...state, csr });
+      csr = makeCsr(host, keyPem);
+      await still({ csr });
     }
     // Let's Encrypt's DNS-01 check takes a while: give this one call two minutes.
     const res = await agg.json<{ host: string; cert: string; expiresAt: string }>('/v1/local-tls/cert', { csr }, { timeoutMs: 120_000 });
-    ctx = tls.createSecureContext({ key: keyPem, cert: res.cert });
-    await save({ ...state, cert: res.cert, expiresAt: res.expiresAt });
-  })().catch((err) => log(`Local HTTPS: certificate not renewed (${(err as Error).message})`)).finally(() => { busy = undefined; }));
+    const made = tls.createSecureContext({ key: keyPem, cert: res.cert });
+    await still({ cert: res.cert, expiresAt: res.expiresAt });
+    if (state.host !== host) return false;
+    ctx = made;
+    return true;
+  };
 
   const ready = load().then(ensureCert);
   // Twice a day is plenty: certificates last 90 days and we renew with 30 left.
@@ -121,8 +139,9 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
         if (state.ip === ip && state.host) return;
         if (!mayMove) throw Object.assign(new Error('Only an admin can set the address this server is reached on'), { statusCode: 403 });
         const { host } = await agg.json<{ host: string }>('/v1/local-tls/address', { ip });
-        if (host !== state.host) ctx = undefined; // a new name needs a new certificate
-        await save(host === state.host ? { ...state, ip } : { key: state.key, host, ip }); // new name: new CSR and certificate
+        const renamed = host !== state.host;
+        await save((s) => (renamed ? { key: s.key, host, ip } : { ...s, ip })); // new name: new CSR and certificate
+        if (renamed) ctx = undefined;
       });
       moving = move.catch(() => undefined);
       await move;

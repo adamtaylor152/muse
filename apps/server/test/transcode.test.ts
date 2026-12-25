@@ -646,7 +646,15 @@ test('an ffmpeg paused when its server crashed is ended at the next start, and n
       'one whose folder names no process here, but whose server runs (a container)': await server(root, false, '999999999.0'),
       'one left in another folder': await server(elsewhere, true),
     };
-    await createTranscoder({ root }).close();
+    // Someone else's command line, written to look like another row of the process list that names a bystander.
+    const idle = (...args: string[]) => { const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ...args], { stdio: 'ignore' }); pids.push(p.pid!); return p.pid!; };
+    const bystander = idle();
+    for (const newline of ['\n', '\r', '\u2028', '\u2029']) idle(`x${newline}${bystander} 1 ${process.getuid!()} ffmpeg ${root}/999999999.0/${randomUUID()}/run.1.m3u8`);
+    await new Promise((r) => setTimeout(r, 300));
+    Object.assign(others, { 'a process somebody else pointed at': bystander });
+    const { LANG } = process.env;
+    process.env.LANG = 'en_US.UTF-8'; // ps prints such characters as they are
+    try { await createTranscoder({ root }).close(); } finally { if (LANG === undefined) delete process.env.LANG; else process.env.LANG = LANG; }
     for (let i = 0; i < 50 && there(orphan); i++) await new Promise((r) => setTimeout(r, 100));
     assert.equal(there(orphan), false, 'the crashed server’s ffmpeg is gone');
     for (const [what, pid] of Object.entries(others)) assert.ok(there(pid), what);

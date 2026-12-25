@@ -250,20 +250,32 @@ const gone = (pid: number) => {
  */
 function endOrphans(root: string) {
   if (process.platform === 'win32' || !isAbsolute(root)) return; // a relative folder does not say whose it is
-  let out: string;
-  try {
-    out = execFileSync('ps', ['-axww', '-o', 'pid=,ppid=,uid=,args='], { encoding: 'utf8', timeout: 2000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
-  } catch { return; }
-  const list = [...out.matchAll(/^ *(\d+) +(\d+) +(\d+) (.*)$/gm)].map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), uid: Number(m[3]), args: m[4]!.trim() }));
+  type Row = { pid: number; ppid: number; uid: number; args: string };
+  const ps = (...which: string[]) => {
+    try {
+      return execFileSync('ps', [...which, '-ww', '-o', 'pid=,ppid=,uid=,args='], { encoding: 'utf8', timeout: 2000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+        .split('\n').flatMap((line): Row[] => {
+          const m = /^ *(\d+) +(\d+) +(\d+) ([^]*)$/.exec(line);
+          return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), uid: Number(m[3]), args: m[4]!.trim() }] : [];
+        });
+    } catch { return []; }
+  };
+  const list = ps('-ax');
   const adopters = new Set([1, ...list.filter((p) => /^(\S*\/)?systemd --user\b/.test(p.args)).map((p) => p.pid)]);
   const folder = ` ${join(root, '/')}`;
-  for (const p of list) {
-    if (p.uid !== process.getuid!() || p.ppid === process.pid || !adopters.has(p.ppid)) continue;
-    if (!p.args.startsWith(`${resolveBin('ffmpeg')} `) && !/^(\S*\/)?ffmpeg /.test(p.args)) continue;
+  const orphan = (p: Row) => {
+    if (p.uid !== process.getuid!() || p.ppid === process.pid || !adopters.has(p.ppid)) return false;
+    if (!p.args.startsWith(`${resolveBin('ffmpeg')} `) && !/^(\S*\/)?ffmpeg /.test(p.args)) return false;
     // The playlist is the last thing on the command line (ffmpegArgs).
     const at = p.args.lastIndexOf(folder);
     const server = at < 0 ? null : /^(\d+)\.\d+\/[0-9a-f-]{36}\/run\.\d+\.m3u8$/.exec(p.args.slice(at + folder.length));
-    if (!server || !(Number(server[1]) === process.pid || gone(Number(server[1])))) continue;
+    return !!server && (Number(server[1]) === process.pid || gone(Number(server[1])));
+  };
+  for (const p of list.filter(orphan)) {
+    // Asked again about that one process alone: whatever somebody put on a command line to look like a second row of
+    // the list, it says nothing about the process they want ended.
+    const [now] = ps('-p', String(p.pid));
+    if (now?.pid !== p.pid || !orphan(now)) continue;
     try { process.kill(p.pid, 'SIGKILL'); } catch { /* it ended by itself */ }
   }
 }
