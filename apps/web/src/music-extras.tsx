@@ -49,6 +49,7 @@ import {
   type SleepTimerState,
 } from './music-player-helpers.ts';
 import { Icon, Shelf } from './ui.tsx';
+import { reportMusic } from './music-session.ts';
 import { MusicCardTile, type MusicCardData } from './music.tsx';
 
 // ---------- 1. Global Music Player (Full-Track Streaming + 30s Preview + Queue + Synced Karaoke Lyrics) ----------
@@ -1187,8 +1188,9 @@ function reportListeningPresence(state: PlayerState | null, force = false) {
   }
 }
 
+let keysAreVideos = false;
 function syncMediaSession(state: PlayerState | null) {
-  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  if (keysAreVideos || typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
   const ms = navigator.mediaSession;
   if (!state) {
     lastMediaSessionMetaSig = '';
@@ -1304,8 +1306,29 @@ const setPreview = (next: PlayerState | null) => {
   }
   syncMediaSession(next);
   reportListeningPresence(next);
+  if (!next?.loading) {
+    reportMusic(next?.isFullTrack && next.fileId && !next.isLiveRadio && !next.error && isBrowserOnline()
+      ? { fileId: next.fileId, playing: next.playing, positionSec: next.currentTimeSec, durationSec: next.durationSec } : null, (why) => { pauseMusic(); toast(why); });
+  }
   emitPreview();
 };
+
+/** Pauses what is playing, where it is. */
+function pauseMusic() {
+  if (!previewState?.playing && !previewState?.loading) return;
+  previewSeq += 1;
+  cancelCrossfade();
+  audioEl?.pause();
+  rawAudioEl?.pause();
+  setPreview({ ...previewState, playing: false, loading: false });
+}
+
+/** A video is opening: the music pauses, and the keyboard's and lock screen's media keys are the video's until music plays again. */
+export function yieldToVideo(): () => void {
+  pauseMusic();
+  keysAreVideos = true;
+  return () => { keysAreVideos = false; mediaSessionBound = false; lastMediaSessionMetaSig = ''; lastMediaSessionPlaybackState = 'none'; };
+}
 
 function cancelCrossfade() {
   if (crossfadeTimer) {

@@ -1,6 +1,7 @@
 // Playback rules per person: play, away from home, converting, downloads, streams at once, bitrate away from home;
 // invitations that carry libraries and rules; the `delete` role.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,7 @@ import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { applyPolicy, policyOf, UNCOUNTED_MS, uncountedStreamRefusal } from '../src/playback-policy.ts';
 import type { PlaybackDecision } from '../src/playback-decision.ts';
+import { resolveBin } from '../src/bins.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -195,6 +197,31 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   assert.deepEqual((await db.query(`select playback from app_user where id = $1`, [annId])).rows[0].playback, { play: true, remote: true, transcode: false }, 'a null limit is removed, not stored');
   await set(annId, { transcode: null });
   assert.deepEqual((await db.query(`select playback from app_user where id = $1`, [annId])).rows[0].playback, { play: true, remote: true }, 'null puts a rule back to its default');
+});
+
+test('music away from home is converted to fit the bitrate limit, and refused only where converting is off', { skip }, async () => {
+  const zoeId = await person('zoe');
+  const zoe = await login('zoe');
+  const song = join(dir, 'Song.flac');
+  execFileSync(resolveBin('ffmpeg'), ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'anoisesrc=d=4:r=48000', '-ac', '2', '-c:a', 'flac', song]); // noise: about 1.4 Mbps
+  const album = (await db.query(`insert into work (kind, title, status, added_at) values ('album', 'Noise', 'active', now()) returning id`)).rows[0].id;
+  const add = async (ms: number | null) => (await db.query(`insert into file (work_id, path, size, duration_ms) values ($1, $2, 1, $3) returning id`, [album, ms ? song : `${dir}/./Song.flac`, ms])).rows[0].id as string;
+  const measured = await add(4000);
+  const rule = (playback: object) => db.query(`update app_user set playback = $2 where id = $1`, [zoeId, JSON.stringify(playback)]);
+  const get = async (id: string, query = '', from?: string) => { const r = await call('GET', `/api/music/stream/${id}${query}`, zoe, undefined, from); return [r.statusCode, r.headers['x-muse-stream-mode'] ?? r.json().code]; };
+  await rule({ maxRemoteBitrateKbps: 400 });
+  assert.deepEqual(await get(measured), [200, 'direct'], 'no limit at home');
+  assert.deepEqual(await get(measured, '', AWAY), [200, 'transcode:opus:256']);
+  assert.deepEqual(await get(measured, '?format=flac', AWAY), [200, 'transcode:opus:256']);
+  assert.deepEqual(await get(measured, '?profile=low', AWAY), [200, 'transcode:opus:96'], 'less than the limit is theirs to ask for');
+  assert.deepEqual(await get(await add(null), '', AWAY), [200, 'transcode:opus:256'], 'not measured: not taken on trust');
+  await rule({ maxRemoteBitrateKbps: 200 });
+  assert.deepEqual(await get(measured, '?format=mp3&bitrate=320', AWAY), [200, 'transcode:opus:160']);
+  await rule({ maxRemoteBitrateKbps: 20_000 });
+  assert.deepEqual(await get(measured, '', AWAY), [200, 'direct']);
+  await rule({ maxRemoteBitrateKbps: 400, transcode: false });
+  assert.deepEqual(await get(measured, '', AWAY), [403, 'playback-policy']);
+  assert.deepEqual(await get(measured), [200, 'direct']);
 });
 
 test('streams at once: a person’s own limit, and an account’s limit across its profiles', { skip }, async () => {

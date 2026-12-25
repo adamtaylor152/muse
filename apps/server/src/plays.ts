@@ -6,7 +6,7 @@ import { notifyHook, removeServerStreamThrottle, syncServerStreamThrottle } from
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { accountToken } from './identity.ts';
-import { serverStreams, streamsOnServers } from './playback-policy.ts';
+import { MUSIC, serverStreams, streamsOnServers } from './playback-policy.ts';
 import { getRetentionConfig, rescueFromRetention } from './retention.ts';
 import { connect, withPlex } from './routes-mediaserver.ts';
 import { sanitizeErrorMessage } from './secrets.ts';
@@ -645,8 +645,6 @@ export class ServerActivity {
 }
 
 const justEnded = (l: { endedAt?: number }) => Date.now() - (l.endedAt ?? -Infinity) < 60_000;
-/** SQL: a Muse session playing music, which the limit on streams at once leaves alone. */
-export const MUSIC = (session: string) => `exists (select 1 from work w where w.id = ${session}.work_id and w.kind = 'album')`;
 
 const watchers = new Map<string, ServerActivity>();
 
@@ -871,6 +869,14 @@ export const HISTORY_COLS = `h.server_id as "serverId", h.id, h.account, h.accou
   h.work_id as "workId", h.unit_id as "unitId", h.started_at as "startedAt", h.stopped_at as "stoppedAt", h.watched_ms::float8 as "watchedMs",
   h.position_ms as "positionMs", h.duration_ms as "durationMs", h.complete, h.decision, h.player, h.stream, h.source, h.sessions`;
 
+const LIVE_COLS = 'server_id, session, account, account_name, account_thumb, media_type, title, show_title, album_title, season, episode, work_id, state, position_ms, duration_ms, decision, player, stream, at';
+/** Music playing in Muse by a player that hands in its plays itself (playback.ts `recordPlay`): it writes no play events, so it is read from its session. */
+const MUSIC_NOW = `select null::uuid, s.id::text, 'muse:' || s.user_id::text, au.username, au.avatar, 'track', coalesce(un.title, w.title, 'Unknown title'),
+    case when w.kind = 'artist' then w.title else w.metadata->>'artistName' end, case when w.kind = 'album' then w.title end, null::int, null::int,
+    s.work_id, s.state, s.position_ms, s.duration_ms, s.decision, s.player, '{}'::jsonb, s.updated_at
+  from playback_session s join app_user au on au.id = s.user_id left join work w on w.id = s.work_id left join unit un on un.id = s.unit_id
+  where s.stopped_at is null and s.updated_at > now() - interval '2 minutes' and s.player->'recordPlay' = 'false'`;
+
 export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
   /** Plays, newest first. Filters: a title, a person (MUSE user or Plex account), media type, before a time (paging). */
   app.get<{ Querystring: { workId?: string; userId?: string; account?: string; type?: string; before?: string; limit?: number } }>('/api/history', {
@@ -927,7 +933,8 @@ export function playsRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Poo
        h.work_id as "workId", w.kind as "workKind", coalesce(w.metadata->'versions', '[]') as versions,
        h.state, h.position_ms as "positionMs", h.duration_ms as "durationMs",
        h.decision, h.player, h.stream, h.at
-     from (select distinct on (server_id, session) * from play_event where source = 'live' and at > now() - interval '2 minutes' order by server_id, session, at desc, id desc) h
+     from (select * from (select distinct on (server_id, session) ${LIVE_COLS} from play_event where source = 'live' and at > now() - interval '2 minutes' order by server_id, session, at desc, id desc) e
+       union all ${MUSIC_NOW}) h
      left join media_server ms on ms.id = h.server_id
      left join app_user u on h.account in (u.plex_id, u.jellyfin_id, 'muse:' || u.id::text)
      left join work w on w.id = h.work_id

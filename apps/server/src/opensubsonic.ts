@@ -5,11 +5,11 @@ import { basename, extname } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { canAccessWork, canUseMusic } from './access.ts';
-import { playbackRefusal, policyOf } from './playback-policy.ts';
+import { awayLimit, playbackRefusal, policyOf } from './playback-policy.ts';
 import { authClientIp, BROWSER_ONLY, createAuthRateLimiter, isBrowserSession, USER_COLS, type User } from './auth.ts';
 import { getSetting, setSetting } from './jobs.ts';
 import { AUDIO_MIME, cleanMusicTrackTitle, COVER, parseMusicTrackFilename, streamableAudioSql } from './music.ts';
-import { streamAudioWithProfile } from './music-audio.ts';
+import { streamAudioWithProfile, TRACK_MS } from './music-audio.ts';
 import { interleaveRadioTracks, readLocalLrcForFile } from './music-power.ts';
 import { openFields, sealFields } from './secrets.ts';
 
@@ -1162,8 +1162,8 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
         const why = playbackRefusal(req, viewer, { kind: op === 'download' ? 'download' : 'play' });
         if (why) return sendSubsonic(reply, params, { error: { code: 50, message: why } }, 'failed');
         const id = params.id ?? '';
-        const { rows: [fRow] } = await db.query<{ id: string; path: string }>(
-          `select f.id, f.path from file f join work w on w.id = f.work_id
+        const { rows: [fRow] } = await db.query<{ id: string; path: string; durationMs: number | null }>(
+          `select f.id, f.path, ${TRACK_MS} as "durationMs" from file f join work w on w.id = f.work_id left join unit u on u.id = f.unit_ids[1]
             where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
           [id],
         ).catch(() => ({ rows: [] }));
@@ -1178,6 +1178,7 @@ export function openSubsonicAndScrobbleRoutes(app: FastifyInstance, { db, fetch:
           offsetSec: Number.isFinite(offsetSec) && offsetSec > 0 ? offsetSec : 0,
           attachmentName: op === 'download' ? basename(fRow.path) : undefined,
           noConvert: !policyOf(viewer).transcode,
+          ...(op === 'stream' ? { maxKbps: awayLimit(req, viewer), durationMs: fRow.durationMs } : {}),
         });
       }
 

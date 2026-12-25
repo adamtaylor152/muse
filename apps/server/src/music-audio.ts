@@ -1,6 +1,7 @@
 // Milestone 2 — Audiophile Audio Engine backend:
 // FFmpeg EBU R128 loudness analysis, Sweet Fades intro/outro cues, 200-bar waveform peaks,
 // album loudness rollup, and adaptive cached transcoding (Opus / AAC / MP3 / FLAC) with HTTP Range & offset seeking.
+import { fileKbps } from './playback-policy.ts';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -579,13 +580,18 @@ export async function sendAudioFileWithRange(
 }
 
 /** Streams an audio file either direct (original) or adaptively transcoded (cached Range or live offset pipe). */
+/** SQL: how long a music file plays, in milliseconds, over `f`, its work `w` and its track `u`. */
+export const TRACK_MS = `coalesce(f.duration_ms, case when u.metadata->>'lengthMs' ~ '^\\d{1,9}$' then (u.metadata->>'lengthMs')::int end, case when w.kind = 'track' and w.metadata->>'lengthMs' ~ '^\\d{1,9}$' then (w.metadata->>'lengthMs')::int end)::float8`;
+
 export async function streamAudioWithProfile(
   req: FastifyRequest,
   reply: FastifyReply,
   file: { id: string; path: string },
   opts: { profile?: StreamProfile; format?: string; bitrate?: number; offsetSec?: number; attachmentName?: string; cacheControl?: string;
     /** Send the file as it is, whatever was asked for: this person may not have things converted (playback-policy.ts). */
-    noConvert?: boolean },
+    noConvert?: boolean;
+    /** The most it may use, in kbps (playback-policy.ts `awayLimit`): a file over it is converted to fit, and one that may not be is refused. */
+    maxKbps?: number | null; durationMs?: number | null },
 ) {
   const ext = extname(file.path).toLowerCase();
   const rawMime = AUDIO_MIME[ext];
@@ -594,7 +600,13 @@ export async function streamAudioWithProfile(
   const st = await stat(file.path).catch(() => null);
   if (!st || !st.isFile()) return reply.code(404).send({ error: 'Audio file missing on disk' });
 
-  const spec = resolveTranscodeSpec({ profile: opts.profile, format: opts.format, bitrate: opts.bitrate });
+  let spec = resolveTranscodeSpec({ profile: opts.profile, format: opts.format, bitrate: opts.bitrate });
+  const fileOver = opts.maxKbps != null && !((fileKbps({ size: st.size, durationMs: opts.durationMs }) ?? Infinity) <= opts.maxKbps);
+  if (fileOver) {
+    if (opts.noConvert) return reply.code(403).send({ error: 'This track is over the limit on your account for playing away from home, and converting is turned off for your account.', code: 'playback-policy' });
+    // The best that fits. (The lowest limit there is, 200 kbps, is above the medium one.) FLAC says nothing of its size, so it is not asked for here.
+    if (!spec || spec.format === 'flac' || spec.bitrateKbps > opts.maxKbps!) spec = resolveTranscodeSpec({ profile: opts.maxKbps! >= PROFILE_DEFAULTS.high.bitrateKbps ? 'high' : 'medium' });
+  }
   const offsetSec = typeof opts.offsetSec === 'number' && Number.isFinite(opts.offsetSec) && opts.offsetSec > 0
     ? Math.min(86_400, opts.offsetSec)
     : 0;
@@ -643,6 +655,7 @@ export async function streamAudioWithProfile(
       extraHeaders: { 'x-muse-stream-mode': `transcode:${effectiveSpec.format}:${effectiveSpec.bitrateKbps}` },
     });
   } catch {
+    if (fileOver) return reply.code(503).send({ error: 'Muse could not convert this track to fit the limit on your account for playing away from home.' });
     // Graceful fallback to direct stream if ffmpeg codec is unavailable on host.
     return sendAudioFileWithRange(req, reply, file.path, rawMime, {
       attachmentName: opts.attachmentName,

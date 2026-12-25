@@ -26,6 +26,7 @@ let marked: string;
 let markedNext: string;
 let long: string;
 let showFirst: string;
+let song: string;
 
 test.beforeAll(async ({ browserName }) => {
   if (browserName !== 'chromium') username = `e2e_viewer_${browserName}`;
@@ -83,6 +84,9 @@ test.beforeAll(async ({ browserName }) => {
     await add(show, path, u.id);
     if (n === 1) showFirst = u.id;
   }
+  const album = (await db.query(`insert into work (kind, title, metadata, status, added_at) values ('album', 'Test Tones', '{"artistName":"Signal"}', 'active', now()) returning id`)).rows[0].id as string;
+  const { rows: [track] } = await db.query(`insert into unit (work_id, kind, title) values ($1, 'track', 'One Tone') returning id`, [album]);
+  song = (await db.query(`insert into file (work_id, path, size, unit_ids, duration_ms) values ($1, $2, 1000, $3, 30000) returning id`, [album, make('One Tone.wav', tone(440)), [track.id]])).rows[0].id;
   // Twenty-one minutes with no chapters, made small enough to encode in a moment.
   long = await work('movie', 'Long Pattern');
   await add(long, make(`Long.${box}`, ['-f', 'lavfi', '-i', 'testsrc=size=64x36:rate=1:duration=1260', ...(apple ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '10'] : ['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-g', '10', '-b:v', '20k'])]));
@@ -822,4 +826,38 @@ test('an admin changes a film’s title and overview on its page, and they stay 
     await db.query(`update app_user set roles = '{request}' where username = $1`, [username]);
     await db.end();
   }
+});
+
+test('music plays in a session of its own, and gives way to a video, which has the media keys', async ({ page }) => {
+  await signIn(page);
+  await page.addInitScript((fileId) => {
+    localStorage.setItem('muse.music.session', JSON.stringify({ queue: [{ key: 'one', title: 'One Tone', artist: 'Signal', album: 'Test Tones', fileId, durationMs: 30_000 }], queueIndex: 0, savedAt: Date.now() }));
+    // The keys as the system would press them.
+    const keys: Record<string, MediaSessionActionHandler | null> = (window as unknown as { keys: typeof keys }).keys = {};
+    const real = MediaSession.prototype.setActionHandler;
+    MediaSession.prototype.setActionHandler = function (action, handler) { keys[action] = handler; return real.call(this, action, handler); };
+  }, song);
+  const press = (action: string) => page.evaluate((a) => (window as unknown as { keys: Record<string, ((d: object) => void) | null> }).keys[a]!({ action: a }), action);
+  const playingNow = async () => ((await (await page.request.get('/api/playback/sessions')).json()) as { fileId: string; state: string; device: { app?: string } }[]).filter((s) => s.fileId === song);
+  await page.goto('/#/library');
+  await page.getByRole('button', { name: 'Play', exact: true }).first().click();
+  await expect.poll(async () => (await playingNow()).map((s) => [s.fileId, s.state, s.device.app])).toEqual([[song, 'playing', 'Muse Web']]);
+
+  await page.evaluate((id) => { location.hash = `#/play/${id}`; }, film);
+  await playing(page);
+  await expect.poll(async () => (await playingNow()).find((s) => s.fileId === song)?.state).toBe('paused');
+  await press('pause');
+  await expect(video(page)).toHaveJSProperty('paused', true);
+  await press('play');
+  await expect(video(page)).toHaveJSProperty('paused', false);
+  expect((await playingNow()).find((s) => s.fileId === song)?.state).toBe('paused');
+  expect(await page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe('Test Pattern');
+
+  // Back in the app the music is where it was, and the keys are its own again once it plays.
+  await page.goBack();
+  await expect(video(page)).toHaveCount(0);
+  await page.getByRole('button', { name: 'Play', exact: true }).first().click();
+  await expect.poll(async () => (await playingNow()).map((s) => [s.fileId, s.state])).toEqual([[song, 'playing']]);
+  await press('pause');
+  await expect.poll(async () => (await playingNow())[0]?.state).toBe('paused');
 });

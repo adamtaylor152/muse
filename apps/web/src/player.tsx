@@ -8,6 +8,7 @@ import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPoi
 import { createPortal } from 'react-dom';
 import { api, ApiError } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
+import { yieldToVideo } from './music-extras.tsx';
 import { currentQueue, placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue, useQueueEndsWithPlayer } from './play-queue.tsx';
 import { airplay, castTo, chromecastOffered, loadCastSender, RECEIVER_PROFILE, type CastLink, type Remote } from './player-cast.ts';
 import { browserProfile } from './player-profile.ts';
@@ -177,6 +178,9 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
     })();
     return () => { live = false; };
   }, [workId, unitId, again]);
+
+  // One thing plays at a time: music stops where it is, and the media keys are this player's.
+  useEffect(() => yieldToVideo(), []);
 
   // The player owns the whole window while it is open.
   useEffect(() => {
@@ -761,6 +765,36 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
     if (place >= 0) jumpTo(place + 1);
     else if (target.next) void navigate({ to: '/play/$id/$unit', params: { id: target.workId, unit: target.next.unitId }, replace: true });
   }, [navigate, jumpTo, place, target.next, target.workId]);
+  // ----- The keyboard's media keys, headphones and the lock screen -----
+  const media = useRef({ toggle, seekTo, skip, prefs, next: goNext });
+  media.current = { toggle, seekTo, skip, prefs, next: goNext };
+  const hasNext = next !== null;
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const paused = () => remote.current?.paused() ?? video.current?.paused ?? true;
+    const on: Partial<Record<MediaSessionAction, MediaSessionActionHandler>> = {
+      play: () => { if (paused()) media.current.toggle(); },
+      pause: () => { if (!paused()) media.current.toggle(); },
+      seekbackward: (d) => media.current.skip(-(d.seekOffset ?? media.current.prefs.skipBackSeconds)),
+      seekforward: (d) => media.current.skip(d.seekOffset ?? media.current.prefs.skipForwardSeconds),
+      seekto: (d) => { if (d.seekTime !== undefined) media.current.seekTo(d.seekTime); },
+      ...(hasNext ? { nexttrack: () => media.current.next() } : {}),
+    };
+    const set = (handlers: typeof on) => {
+      for (const action of ['play', 'pause', 'seekbackward', 'seekforward', 'seekto', 'nexttrack', 'previoustrack', 'stop'] as const) {
+        try { ms.setActionHandler(action, handlers[action] ?? null); } catch { /* not one this browser has */ }
+      }
+    };
+    set(on);
+    try {
+      ms.setPositionState?.(); // the browser reads the video's own clock
+      ms.playbackState = 'none'; // and whether it plays
+      ms.metadata = new MediaMetadata({ title: target.unit ? episodeLabel(target.unit) : target.title, artist: target.unit ? target.title : '' });
+    } catch { /* shown without a title */ }
+    return () => { set({}); ms.metadata = null; };
+  }, [target, hasNext]);
+
   // ----- Intro, credits, recap and preview: a button to skip one, or skipped at once, as this person chose in Settings -----
   const skippedFrom = useRef(0);
   const autoSkipped = useRef(new Set<SegmentKind>());

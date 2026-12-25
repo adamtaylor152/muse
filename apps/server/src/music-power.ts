@@ -1,7 +1,7 @@
 // Music Power Suite: Release Radar, Music Health Audit, Auto-Tag/Cover/Lyrics Post-Processing,
 // Smart Single→Album Folding, Playlist Import (M3U/Text/URL), ListenBrainz Scrobbling,
 // Media Server Playlist Sync (Plex/Jellyfin/Navidrome), and Music Stats.
-import { policyOf } from './playback-policy.ts';
+import { awayLimit, policyOf } from './playback-policy.ts';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
@@ -20,7 +20,7 @@ import { can } from './auth.ts';
 import { resolveBin } from './bins.ts';
 import { enqueue, getSetting, logActivity, publish, setSetting } from './jobs.ts';
 import { addAlbum, AUDIO_MIME, CAA_RELEASE_COVER, COVER, envFingerprinter, listenBrainz, mapMusicFiles, musicBrainz, pickPrimaryRelease, streamableAudioSql, syncAlbumTracks } from './music.ts';
-import { streamAudioWithProfile, type StreamProfile, type TranscodeFormat } from './music-audio.ts';
+import { streamAudioWithProfile, TRACK_MS, type StreamProfile, type TranscodeFormat } from './music-audio.ts';
 import { annotateMusicCards, type MusicCard } from './music-discover.ts';
 import { refreshPlays, visibleTo } from './plays.ts';
 import { connect, withPlex, type ServerRow } from './routes-mediaserver.ts';
@@ -1672,8 +1672,8 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
       },
     },
   }, async (req, reply) => {
-    const { rows: [row] } = await db.query<{ id: string; path: string }>(
-      `select f.id, f.path from file f join work w on w.id = f.work_id
+    const { rows: [row] } = await db.query<{ id: string; path: string; durationMs: number | null }>(
+      `select f.id, f.path, ${TRACK_MS} as "durationMs" from file f join work w on w.id = f.work_id left join unit u on u.id = f.unit_ids[1]
        where f.id = $1 and w.kind in ('artist', 'album', 'track') and w.added_at is not null and w.status = 'active'`,
       [req.params.fileId],
     );
@@ -1684,6 +1684,7 @@ export function musicPowerRoutes(app: FastifyInstance, { db, fetch: f, agg }: { 
       bitrate: req.query.bitrate,
       offsetSec: req.query.offset,
       noConvert: !policyOf(req.user).transcode,
+      maxKbps: awayLimit(req, req.user), durationMs: row.durationMs,
     });
   });
 

@@ -7,10 +7,10 @@ import { can, PRINTABLE } from './auth.ts';
 import { withinAllowed } from './library.ts';
 import { enqueue, logActivity } from './jobs.ts';
 import { everyServerHeard, syncServerStreamThrottle } from './acquire.ts';
-import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, lookAgain, MUSIC, refreshPlaysSoon, type PlaybackPolicy } from './plays.ts';
+import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, lookAgain, refreshPlaysSoon, type PlaybackPolicy } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
-import { HOURS_OVER, hasStreamLimit, isRemote, onServers, streamLimitRefusal, streamsOnServers, withinHours } from './playback-policy.ts';
+import { HOURS_OVER, hasStreamLimit, isRemote, MUSIC, onServers, streamLimitRefusal, streamsOnServers, withinHours } from './playback-policy.ts';
 import type { Transcoder } from './transcode.ts';
 import { tellClients, type ClientEvent, type SessionEndReason } from './client-events.ts';
 
@@ -95,7 +95,8 @@ const eventInsert = (from: string, where: string, at: string) => `
   from ${from} s join app_user au on au.id = s.user_id
     left join work w on w.id = s.work_id left join unit u on u.id = s.unit_id
   -- A trailer or a making-of is not a play of the film: nothing is written to the history for an extra.
-  where ${where} and not exists (select 1 from file x where x.id = s.file_id and x.extra is not null)`;
+  -- Nor for a player that hands in its plays itself (recordPlay).
+  where ${where} and s.player->'recordPlay' is distinct from 'false' and not exists (select 1 from file x where x.id = s.file_id and x.extra is not null)`;
 
 /**
  * Applies one client report. A play_event is written when the state changes or every EVENT_EVERY_SEC, not per report,
@@ -258,7 +259,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
   const GONE = { error: 'That stream has ended. Start it again.', code: 'transcode-gone' };
   const recorded = (t: NonNullable<ReturnType<Transcoder['get']>>) => ({ decision: t.decision === 'transcode' ? 'transcode' as const : 'direct stream' as const, decisionReasons: t.reasons });
 
-  type StartBody = Report & { fileId: string; unitId?: string; state?: Exclude<PlaybackState, 'stopped'>; device?: PlaybackSession['device'] };
+  type StartBody = Report & { fileId: string; unitId?: string; state?: Exclude<PlaybackState, 'stopped'>; device?: PlaybackSession['device']; recordPlay?: boolean };
 
   /** Start playing a file. Answers with the session to report against. */
   app.post<{ Body: StartBody }>('/api/playback/sessions', {
@@ -266,6 +267,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
       ...reportProps,
       fileId: { type: 'string', format: 'uuid' }, unitId: { type: 'string', format: 'uuid' },
       state: { enum: ['playing', 'paused', 'buffering'] },
+      recordPlay: { type: 'boolean' },
       device: { type: 'object', additionalProperties: false, properties: { id: short, name: short, platform: short, app: short, version: short } },
     } } },
   }, async (req, reply) => {
@@ -288,7 +290,10 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     const d = b.device ?? (req.mobileDeviceId ? (await db.query<NonNullable<StartBody['device']>>(
       `select id::text, device_name as name, platform, app_version as version from mobile_device where id = $1`, [req.mobileDeviceId])).rows[0] : undefined) ?? {};
     const deviceId = d.id || undefined; // an empty id is no id
-    const player = { id: deviceId, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip, local: !isRemote(req) };
+    const music = ['artist', 'album', 'track'].includes(file.kind); // the limits on streams at once are about films and episodes
+    const player = { id: deviceId, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip, local: !isRemote(req),
+      // A music player that hands in each play when enough of it was heard (POST /api/music/scrobble-play): the session is only for what is playing now. Never for a film.
+      ...(b.recordPlay === false && music ? { recordPlay: false } : {}) };
     // Counting, replacing the player's earlier session and adding the new one happen under one lock per household,
     // so two starts in the same instant cannot both slip under a limit on streams at once.
     const policy = await getPlaybackPolicy(db);
@@ -305,8 +310,8 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
       await c.query(`select pg_advisory_xact_lock(hashtext('streams:' || $1))`, [req.user.parentId ?? req.user.id]);
       await reapStalePlayback(c, ended);
       // The person's limit (playback-policy.ts), checked before anything is ended: a refused start changes nothing.
-      over = file.kind === 'album' ? undefined : await overStreamPolicy(c, policy, req.user, deviceId);
-      const limit = (await streamLimitRefusal(c, req.user, deviceId)) ?? (policy.dryRun ? undefined : over);
+      over = music ? undefined : await overStreamPolicy(c, policy, req.user, deviceId);
+      const limit = (music ? undefined : await streamLimitRefusal(c, req.user, deviceId)) ?? (policy.dryRun ? undefined : over);
       // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
       if (!limit && deviceId) await endSessions(c, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, deviceId], 'now()', undefined, 'replaced', ended);
       const { rows: [open] } = await c.query<{ n: number }>(`select count(*)::int as n from playback_session where user_id = $1 and stopped_at is null`, [req.user.id]);

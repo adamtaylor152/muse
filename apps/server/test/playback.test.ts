@@ -277,3 +277,39 @@ test('a stream Muse plays slows downloads down, and holds back background search
   assert.equal(await limited(), false);
   assert.equal(await activeRemoteStreamCount(db), 0);
 });
+
+test('music in Muse’s own player: a session like any other, seen in Now Playing, with no play of its own and no place in the limits', { skip }, async () => {
+  const album = (await db.query(`insert into work (kind, title, metadata, status, added_at) values ('album', 'Field Recordings', '{"artistName":"The Open Works"}', 'active', now()) returning id`)).rows[0].id as string;
+  const track = (await db.query(`insert into unit (work_id, kind, title) values ($1, 'track', 'Rain on Tin') returning id`, [album])).rows[0].id as string;
+  const song = (await db.query(`insert into file (work_id, path, size, unit_ids) values ($1, '/media/Rain.flac', 1000, $2) returning id`, [album, [track]])).rows[0].id as string;
+  await db.query(`update playback_session set stopped_at = now(), state = 'stopped' where stopped_at is null`);
+  await db.query(`update app_user set playback = '{"maxStreams":1}' where id = $1`, [users.ben!.id]);
+  const events = async () => (await db.query(`select count(*)::int as n from play_event where work_id = $1`, [album])).rows[0].n as number;
+  const now = async () => ((await app.inject({ url: '/api/now-playing', headers: users.owner!.headers })).json() as { id: string; title: string; showTitle: string; albumTitle: string; mediaType: string; state: string; positionMs: number; name: string; player: { title: string } }[]);
+  try {
+    const s = (await post('', 'ben', { fileId: song, recordPlay: false, durationMs: 200_000, device: { id: 'music-1', name: 'Web browser' } })).json() as { id: string };
+    await post(`/${s.id}/progress`, 'ben', { positionMs: 30_000, state: 'playing' });
+    const [seen] = (await now()).filter((x) => x.id === s.id);
+    assert.deepEqual([seen!.title, seen!.showTitle, seen!.albumTitle, seen!.mediaType, seen!.state, seen!.positionMs, seen!.name, seen!.player.title],
+      ['Rain on Tin', 'The Open Works', 'Field Recordings', 'track', 'playing', 30_000, 'ben', 'Web browser']);
+    assert.equal(await events(), 0);
+    // One stream at once is about films and episodes: the music takes no place, and is never refused for one.
+    assert.equal((await post('', 'ben', { fileId: movieFile, device: { id: 'tv' } })).statusCode, 201);
+    assert.equal((await post('', 'ben', { fileId: movieFile, device: { id: 'phone' } })).statusCode, 429);
+    assert.equal((await post('', 'ben', { fileId: song, recordPlay: false, device: { id: 'music-2' } })).statusCode, 201);
+    // An admin ends it, and the player hears why with its next report.
+    await post(`/${s.id}/stop`, 'owner', { message: 'Quiet hours' });
+    const told = await post(`/${s.id}/progress`, 'ben', { positionMs: 31_000 });
+    assert.deepEqual([told.statusCode, told.json().session.endMessage], [409, 'Quiet hours']);
+    assert.equal((await now()).some((x) => x.id === s.id), false);
+    assert.equal(await events(), 0);
+    // An app that does not hand in plays has its session count as one, as before; and a film's play cannot be left out.
+    await post('', 'ben', { fileId: song, device: { id: 'app' } });
+    assert.equal(await events(), 1);
+    const film = (await post('', 'ana', { fileId: movieFile, recordPlay: false, device: { id: 'x' } })).json() as { id: string };
+    assert.equal((await db.query(`select count(*)::int as n from play_event where session = $1`, [film.id])).rows[0].n, 1);
+  } finally {
+    await db.query(`update playback_session set stopped_at = now(), state = 'stopped' where stopped_at is null`);
+    await db.query(`update app_user set playback = '{}' where id = $1`, [users.ben!.id]);
+  }
+});

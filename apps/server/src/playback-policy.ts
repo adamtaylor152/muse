@@ -240,6 +240,12 @@ export const policyKindOf = (method: string, route: string): 'play' | 'download'
 export const fileKbps = (file: { size?: number | null; durationMs?: number | null }) =>
   file.size && file.durationMs && file.durationMs > 0 ? Math.round((file.size * 8) / file.durationMs) : null;
 
+/** The most music may use for this request, in kbps: their limit for watching away from home, when they are. Music is not refused for it but converted to fit (music-audio.ts). */
+export const awayLimit = (req: FastifyRequest, user: Holder | undefined | null): number | null => {
+  const limit = policyOf(user).maxRemoteBitrateKbps;
+  return limit != null && isRemote(req) ? limit : null;
+};
+
 const UNKNOWN_BITRATE = 'Muse has not measured this file yet, so it cannot be played away from home under the bitrate limit on your account. Try again shortly.';
 const mbps = (kbps: number) => `${(kbps / 1000).toFixed(kbps < 10_000 ? 1 : 0)} Mbps`;
 
@@ -264,6 +270,9 @@ export function playbackRefusal(req: FastifyRequest, user: Holder | undefined | 
   }
   return undefined;
 }
+
+/** SQL: a Muse session playing music, which the limits on streams at once leave alone. */
+export const MUSIC = (session: string) => `exists (select 1 from work w where w.id = ${session}.work_id and w.kind in ('artist', 'album', 'track'))`;
 
 /**
  * Films and episodes playing on each connected Plex, Jellyfin and Emby server, by the account there, as last seen
@@ -292,7 +301,7 @@ export async function streamLimitRefusal(db: pg.Pool | pg.PoolClient, user: (Hol
   const { rows: [n] } = await db.query<{ own: number; household: number }>(
     `select count(*) filter (where s.user_id = $1)::int as own, count(*)::int as household
        from playback_session s join app_user u on u.id = s.user_id
-      where s.stopped_at is null and (u.id = $2 or u.parent_id = $2) and not (s.user_id = $1 and s.player->>'id' is not distinct from $3::text and $3::text is not null)`,
+      where s.stopped_at is null and not ${MUSIC('s')} and (u.id = $2 or u.parent_id = $2) and not (s.user_id = $1 and s.player->>'id' is not distinct from $3::text and $3::text is not null)`,
     [user.id, user.parentId ?? user.id, deviceId ?? null],
   );
   const { rows: linked } = await db.query<{ id: string; accounts: string[] }>(
