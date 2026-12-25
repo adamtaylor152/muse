@@ -55,29 +55,30 @@ const SCAN: [NonNullable<Options['scan']>, string][] = [['live', 'As soon as fil
 
 /** How one library behaves. Each choice is saved as it is made. */
 function LibraryOptions({ library, done }: { library: Library; done: () => void }) {
-  const [options, setOptions] = useState<Options>(library.options ?? {});
+  const options = library.options ?? {};
   const [busy, setBusy] = useState(false);
   const save = async (change: Options, said: string) => {
-    const next = { ...options, ...change };
+    // The whole object is replaced, so send what is there now; a value from before these were checked is left behind.
+    const { showOnHome, showInSearch, scan, ...rest } = options;
+    const kept = { ...(typeof showOnHome === 'boolean' && { showOnHome }), ...(typeof showInSearch === 'boolean' && { showInSearch }), ...(SCAN.some(([v]) => v === scan) && { scan }) };
     setBusy(true);
     try {
-      await api(`/libraries/${library.id}`, { method: 'PATCH', json: { options: next } });
-      setOptions(next);
+      await api(`/libraries/${library.id}`, { method: 'PATCH', json: { options: { ...rest, ...kept, ...change } } });
       toast(said);
-      done();
     } catch (e) {
       toast((e as Error).message);
     } finally {
       setBusy(false);
+      done();
     }
   };
   return (
     <div className="settings-list">
-      <SettingSwitch label="Show on Home" hint="Its titles appear in Recently added and in the Films and Shows rows. What someone is part way through stays on their Home either way."
+      <SettingSwitch label="Show on Home" hint="Its titles appear in Recently added, in the Films and Shows rows and among suggestions. What someone is part way through, episodes coming up and collections stay on Home either way."
         checked={options.showOnHome !== false} disabled={busy} onChange={(on) => void save({ showOnHome: on }, on ? `${library.name} is on Home.` : `${library.name} is off Home.`)} />
-      <SettingSwitch label="Show in search" hint="When off, its titles are found by browsing the library, not by searching for them. To keep someone out of a library altogether, set what they can see under People."
+      <SettingSwitch label="Show in search" hint="When off, the search box and Muse’s own apps leave its titles out. They are still there when you browse the library. To keep someone out of a library altogether, set what they can see under People."
         checked={options.showInSearch !== false} disabled={busy} onChange={(on) => void save({ showInSearch: on }, on ? `${library.name} is in search.` : `${library.name} is left out of search.`)} />
-      <SettingRow label="Look for new files" hint="The regular scan runs twice a day unless you change it under Health and tasks. Scan now always works."
+      <SettingRow label="Look for new files" hint="The regular scan is under Health and tasks. Scanning by hand always works, whatever is chosen here."
         control={(ids) => (
           <select {...ids} value={options.scan ?? 'live'} disabled={busy} onChange={(e) => void save({ scan: e.target.value as Options['scan'] }, { live: `${library.name} is scanned as soon as files change.`, periodic: `${library.name} is scanned with the regular scan only.`, manual: `${library.name} is scanned only when you scan it.` }[e.target.value as NonNullable<Options['scan']>])}>
             {SCAN.map(([v, label]) => <option key={v} value={v}>{label}</option>)}

@@ -314,6 +314,8 @@ export const idCheckFor = (route: string): 'work' | 'file' | null =>
 /**
  * SQL: work `w` is in a library that is shown on Home, or in search (Settings → Libraries, the options of each library).
  * This is a preference, not a permission: the title is still in its library and opens as usual. `withinScope` decides who may see it.
+ * An album or track with no folder of its own goes by its artist's.
  */
 export const shownOn = (place: 'home' | 'search') => `not exists (select 1 from root_folder srf join library sl on sl.id = srf.library_id
-  where srf.id = w.root_folder_id and sl.options->>'${place === 'home' ? 'showOnHome' : 'showInSearch'}' = 'false')`;
+  where sl.options->>'${place === 'home' ? 'showOnHome' : 'showInSearch'}' = 'false' and srf.id = coalesce(w.root_folder_id,
+    (select sp.root_folder_id from work sp where sp.id = case when w.metadata->>'parentWorkId' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then (w.metadata->>'parentWorkId')::uuid end)))`;

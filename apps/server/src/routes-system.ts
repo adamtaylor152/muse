@@ -246,7 +246,7 @@ export const SYSTEM_TASKS = [
   { kind: 'sync-jackett', label: 'Sync indexers from Jackett', description: 'Keeps your indexers matched to Jackett.', interval: 'Every 6 hours' },
   { kind: 'check-integrations', label: 'Check connections and folders', description: 'Checks download client settings, that Muse can see the download folders, and that indexers respond.', interval: 'Every 30 minutes' },
   { kind: 'media-digest', label: 'Send the weekly digest', description: 'Sends the household a weekly summary of new arrivals and titles that are leaving soon.', interval: 'Weekly' },
-  { kind: 'scan-all', label: 'Scan library folders', description: 'Looks through every library folder for new, changed and removed files.', interval: 'Every 12 hours' },
+  { kind: 'scan-all', label: 'Scan library folders', description: 'Looks through the library folders for new, changed and removed files. On its schedule it leaves out libraries set to be scanned only by hand.', interval: 'Every 12 hours' },
   { kind: 'reap-playback', label: 'End stale playback sessions', description: 'Ends playback sessions whose player has stopped reporting.', interval: 'Every minute' },
   { kind: 'index-streams', label: 'Read media tracks', description: 'Reads the video, audio and subtitle tracks and keyframes of files that have not been read yet.', interval: 'Every 30 minutes' },
   { kind: 'backfill-metadata', label: 'Fill in missing artwork and ratings', description: 'Fetches missing artwork, ratings, age ratings and genres for movies and shows.', interval: 'Every 30 minutes' },
@@ -502,7 +502,7 @@ export function systemRoutes(
     if (!requireAdmin(req, reply)) return;
     const { kind } = req.params;
     if (!ALLOWED_TASKS.has(kind)) return reply.code(400).send({ error: `Unknown task: ${kind}` });
-    await enqueue(db, kind, kind === 'rss-sync' ? { manual: true } : {}, { dedupeKey: `manual:${kind}`, priority: 10 });
+    await enqueue(db, kind, kind === 'rss-sync' || kind === 'scan-all' ? { manual: true } : {}, { dedupeKey: `manual:${kind}`, priority: 10 });
     return reply.code(202).send({ queued: true, kind });
   });
 

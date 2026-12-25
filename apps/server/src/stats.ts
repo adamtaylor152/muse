@@ -4,7 +4,7 @@ import type pg from 'pg';
 import { can } from './auth.ts';
 import { visibleWorks } from './library.ts';
 import { visibleTo } from './plays.ts';
-import { scopeFor } from './access.ts';
+import { scopeFor, shownOn } from './access.ts';
 
 /** Write down today's library size (the growth chart reads these). */
 export async function librarySnapshot(db: pg.Pool) {
@@ -384,7 +384,7 @@ export function statsRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
               array(select g->>'name' from jsonb_array_elements(coalesce(s.payload->'genres', '[]'::jsonb)) g) as genres
        from work w ${POSTER}
        where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
-         and exists (select 1 from file f where f.work_id = w.id)
+         and exists (select 1 from file f where f.work_id = w.id) and ${shownOn('home')}
        order by coalesce((s.payload->>'vote_average')::double precision, 0) desc, w.added_at desc
        limit 200`,
     );

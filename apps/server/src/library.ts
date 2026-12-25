@@ -328,14 +328,15 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   );
   const byId = new Map((await db.query<Row>(`${SELECT} and w.id = any ($1) and ${withinAllowed('$2')}`, [ids.map((r) => r.id), allowed])).rows.map((r) => [r.id, r]));
   const rows = ids.flatMap((r) => byId.get(r.id) ?? []);
+  const shown = q.shown ? ` and ${shownOn(q.shown)}` : '';
   const { rows: d } = await db.query<{ decade: number }>(
-    `select distinct (year / 10 * 10)::int as decade from work w where added_at is not null and status = 'active' and kind = any ($1) and year is not null and ${withinAllowed('$2')} order by 1 desc`, [kinds, allowed],
+    `select distinct (year / 10 * 10)::int as decade from work w where added_at is not null and status = 'active' and kind = any ($1) and year is not null and ${withinAllowed('$2')}${shown} order by 1 desc`, [kinds, allowed],
   );
   const { rows: g } = await db.query<{ genre: string }>(
-    `select distinct unnest(genres) as genre from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')} order by 1`, [kinds, allowed],
+    `select distinct unnest(genres) as genre from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')}${shown} order by 1`, [kinds, allowed],
   );
   const { rows: tg } = await db.query<{ tag: string }>(
-    `select distinct unnest(tags) as tag from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')} order by 1`, [kinds, allowed],
+    `select distinct unnest(tags) as tag from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')}${shown} order by 1`, [kinds, allowed],
   );
   // ponytail: an offset past the end reports total 0; clients only page forward from 0.
   return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade), genres: g.map((r) => r.genre), tags: tg.map((r) => r.tag) };

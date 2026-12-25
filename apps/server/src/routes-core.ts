@@ -324,9 +324,9 @@ export function coreRoutes(
       `select r.id as "rootId", r.path, r.kind,
               case when bool_or(j.status = 'running' and j.kind = 'scan-root') then 'running' else 'queued' end as state,
               (select count(*)::int from work w where w.root_folder_id = r.id and w.status = 'active') as titles
-         from root_folder r
+         from root_folder r join library l on l.id = r.library_id
          join job j on j.status in ('queued', 'running') and j.run_after <= now()
-                   and (j.kind = 'scan-all' or (j.kind = 'scan-root' and j.payload->>'rootId' = r.id::text))
+                   and ((j.kind = 'scan-all' and (l.options->>'scan' is distinct from 'manual' or j.payload->>'manual' = 'true')) or (j.kind = 'scan-root' and j.payload->>'rootId' = r.id::text))
         group by r.id order by r.path`);
     const { rows: [m] } = await db.query<{ n: number }>(
       `select count(*)::int as n from job where status in ('queued', 'running') and kind in ('refresh-metadata', 'sync-episodes', 'identify-artist', 'sync-albums')`);
