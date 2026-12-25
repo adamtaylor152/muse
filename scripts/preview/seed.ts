@@ -166,7 +166,7 @@ for (const t of TITLES) {
   await db.query(`update work set added_at = $2 where id = $1`, [e.id, ago(t.days)]);
   await db.query(`update activity set at = $2 where work_id = $1 and kind = 'added'`, [e.id, ago(t.days)]);
   const folder = join(t.type === 'movie' ? MOVIES : TV, `${e.title.replace(/[:/\\?*"<>|]/g, '')}${e.year ? ` (${e.year})` : ''}`);
-  await db.query(`update work set path = $2 where id = $1`, [e.id, folder]);
+  await db.query(`update work set path = $2, root_folder_id = (select id from root_folder where path = $3) where id = $1`, [e.id, folder, t.type === 'movie' ? MOVIES : TV]);
   if (t.type === 'tv' && !t.madeUp) await handlers['sync-episodes']!({ workId: e.id });
   const files: { path: string; name: string; gb: number; days: number }[] = [];
   // Files sit where an import would have put them: renamed by the naming format, not the release name.
