@@ -1,6 +1,6 @@
 import { explainFailure } from './explain.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, win32 } from 'node:path';
 import {
   checkPin, createPin, findPlexConnection, HttpError, JellyfinServer, parseEmbyWebhook, parseJellyfinWebhook, parsePlexWebhook, plexResources, plexUser, PlexServer, SubsonicServer,
   type Alias as MsAlias, type Fetch, type JellyfinItem, type MediaServerEvent, type PlexItem, type SubsonicSong,
@@ -743,8 +743,9 @@ export async function refreshMediaServers(db: pg.Pool, paths: string[], fetchImp
         });
         if (missed.length) {
           await raise(db, {
-            kind: 'media-server-paths', tone: 'info', title: `${row.name} has no library folder for ${missed[0]}${missed.length > 1 ? ` and ${missed.length - 1} more` : ''}`,
-            detail: 'MUSE scanned every library on it instead, which is slower. If Plex sees your files under a different path, add a folder mapping in Settings → Plex and Jellyfin.',
+            kind: 'media-server-paths', tone: 'info', // The folder's name in the title, its full path in the detail: a long path is not a headline. win32 splits on both slashes.
+            title: `${row.name} has no library folder for “${win32.basename(missed[0]!)}”${missed.length > 1 ? ` and ${missed.length - 1} more` : ''}`,
+            detail: `Muse 360 scanned every library on it instead, which is slower. The folder is ${missed[0]}. If Plex sees your files under a different path, add a folder mapping in Settings, under Plex and Jellyfin.`,
             actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: `ms-paths:${row.id}`,
           });
         }

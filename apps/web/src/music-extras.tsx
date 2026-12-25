@@ -6224,7 +6224,7 @@ export function CompleteAlbumBanner({ albumMbid, albumTitle, songCount, onDone }
     } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
   };
   return (
-    <div className="panel" style={{ margin: '1rem 0', padding: '0.9rem 1.1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+    <div className="panel" style={{ margin: '1rem 0', padding: '0.9rem 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
       <div>
         <strong>You already have {songCount} individual {songCount === 1 ? 'song' : 'songs'} from this album</strong>
         <p className="muted" style={{ margin: '0.2rem 0 0', fontSize: 13 }}>Upgrade to the full album to download the remaining tracks and fold your existing files together without duplicates.</p>
@@ -6435,7 +6435,7 @@ export function PlaylistImportPanel() {
 
   if (!open) {
     return (
-      <div className="panel" style={{ padding: '0.85rem 1.1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+      <div className="panel" style={{ padding: '0.85rem 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
         <div>
           <strong>Import a playlist</strong>
           <p className="muted" style={{ margin: '0.15rem 0 0', fontSize: 13 }}>
@@ -6450,7 +6450,7 @@ export function PlaylistImportPanel() {
   }
 
   return (
-    <section className="panel" style={{ padding: '1.1rem 1.25rem', display: 'grid', gap: '0.85rem' }}>
+    <section className="panel" style={{ padding: '1.1rem 0', display: 'grid', gap: '0.85rem' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between' }}>
         <strong>Import a playlist</strong>
         <button className="link-btn" onClick={() => setOpen(false)}>Close</button>
@@ -6608,7 +6608,7 @@ function MusicTagSurgeryPanel() {
   const rgIds = audit ? audit.items.filter((i) => i.issues.includes('missing-replaygain') && i.canWriteReplayGain).map((i) => i.fileId) : [];
 
   return (
-    <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+    <section className="panel" style={{ padding: '1.1rem 0' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>
           <h3 style={{ margin: 0 }}>Tag, Embedded Cover Art and ReplayGain Surgery</h3>
@@ -6711,7 +6711,7 @@ export function MusicHealthTab() {
 
   if (!admin) {
     return analysisStatus && analysisStatus.totalFiles > 0 ? (
-      <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+      <section className="panel" style={{ padding: '1.1rem 0' }}>
         <h3 style={{ margin: 0 }}>Audio Analysis · EBU R128, Sweet Fades and Waveforms</h3>
         <p className="muted" style={{ margin: '0.25rem 0 0', fontSize: 13 }}>
           {analysisStatus.analyzedFiles.toLocaleString()} / {analysisStatus.totalFiles.toLocaleString()} tracks analyzed
@@ -6748,7 +6748,7 @@ export function MusicHealthTab() {
   };
 
   const analysisCard = analysisStatus && analysisStatus.totalFiles > 0 ? (
-    <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+    <section className="panel" style={{ padding: '1.1rem 0' }}>
       <div className="toolbar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>
           <h3 style={{ margin: 0 }}>Audio Analysis · EBU R128, Sweet Fades and Waveforms</h3>
@@ -6851,7 +6851,7 @@ export function MusicHealthTab() {
       </div>
 
       {dupes && dupes.groups.length > 0 && (
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.5rem' }}>
             <h3 style={{ margin: 0 }}>Smart duplicate tracks ({dupes.totalDuplicateFiles} extra · {bytes(dupes.reclaimableBytes)})</h3>
             {admin && (
@@ -6886,7 +6886,7 @@ export function MusicHealthTab() {
       )}
 
       {data.incompleteAlbums.length > 0 && (
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <h3 style={{ marginTop: 0 }}>Incomplete albums ({data.incompleteAlbums.length})</h3>
           <ul className="rows">
             {data.incompleteAlbums.map((a) => (
@@ -6907,7 +6907,7 @@ export function MusicHealthTab() {
       )}
 
       {data.lossyAlbums.length > 0 && (
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <h3 style={{ marginTop: 0 }}>Lossy → FLAC upgrade candidates ({data.lossyAlbums.length})</h3>
           <ul className="rows">
             {data.lossyAlbums.map((a) => (
@@ -6936,7 +6936,7 @@ export function MusicHealthTab() {
       )}
 
       {data.missingCover.length > 0 && (
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.5rem' }}>
             <h3 style={{ margin: 0 }}>Albums missing local cover.jpg ({data.missingCover.length})</h3>
             {admin && (
@@ -6962,7 +6962,7 @@ export function MusicHealthTab() {
       )}
 
       {data.unmatchedAudio.length > 0 && (
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <div className="toolbar" style={{ justifyContent: 'space-between', marginBottom: '0.5rem' }}>
             <h3 style={{ margin: 0 }}>Unmatched audio files ({data.unmatchedAudio.length})</h3>
             {!data.acoustIdReady && <small className="muted">Set ACOUSTID_KEY in .env to enable audio fingerprinting.</small>}
@@ -6986,7 +6986,7 @@ export function MusicHealthTab() {
       )}
 
       {data.foldableSingles.length > 0 && (
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <h3 style={{ marginTop: 0 }}>Individual songs ready to upgrade to full albums ({data.foldableSingles.length})</h3>
           <ul className="rows">
             {data.foldableSingles.map((a) => (
@@ -7047,7 +7047,7 @@ export function MusicStatsSection({ days = 365 }: { days?: number }) {
       </div>
 
       {data.formats.length > 0 && (
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <h3 style={{ marginTop: 0 }}>Audio quality breakdown</h3>
           <div className="meter" style={{ height: 10, marginBottom: '0.75rem' }}>
             <span style={{ width: `${data.losslessPct}%` }} />
@@ -7067,7 +7067,7 @@ export function MusicStatsSection({ days = 365 }: { days?: number }) {
       )}
 
       <div className="stats-music-grid">
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <h3 style={{ marginTop: 0 }}>Top artists</h3>
           {!data.topArtists.length ? <p className="muted">No listening activity in this period yet.</p> : (
             <ol className="rows">
@@ -7081,7 +7081,7 @@ export function MusicStatsSection({ days = 365 }: { days?: number }) {
           )}
         </section>
 
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <h3 style={{ marginTop: 0 }}>Top albums</h3>
           {!data.topAlbums.length ? <p className="muted">No listening activity in this period yet.</p> : (
             <ol className="rows">
@@ -7095,7 +7095,7 @@ export function MusicStatsSection({ days = 365 }: { days?: number }) {
           )}
         </section>
 
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <h3 style={{ marginTop: 0 }}>Top tracks</h3>
           {!data.topTracks.length ? <p className="muted">No track plays recorded yet.</p> : (
             <ol className="rows">
@@ -7111,7 +7111,7 @@ export function MusicStatsSection({ days = 365 }: { days?: number }) {
       </div>
 
       {data.unplayedAlbums.length > 0 && (
-        <section className="panel" style={{ padding: '1.1rem 1.25rem' }}>
+        <section className="panel" style={{ padding: '1.1rem 0' }}>
           <h3 style={{ marginTop: 0 }}>Largest unplayed albums</h3>
           <ul className="rows">
             {data.unplayedAlbums.map((a) => (

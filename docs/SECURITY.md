@@ -52,6 +52,33 @@ exactly as an id that does not exist.
 - Requests are not logged, and a file is sent with `Referrer-Policy: no-referrer`, so stream addresses do not end up
   in Muse's logs or other sites' referrers. The in-memory log an admin can read redacts secrets.
 
+## Offline downloads and the client event stream
+
+- A download kept on a TV or phone is a row the server holds for one person, one device and one file, with an expiry
+  (30 days unless the admin changes it). It holds no key: there is no DRM.
+- Only a device signed in with its own token can ask for one, list them or fetch their bytes. An API key or a browser
+  session is refused, so a leaked key cannot be used to pull files down as "a device".
+- Every request for the bytes checks again, as things are at that moment: the device's sign-in, the grant, that the
+  person may see the file (`playableFile`), and their playback rules (downloads and playing allowed, their hours, at
+  home only, the bitrate limit away from home). The original file is sent by the same function as every stream. A
+  converted copy is an ordinary converted stream, started by the same route and counted in the same slots, served
+  under the grant instead of under a playback session.
+- A download ends, and stops at once, when its device is signed out or removed, the account is signed out everywhere
+  or removed, the device is moved to another profile, the title is hidden from the person or removed, downloads are
+  turned off for them, or it expires. Another person's or another device's download id answers 404, like an unknown one.
+- Ending is immediate for what is in flight too: a file response being sent is cut, and converting for the download
+  stops. The grant rows of a signed-out device are deleted with its sign-in.
+- A device and a person may hold a limited number of downloads (100 and 300 unless the admin changes them).
+- Converting for downloads is held back so it cannot crowd out people watching: one converted copy at a time for a
+  household (an account and its managed profiles), one start at a time for a download, and never the server's last
+  free converting slot (a server with a single slot converts a download only while nothing else is converting).
+- The client event stream (`/api/playback/events`) carries ids only: no titles, tokens or addresses. A title is named
+  to a person only after the same visibility check as everywhere else, made when the event is sent with the person's
+  limits as they are then. Sessions, progress and downloads are told only to the person they belong to. The stream
+  ends with the sign-in it was opened on, and when an admin changes the person's limits or playback rules. Each person
+  may hold ten; one that is not being read is closed at about 1 MiB waiting, and a burst past 500 events becomes one
+  "look again". `session.ended` carries the sentence shown to the viewer, which an admin may have written.
+
 ## ffmpeg
 
 - ffmpeg and ffprobe are always started with an argument list, never through a shell.
@@ -137,7 +164,7 @@ exactly as an id that does not exist.
 - Subtitle conversion, keyframe reading and scrub previews each run a small fixed number at a time.
 - Sign-in, TV codes, pairing, sign-in starts with other services, and wrong passwords on `/rest` are rate limited, and
   the sign-in limiter itself holds a bounded number of keys. Limits are kept in memory and start again with the server.
-- Request bodies are limited to 1 MiB unless a route says otherwise. Each person may hold 20 live event streams.
+- Request bodies are limited to 1 MiB unless a route says otherwise. Each person may hold 20 live event streams, and ten of the Playback API's.
 - A request must arrive in full within an hour (`MUSE_REQUEST_TIMEOUT_MINUTES`), and the server holds at most 2000 connections
   (`MUSE_MAX_CONNECTIONS`). A slow reader of a response is not timed out, since a film can take hours to send.
 - The image cache is cut back to its limit once a day, least recently used first (`MUSE_IMAGE_CACHE_MAX_MB`,
@@ -164,6 +191,15 @@ exactly as an id that does not exist.
   leftovers by process id; give each its own `MUSE_TRANSCODE_DIR`.
 - **Signing out ends the person's stream addresses on all their devices**, not only the one signed out. Players ask
   for a new plan.
+- **A download already on a device cannot be recalled.** The server stops sending and tells the app the download is
+  over; deleting the copy is the app's job (Muse's own apps do it whenever they are online). A device that stays
+  offline, a modified app, or a file copied off the device keeps the film. The expiry is likewise honoured by the
+  app, not enforced on the file. Give `download` only to people you would hand the file to.
+- **A download is not counted as a stream.** Someone allowed downloads can fetch a file, or a converted copy, and
+  watch it as it arrives without a playback session and without taking one of their streams at once. The download
+  routes are exempt from stream limits on purpose; a converted copy still takes a converting slot.
+- **The client event stream reports title changes that Muse writes to its activity log** (added, imported, upgraded,
+  removed). A change that logs nothing, such as a metadata refresh, sends no event.
 - **"No downloads" does not stop saving.** A player that can direct play can save what it plays.
 - **Five minutes of a title without a session,** then again after half an hour without reading it, for a household
   with a stream limit. The time is kept in memory and starts again with the server.

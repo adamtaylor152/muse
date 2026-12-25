@@ -8,7 +8,7 @@
 //   - Playing goes through the existing decision route and playback sessions; this file adds no second way to play.
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
-import { scopeFor, withinScope, type Scope } from './access.ts';
+import { scopeFor, shownOn, withinScope, type Scope } from './access.ts';
 import { playsAsItIs, type DecisionReason } from './playback-decision.ts';
 import { signedStreamUrl, playTarget } from './video.ts';
 import { continueWatching } from './watch-state.ts';
@@ -77,7 +77,7 @@ const listQuery = { type: 'object', additionalProperties: false, properties: { l
 const cursorOut = (offset: number) => Buffer.from(String(offset)).toString('base64url');
 const cursorIn = (raw: string | undefined) => { const n = raw ? Number(Buffer.from(raw, 'base64url').toString()) : 0; return Number.isSafeInteger(n) && n >= 0 && n <= 1_000_000 ? n : null; };
 // What the decision route reads of a request: the caller (auth.ts) and the path it came by (playback-policy.ts isRemote).
-const FORWARDED = ['authorization', 'cookie', 'x-api-key', 'x-forwarded-for', 'forwarded', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
+export const FORWARDED = ['authorization', 'cookie', 'x-api-key', 'x-forwarded-for', 'forwarded', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
 const SORT = { title: `lower(w.title), w.id`, added: `w.added_at desc, w.id`, year: `w.year desc nulls last, lower(w.title), w.id` } as const;
 
 export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
@@ -108,8 +108,8 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const limit = req.query.limit ?? 20;
     const [{ resume, next }, movies, shows] = await Promise.all([
       shelves(req),
-      cards(req, `w.kind = 'movie'`, [], SORT.added, limit),
-      cards(req, `w.kind = 'series'`, [], SORT.added, limit),
+      cards(req, `w.kind = 'movie' and ${shownOn('home')}`, [], SORT.added, limit),
+      cards(req, `w.kind = 'series' and ${shownOn('home')}`, [], SORT.added, limit),
     ]);
     const rows = [
       { id: 'continue', title: 'Continue watching', items: resume.slice(0, limit) },
@@ -158,7 +158,7 @@ export function clientApiRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (!q) return { items: [] };
     // Names that start with what was typed first, then names that contain it.
     const like = q.replace(/[\\%_]/g, (c) => `\\${c}`);
-    const rows = await cards(req, `w.title ilike '%' || $3 || '%'`, [like], `(w.title ilike $3 || '%') desc, lower(w.title), w.id`, req.query.limit ?? 20);
+    const rows = await cards(req, `w.title ilike '%' || $3 || '%' and ${shownOn('search')}`, [like], `(w.title ilike $3 || '%') desc, lower(w.title), w.id`, req.query.limit ?? 20);
     return { items: rows.map(card) };
   });
 

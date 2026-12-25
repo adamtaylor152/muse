@@ -1,4 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { defineConfig } from '@playwright/test';
 
 // Runs the app the way a deployment does: the production web build served by the real server on one port (no metadata
@@ -10,6 +12,8 @@ db.pathname = '/muse_e2e';
 process.env.E2E_DATABASE_URL = db.href;
 const e2eSecretKey = process.env.MUSE_SECRET_KEY || 'muse-e2e-throwaway-secret-key';
 process.env.MUSE_SECRET_KEY = e2eSecretKey;
+// Its own cache: another Muse on this machine clears out pictures of files it does not know.
+const cache = join(tmpdir(), 'muse-e2e-cache');
 
 export default defineConfig({
   testDir: '.',
@@ -17,6 +21,6 @@ export default defineConfig({
   use: { baseURL: 'http://127.0.0.1:4100', trace: 'retain-on-failure' },
   webServer: [
     { command: 'node e2e/mocks.ts', cwd: '..', port: 4200, reuseExistingServer: false },
-    { command: 'pnpm build && node e2e/reset-db.ts && node apps/server/src/main.ts', cwd: '..', port: 4100, timeout: 120_000, env: { DATABASE_URL: db.href, PORT: '4100', TMDB_API_KEY: '', TVDB_API_KEY: '', ACOUSTID_KEY: '', MUSE_AGGREGATOR_URL: 'off', MUSE_PLEX_TV_URL: 'http://127.0.0.1:4200/plextv', MUSE_SECRET_KEY: e2eSecretKey }, reuseExistingServer: false },
+    { command: 'pnpm build && node e2e/reset-db.ts && node apps/server/src/main.ts', cwd: '..', port: 4100, timeout: 120_000, env: { DATABASE_URL: db.href, PORT: '4100', MUSE_CACHE_DIR: cache, TMDB_API_KEY: '', TVDB_API_KEY: '', ACOUSTID_KEY: '', MUSE_AGGREGATOR_URL: 'off', MUSE_PLEX_TV_URL: 'http://127.0.0.1:4200/plextv', MUSE_SECRET_KEY: e2eSecretKey }, reuseExistingServer: false },
   ],
 });

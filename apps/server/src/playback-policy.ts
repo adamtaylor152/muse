@@ -221,7 +221,13 @@ const PLAY_ROUTES = new Set([
   'POST /api/video/transcodes', 'GET /api/video/transcodes/:id/:name',
   'POST /api/music/players/:id/announce', // a speaker or other hardware player; its command route checks in the handler, so stop and pause always work
 ]);
-const DOWNLOAD_ROUTES = new Set(['POST /api/music/offline/manifest/batch', 'GET /api/music/offline/manifest']);
+const DOWNLOAD_ROUTES = new Set([
+  'POST /api/music/offline/manifest/batch', 'GET /api/music/offline/manifest',
+  // A film or episode kept on a device (downloads.ts): asking for one, keeping it longer, and every request for its bytes.
+  // Listing and removing downloads are not here: a device must always be able to learn that one has ended.
+  'POST /api/playback/downloads', 'POST /api/playback/downloads/:id/renew', 'GET /api/playback/downloads/:id/file',
+  'POST /api/playback/downloads/:id/conversion', 'GET /api/playback/downloads/:id/conversion/:transcodeId/:name',
+]);
 export const policyKindOf = (method: string, route: string): 'play' | 'download' | null => {
   const key = `${method === 'HEAD' ? 'GET' : method} ${route}`;
   return PLAY_ROUTES.has(key) ? 'play' : DOWNLOAD_ROUTES.has(key) ? 'download' : null;

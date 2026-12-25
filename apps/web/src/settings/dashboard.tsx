@@ -12,7 +12,7 @@ type Live = {
   id: string; serverId: string | null; serverName?: string; serverKind: string; name: string | null;
   mediaType: string; title: string; showTitle: string | null; season: number | null; episode: number | null;
   workId: string | null; state: string; positionMs: number; durationMs: number | null; decision: string | null;
-  player: { title?: string; product?: string; platform?: string } | null; stream?: StreamInfo | null;
+  player: { title?: string; product?: string; platform?: string; local?: boolean } | null; stream?: StreamInfo | null;
 };
 type Session = { id: string; decision: string | null; decisionReasons: string[] | null; kbps: number | null; device: { name?: string; app?: string; platform?: string } | null };
 type Conversion = {
@@ -50,7 +50,7 @@ const SIGN_IN: Record<SignIn['kind'], string> = { 'sign-in': 'Signed in', 'sign-
 const STATE: Record<Conversion['state'], string> = { converting: 'Converting', ahead: 'Waiting, far enough ahead', idle: 'Finished, kept while it plays', failed: 'Failed' };
 
 /** Asks again every `ms` while the page is open and the tab is in front. */
-function useEvery(ms: number, ...reloads: (() => Promise<void>)[]) {
+export function useEvery(ms: number, ...reloads: (() => Promise<void>)[]) {
   useEffect(() => {
     // A reload cuts off the one before it, so a tick waits for an answer that is still on its way.
     const busy = new Set<() => Promise<void>>();
@@ -115,7 +115,7 @@ export function Dashboard() {
                 const decision = c?.decision ?? s?.decision ?? n.decision;
                 const reasons = why(c?.reasons.length ? c.reasons : s?.decisionReasons ?? []);
                 const detail = c && c.video !== 'copy' ? ` to ${c.height}p` : '';
-                const where = [n.player?.title ?? s?.device?.name, n.serverKind === 'muse' ? null : n.serverName, n.stream?.location === 'wan' ? 'away from home' : null].filter(Boolean).join(', ');
+                const where = [n.player?.title ?? s?.device?.name, n.serverKind === 'muse' ? null : n.serverName, n.stream?.location === 'wan' || (n.serverKind === 'muse' && n.player?.local === false) ? 'away from home' : null].filter(Boolean).join(', ');
                 return (
                   <tr key={n.id}>
                     <td data-label="Title">{n.workId ? <Link to="/work/$id" params={{ id: n.workId }}>{what(n)}</Link> : what(n)}</td>

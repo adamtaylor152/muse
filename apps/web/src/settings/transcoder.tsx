@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { api, useApi } from '../api.ts';
 import { toast } from '../library.ts';
+import { useEvery } from './dashboard.tsx';
 import { LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
 
 type Encoder = { id: string; name: string; ok: boolean; error: string | null };
@@ -16,6 +17,21 @@ type Tested = { ok: boolean; encoder: string | null; name: string; fps: number |
 const PRESETS: [string, string][] = [['ultrafast', 'Fastest, roughest picture'], ['superfast', 'Very fast'], ['veryfast', 'Fast (recommended)'], ['faster', 'Balanced'], ['fast', 'Better picture'], ['medium', 'Best picture, heaviest']];
 const KEEP: [number, string][] = [[60, '1 minute'], [300, '5 minutes'], [900, '15 minutes']];
 const size = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`);
+
+/** Every server converting now, as they may share one machine. Muse's own are what counts towards the limit: sound only or repackaging included. */
+function ConvertingNow({ allowed }: { allowed: number }) {
+  const mine = useApi<{ state: string }[]>('/video/transcodes');
+  const live = useApi<{ serverId: string | null; serverName: string; decision: string | null }[]>('/now-playing');
+  useEvery(5000, mine.reload, live.reload);
+  const here = (mine.data ?? []).filter((c) => c.state === 'converting' || c.state === 'ahead').length;
+  const others = [...Map.groupBy((live.data ?? []).filter((s) => s.serverId && s.decision === 'transcode'), (s) => s.serverId).values()].map((s) => `${s.length} on ${s[0]!.serverName}`);
+  return (
+    <SettingRow
+      name="converting" label="Converting now"
+      hint="Plex, Jellyfin and Emby convert their own streams and are not held to the limit below. If they run on this machine, leave room for them."
+      control={(ids) => <output {...ids}>{mine.data ? [`${here} of ${allowed} here`, ...others].join(', ') : mine.error ? 'Could not be read' : ''}</output>} />
+  );
+}
 
 export function TranscoderSettings() {
   const { data, error, reload } = useApi<Settings>('/settings/transcoder');
@@ -71,6 +87,7 @@ export function TranscoderSettings() {
           control={(ids) => <button {...ids} type="button" aria-label="Run a test" className="pill pill-glass" disabled={busy !== null} onClick={() => void run('test')}>{busy === 'test' ? 'Testing…' : 'Run a test'}</button>} />
       </Panel>
       <Panel title="Converting">
+        <ConvertingNow allowed={data.maxConcurrent} />
         <SettingRow
           name="maxConcurrent" label="Streams converted at once"
           hint="When this many are being converted, the next person is asked to try again in a moment. Files that play as they are do not count."

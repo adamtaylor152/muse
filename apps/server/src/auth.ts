@@ -161,6 +161,7 @@ export async function revokeHousehold(pool: pg.Pool, accountId: string, keepToke
     await revokeLeftovers(db, ids);
     await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
     await db.query(`update mobile_device set revoked_at = now() where user_id = any ($1::uuid[]) and revoked_at is null and access_token_hash <> $2`, [ids, keepTokenHash]);
+    await endedDeviceDownloads(db);
     // The ways in that are not a session: an API key, a calendar link and an OpenSubsonic app password. Each is made
     // again from Muse in a browser. Someone who changes a password because it leaked expects all of them to stop.
     await db.query(`update app_user set api_key = null, calendar_token_hash = null where id = any ($1::uuid[])`, [ids]);
@@ -176,6 +177,14 @@ export async function revokeHousehold(pool: pg.Pool, accountId: string, keepToke
 }
 
 /**
+ * Removes the downloads (downloads.ts) of every device that has been signed out, the devices it paired included (the
+ * database revokes those, migration 0073). They were already unreachable, since a grant is only good with its
+ * device's token; this takes the rows away with the sign-in instead of leaving them for later.
+ */
+export const endedDeviceDownloads = (db: Q) =>
+  db.query(`delete from download_grant g using mobile_device m where m.id = g.device_id and m.revoked_at is not null`);
+
+/**
  * Devices paired from `deviceIds` are revoked with them by the database (migration 0073); this closes the event
  * streams those devices hold open, which the database cannot.
  */
@@ -189,8 +198,11 @@ export async function endPairedStreams(db: Q, deviceIds: string[]) {
 }
 
 /** An app whose sign-in has run out is signed out for good, which ends what it paired (migration 0073). Run daily. */
-export const signOutExpiredDevices = (db: Q) =>
-  db.query(`update mobile_device set revoked_at = now() where revoked_at is null and refresh_expires_at <= now()`);
+export const signOutExpiredDevices = async (db: Q) => {
+  const r = await db.query(`update mobile_device set revoked_at = now() where revoked_at is null and refresh_expires_at <= now()`);
+  await endedDeviceDownloads(db); // and whatever else was revoked without passing a route that clears them
+  return r;
+};
 
 /**
  * What a signed-out device could still use to get back in or keep playing: app pairing codes its person made but
@@ -531,7 +543,7 @@ export async function setLibraryAccess(c: Q, userId: string, mode: 'all' | 'sele
 /** Paths reachable without signing in. */
 const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/(?:mobile\/)?discovery$/, /^\/api\/music\/spotify\/callback$/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/, /^\/api\/music\/alexa\/webhook\/[a-f0-9]{32,64}$/, /^\/api\/music\/alexa\/stream\/[A-Za-z0-9_.-]+$/, /^\/api\/video\/signed\/[0-9a-fA-F-]{36}$/, /^\/api\/video\/cast\/[\w.-]+\//];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/video\/transcodes(\/[\w-]+)?$/, /^\/api\/video\/cast$/, /^\/api\/playlists(\/|$)/, /^\/api\/profiles(\/|$)/, /^\/api\/devices\/[^/]+$/, /^\/api\/devices\/sign-in\/(check|approve|refuse)$/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating|playback-choice)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/(decision|plan)$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
+const MEMBER_WRITES = [/^\/api\/video\/transcodes(\/[\w-]+)?$/, /^\/api\/video\/cast$/, /^\/api\/playlists(\/|$)/, /^\/api\/profiles(\/|$)/, /^\/api\/devices\/[^/]+$/, /^\/api\/devices\/sign-in\/(check|approve|refuse)$/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating|playback-choice)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/(decision|plan)$/, /^\/api\/playback\/downloads(\/|$)/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
 
 /** Routes whose body is a password or PIN: not accepted over plain HTTP from the internet, where anyone on the way reads it. */
 const SECRET_IN_BODY = new Set(['/api/auth/setup', '/api/auth/login', '/api/auth/mobile/login', '/api/auth/mobile/refresh', '/api/auth/mobile/pair/redeem',
@@ -1712,8 +1724,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       if (r.rowCount && b.password) {
         const keepHash = req.user?.id === req.params.id ? (req.sessionTokenHash ?? '') : '';
         await revokeHousehold(db, req.params.id, keepHash);
-      } else if (r.rowCount && (b.roles !== undefined || accessChange || b.ratingCap !== undefined || parental)) {
-        authEvents.emit('user-revoked', req.params.id); // open event streams reconnect under the new roles or access
+      } else if (r.rowCount && (b.roles !== undefined || accessChange || b.ratingCap !== undefined || parental || rules)) {
+        authEvents.emit('user-revoked', req.params.id); // open event streams reconnect under the new roles, access or playback rules
       }
       return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'User not found' });
     } catch (e) {

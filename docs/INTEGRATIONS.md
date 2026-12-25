@@ -179,10 +179,10 @@ A smart playlist comes in as what it holds at that moment.
 
 ## Things MUSE serves to other apps
 
-- **Muse's own TV and mobile apps** use the Muse Playback API, version 1 (`/api/v1`): sign-in by a code shown on the device, browsing, a play plan and playback reports. Its contract, with a compatibility promise, is in [API.md](API.md#muse-playback-api-version-1-client-apits-device-sign-ints). It is Muse's own design, not another media server's API; apps written for other servers do not work with it.
+- **Muse's own TV and mobile apps** use the Muse Playback API, version 1 (`/api/v1`): sign-in by a code shown on the device, browsing, a play plan, playback reports, downloads kept on the device for offline use, and an event stream (`GET /api/v1/playback/events`) that tells an app what to fetch again. Its contract, with a compatibility promise, is in [API.md](API.md#muse-playback-api-version-1-client-apits-device-sign-ints). It is Muse's own design, not another media server's API; apps written for other servers do not work with it.
 - **API keys** for scripts and apps (`X-Api-Key`), see [API.md](API.md).
 - **iCalendar feed**: `GET /api/calendar.ics?key=…`.
-- **Live events**: `GET /api/events` (Server-Sent Events).
+- **Live events**: `GET /api/events` (Server-Sent Events) is the web app's own refresh signal and may change. Apps and scripts that follow a person's playback and library use `GET /api/v1/playback/events`, which is part of the Playback API's contract.
 - **OpenAPI**: `GET /api/openapi.json`.
 - **OpenSubsonic API (`/rest/*`)** (`apps/server/src/opensubsonic.ts`): Full OpenSubsonic 1.16.1 server supporting Symfonium, Amperfy, Substreamer, DSub, and Feishin with per-user Subsonic app passwords, salted MD5 token auth, direct/transcoded streaming, cover art, synced lyrics, playlists, starring, and scrobbling. Wrong passwords are limited to 30 per address and username in ten minutes; past that the name waits from that address and the answer is HTTP 429 with a Subsonic `failed` body.
 - **Two-Way Scrobbling (ListenBrainz & Last.fm)** (`apps/server/src/opensubsonic.ts`): Per-user "Now Playing" broadcasts, play scrobbling, and two-way Loved/Liked track synchronization with ListenBrainz and Last.fm.

@@ -569,7 +569,7 @@ export function watchRoots(db: pg.Pool, roots: RootFolder[]): () => void {
         const dir = join(root.path, top);
         clearTimeout(timers.get(dir));
         // Wait for copies to settle before scanning.
-        timers.set(dir, setTimeout(() => void enqueue(db, 'scan-folder', { rootId: root.id, dir }, { dedupeKey: `scan-folder:${dir}` }), 5000));
+        timers.set(dir, setTimeout(() => void enqueue(db, 'scan-folder', { rootId: root.id, dir }, { dedupeKey: `scan-folder:${dir}` }).catch((e: Error) => console.error(`could not queue a scan of a changed folder: ${e.message}`)), 5000).unref());
       }));
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOSPC' && process.platform === 'linux') {
@@ -585,10 +585,8 @@ export function watchRoots(db: pg.Pool, roots: RootFolder[]): () => void {
       // ponytail: unwatchable roots (some network shares) rely on the scheduled full scan.
     }
   }
-  return () => {
-    watchers.forEach((w) => w.close());
-    timers.forEach(clearTimeout);
-  };
+  // A change already seen is still scanned: this also runs when the folders are only being read again.
+  return () => watchers.forEach((w) => w.close());
 }
 
 export const isInside = (root: string, p: string) => !relative(root, p).startsWith('..');
