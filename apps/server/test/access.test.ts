@@ -422,9 +422,11 @@ test('a TV signed in by someone with limits reaches nothing outside them through
   const mixed = (await post('/api/v1/movie-night/sessions', parentTv, { candidateWorkIds: [gentle.id, abroad.id] })).json() as { id: string };
   const shown = await get('/api/v1/movie-night/sessions', abroadTv);
   assert.deepEqual([shown.body.includes(mixed.id), shown.body.includes(gentle.id), shown.body.includes(abroad.id), shown.body.includes(HIDDEN)], [true, true, false, false]);
-  const picked = await post('/api/v1/movie-night/pick', abroadTv, { limit: 20 });
+  // Every other title is left out: the order has chance in it, so with a full library either film may miss the first twenty.
+  const others = (await db.query<{ id: string }>(`select id from work where id <> all ($1::uuid[])`, [[gentle.id, abroad.id]])).rows.map((r) => r.id);
+  const picked = await post('/api/v1/movie-night/pick', abroadTv, { limit: 20, excludeWorkIds: others });
   assert.deepEqual([picked.statusCode, picked.body.includes(gentle.id), picked.body.includes(HIDDEN)], [200, true, false]);
-  assert.ok((await post('/api/v1/movie-night/pick', parentTv, { limit: 20 })).body.includes(abroad.id), 'someone with no limits is still offered it');
+  assert.ok((await post('/api/v1/movie-night/pick', parentTv, { limit: 20, excludeWorkIds: others })).body.includes(abroad.id), 'someone with no limits is still offered it');
   // What they may see still works end to end.
   assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, kidTv)).json().title, 'Lounge Gentle Film');
   assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, teenTv)).json().title, 'Lounge Gentle Film');
