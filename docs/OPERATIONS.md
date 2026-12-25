@@ -99,7 +99,10 @@ To go back, stop the app, start the old version's image and restore the backup f
 
 ### From 0.10 to 1.0
 
-Migrations 0056 to 0071 are added. None removes anything you had. The migrations themselves take seconds on a library of tens
+Back up first ([above](#backing-up-the-database)): there is no way back to 0.10 on an upgraded database other than
+restoring the backup. A database from 0.9 is the same as one from 0.10 and upgrades the same way.
+
+Migrations 0056 to 0075 are added. None removes anything you had. The migrations themselves take seconds on a library of tens
 of thousands of titles and rewrite none of the big tables (0057 and 0064 each build an index, over files and over
 play history). The work that follows them in the background is what you will notice: see the table.
 
@@ -117,6 +120,10 @@ play history). The work that follows them in the background is what you will not
 | 0069 | Where a collection or playlist was brought in from. | Moving in from Plex or Jellyfin a second time finds what it brought before. |
 | 0070 | Why a file was converted, kept with the play. | |
 | 0071 | Intro and credits markers. | Found in the background, a season at a time, by listening to the first ten and last seven minutes of each episode: steady processor and disk work until the library is done (`MUSE_MARKERS=off` turns it off). |
+| 0072 | Sound and subtitle choices remembered for each show. | |
+| 0073 | Which app signed a device in. | A device signed in from another app from now on ends when that app is signed out. Devices from before are not tied to anything. |
+| 0074 | Extras kept with a title. | Trailers and featurettes beside your films appear on their pages after the next scan. |
+| 0075 | Downloads to a device. | None exist until an app asks for one. |
 
 Other things that change with 1.0:
 
@@ -127,6 +134,21 @@ Other things that change with 1.0:
 - **Behind a reverse proxy,** set `MUSE_TRUSTED_PROXIES` to its address. Without it Muse cannot tell who is
   at home: a request that a proxy passed on is treated as coming from away, so "at home only" rules refuse people at
   home too, and everyone shares one sign-in limit.
+- **Signing in from the internet needs HTTPS.** A password, PIN or pairing code sent over plain HTTP from outside is
+  refused (`needs-https`). At home and over Tailscale plain HTTP still works. `MUSE_PLAIN_HTTP_SIGN_IN=allow` turns the
+  check off, for a set-up where something else protects the connection.
+- **A changed password ends more.** API keys, calendar links and music app passwords of that person stop working, as do
+  the ones of anyone signed out everywhere. Make new ones for scripts and music apps.
+- **First run answers local names only.** On a new server with no account yet, open it by its address, `localhost` or
+  a local name, or set `MUSE_PUBLIC_URL` first.
+- **A limit on streams at once needs apps to report.** For someone with such a limit, an app that plays a file without
+  a playback session is refused after five minutes.
+- **New settings,** all optional: `MUSE_IMAGE_CACHE_MAX_MB` (5000), `MUSE_REQUEST_TIMEOUT_MINUTES` (60; raise it if a
+  large backup takes longer to upload) and `MUSE_MAX_CONNECTIONS` (2000).
+
+After the upgrade, check `/api/health`, sign in, play something, and look at the Dashboard for the background work.
+What is and is not proven for 1.0 is in [READINESS.md](READINESS.md), and everything that is new is in the
+[changelog](../CHANGELOG.md).
 
 ## Logs
 
