@@ -291,4 +291,4 @@ createServer(async (req, res) => {
     }), 'application/json');
   }
   return send(404, 'not found');
-}).listen(4200, '127.0.0.1');
+}).listen(Number(process.env.E2E_MOCK_PORT ?? 4200), '127.0.0.1');

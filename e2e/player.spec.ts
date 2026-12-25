@@ -14,6 +14,7 @@ import { pgsTrack } from '../scripts/preview/pgs.ts';
 test.describe.configure({ mode: 'serial' });
 
 let username = 'e2e_viewer'; // one for each browser the file is run in: they share the database
+const APP = `http://127.0.0.1:${process.env.E2E_PORT}`;
 const password = `e2e-player-${crypto.randomUUID()}`; // throwaway account in a throwaway database
 let session: Parameters<BrowserContext['addCookies']>[0];
 let dir: string;
@@ -63,7 +64,8 @@ test.beforeAll(async ({ browserName }) => {
   // Signed in by a row in the database, not the sign-in page: sign-ins are limited per address, and the other specs use them up.
   const token = crypto.randomUUID();
   await db.query(`insert into session (token, user_id, expires_at) values ($1, $2, now() + interval '1 day')`, [hashToken(token), me.id]);
-  session = [{ name: 'muse_session', value: token, url: 'http://127.0.0.1:4100' }];
+  await db.query(`insert into auth_event (user_id, kind, device) values ($1, 'sign-in', 'Browser test')`, [me.id]);
+  session = [{ name: 'muse_session', value: token, url: APP }];
   const work = async (kind: string, title: string) => (await db.query(`insert into work (kind, title, year, added_at) values ($1, $2, 2024, now()) returning id`, [kind, title])).rows[0].id as string;
   const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
   film = await work('movie', 'Test Pattern');
@@ -310,9 +312,9 @@ test('a file the browser cannot play says why instead of failing', async ({ page
     await expect.poll(() => time(page)).toBeGreaterThan(14.5);
     await playing(page);
     await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
-    await expect(page.getByText(/converted/).first()).toBeVisible();
-    const sessions = (await (await page.request.get('/api/playback/sessions')).json()) as { decision: string; decisionReasons: string[] }[];
     // (WebKit plays Dolby Digital, as Safari does; what it cannot open is the Matroska file around it.)
+    await expect(page.getByText(browserName === 'webkit' ? /repackaged/i : /The sound is converted|The picture is converted/).first()).toBeVisible();
+    const sessions = (await (await page.request.get('/api/playback/sessions')).json()) as { decision: string; decisionReasons: string[] }[];
     expect(sessions.some((s) => s.decision !== 'direct play' && s.decisionReasons.includes(browserName === 'webkit' ? 'container' : 'audio-codec'))).toBeTruthy();
     // Its subtitles are pictures: choosing them has Muse draw them into the video, and turning them off undoes it.
     const drawn = page.getByText('with the subtitles drawn into it');
@@ -598,7 +600,7 @@ test('casting: Google’s script loads only when the cast menu is opened, and th
   expect(loaded.media.hlsSegmentFormat).toBe('fmp4');
   const link = new URL(loaded.media.contentId);
   expect(link.origin).toBe('http://192.168.1.50:4100');
-  const device = await playwright.request.newContext({ baseURL: 'http://127.0.0.1:4100' }); // no cookie, like the device
+  const device = await playwright.request.newContext({ baseURL: APP }); // no cookie, like the device
   const playlist = await device.get(link.pathname);
   expect(playlist.status()).toBe(200);
   expect(await playlist.text()).toContain('#EXTM3U');
