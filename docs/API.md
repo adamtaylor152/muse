@@ -121,7 +121,7 @@ Gives the server its own HTTPS name on the LAN (`<id>.lan.muse360.tv`, same port
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/me/local-https` | Signed in. `{ enabled, host, ready }`: the name (or null) and whether a certificate is loaded. |
-| POST | `/api/me/local-https` | Signed in. `{ ip }` (private IPv4 the browser reached us on): points the name at it, gets a name the first time, fetches the certificate if missing or due. `{ host, ready }`. 400 for a public address, 403 when the name already points somewhere else and the caller is not an admin, 501 when off (no aggregator or `MUSE_LOCAL_HTTPS=off`). |
+| POST | `/api/me/local-https` | Signed in. `{ ip }` (private IPv4 the browser reached us on): points the name at it, gets a name the first time, fetches the certificate if missing or due. `{ host, ready }`. 400 for a public address, 403 when the name does not point there yet and the caller is not an admin (the first address included), 501 when off (no aggregator or `MUSE_LOCAL_HTTPS=off`). |
 | POST | `/api/me/local-https/handoff` | Signed in. `{ code }`: one-time code (60 s) to carry this session to the HTTPS name. Browser session only: 403 with an API key or an app's token. |
 | GET | `/api/auth/local-https/ping` | Public, `Access-Control-Allow-Origin: *`. `{ ok: true }`: the web app checks the HTTPS name reaches us before moving over. |
 | POST | `/api/auth/local-https/claim` | Public, HTTPS only. `{ code }`: trades a hand-off code for a session cookie. 400 over plain HTTP or for a used/expired code. |

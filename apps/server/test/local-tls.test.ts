@@ -12,6 +12,7 @@ import * as tls from 'node:tls';
 import type { Aggregator } from '@muse/cache';
 import Fastify from 'fastify';
 import { buildApp } from '../src/app.ts';
+import { hashPassword } from '../src/auth.ts';
 import { acceptTlsOnSamePort, isPrivateIpv4, localTls, makeCsr } from '../src/local-tls.ts';
 import { skip, testDb } from './db.ts';
 
@@ -68,6 +69,74 @@ test('one port answers both HTTP and HTTPS; HTTPS requests see protocol https', 
 let db: Awaited<ReturnType<typeof testDb>> | undefined;
 before(async () => { if (!skip) db = await testDb('localtls'); });
 after(async () => { await db?.drop(); });
+
+test('the address: set by an admin only, the first one too, and two at once end on the one the name points at', { skip }, async () => {
+  const own = await testDb('localtlsaddress');
+  let pointed = '', hold: Promise<void> | undefined;
+  const agg = {
+    async json(path: string, body: { ip?: string }) {
+      if (path !== '/v1/local-tls/address') throw new Error('no certificate here');
+      pointed = body.ip!;
+      const wait = hold;
+      hold = undefined;
+      await wait;
+      return { host: HOST };
+    },
+  } as unknown as Aggregator;
+  const lt = localTls(own.db, agg, { log: () => undefined });
+  const app = buildApp({ db: own.db, localTls: lt });
+  try {
+    const cookieOf = (r: { headers: Record<string, unknown> }) => String(r.headers['set-cookie']).split(';')[0]!;
+    const admin = cookieOf(await app.inject({ method: 'POST', url: '/api/auth/setup', payload: { username: 'owner', password: 'password123' } }));
+    await own.db.query(`insert into app_user (username, password_hash, roles) values ('ana', $1, '{request}')`, [await hashPassword('password123')]);
+    const member = cookieOf(await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'ana', password: 'password123' } }));
+    const report = (cookie: string, ip: string) => app.inject({ method: 'POST', url: '/api/me/local-https', headers: { cookie }, payload: { ip } });
+    const saved = async () => (await own.db.query<{ ip: string }>(`select value->>'ip' as ip from setting where key = 'localTls'`)).rows[0]?.ip;
+
+    assert.equal((await report(member, '192.168.1.66')).statusCode, 403, 'a member is not the one to say where the server is');
+    assert.deepEqual([pointed, await saved()], ['', undefined]);
+
+    // Two at once, the cloud slow to answer the first.
+    let release!: () => void;
+    hold = new Promise((r) => { release = r; });
+    const both = [report(admin, '192.168.1.50'), report(admin, '192.168.1.51')];
+    setTimeout(release, 300);
+    assert.deepEqual((await Promise.all(both)).map((r) => r.statusCode), [200, 200]);
+    assert.equal(await saved(), pointed, 'what is saved is where the name points');
+
+    assert.equal((await report(member, pointed)).statusCode, 200, 'a member at that address is moved over as before');
+    assert.equal((await report(member, '192.168.1.66')).statusCode, 403);
+  } finally {
+    await app.close();
+    await own.drop();
+  }
+});
+
+test('a name that changes while its certificate is being made gets one of its own', { skip }, async () => {
+  const own = await testDb('localtlsrename');
+  let host = 'old.lan.muse360.tv', release!: () => void;
+  const slow = new Promise<void>((r) => { release = r; });
+  let orders = 0;
+  const agg = {
+    async json(path: string, body: { csr?: string }) {
+      if (path === '/v1/local-tls/address') return { host };
+      const cert = signCsr(body.csr!);
+      if (++orders === 1) await slow;
+      return { host, cert, expiresAt: new Date(Date.now() + 90 * 86_400_000).toISOString() };
+    },
+  } as unknown as Aggregator;
+  try {
+    const lt = localTls(own.db, agg, { log: () => undefined });
+    const first = lt.report('192.168.1.50', true);
+    while (!orders) await new Promise((r) => setTimeout(r, 20));
+    host = HOST;
+    const second = lt.report('192.168.1.51', true);
+    while (lt.status().host !== HOST) await new Promise((r) => setTimeout(r, 20));
+    release();
+    await Promise.all([first, second]);
+    assert.deepEqual([orders, lt.status()], [2, { host: HOST, ready: true }], 'the old name’s certificate is thrown away and one is ordered for the new name');
+  } finally { await own.drop(); }
+});
 
 test('report → name and certificate from the aggregator; the hand-off code signs the browser in once', { skip }, async () => {
   const asked: { path: string; body: unknown }[] = [];
