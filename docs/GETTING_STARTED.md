@@ -95,6 +95,8 @@ See [INTEGRATIONS.md](INTEGRATIONS.md) for each server.
 
 ## Where to go next
 
+- [Looking after your library](LIBRARY.md): libraries, collections, playlists and your Home
+- [Settings, page by page](SETTINGS.md)
 - [All documentation](README.md)
 - [API reference](API.md), including the client API for apps that play from Muse 360
 - [ffmpeg, codecs and hardware transcoding](FFMPEG.md)

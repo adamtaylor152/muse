@@ -8,6 +8,8 @@ Muse 360 is a media server and library manager for films, shows and music. It pl
 | :--- | :--- |
 | [Quick start](../README.md#quick-start-docker-compose) | Installing with Docker Compose or on Unraid. |
 | [Getting started](GETTING_STARTED.md) | First run with folders of files, playing something, remote access, people and profiles. |
+| [Looking after your library](LIBRARY.md) | Libraries and their options, scanning, putting a title right, collections, playlists, your Home, and moving in from another server. |
+| [Settings, page by page](SETTINGS.md) | What every Settings page and the Dashboard are for. |
 | [Integrations](INTEGRATIONS.md) | Every service Muse 360 can talk to: media servers, metadata providers, sign-in, notifications, smart home, and optional download software. |
 | [Running it day to day](OPERATIONS.md) | Health checks, backing up and restoring, upgrading, and reading the logs. |
 | [ffmpeg, codecs and hardware transcoding](FFMPEG.md) | What Muse 360's ffmpeg build contains, its licences, and how to give a container a graphics chip. |
@@ -21,6 +23,7 @@ Muse 360 is a media server and library manager for films, shows and music. It pl
 | :--- | :--- |
 | [API reference](API.md) | Every route, including the client API (`/api/v1`) that apps use to browse and play. |
 | [Engineering conventions](CONVENTIONS.md) | How the code is written and checked. |
+| [How Muse 360 looks, and why](DESIGN.md) | The design rules every page of the web app follows. |
 | [Running a demo locally](DEMO.md) | A populated preview library for design and UI work. |
 
 ## Design notes
