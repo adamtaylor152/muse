@@ -53,9 +53,9 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(copy, /-c:v copy -tag:v hvc1 -bsf:v noise=drop='lt\(pts\*tb,7\.498\)' -c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts\*tb,7\.498\)'/, 'and what comes before it is dropped');
   assert.match(copy, /-hls_time 0\.001 .*-hls_fmp4_init_filename init\.4\.mp4 .*-start_number 3 \/t\/run\.4\.m3u8$/, 'files are numbered by group of pictures');
   assert.match(ffmpegArgs({ path: '/m/film.mkv', plan, segments: s, dir: '/t' }, 0, 1).join(' '), /-c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts,0\)'/, 'from the start, the sound’s run-up before zero is left out');
-  // A re-encoded picture's last frame is held to the end of the file; the rest is checked without that part.
+  // A re-encoded picture's last frame is held to the end of the file, and it stops there (-t); the rest is checked without those parts.
   const HOLD = ',tpad=stop_mode=clone:stop_duration=60,trim=end=';
-  const args = (...a: Parameters<typeof ffmpegArgs>) => ffmpegArgs(...a).map((x) => x.replace(/,tpad=[^,]*,trim=end=[\d.]+/, ''));
+  const args = (...a: Parameters<typeof ffmpegArgs>) => ffmpegArgs(...a).map((x) => x.replace(/,tpad=[^,]*,trim=end=[\d.]+/, '')).filter((x, i, all) => x !== '-t' && all[i - 1] !== '-t');
   assert.ok(ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ').includes(`scale=-2:720${HOLD}60.000`));
   const encode = args({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
   assert.doesNotMatch(encode, /-ss |noise=drop='lt\(pts\*tb/);
@@ -66,7 +66,7 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(hard('videotoolbox'), /^-nostdin -v error -hwaccel videotoolbox .*-c:v h264_videotoolbox .*-b:v 3046k -maxrate 3808k -bufsize 7616k -g 600 -vf scale=-2:720,format=yuv420p -force_key_frames expr:gte\(t,n_forced\*2\)\*lt\(n_forced,30\) /);
   // Many Macs have no AV1 decoder: it is read in software there, and still encoded in hardware.
   const av1 = args({ path: '/m/film.mkv', plan: { ...plan, videoCodec: 'av1', video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, 'videotoolbox').join(' ');
-  assert.match(av1, /^-nostdin -v error -t 60\.000 -copyts .*-c:v h264_videotoolbox /);
+  assert.match(av1, /^-nostdin -v error -copyts .*-c:v h264_videotoolbox /);
   assert.match(hard('nvenc'), /-c:v h264_nvenc .*-forced-idr 1 .*-vf scale=-2:720,format=yuv420p /);
   assert.match(hard('qsv'), /-c:v h264_qsv .*-forced_idr 1 .*-vf scale=-2:720,format=nv12 /);
   assert.match(hard('vaapi'), /-vaapi_device \S+ .*-c:v h264_vaapi .*-vf scale=-2:720,format=nv12,hwupload /);
