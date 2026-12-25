@@ -78,7 +78,7 @@ export function coreHandlers(
       if (r) await scanFolder(db, tmdb, r, String(dir), undefined, { agg });
     },
     'scan-all': async () => {
-      for (const r of (await db.query<RootFolder>(`select id, path, kind from root_folder`)).rows) await scanRoot(db, tmdb, r, { agg });
+      for (const r of (await db.query<RootFolder>(`select r.id, r.path, r.kind from root_folder r join library l on l.id = r.library_id where l.options->>'scan' is distinct from 'manual'`)).rows) await scanRoot(db, tmdb, r, { agg });
     },
     'search-work': async ({ workId }) => searchWork(db, String(workId), f),
     'delete-download-data': async (payload, meta) => retryDownloadDataDelete(db, payload, meta, f),

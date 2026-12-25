@@ -310,3 +310,10 @@ export const limitedMayCall = (method: string, route: string): boolean => !UNSCO
 /** Routes the guard checks by id before the handler runs, whoever wrote the handler. */
 export const idCheckFor = (route: string): 'work' | 'file' | null =>
   /^\/api\/works\/:id(\/|$)/.test(route) ? 'work' : /^\/api\/files\/:id(\/|$)/.test(route) ? 'file' : null;
+
+/**
+ * SQL: work `w` is in a library that is shown on Home, or in search (Settings → Libraries, the options of each library).
+ * This is a preference, not a permission: the title is still in its library and opens as usual. `withinScope` decides who may see it.
+ */
+export const shownOn = (place: 'home' | 'search') => `not exists (select 1 from root_folder srf join library sl on sl.id = srf.library_id
+  where srf.id = w.root_folder_id and sl.options->>'${place === 'home' ? 'showOnHome' : 'showInSearch'}' = 'false')`;

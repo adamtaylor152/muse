@@ -154,7 +154,8 @@ const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, a
 // Filesystem watcher, re-armed whenever root folders change.
 let unwatch = () => {};
 app.watchRoots = () => {
-  void db.query<RootFolder>(`select id, path, kind from root_folder`).then(({ rows }) => {
+  // A library set to be checked twice a day, or only by hand, is not watched.
+  void db.query<RootFolder>(`select r.id, r.path, r.kind from root_folder r join library l on l.id = r.library_id where coalesce(l.options->>'scan', 'live') = 'live'`).then(({ rows }) => {
     unwatch();
     unwatch = watchRoots(db, rows);
   }).catch((e: unknown) => app.log.error(e, 'could not re-arm the folder watcher'));

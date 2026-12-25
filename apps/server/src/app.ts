@@ -235,10 +235,10 @@ export function buildApp({
   app.post<{ Body: { keys: string[] } }>('/api/library/lookup', {
     schema: { body: { type: 'object', required: ['keys'], additionalProperties: false, properties: { keys: { type: 'array', maxItems: 500, items: { type: 'string', maxLength: 64 } } } } },
   }, async (req) => libraryLookup(db, req.body.keys, scopeFor(req.user)));
-  app.get<{ Querystring: { q?: string; limit?: number } }>('/api/library/search', {
-    schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } } },
+  app.get<{ Querystring: { q?: string; limit?: number; shown?: LibraryQuery['shown'] } }>('/api/library/search', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 }, shown: { enum: ['home', 'search'] } } } },
   }, async (req) => {
-    const items = await librarySearch(db, req.query.q, req.query.limit ?? 8, scopeFor(req.user));
+    const items = await librarySearch(db, req.query.q, req.query.limit ?? 8, scopeFor(req.user), req.query.shown);
     return hydratePageArtwork(db, tmdb, items, { agg, hasDirectTmdbKey: canDirectTmdb, inlineBudgetMs: 1200, inlineMax: 12 });
   });
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
@@ -247,7 +247,7 @@ export function buildApp({
       decade: { type: 'integer', minimum: 1800, maximum: 2200 }, genre: { type: 'string', maxLength: 100 }, tag: { type: 'string', maxLength: 60 }, monitored: { type: 'boolean' },
       targetId: { type: 'string', maxLength: 64 }, rootFolderId: { type: 'string', maxLength: 64 },
       sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
-      offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
+      offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 }, shown: { enum: ['home', 'search'] },
     } } },
   }, async (req) => {
     const page = await libraryPage(db, req.query, scopeFor(req.user));
