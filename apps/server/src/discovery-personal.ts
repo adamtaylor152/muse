@@ -5,7 +5,7 @@ import { cachedJson } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { scopeFor, visibleWorks } from './access.ts';
+import { scopeFor, visibleWorks, withinScope } from './access.ts';
 import { metadataCooldownRemainingMs, publish } from './jobs.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
 import { allowedRatings, capTop, certification, withinCap } from './routes-people.ts';
@@ -381,9 +381,11 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
          and ($5::text[] = '{}' or exists (
            select 1 from unnest(coalesce(w.genres, '{}')) g where lower(g) = any ($5::text[])
          ))
+         -- The caller's own limits (libraries, tags, their country's ratings, unrated titles), on top of the room's rating limit.
+         and ${withinScope('$6')}
        order by (s.payload->>'vote_average')::float8 desc nulls last, w.added_at desc
        limit 400`,
-      [kinds, allowed, excludeWatched, b.maxRuntimeMinutes ?? null, wantedGenres],
+      [kinds, allowed, excludeWatched, b.maxRuntimeMinutes ?? null, wantedGenres, scopeFor(req.user)],
     );
 
     const allowedSet = allowed ? new Set(allowed) : null;
@@ -505,40 +507,13 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
       votes: Record<string, string>; winner_work_id: string | null; created_at: Date;
     }>(`select id, title, candidates, votes, winner_work_id, created_at from movie_night_session order by created_at desc limit 10`);
 
-    const viewerCap = req.user?.ratingCap ?? null;
-    if (!viewerCap) {
-      return {
-        sessions: rows.map((r) => ({
-          id: r.id,
-          title: r.title,
-          candidates: r.candidates,
-          votes: r.votes,
-          winnerWorkId: r.winner_work_id,
-          createdAt: r.created_at.toISOString(),
-        })),
-      };
-    }
-
-    const allWorkIds = [...new Set(rows.flatMap((r) => r.candidates.map((c) => c.workId)))];
-    const { rows: certRows } = allWorkIds.length
-      ? await db.query<{ id: string; cert: string | null }>(
-          `select w.id, coalesce(tmdb_certification(s.payload), w.metadata->>'certification') as cert
-           from work w
-           left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
-           left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-           where w.id = any ($1::uuid[])`,
-          [allWorkIds],
-        )
-      : { rows: [] };
-    const certByWork = new Map(certRows.map((c) => [c.id, c.cert]));
-    const allowedSet = new Set(allowedRatings(viewerCap) ?? []);
+    // Each session shows only the titles the caller may see (libraries, tags, ratings), and none of the votes for the rest.
+    const scope = scopeFor(req.user);
+    const seen = await visibleWorks(db, [...new Set(rows.flatMap((r) => r.candidates.map((c) => c.workId)))], scope);
 
     const sessions = rows
       .map((r) => {
-        const visibleCandidates = r.candidates.filter((c) => {
-          const cert = certByWork.get(c.workId) ?? undefined;
-          return withinCap(cert, viewerCap) && (!allowedSet.size || (cert ? allowedSet.has(cert) : false));
-        });
+        const visibleCandidates = r.candidates.filter((c) => seen.has(c.workId));
         const visibleIds = new Set(visibleCandidates.map((c) => c.workId));
         const filteredVotes = Object.fromEntries(Object.entries(r.votes ?? {}).filter(([, wid]) => visibleIds.has(wid)));
         return {
@@ -550,7 +525,7 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
           createdAt: r.created_at.toISOString(),
         };
       })
-      .filter((s) => s.candidates.length > 0);
+      .filter((s) => !scope || s.candidates.length > 0);
 
     return { sessions };
   });
@@ -569,21 +544,6 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
   }, async (req, reply) => {
     // The caller's own limits (libraries, tags, their country's ratings) first: a title they may not see is not theirs to vote for.
     if (!(await visibleWorks(db, [req.body.workId], scopeFor(req.user))).has(req.body.workId)) return reply.code(403).send({ error: 'That title exceeds your profile rating cap' });
-    const viewerCap = req.user?.ratingCap ?? null;
-    if (viewerCap) {
-      const { rows: [wk] } = await db.query<{ cert: string | null }>(
-        `select coalesce(tmdb_certification(s.payload), w.metadata->>'certification') as cert
-         from work w
-         left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
-         left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
-         where w.id = $1`,
-        [req.body.workId],
-      );
-      if (!withinCap(wk?.cert ?? undefined, viewerCap)) {
-        return reply.code(403).send({ error: 'That title exceeds your profile rating cap' });
-      }
-    }
-
     const client = await db.connect();
     let result: { id: string; votes: Record<string, string>; tallies: Record<string, number>; winnerWorkId: string | null } | null = null;
     let errorStatus: number | null = null;

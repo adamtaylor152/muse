@@ -251,7 +251,7 @@ export async function canUseMusic(db: Db, user: Viewer | undefined | null): Prom
 // Adding a route here is a security decision: read its handler first, and extend test/access.test.ts.
 const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
   GET: [
-    '/api/health', '/api/me', '/api/profiles', '/api/ratings', '/api/devices', '/api/me/logins', '/api/me/views', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id', '/api/settings/home',
+    '/api/health', '/api/me', '/api/profiles', '/api/ratings', '/api/devices', '/api/me/logins', '/api/me/views', '/api/me/home', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id', '/api/settings/home',
     '/api/library', '/api/library/index', '/api/library/search', '/api/library/page', '/api/library/ids',
     '/api/works/:id', '/api/works/:id/streams', '/api/works/:id/watch-state', '/api/works/:id/rating',
     '/api/files/:id/streams', '/api/files/:id/keyframes',
@@ -274,9 +274,9 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     '/api/playback/sessions/:id/stop', '/api/playback/sessions/:id/heartbeat',
     '/api/playlists', '/api/playlists/:id/items', // their own playlists; a title they may not see cannot be added
   ],
-  PUT: ['/api/playlists/:id/items', '/api/me/views', '/api/me/play-target', '/api/works/:id/watched', '/api/works/:id/rating', '/api/works/:id/playback-choice'],
+  PUT: ['/api/playlists/:id/items', '/api/me/views', '/api/me/home', '/api/me/play-target', '/api/works/:id/watched', '/api/works/:id/rating', '/api/works/:id/playback-choice'],
   PATCH: ['/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/me/playback-preferences'],
-  DELETE: ['/api/me/api-key', '/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/library/:id', '/api/video/transcodes/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
+  DELETE: ['/api/me/api-key', '/api/me/home', '/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/library/:id', '/api/video/transcodes/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
 };
 const MUSIC_ROUTE = /^\/(api\/music|rest)(\/|$)/;
 const OWN_ACCOUNT = /^\/api\/auth\//; // sign-in, sign-out and the caller's own password and sessions

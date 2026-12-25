@@ -176,13 +176,13 @@ export function buildFfmpegSurgeryArgs(
   if (action === 'embed-cover') {
     if (!opts.coverPath) throw new Error('No folder cover.jpg found for this album');
     if (!COVER_EMBED_EXTS.has(ext)) throw new Error(`Embedding cover art is not supported for ${ext || 'this'} container`);
-    const args = ['-y', '-v', 'error', '-i', row.path, '-i', opts.coverPath, '-map', '0:a', '-map', '1:v:0', '-c', 'copy', '-disposition:v:0', 'attached_pic'];
+    const args = ['-y', '-v', 'error', '-protocol_whitelist', 'file', '-i', row.path, '-protocol_whitelist', 'file', '-i', opts.coverPath, '-map', '0:a', '-map', '1:v:0', '-c', 'copy', '-disposition:v:0', 'attached_pic'];
     if (ext === '.mp3') args.push('-id3v2_version', '3');
     args.push('-metadata:s:v', 'title=Album cover', '-metadata:s:v', 'comment=Cover (front)', outputPath);
     return args;
   }
 
-  const args = ['-y', '-v', 'error', '-i', row.path, '-map', '0', '-c', 'copy'];
+  const args = ['-y', '-v', 'error', '-protocol_whitelist', 'file', '-i', row.path, '-map', '0', '-c', 'copy'];
   if (ext === '.mp3') args.push('-id3v2_version', '3');
 
   if (action === 'normalize-tags') {
@@ -231,7 +231,7 @@ async function probeAudioTags(ffprobeBin: string, filePath: string): Promise<Pro
   try {
     const { stdout } = await execFileP(
       ffprobeBin,
-      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', '-protocol_whitelist', 'file', filePath],
       { timeout: 10_000, maxBuffer: 2 * 1024 * 1024 },
     );
     return parseFfprobeAudioTags(JSON.parse(stdout) as Parameters<typeof parseFfprobeAudioTags>[0]);

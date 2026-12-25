@@ -43,6 +43,12 @@ exactly as an id that does not exist.
   hours. Changing a password, signing out of a browser, removing a device, signing out everywhere, switching profile
   and removing the person all end the addresses already made. The person is looked up on every use.
 - Playback sessions belong to their owner. Stream limits are counted under a database lock.
+- A person with a limit on streams at once gets a title's bytes (the file, or a converted stream of it) for five
+  minutes without a playback session, since a player fills its buffer before the viewer presses play. After that
+  they flow only while a session of theirs is playing the file: a new request is refused, and a response already
+  being sent is cut within a minute. The five minutes are counted for the household and the title, so another
+  profile, another version of the film, or one converted stream after another does not start them again; they start
+  again after half an hour in which nothing of the title was read.
 - Requests are not logged, and a file is sent with `Referrer-Policy: no-referrer`, so stream addresses do not end up
   in Muse's logs or other sites' referrers. The in-memory log an admin can read redacts secrets.
 
@@ -51,16 +57,20 @@ exactly as an id that does not exist.
 - ffmpeg and ffprobe are always started with an argument list, never through a shell.
 - Inputs are absolute paths taken from the database, inside library folders. Stream numbers, heights and bitrates from
   a request are integers checked against what the file was found to hold. Filter graphs are built from numbers only.
-- Reading a file when it is scanned (its streams, tags, keyframes, intro and credits), conversion, scrub previews and
-  subtitles are limited to the `file` protocol, so a crafted file cannot make those runs fetch from the network.
-  External subtitle files are also size-limited and given a fixed format.
+- Every run that reads a library file is limited to the `file` protocol, so a crafted file cannot make it fetch from
+  the network: reading a file when it is scanned (its streams, tags, keyframes, intro and credits), conversion, scrub
+  previews, subtitles (shown or extracted to a file), the optimizer, and music (loudness, conversion, tags and cover
+  art). So is drawing badges on a poster. The music fingerprinter and the subtitle aligners open media themselves, so
+  a file is first checked to be media, not a playlist. External subtitle files are also size-limited and given a fixed format.
 - Converted video is written under a folder only the server's user can read, in a subfolder with a random name. The
   default folder, in the shared temporary folder, is used only when it is a real folder of the server's own; otherwise
   a private one is. At start the server removes, from the converting folder, every entry named like its own
-  (a process number, as `1234` or `1234.0`) whose process is no longer running, and any under its own process number from before it started. An ffmpeg such a
-  server left running or paused is ended too, where `ps` can say for certain that it is one (not on Windows, nor when
-  `MUSE_TRANSCODE_DIR` is a relative path). It does not check who made the folders, so a
-  folder named in `MUSE_TRANSCODE_DIR` must be for one Muse server and nothing else.
+  (a process number, as `1234` or `1234.0`) whose process is no longer running, and any under its own process number
+  from before it started. Without `MUSE_TRANSCODE_DIR` it does the same in the default folder and in every private
+  folder made in its place at an earlier start, whichever it uses now, each only when it is a real folder of the
+  server's own. An ffmpeg such a server left running or paused is ended too, where `ps` can say for certain that it
+  is one. It does not check who made the entries, so a folder named in `MUSE_TRANSCODE_DIR` must be for one
+  Muse server and nothing else.
 - A backup file written during a restore is readable by the server's user only.
 
 ## Signing in
@@ -148,14 +158,17 @@ exactly as an id that does not exist.
   are not tied to a person, so they do not end when the person is signed out.
 - **Other overlay networks look like home.** ZeroTier, WireGuard, a Tailscale subnet router and any VPN or NAT that
   gives the viewer a private address are treated as the home network.
-- **ffmpeg runs outside scanning and playing** (subtitle extraction to a file, the optimizer, music conversion) are
-  not limited to the `file` protocol.
-- **Servers sharing one converting folder** remove each other's leftovers by process id; give each its own
-  `MUSE_TRANSCODE_DIR`.
+- **ffmpeg runs that read no library file** are not limited to the `file` protocol: speech made for a speaker
+  announcement (a file Muse wrote itself) and a network music player reading Muse's own stream address.
+- **Servers sharing one converting folder** (or one temporary folder, with none named) remove each other's
+  leftovers by process id; give each its own `MUSE_TRANSCODE_DIR`.
 - **Signing out ends the person's stream addresses on all their devices**, not only the one signed out. Players ask
   for a new plan.
-- **Stream limits bind clients that report playback.** A client that plays a file's address without starting a
-  session is not counted. "No downloads" does not stop a player that can direct play from saving what it plays.
+- **"No downloads" does not stop saving.** A player that can direct play can save what it plays.
+- **Five minutes of a title without a session,** then again after half an hour without reading it, for a household
+  with a stream limit. The time is kept in memory and starts again with the server.
+- **One session covers every device reading the same file.** Two devices of one person playing the same file count
+  as one stream when only one of them reports. A session that has gone quiet still counts for up to four minutes.
 - **A hidden reverse proxy looks like home.** Behind a proxy that is not named in `MUSE_TRUSTED_PROXIES`, every viewer
   appears to be at the proxy's address: remote rules do not apply and everyone shares one sign-in limit.
 - **Music** is all or nothing per person; it is not filtered by tag or rating.
@@ -180,5 +193,11 @@ exactly as an id that does not exist.
   rebinding reaches only the public routes, without the person's cookie.
 - **Shared temporary folder on a multi-user machine:** set `MUSE_TRANSCODE_DIR` and the backup folder to folders of
   the server's own.
-- **Imports** do not bring Plex's per-friend library shares (the dry run says so) or Jellyfin's blocked tags and
-  "block unrated" rule (it does not yet say so). Check each imported person's limits.
+- **Imports** do not bring Plex's per-friend library shares (the dry run says so). A person new to Muse comes from
+  Jellyfin or Emby with their blocked and allowed tags (the dry run says so); one already in Muse keeps the limits
+  they have here. "Block unrated" has an effect only under a rating limit, where Muse hides unrated titles anyway:
+  someone with that rule and no rating limit sees unrated titles here. At most 100 tags of 60 letters are kept. Check each
+  imported person's limits.
+- An ffmpeg left paused by a server that crashed is not ended where `ps` cannot say for certain what it is: on
+  Windows, when `MUSE_TRANSCODE_DIR` is a relative path or was changed since, or while its server's process number is
+  in use again.
