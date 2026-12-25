@@ -105,6 +105,17 @@ test('each rule is enforced on every play route, with a reason the viewer can re
   assert.equal((await call('GET', '/api/library', ann)).statusCode, 200, 'browsing is not playback');
   // Speakers and other hardware players, OpenSubsonic apps, and no way around through a Plex Home profile.
   const command = async (action: string) => (await call('POST', '/api/music/players/no-such-speaker/command', ann, { action })).statusCode;
+  const jam = await call('POST', '/api/music/jam', ann, { queue: [] });
+  assert.equal(jam.statusCode < 300, true, jam.body);
+  const jamDo = async (action: string) => (await call('POST', `/api/music/jam/${jam.json().code}/control`, ann, { action })).statusCode;
+  assert.deepEqual([await jamDo('play'), await jamDo('next'), await jamDo('prev'), await jamDo('seek'), await jamDo('pause')], [403, 403, 403, 403, 200], 'nor through a Jam');
+  for (const op of ['jump', 'remove']) assert.equal((await call('POST', `/api/music/jam/${jam.json().code}/queue`, ann, { op, index: 0 })).statusCode, 403, `a Jam's ${op}`);
+  for (const u of ['/api/music/radio/relay?url=http://radio.invalid/live.mp3', '/api/v1/music/radio/relay?url=http://radio.invalid/live.mp3', '/api/music/radio/proxy/00000000-0000-4000-8000-000000000000']) {
+    const r = await call('GET', u, ann);
+    assert.deepEqual([r.statusCode, r.json().code], [403, 'playback-policy'], u);
+  }
+  const preset = await call('POST', '/api/smart-home/presets/none/run', ann, {});
+  assert.deepEqual([preset.statusCode, preset.json().code], [403, 'playback-policy'], 'nor by a room preset');
   assert.deepEqual([await command('play'), await command('resume'), await command('stop'), await command('pause')], [403, 403, 404, 404], 'stopping and pausing are never refused by the rules');
   assert.equal((await call('POST', '/api/me/plex-home/1', ann)).statusCode, 403);
   // The same for a signed-in app and for an API key, not only a browser.
