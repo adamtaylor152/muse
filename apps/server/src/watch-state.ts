@@ -61,6 +61,8 @@ export async function setWatched(db: Db, userId: string, workId: string, sel: { 
  */
 export async function recordProgress(db: Db, p: { userId: string; workId: string | null; unitId: string | null; fileId?: string | null; positionMs: number; durationMs: number | null }): Promise<boolean> {
   if (!p.workId) return false;
+  // A trailer or other extra of a title says nothing about the title itself.
+  if (p.fileId && (await db.query(`select 1 from file where id = $1 and extra is not null`, [p.fileId])).rowCount) return false;
   const length = p.durationMs !== null && p.durationMs > 0 ? p.durationMs : null;
   const done = length !== null && (p.positionMs >= ((await getWatchingConfig(db)).watchedPercent / 100) * length
     // Credits that start in the second half: a marker anywhere else is not where the story ends.

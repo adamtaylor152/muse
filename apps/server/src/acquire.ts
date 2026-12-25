@@ -1519,9 +1519,9 @@ async function currentFile(db: pg.Pool, workId: string, unitIds: string[], versi
   const { rows: [f] } = await db.query<{ kind: string; release_title: string | null; path: string; facts: Partial<ReturnType<typeof parse>> & { mediaInfo?: { musicFormat?: string } }; size: string; first: Date }>(
     // The upgrade window runs from the first file for these episodes (or the movie), not the series' oldest file.
     `select w.kind, f.release_title, f.path, f.facts, f.size,
-            (select min(imported_at) from file where work_id = $1 and ($2::uuid[] = '{}' or unit_ids && $2::uuid[]) and ${sameVersion('facts', 3)}) as first
+            (select min(imported_at) from file where work_id = $1 and extra is null and ($2::uuid[] = '{}' or unit_ids && $2::uuid[]) and ${sameVersion('facts', 3)}) as first
      from file f join work w on w.id = f.work_id
-     where f.work_id = $1 and ($2::uuid[] = '{}' or f.unit_ids && $2::uuid[]) and ${sameVersion('f.facts', 3)} order by f.imported_at desc limit 1`,
+     where f.work_id = $1 and f.extra is null and ($2::uuid[] = '{}' or f.unit_ids && $2::uuid[]) and ${sameVersion('f.facts', 3)} order by f.imported_at desc limit 1`,
     [workId, unitIds, version],
   );
   if (!f) return undefined;
@@ -3781,7 +3781,7 @@ async function replaceOlder(db: pg.Pool, w: WorkInfo, newFileId: string, newPath
   // by the newly imported file (superset check `<@`), so importing S01E01.mkv never deletes S01E01-E02.mkv.
   const { rows } = await db.query<{ id: string; path: string }>(
     `select o.id, o.path from file o join file n on n.id = $1
-     where o.work_id = $2 and o.id <> n.id
+     where o.work_id = $2 and o.id <> n.id and o.extra is null -- a better copy of the film never bins its trailers
        and (($3 = 'movie') or (cardinality(o.unit_ids) > 0 and o.unit_ids <@ n.unit_ids))
        and coalesce(o.facts->>'version', '') = coalesce(n.facts->>'version', '')`,
     [newFileId, w.id, w.kind],
@@ -3800,7 +3800,7 @@ async function replaceOlder(db: pg.Pool, w: WorkInfo, newFileId: string, newPath
 export async function renamePlan(db: pg.Pool, workId: string) {
   const w = await workInfo(db, workId);
   if (!w) return [];
-  const { rows } = await db.query<{ id: string; path: string; facts: ReturnType<typeof parse> }>(`select id, path, facts from file where work_id = $1 order by path`, [workId]);
+  const { rows } = await db.query<{ id: string; path: string; facts: ReturnType<typeof parse> }>(`select id, path, facts from file where work_id = $1 and extra is null order by path`, [workId]); // extras keep the names they were given
   const out = [];
   // Never plan a rename onto another file: extras or numberless episodes can resolve to the same name, and rename() would overwrite.
   const taken = new Set(rows.map((r) => r.path));
