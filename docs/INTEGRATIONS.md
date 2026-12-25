@@ -60,7 +60,7 @@ Users' own keys are set at `PUT /api/settings/metadata-keys` and override the en
 
 ## Indexers (`packages/acquire/src/indexers`)
 
-Optional, and off until an admin connects something. Muse plays and organises a library without any of this section or the next. These connect Muse to software and services the owner already runs; Muse supplies no content and no source of it, and they are for media the owner has the rights to (see [Responsible use](README.md#responsible-use)).
+Optional, and off until an admin connects something. Muse organises a library without any of this section or the next. These connect Muse to software and services the owner already runs; Muse supplies no content and no source of it, and they are for media the owner has the rights to (see [Responsible use](README.md#responsible-use)).
 
 | Kind | Notes |
 |---|---|

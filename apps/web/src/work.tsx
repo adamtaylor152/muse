@@ -240,6 +240,7 @@ export function WorkFilesPage() {
   const { data, error } = useApi<WorkDetail>(`/works/${id}`, ['activity']);
   if (error) return <div className="page"><h1 className="page-title">Not found</h1><p className="empty">{error}</p></div>;
   if (!data) return <div className="hero hero-loading" aria-busy="true" />;
+  if (data.entry.kind === 'artist') return <Artist entry={data.entry} back />;
   return <WorkFiles id={id} e={data.entry} back />;
 }
 
@@ -312,7 +313,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
       toast((err as Error).message);
     }
   };
-  const monitorUnit = async (u: Unit, monitored: boolean) => {
+  const monitorUnit = async (u: { id: string }, monitored: boolean) => {
     await api(`/units/${u.id}`, { method: 'PATCH', json: { monitored } }).catch((err: Error) => toast(err.message));
     reload();
   };
@@ -590,6 +591,20 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
 
         {unmatchedCallout}
         {unmatchedTrackCallout}
+
+        {admin && standalone && e.kind === 'album' && tracks.length > 0 && (
+          <details className="setting-group">
+            <summary>Tracks to download ({tracks.filter((t) => t.monitored).length} of {tracks.length})</summary>
+            <ul className="rows">
+              {tracks.map((t) => (
+                <li key={t.id} className="row">
+                  <label className="switch"><input type="checkbox" checked={t.monitored} onChange={(x) => void monitorUnit(t, x.target.checked)} /> <span>{t.disc > 1 ? `${t.disc}-` : ''}{t.track}. {t.title ?? `Track ${t.track}`}</span></label>
+                  <small className="muted">{t.hasFile ? 'Have' : t.monitored ? 'Missing' : 'Skipped'}</small>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
 
         <div className={admin ? 'hub-grid' : 'hub-grid hub-grid-single'}>
           <div className="hub-card hub-main">
@@ -1455,8 +1470,10 @@ export function EditionPicker({ workId, onClose }: { workId: string; onClose: ()
 
 type Album ={ id: string; title: string; year: number | null; monitored: boolean; cover: string | null; type: string | null; tracks: number; have: number; files: number };
 
-function Artist({ entry }: { entry: Entry }) {
-  const { data, reload } = useApi<{ artist?: { metadata?: { monitorAlbums?: 'all' | 'future' | 'none' } }; albums: Album[] }>(`/music/artists/${entry.id}`, ['activity']);
+type AlbumStrategy = 'all' | 'future' | 'latest' | 'missing' | 'none';
+
+function Artist({ entry, back = false }: { entry: Entry; back?: boolean }) {
+  const { data, reload } = useApi<{ artist?: { metadata?: { monitorAlbums?: AlbumStrategy } }; albums: Album[] }>(`/music/artists/${entry.id}`, ['activity']);
   const admin = canDo(useMe(), 'admin');
   const [searching, setSearching] = useState(false);
   const monitor = async (a: Album) => {
@@ -1468,7 +1485,7 @@ function Artist({ entry }: { entry: Entry }) {
       toast((e as Error).message);
     }
   };
-  const setStrategy = async (monitorAlbums: 'all' | 'future' | 'none') => {
+  const setStrategy = async (monitorAlbums: AlbumStrategy) => {
     try {
       const r = await api<{ albumsUpdated: number }>(`/music/artists/${entry.id}/monitor`, { method: 'PATCH', json: { monitorAlbums, applyToExisting: true } });
       toast(`Monitoring set to “${monitorAlbums}” (${r.albumsUpdated} albums updated).`);
@@ -1484,6 +1501,7 @@ function Artist({ entry }: { entry: Entry }) {
   };
   return (
     <div className="page">
+      {back && <Link to="/work/$id" params={{ id: entry.id }} className="back-link">‹ {entry.title}</Link>}
       <div className="page-head">
         <div>
           <h1 className="page-title">{entry.title}</h1>
@@ -1493,9 +1511,11 @@ function Artist({ entry }: { entry: Entry }) {
           <div className="toolbar">
             <label className="select-label">
               <span className="sr-only">Monitor albums</span>
-              <select aria-label="Monitor albums" value={data?.artist?.metadata?.monitorAlbums ?? 'all'} onChange={(e) => void setStrategy(e.target.value as 'all' | 'future' | 'none')}>
+              <select aria-label="Monitor albums" value={data?.artist?.metadata?.monitorAlbums ?? 'all'} onChange={(e) => void setStrategy(e.target.value as AlbumStrategy)}>
                 <option value="all">Monitor all albums</option>
                 <option value="future">Monitor future albums only</option>
+                <option value="latest">Monitor the latest album only</option>
+                <option value="missing">Monitor missing albums only</option>
                 <option value="none">Don’t monitor albums</option>
               </select>
             </label>
@@ -1506,7 +1526,7 @@ function Artist({ entry }: { entry: Entry }) {
       <div className="grid grid-square">
         {data?.albums.map((a) => (
           <div key={a.id} className="card poster-card square">
-            <Link to="/work/$id" params={{ id: a.id }} className="card-frame">
+            <Link to="/work/$id/files" params={{ id: a.id }} className="card-frame">
               {a.cover ? <img className="art" src={img(a.cover)} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.visibility = 'hidden')} /> : null}
               <span className={`badge badge-${a.have && a.have >= a.tracks ? 'available' : a.monitored ? 'wanted' : 'off'}`}>{a.have && a.have >= a.tracks ? 'Have it' : a.have ? `${a.have} of ${a.tracks}` : a.monitored ? 'Wanted' : 'Skipped'}</span>
             </Link>

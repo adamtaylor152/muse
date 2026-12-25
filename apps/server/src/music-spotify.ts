@@ -2805,17 +2805,17 @@ export function musicSpotifyRoutes(
     },
   }, async (req, reply) => {
     if (req.query.error) {
-      return reply.redirect(`/#/music?tab=spotify&spotify=error&reason=${encodeURIComponent(req.query.error.slice(0, 120))}`);
+      return reply.redirect(`/#/music/manage?tab=spotify&spotify=error&reason=${encodeURIComponent(req.query.error.slice(0, 120))}`);
     }
     if (!req.query.code || !req.query.state) {
-      return reply.redirect('/#/music?tab=spotify&spotify=error&reason=missing_code');
+      return reply.redirect('/#/music/manage?tab=spotify&spotify=error&reason=missing_code');
     }
     try {
       await sp.completeAuthCallback(req.query.code, req.query.state);
-      return reply.redirect('/#/music?tab=spotify&spotify=connected');
+      return reply.redirect('/#/music/manage?tab=spotify&spotify=connected');
     } catch (err) {
       const msg = err instanceof SpotifyApiError ? err.message : 'Could not complete Spotify sign-in';
-      return reply.redirect(`/#/music?tab=spotify&spotify=error&reason=${encodeURIComponent(msg.slice(0, 180))}`);
+      return reply.redirect(`/#/music/manage?tab=spotify&spotify=error&reason=${encodeURIComponent(msg.slice(0, 180))}`);
     }
   });
 

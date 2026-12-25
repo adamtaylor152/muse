@@ -20,8 +20,8 @@ and the Playback API. No numbered release had them.
 
 ### Music pages
 
-- Pages that play your music no longer start searches or downloads. **Manage files** opens the album or artist's own page
-  for that.
+- Pages that play your music no longer start searches or downloads. **Manage music** holds adding, playlist and Spotify
+  imports, bulk editing and health; **Manage files** and **Manage albums** open a page for one title's files and rules.
 - Music you do not have plays as a 30-second preview, with a link to buy it. It can still be requested.
 - API: `POST /api/music/likes/acquire-missing` and `POST /api/music/playlists/:id/acquire-missing` are gone.
 

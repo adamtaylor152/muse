@@ -31,6 +31,9 @@ fixes neither a missing ffmpeg nor a full disk.
 
 The cache folder can be thrown away; it is rebuilt.
 
+A server that ran a `main` build with the video player may still have a `trickplay` folder in the cache. Nothing uses it
+now, so it can be deleted.
+
 ## Backing up the database
 
 **From Muse.** In Settings, Backup, a folder and how many to keep makes one a day. `GET /api/backup` (admin) downloads

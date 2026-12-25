@@ -64,7 +64,7 @@ test('Music Studio, OpenSubsonic API, Daily Mixes & Multi-Room Players work end-
   await page.goto('/#/music');
   await expect(page.getByRole('navigation', { name: 'Music sections' })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole('complementary', { name: 'Now playing studio panel' })).toBeVisible();
-  await page.getByRole('button', { name: 'Health and Mobile' }).click();
+  await page.getByRole('button', { name: 'Mobile apps' }).click();
   await expect(page.getByText(/Mobile Music Apps/i)).toBeVisible({ timeout: 10_000 });
   expect(pageErrors).toEqual([]);
 });
@@ -95,11 +95,31 @@ test.describe('an album page', () => {
     const main = page.getByRole('main');
     await expect(main.getByRole('button', { name: /search|acquire|download|upgrade/i })).toHaveCount(0);
     await expect(main.getByText('Download new releases')).toHaveCount(0);
+  await expect(main.getByRole('checkbox', { name: /^Monitor/ })).toHaveCount(0);
 
     await main.getByRole('link', { name: 'Manage files' }).click();
     await expect(page.getByRole('button', { name: 'Search now' })).toBeVisible();
     expect(page.url()).toContain(`/work/${album.id}/files`);
     await expect(page.getByRole('main').getByRole('button', { name: /^(play|preview)/i })).toHaveCount(0);
+  });
+
+  test('the Studio links to Manage music for adding, imports and health, and holds none of them', async ({ page }) => {
+    await signInAsPowerAdmin(page);
+    for (const tab of ['home', 'liked', 'albums', 'lists', 'mobile']) {
+      await page.goto(`/#/music?tab=${tab}`);
+      const main = page.getByRole('main');
+      await expect(main.getByRole('link', { name: 'Manage music' }).first()).toBeVisible();
+      await expect(main.getByRole('button', { name: /add music|import|mass edit|acquire|upgrade|search missing/i })).toHaveCount(0);
+    }
+    await page.getByRole('main').getByRole('link', { name: 'Manage music' }).first().click();
+    const main = page.getByRole('main');
+    await expect(main.getByRole('heading', { name: 'Manage music', level: 1 })).toBeVisible();
+    for (const [tab, holds] of [['Add music', 'Find'], ['Edit in bulk', 'Mass edit']] as const) {
+      await main.getByRole('link', { name: tab }).click();
+      if (tab === 'Edit in bulk') await main.getByRole('button', { name: 'Albums' }).click();
+      await expect(main.getByRole('button', { name: holds })).toBeVisible();
+      await expect(main.getByRole('button', { name: /^play/i })).toHaveCount(0);
+    }
   });
 });
 

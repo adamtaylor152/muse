@@ -50,7 +50,7 @@ Open the film or show and choose **Edit details** under **Your copy**.
 
 ## Extras
 
-Trailers, featurettes and deleted scenes kept beside a title are listed under **Extras** on its page. [Getting started](GETTING_STARTED.md#2-playing-something) lists the folder names and file endings Muse 360 knows. Playing an extra does not mark the title as watched and is left out of the history.
+Trailers, featurettes and deleted scenes kept beside a title are listed under **Extras** on its page.
 
 ## Collections
 
@@ -60,7 +60,7 @@ A collection groups films and shows for the whole household. **More → Collecti
 - **Filled by rules.** Kept up to date from what is in the library, and shown while in season.
 - **From a list you follow,** when that list is set to be kept as a collection. It holds the titles of the list that are in the library.
 
-**Play** starts the first title that has a file, with the rest queued behind it; the queue is in the player's menu. People see only the titles they are allowed to see, and a collection with nothing for them is not shown to them. Admins also see the empty ones made by hand, to fill them.
+People see only the titles they are allowed to see, and a collection with nothing for them is not shown to them. Admins also see the empty ones made by hand, to fill them.
 
 Collections made by hand stay in Muse 360. Those filled by rules or from a list are also kept up to date on your connected servers.
 

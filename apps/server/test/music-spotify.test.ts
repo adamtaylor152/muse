@@ -382,13 +382,13 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
 
     const cb = await app.inject({ method: 'GET', url: `/api/music/spotify/callback?code=auth-code-1&state=${encodeURIComponent(state)}` });
     assert.equal(cb.statusCode, 302);
-    assert.equal(cb.headers.location, '/#/music?tab=spotify&spotify=connected');
+    assert.equal(cb.headers.location, '/#/music/manage?tab=spotify&spotify=connected');
     assert.equal(seenVerifiers.length, 1);
 
     // Single-use state must reject replay
     const replay = await app.inject({ method: 'GET', url: `/api/music/spotify/callback?code=auth-code-1&state=${encodeURIComponent(state)}` });
     assert.equal(replay.statusCode, 302);
-    assert.match(String(replay.headers.location), /#\/music\?tab=spotify&spotify=error/);
+    assert.match(String(replay.headers.location), /#\/music\/manage\?tab=spotify&spotify=error/);
 
     // Verify encrypted token stored in identity
     const { rows: [ident] } = await db.query<{ provider: string; username: string; token: string }>(

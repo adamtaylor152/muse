@@ -6209,11 +6209,12 @@ function FoldSuggestionsBanner() {
   );
 }
 
-/** Where to buy a song Muse 360 only has a 30-second preview of: the store page the preview came from. */
-export function BuyLink({ artist, title, small = false }: { artist: string; title: string; small?: boolean }) {
+/** Where to buy music Muse 360 only has a 30-second preview of: the store page the preview came from. `album`: the link is for the album `title` is on. */
+export function BuyLink({ artist, title, album, small = false }: { artist: string; title: string; album?: string; small?: boolean }) {
   const { data } = useApi<{ trackViewUrl?: string | null }>(`/music/preview?artist=${encodeURIComponent(artist)}&title=${encodeURIComponent(title)}`);
-  if (!data?.trackViewUrl?.startsWith('https://')) return null;
-  return <a className={`pill pill-glass ${small ? 'pill-sm' : 'pill-lg'}`} href={data.trackViewUrl} target="_blank" rel="noreferrer" aria-label={`Buy ${title} from Apple`}>Buy from Apple</a>;
+  // The address comes from the store's search results, so only the store's own pages are linked.
+  if (!data?.trackViewUrl || !/^https:\/\/([a-z0-9-]+\.)*apple\.com\//.test(data.trackViewUrl)) return null;
+  return <a className={`pill pill-glass ${small ? 'pill-sm' : 'pill-lg'}`} href={data.trackViewUrl} target="_blank" rel="noreferrer" aria-label={`Buy ${album ?? title} from Apple`}>Buy from Apple</a>;
 }
 
 export function CompleteAlbumBanner({ albumMbid, albumTitle, songCount, onDone }: {
@@ -6523,7 +6524,7 @@ export function PlaylistImportPanel() {
   );
 }
 
-// ---------- 6. Music Health Tab (/music?tab=health) ----------
+// ---------- 6. Music health (/music/manage?tab=health) ----------
 type MusicHealthData = {
   incompleteAlbums: { id: string; title: string; artistName: string | null; mbid: string | null; year: number | null; have: number; total: number }[];
   lossyAlbums: { id: string; kind: string; title: string; artistName: string | null; mbid: string | null; year: number | null; format: string; size: number }[];
