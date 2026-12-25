@@ -29,7 +29,9 @@ what everyone has watched, and no longer needs Plex or Jellyfin beside it, thoug
 - Collections, playlists and a play queue of Muse 360's own.
 - Watched, resume and next up are kept by Muse 360, with Plex and Jellyfin kept in step.
 - Moving in from Plex, Jellyfin or Emby, with a dry run that says what would happen.
-- Home can be built from the titles in your library.
+- Home can be built from the titles in your library, and each person chooses which rows it shows and in what order.
+- An admin can fix a wrong match, edit a title's details and choose its artwork, and move a misfiled file, from its page.
+  What was typed stays through refreshes.
 
 ### People, profiles and limits
 
@@ -38,7 +40,8 @@ what everyone has watched, and no longer needs Plex or Jellyfin beside it, thoug
 - Rules for each person: playing away from home, converting, bitrate, downloads, and how many streams at once.
 - A TV or app signs in with a short code approved on the Devices page. Devices are listed and can be signed out, and an
   admin can end someone's playback with a message.
-- An admin chooses which libraries and rules an account starts with when it is made by signing in.
+- An admin chooses which libraries and rules an account starts with when it is made by signing in (Settings, Sign-in).
+- Menus leave out the pages a person's limits close.
 - People brought over from Jellyfin or Emby keep their tag limits. An import from a request manager makes nobody an admin.
 
 ### Away from home
@@ -71,6 +74,7 @@ These may change what you are used to:
   `MUSE_PLAIN_HTTP_SIGN_IN=allow` turns the check off.
 - Until the first account exists, the server answers only to local names and addresses.
 - Someone with a limit on streams at once can no longer get round it with an app that does not report what it plays.
+- Playback rules also apply to starting a speaker from a Jam or a room preset.
 - A change to the server sent from another website's page is refused.
 - Only an admin sets the address behind the server's local HTTPS name. On a new server, others use plain HTTP at home until
   an admin has opened Muse 360 once at its home address.

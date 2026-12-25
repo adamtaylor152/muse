@@ -102,7 +102,7 @@ To go back, stop the app, start the old version's image and restore the backup f
 Back up first ([above](#backing-up-the-database)): there is no way back to 0.10 on an upgraded database other than
 restoring the backup. A database from 0.9 is the same as one from 0.10 and upgrades the same way.
 
-Migrations 0056 to 0075 are added. None removes anything you had. The migrations themselves take seconds on a library of tens
+Migrations 0056 to 0076 are added. None removes anything you had. The migrations themselves take seconds on a library of tens
 of thousands of titles and rewrite none of the big tables (0057 and 0064 each build an index, over files and over
 play history). The work that follows them in the background is what you will notice: see the table.
 
@@ -123,10 +123,14 @@ play history). The work that follows them in the background is what you will not
 | 0072 | Sound and subtitle choices remembered for each show. | |
 | 0073 | Which app signed a device in. | A device signed in from another app from now on ends when that app is signed out. Devices from before are not tied to anything. |
 | 0074 | Extras kept with a title. | Trailers and featurettes beside your films appear on their pages after the next scan. |
-| 0075 | Downloads to a device. | None exist until an app asks for one. |
+| 0075 | Details an admin typed for a title, kept through every refresh. | Nothing until you edit a title. |
+| 0076 | Downloads to a device. | None exist until an app asks for one. |
 
 Other things that change with 1.0:
 
+- **Check who can see what.** People already here, including anyone an earlier version brought in from Plex, Jellyfin,
+  Emby or a request manager, start with every library, whatever they were limited to there. Open Settings, People and set
+  each person's libraries. What new accounts start with is under Settings, Sign-in.
 - **ffmpeg is needed** for anything a device cannot play as it is. The container image includes it. Check `ffmpeg` in
   `/api/health` after the upgrade.
 - **Converted video needs disk space** while it plays, in the system temporary folder unless `MUSE_TRANSCODE_DIR`
