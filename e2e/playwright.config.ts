@@ -15,6 +15,12 @@ export default defineConfig({
   testDir: '.',
   workers: 1,
   use: { baseURL: 'http://127.0.0.1:4100', trace: 'retain-on-failure' },
+  // Everything runs in Chromium. The player runs in Firefox and WebKit as well: playing video is where browsers differ.
+  projects: [
+    { name: 'chromium', use: { browserName: 'chromium' } },
+    { name: 'firefox', testMatch: 'player.spec.ts', use: { browserName: 'firefox' } },
+    { name: 'webkit', testMatch: 'player.spec.ts', use: { browserName: 'webkit' } },
+  ],
   webServer: [
     { command: 'node e2e/mocks.ts', cwd: '..', port: 4200, reuseExistingServer: false },
     { command: 'pnpm build && node e2e/reset-db.ts && node apps/server/src/main.ts', cwd: '..', port: 4100, timeout: 120_000, env: { DATABASE_URL: db.href, PORT: '4100', TMDB_API_KEY: '', TVDB_API_KEY: '', ACOUSTID_KEY: '', MUSE_AGGREGATOR_URL: 'off', MUSE_PLEX_TV_URL: 'http://127.0.0.1:4200/plextv', MUSE_SECRET_KEY: e2eSecretKey }, reuseExistingServer: false },

@@ -75,6 +75,16 @@ const setPref = (key: string, value: string) => { try { localStorage.setItem(`mu
 const choiceCode = (l: string | null | undefined) => (l && /^[a-z]{2,3}$/.test(l) && l !== 'und' ? l : undefined);
 /** Whether two codes name one language: "en", "eng" and "en-GB" do, as the browser's own table has it. */
 // (A track that does not say its language is nobody's; Bokmål and Nynorsk both answer to "Norwegian".)
+// Safari's older names for the same things: full screen before 16.4, and on an iPhone, where only the video itself
+// goes full screen and picture-in-picture is a "presentation mode".
+type OldDocument = Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => void };
+type OldVideo = HTMLVideoElement & {
+  webkitEnterFullscreen?: () => void; webkitExitFullscreen?: () => void; webkitDisplayingFullscreen?: boolean;
+  webkitSupportsPresentationMode?: (mode: string) => boolean; webkitSetPresentationMode?: (mode: string) => void; webkitPresentationMode?: string;
+};
+const fullElement = () => document.fullscreenElement ?? (document as OldDocument).webkitFullscreenElement ?? null;
+const CAN_PIP = typeof document !== 'undefined'
+  && (document.pictureInPictureEnabled || Boolean((document.createElement('video') as OldVideo).webkitSupportsPresentationMode?.('picture-in-picture')));
 const tongue = (l: string | null | undefined) => {
   if (!l || l === 'und') return undefined;
   try { const t = new Intl.Locale(l).maximize().language; return t === 'nb' || t === 'nn' ? 'no' : t; } catch { return undefined; }
@@ -410,7 +420,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
     video.current?.pause();
     // The reason is drawn on the page: come out of picture-in-picture and full screen, where it would not be seen.
     if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => {});
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    if (fullElement()) void (document.exitFullscreen ? document.exitFullscreen().catch(() => {}) : (document as OldDocument).webkitExitFullscreen?.());
   }, []);
   const begin = useCallback(() => {
     const v = video.current;
@@ -605,15 +615,17 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
 
   useEffect(() => {
     const v = video.current;
-    const onFull = () => setFull(document.fullscreenElement === root.current);
-    const onPip = () => setInPip(document.pictureInPictureElement === v);
-    document.addEventListener('fullscreenchange', onFull);
-    v?.addEventListener('enterpictureinpicture', onPip);
-    v?.addEventListener('leavepictureinpicture', onPip);
+    const onFull = () => setFull(fullElement() === root.current || Boolean((v as OldVideo | null)?.webkitDisplayingFullscreen));
+    const onPip = () => setInPip(document.pictureInPictureElement === v || (v as OldVideo | null)?.webkitPresentationMode === 'picture-in-picture');
+    const fullEvents = ['fullscreenchange', 'webkitfullscreenchange'], videoFull = ['webkitbeginfullscreen', 'webkitendfullscreen'];
+    const pipEvents = ['enterpictureinpicture', 'leavepictureinpicture', 'webkitpresentationmodechanged'];
+    for (const e of fullEvents) document.addEventListener(e, onFull);
+    for (const e of videoFull) v?.addEventListener(e, onFull);
+    for (const e of pipEvents) v?.addEventListener(e, onPip);
     return () => {
-      document.removeEventListener('fullscreenchange', onFull);
-      v?.removeEventListener('enterpictureinpicture', onPip);
-      v?.removeEventListener('leavepictureinpicture', onPip);
+      for (const e of fullEvents) document.removeEventListener(e, onFull);
+      for (const e of videoFull) v?.removeEventListener(e, onFull);
+      for (const e of pipEvents) v?.removeEventListener(e, onPip);
     };
   }, []);
 
@@ -713,12 +725,20 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
   const mute = () => { const v = video.current; if (v) v.muted = !v.muted; };
   const setRate = (r: number) => { const v = video.current; if (v) { v.playbackRate = r; setPref('rate', String(r)); } };
   const fullscreen = () => {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else if (root.current?.requestFullscreen) void root.current.requestFullscreen().catch(() => undefined);
-    else (video.current as { webkitEnterFullscreen?: () => void } | null)?.webkitEnterFullscreen?.(); // iPhone: only the video itself can go full screen
+    const v = video.current as OldVideo | null, el = root.current as (HTMLElement & { webkitRequestFullscreen?: () => void }) | null;
+    if (fullElement()) void (document.exitFullscreen ? document.exitFullscreen().catch(() => undefined) : (document as OldDocument).webkitExitFullscreen?.());
+    else if (v?.webkitDisplayingFullscreen) v.webkitExitFullscreen?.();
+    else if (el?.requestFullscreen) void el.requestFullscreen().catch(() => undefined);
+    else if (el?.webkitRequestFullscreen) el.webkitRequestFullscreen();
+    else v?.webkitEnterFullscreen?.(); // iPhone: only the video itself can go full screen
   };
-  const canPip = typeof document !== 'undefined' && document.pictureInPictureEnabled;
-  const pip = () => { const v = video.current; if (v && canPip) void (document.pictureInPictureElement ? document.exitPictureInPicture() : v.requestPictureInPicture()).catch(() => undefined); };
+  const canPip = CAN_PIP;
+  const pip = () => {
+    const v = video.current as OldVideo | null;
+    if (!v || !canPip) return;
+    if (!document.pictureInPictureEnabled) return v.webkitSetPresentationMode?.(v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture');
+    void (document.pictureInPictureElement ? document.exitPictureInPicture() : v.requestPictureInPicture()).catch(() => undefined);
+  };
   // Playing from a collection's or playlist's queue (play-queue.tsx), what follows is the queue's next item; otherwise the next episode.
   const queue = useQueue();
   const place = placeOf(queue, target.workId, target.unit?.id);
@@ -835,27 +855,26 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
     }
     if (!active) return;
     const track = active;
-    // The offset moves the cues themselves, so the browser goes on saying which are due. Again once the file of
-    // cues has arrived, for a track only now turned on.
-    const shift = () => {
-      const by = subOffset - (shifted.current.get(track) ?? 0);
-      if (!by || !track.cues?.length) return;
-      for (const c of [...track.cues]) { c.startTime += by; c.endTime += by; } // a copy: the list itself re-sorts as each cue moves
-      shifted.current.set(track, subOffset);
+    // Which lines are due is worked out here, from the clock less the offset, on every frame: browsers disagree on
+    // when they look again at a paused video's cues, and the cues themselves are left as the file has them.
+    let shown = '', frame = 0;
+    const draw = () => {
+      const t = v.currentTime - subOffset;
+      const due = [...(track.cues ?? [])].filter((c) => c.startTime <= t && c.endTime > t) as VTTCue[];
+      const key = due.map((c) => `${c.startTime} ${c.text}`).join('\n');
+      if (key !== shown) {
+        shown = key;
+        box.replaceChildren(...due.map((c) => {
+          const p = document.createElement('p');
+          p.append(c.getCueAsHTML());
+          return p;
+        }));
+      }
+      frame = requestAnimationFrame(draw);
     };
-    shift();
-    const el = [...v.querySelectorAll('track')].find((t) => t.track === track);
-    el?.addEventListener('load', shift);
-    const draw = () => box.replaceChildren(...[...(track.activeCues ?? [])].map((c) => {
-      const p = document.createElement('p');
-      p.append((c as VTTCue).getCueAsHTML());
-      return p;
-    }));
-    track.addEventListener('cuechange', draw);
     draw();
-    return () => { track.removeEventListener('cuechange', draw); el?.removeEventListener('load', shift); };
+    return () => cancelAnimationFrame(frame);
   }, [subId, subOffset]);
-  const shifted = useRef(new WeakMap<TextTrack, number>());
 
   // ----- Playback information: what is playing and how it is going, for when something looks wrong -----
   const [info, setInfo] = useState(false);
