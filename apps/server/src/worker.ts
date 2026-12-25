@@ -52,7 +52,7 @@ import { indexStreamsJob, probeFileStreams } from './streams.ts';
 import { sweepTrickplay, trickplayEnabled } from './trickplay.ts';
 import { sweepChapters } from './markers.ts';
 import { canDetectMarkers, markerDetectionEnabled, sweepMarkers } from './markers-detect.ts';
-import { enforcePlaybackPolicy, reapStalePlayback } from './playback.ts';
+import { enforcePlaybackPolicy, reapStalePlayback, throttleForStreams } from './playback.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
 const root = async (db: pg.Pool, id: unknown) =>
@@ -536,7 +536,7 @@ export function coreHandlers(
       if (!(await quiet())) return { rescheduleAfterMs: 5 * 60_000 };
       return { rescheduleAfterMs: progress ? 1000 : 5 * 60_000 };
     },
-    'reap-playback': async () => { await reapStalePlayback(db); await enforcePlaybackPolicy(db); },
+    'reap-playback': async () => { await reapStalePlayback(db); await enforcePlaybackPolicy(db); await throttleForStreams(db, f); },
     'push-watched': async (payload, meta) => pushWatchedJob(db, f, payload, meta),
     'probe-work': async ({ workId }) => {
       if (!(await ffprobeAvailable())) return;

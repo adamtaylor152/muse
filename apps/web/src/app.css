@@ -1433,6 +1433,7 @@ ol.settings-note, ul.settings-note { margin: 0; padding-left: 20px; display: gri
   font-size: 14px; color: var(--text);
 }
 .setting-row:first-child { border-top: 0; padding-top: 2px; }
+.panel-head + .setting-row { border-top: 0; }
 .setting-row:last-child { padding-bottom: 2px; }
 .setting-row.is-switch { cursor: pointer; }
 .setting-row-main { display: grid; gap: 3px; min-width: 0; }
