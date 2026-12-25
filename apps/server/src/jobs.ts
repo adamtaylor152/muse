@@ -341,7 +341,7 @@ export function plainDetail(detail: string) {
       // A plain-text body is usually the service's own explanation: keep it after a colon.
       return `${host} ${what} (HTTP ${status})${markup === undefined ? ': ' : ''}`;
     })
-    .replace(/: (?=\.|$)/, '');
+    .replace(/: (?=\.\s|\.?$)/, ''); // a full stop left on its own, never the dot that starts a folder's name
 }
 
 /**

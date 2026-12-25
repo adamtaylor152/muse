@@ -95,11 +95,11 @@ export function WatchlistPage() {
         </div>
         <div className="chips" role="tablist" aria-label="Saved media">
           <button role="tab" aria-selected={tab === 'all'} onClick={() => setTab('all')}>All ({videoCount + musicCount})</button>
-          <button role="tab" aria-selected={tab === 'video'} onClick={() => setTab('video')}>Movies and TV ({videoCount})</button>
+          <button role="tab" aria-selected={tab === 'video'} onClick={() => setTab('video')}>Films and shows ({videoCount})</button>
           <button role="tab" aria-selected={tab === 'music'} onClick={() => setTab('music')}>Music ({musicCount})</button>
         </div>
       </div>
-      <p className="muted">
+      <p className="lede">
         {sync?.plex || trakt ? `Kept in step with your ${[sync?.plex && 'Plex', trakt && 'Trakt'].filter(Boolean).join(' and ')} watchlist. ` : ''}
         {sync?.enabled ? <>What you add is asked for, with your usual approval and limits (<Link to="/settings">Settings</Link>).</>
           : <>To have what you add asked for, turn it on in <Link to="/settings">Settings</Link>.</>}
@@ -114,14 +114,14 @@ export function WatchlistPage() {
         : (
           <div style={{ display: 'grid', gap: '2rem' }}>
             {showVideo && videoCount > 0 && (
-              <section aria-label="Movies and TV watchlist">
-                {tab === 'all' && musicCount > 0 && <h2 style={{ marginBottom: '0.75rem' }}>Movies and TV</h2>}
+              <section aria-label="Films and shows on your watchlist">
+                {tab === 'all' && musicCount > 0 && <h2 className="section-title">Films and shows</h2>}
                 <div className="grid">{(list ?? []).map((w) => <PosterCard key={`${w.type}-${w.tmdbId}`} item={toItem(w)} sub={w.year ? String(w.year) : undefined} />)}</div>
               </section>
             )}
             {showMusic && musicCount > 0 && (
               <section aria-label="Saved music">
-                {tab === 'all' && videoCount > 0 && <h2 style={{ marginBottom: '0.75rem' }}>Saved music</h2>}
+                {tab === 'all' && videoCount > 0 && <h2 className="section-title">Saved music</h2>}
                 <div className="grid grid-square">{(musicList ?? []).map((m) => <MusicCardTile key={`${m.kind}-${m.mbid}`} item={m} />)}</div>
               </section>
             )}
