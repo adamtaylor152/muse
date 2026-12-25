@@ -608,7 +608,8 @@ export function MusicManagePage() {
   const me = useMe();
   const [kind, setKind] = useState<(typeof MANAGE_KINDS)[number][0]>('artist');
   const mayAdd = canDo(me, 'admin') || canDo(me, 'request');
-  const tabs = MANAGE_TABS.filter(([id]) => id === 'health' || (id === 'library' ? canDo(me, 'admin') : mayAdd));
+  // Anyone may match a Spotify playlist to music already here; the import itself keeps downloading to those who may ask for it.
+  const tabs = MANAGE_TABS.filter(([id]) => id === 'health' || id === 'spotify' || (id === 'library' ? canDo(me, 'admin') : mayAdd));
   const tab = tabs.find(([id]) => id === search.tab)?.[0] ?? tabs[0]![0];
   return (
     <div className="page">

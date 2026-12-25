@@ -95,7 +95,7 @@ test.describe('an album page', () => {
     const main = page.getByRole('main');
     await expect(main.getByRole('button', { name: /search|acquire|download|upgrade/i })).toHaveCount(0);
     await expect(main.getByText('Download new releases')).toHaveCount(0);
-  await expect(main.getByRole('checkbox', { name: /^Monitor/ })).toHaveCount(0);
+    await expect(main.getByRole('checkbox', { name: /^Monitor/ })).toHaveCount(0);
 
     await main.getByRole('link', { name: 'Manage files' }).click();
     await expect(page.getByRole('button', { name: 'Search now' })).toBeVisible();

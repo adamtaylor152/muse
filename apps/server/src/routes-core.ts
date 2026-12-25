@@ -589,7 +589,7 @@ export function coreRoutes(
   app.post<{ Params: { id: string } }>('/api/works/:id/search', { schema: { params: uuidParam } }, async (req, reply) => {
     // Said plainly instead of queueing a search that can find nothing.
     if (!(await db.query(`select 1 from indexer limit 1`)).rowCount) {
-      return reply.code(409).send({ error: 'No indexer is set up, so there is nowhere to search. Muse plays the files already in your folders; to have it look for titles, add an indexer in Settings.' });
+      return reply.code(409).send({ error: 'No indexer is set up, so there is nowhere to search. Muse organises the files already in your folders; to have it look for titles, add an indexer in Settings.' });
     }
     await enqueue(db, 'search-work', { workId: req.params.id, manual: true }, { dedupeKey: `search-work:${req.params.id}` });
     return reply.code(202).send({ queued: true });
