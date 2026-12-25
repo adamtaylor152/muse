@@ -24,8 +24,13 @@ import { keyframesOf, type FileStream } from './streams.ts';
 import { castHeaders, castViewer, playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
 import type { User } from './auth.ts';
 
-/** Length of a segment in seconds: exact when the picture is re-encoded, the least when it is copied (cuts fall on keyframes). */
-export const SEGMENT_SEC = 6;
+/**
+ * Length of a segment in seconds when the picture is re-encoded. A player sees nothing of a segment before all of it is
+ * made, so this is most of the wait at the start and after a seek: short, at the cost of a few more keyframes.
+ */
+export const SEGMENT_SEC = 2;
+/** The least length of a segment when the picture is copied (cuts fall on keyframes): copying takes next to no time. */
+const COPY_SEC = 6;
 /** How long before a run's start its burned-in subtitles are read from. ponytail: a subtitle on screen for longer than this is missed after a seek into it. */
 const BURN_LEAD_SEC = 30;
 
@@ -61,7 +66,7 @@ export function evenSegments(durationSec: number): Segments {
 
 /**
  * Segments for a copied picture. ffmpeg writes one file per keyframe (per group of pictures); a segment is as many of
- * those in a row as it takes to reach SEGMENT_SEC, so a file with a keyframe every second does not become thousands of
+ * those in a row as it takes to reach COPY_SEC, so a file with a keyframe every second does not become thousands of
  * requests.
  */
 export function keyframeSegments(keyframesMs: number[], durationSec: number): Segments {
@@ -69,7 +74,7 @@ export function keyframeSegments(keyframesMs: number[], durationSec: number): Se
   const first: number[] = [];
   keyframesMs.forEach((ms, i) => {
     const t = ms / 1000;
-    if (!starts.length || t - starts.at(-1)! >= SEGMENT_SEC) { starts.push(starts.length ? t : 0); first.push(i); }
+    if (!starts.length || t - starts.at(-1)! >= COPY_SEC) { starts.push(starts.length ? t : 0); first.push(i); }
   });
   return { starts, first, files: keyframesMs.length, durationSec: Math.max(durationSec, (keyframesMs.at(-1) ?? 0) / 1000) };
 }
@@ -216,9 +221,11 @@ export type TranscoderOptions = {
   now?: () => number;
 };
 
+/** Counts of segments below are of copied ones; a re-encoded picture's are shorter, so as many more of them. */
+const times = (t: { plan: TranscodePlan }) => (t.plan.video === 'copy' ? 1 : COPY_SEC / SEGMENT_SEC);
 /** Segments made ahead of the player before ffmpeg is paused, and how close the player gets before it goes on. */
 const AHEAD_PAUSE = 20, AHEAD_RESUME = 10;
-/** A segment this far past what the run is making is waited for; further on, the run restarts there. */
+/** A segment this far past what the run is making is waited for; further on, the run restarts there, which is sooner. Of either kind. */
 const WAIT_AHEAD = 3;
 /** How a stream is made, beyond which encoder: Settings, Transcoder. */
 export type Tuning = { tonemap: boolean; preset: Preset; throttle: boolean; keepBehindSec: number };
@@ -361,7 +368,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     for (const name of readdirSync(t.dir)) if (name.endsWith('.m4s') || name.endsWith('.tmp')) rmSync(join(t.dir, name), { force: true });
     const run = ++t.run;
     t.throttle = tuning.throttle;
-    t.keepBehind = Math.ceil(tuning.keepBehindSec / SEGMENT_SEC);
+    t.keepBehind = Math.ceil(tuning.keepBehindSec / COPY_SEC) * times(t);
     t.runFrom = t.next = from;
     t.error = null;
     const hardware = t.hardware;
@@ -428,7 +435,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
         if (await start(t, i) === 'busy') return 'busy';
         started = true;
       } else if (t.stopped) { signal(t, 'SIGCONT'); t.stopped = false; }
-      await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 25));
     }
   }
 
@@ -472,7 +479,7 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
       const id = randomUUID();
       const t: Transcode = {
         id, userId: input.userId, file: input.file, path: input.file.path, plan: input.plan, segments: input.segments, dir: join(mine, id),
-        kbps: input.kbps ?? null, decision: input.decision ?? 'transcode', reasons: input.reasons ?? [], sessionId: null, served: new Set(), proc: null, stopped: false, throttle: TUNING.throttle, keepBehind: TUNING.keepBehindSec / SEGMENT_SEC, hardware: undefined, restarting: false, blame: null, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
+        kbps: input.kbps ?? null, decision: input.decision ?? 'transcode', reasons: input.reasons ?? [], sessionId: null, served: new Set(), proc: null, stopped: false, throttle: TUNING.throttle, keepBehind: 0, hardware: undefined, restarting: false, blame: null, run: 0, runFrom: 0, next: 0, init: null, want: 0, usedAt: now(), error: null,
       };
       const at = Math.max(0, input.segments.starts.findLastIndex((s) => s <= (input.startSec ?? 0)));
       t.want = at;
@@ -510,8 +517,8 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
         if (idle > IDLE_KILL_MS) { halt(t); continue; }
         advance(t);
         const ahead = t.next - t.want;
-        if (canPause && t.throttle && !t.stopped && ahead > AHEAD_PAUSE) { signal(t, 'SIGSTOP'); t.stopped = true; }
-        else if (t.stopped && ahead < AHEAD_RESUME) { signal(t, 'SIGCONT'); t.stopped = false; }
+        if (canPause && t.throttle && !t.stopped && ahead > AHEAD_PAUSE * times(t)) { signal(t, 'SIGSTOP'); t.stopped = true; }
+        else if (t.stopped && ahead < AHEAD_RESUME * times(t)) { signal(t, 'SIGCONT'); t.stopped = false; }
       }
     },
 
@@ -704,7 +711,7 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     const i = name === 'init.mp4' ? null : Number.parseInt(name, 10);
     if (i != null && i >= t.segments.starts.length) return reply.code(404).send({ error: 'No such segment' });
     // The limit on streams at once is counted in playback sessions, so a stream cannot go far without one.
-    if (i != null && signedIn && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS) {
+    if (i != null && signedIn && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS * times(t)) {
       return reply.code(409).send({ error: 'Start a playback session for this stream to keep playing it.', code: 'no-session' });
     }
     // For a person with a limit on streams at once, the time without a session is counted for the title, not for

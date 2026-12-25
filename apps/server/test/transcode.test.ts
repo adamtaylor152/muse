@@ -34,8 +34,8 @@ const skip = noDb || (!hasFfmpeg && 'ffmpeg not installed');
 const chrome: CapabilityProfile = { containers: ['mp4'], video: [{ codec: 'h264', maxBitDepth: 8 }], audio: [{ codec: 'aac', maxChannels: 6 }] };
 
 test('segments: equal steps for a re-encoded picture, whole groups of pictures for a copied one', () => {
-  assert.deepEqual(evenSegments(20).starts, [0, 6, 12, 18]);
-  assert.deepEqual(evenSegments(18.2).starts, [0, 6, 12], 'a last sliver joins the segment before it');
+  assert.deepEqual(evenSegments(7).starts, [0, 2, 4, 6]);
+  assert.deepEqual(evenSegments(6.2).starts, [0, 2, 4], 'a last sliver joins the segment before it');
   assert.deepEqual(evenSegments(0.4).starts, [0]);
   // A keyframe every 2.5 s: three groups to a segment. ffmpeg numbers its files by group.
   const kf = Array.from({ length: 9 }, (_, i) => i * 2500);
@@ -55,11 +55,11 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(ffmpegArgs({ path: '/m/film.mkv', plan, segments: s, dir: '/t' }, 0, 1).join(' '), /-c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts,0\)'/, 'from the start, the sound’s run-up before zero is left out');
   const encode = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
   assert.doesNotMatch(encode, /-ss |noise=drop='lt\(pts\*tb/);
-  assert.match(encode, /-c:v libx264 .*-maxrate 3808k .*scale=-2:720 .*-force_key_frames expr:gte\(t,n_forced\*6\) -c:a aac -ac 2 .*-hls_time 6 /);
+  assert.match(encode, /-c:v libx264 .*-maxrate 3808k .*scale=-2:720 .*-force_key_frames expr:gte\(t,n_forced\*2\) -c:a aac -ac 2 .*-hls_time 2 /);
   // A hardware encoder: its own arguments before the input and in place of libx264, the same cuts; never for a copy.
   const hard = (id: 'videotoolbox' | 'nvenc' | 'qsv' | 'vaapi', video: 'h264' | 'copy' = 'h264') =>
     ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video, audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, id).join(' ');
-  assert.match(hard('videotoolbox'), /^-nostdin -v error -hwaccel videotoolbox .*-c:v h264_videotoolbox .*-b:v 3046k -maxrate 3808k -bufsize 7616k -g 600 -vf scale=-2:720,format=yuv420p -force_key_frames expr:gte\(t,n_forced\*6\) /);
+  assert.match(hard('videotoolbox'), /^-nostdin -v error -hwaccel videotoolbox .*-c:v h264_videotoolbox .*-b:v 3046k -maxrate 3808k -bufsize 7616k -g 600 -vf scale=-2:720,format=yuv420p -force_key_frames expr:gte\(t,n_forced\*2\) /);
   // Many Macs have no AV1 decoder: it is read in software there, and still encoded in hardware.
   const av1 = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, videoCodec: 'av1', video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, 'videotoolbox').join(' ');
   assert.match(av1, /^-nostdin -v error -copyts .*-c:v h264_videotoolbox /);
@@ -86,8 +86,8 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.doesNotMatch(burned, / -vf | -map 0:0 | -color_trc /);
   // A run that starts later reads the subtitles from half a minute before it (or the start of the file).
   const later = (from: number) => ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808, burnSubtitleStreamIndex: 4 }, segments: evenSegments(120), dir: '/t' }, from, 1).join(' ');
-  assert.match(later(2), / -ss 12\.000 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -ss 0\.000 -copyts /);
-  assert.match(later(10), / -ss 60\.000 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -ss 30\.000 -copyts /);
+  assert.match(later(6), / -ss 12\.000 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -ss 0\.000 -copyts /);
+  assert.match(later(30), / -ss 60\.000 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film.mkv -ss 30\.000 -copyts /);
   assert.match(filtered({ burnSubtitleStreamIndex: 4, tonemap: true }, 'vaapi'), /\[0:0\]scale=1280:720,zscale\S+format=yuv420p\[v\];.*overlay=\S+,format=nv12,hwupload\[out\]/, 'no size known: 16:9');
   assert.doesNotMatch(ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, burnSubtitleStreamIndex: 4, tonemap: true }, segments: keyframeSegments([0, 5000], 60), dir: '/t' }, 0, 1).join(' '), /filter_complex|zscale/, 'a copied picture is left alone');
 });
@@ -217,17 +217,17 @@ test('a re-encoded picture: equal segments, H.264 at the height asked for, in st
   const t = made.json() as { id: string; video: string; audio: string; height: number; videoKbps: number };
   assert.deepEqual([t.video, t.audio, t.height, t.videoKbps], ['h264', 'aac', 180, 508], 'never larger than the file');
   const list = (await call('GET', `/api/video/transcodes/${t.id}/index.m3u8`, 'ana')).body;
-  assert.deepEqual([...list.matchAll(/#EXTINF:([\d.]+),/g)].map((m) => Math.round(Number(m[1]))), [6, 6, 6, 6, 2]);
-  // Where it was told playback starts. A keyframe is forced every six seconds from there, so the segment is exactly
-  // six seconds long (the encoder alone would put its next keyframe ten seconds on).
-  const third = await startsOf(t.id, 2);
+  assert.deepEqual([...list.matchAll(/#EXTINF:([\d.]+),/g)].map((m) => Math.round(Number(m[1]))), Array(13).fill(2));
+  // Where it was told playback starts. A keyframe is forced every two seconds from there, so the segment is exactly
+  // two seconds long (the encoder alone would put its next keyframe ten seconds on).
+  const third = await startsOf(t.id, 6);
   near(third.video, 12, 0.05);
   near(third.audio, 12, 0.1);
-  assert.deepEqual([third.codecs, third.height, third.packets], [['h264', 'aac'], 180, 6 * 24]);
+  assert.deepEqual([third.codecs, third.height, third.packets], [['h264', 'aac'], 180, 2 * 24]);
   const first = await startsOf(t.id, 0);
   near(first.video, 0, 0.05);
-  assert.equal(first.packets, 6 * 24);
-  const last = await startsOf(t.id, 4);
+  assert.equal(first.packets, 2 * 24);
+  const last = await startsOf(t.id, 12);
   near(last.video, 24, 0.05);
   assert.equal(last.packets, 2 * 24);
   await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
@@ -436,7 +436,7 @@ test('a hardware encoder that fails hands the stream to software without ending 
   const failures: string[] = [];
   const failing = createTranscoder({ root, hardware: { pick: async () => broken, fail: (id, why) => { failures.push(`${id}: ${why}`); } } });
   try {
-    const t = await failing.create({ userId: null, file, plan, segments: evenSegments(26), startSec: 7 });
+    const t = await failing.create({ userId: null, file, plan, segments: evenSegments(26), startSec: 3 });
     assert.ok(t !== 'busy');
     assert.equal(t.hardware, broken, 'tried first');
     assert.ok(Array.isArray(await failing.segment(t, 1)), `the request that was waiting is answered: ${t.error}`);
@@ -444,8 +444,8 @@ test('a hardware encoder that fails hands the stream to software without ending 
     assert.equal(t.run, 2, 'one hardware run, one software run');
     assert.equal(typeof await failing.init(t), 'string');
     const second = await probe(t, 1);
-    assert.deepEqual([second.codec, second.height, second.packets, second.key], ['h264', 180, 6 * 24, true]);
-    near(second.first, 6, 0.05);
+    assert.deepEqual([second.codec, second.height, second.packets, second.key], ['h264', 180, 2 * 24, true]);
+    near(second.first, 2, 0.05);
   } finally { await failing.close(); }
 
   // The real thing, where this machine has one (VideoToolbox on a Mac; nothing in CI).
@@ -453,14 +453,14 @@ test('a hardware encoder that fails hands the stream to software without ending 
   if (real) {
     const working = createTranscoder({ root, hardware: { pick: async () => real, fail: (id, why) => assert.fail(`${id} failed: ${why}`) } });
     try {
-      const t = await working.create({ userId: null, file, plan, segments: evenSegments(26), startSec: 13 });
+      const t = await working.create({ userId: null, file, plan, segments: evenSegments(26), startSec: 5 });
       assert.ok(t !== 'busy');
       assert.ok(Array.isArray(await working.segment(t, 2)) && Array.isArray(await working.segment(t, 3)) && typeof await working.init(t) === 'string', String(t.error));
       assert.equal(t.hardware, real);
       for (const n of [2, 3]) {
         const seg = await probe(t, n);
-        assert.deepEqual([seg.codec, seg.height, seg.packets, seg.key], ['h264', 180, 6 * 24, true], `segment ${n} with ${real}`);
-        near(seg.first, n * 6, 0.05);
+        assert.deepEqual([seg.codec, seg.height, seg.packets, seg.key], ['h264', 180, 2 * 24, true], `segment ${n} with ${real}`);
+        near(seg.first, n * 2, 0.05);
       }
       // It dies part way through a longer file, after the player has its init segment: software's segments would
       // not play against that, so the stream ends (the player starts another) and the encoder is not blamed.
@@ -491,26 +491,25 @@ test('image subtitles are drawn into the picture, in time with it, wherever the 
   assert.equal(made.statusCode, 201, made.body);
   const t = made.json() as { id: string; video: string; audio: string; burnSubtitleStreamIndex: number; reasons: { code: string }[] };
   assert.deepEqual([t.video, t.audio, t.burnSubtitleStreamIndex, t.reasons.map((r) => r.code)], ['h264', 'copy', 2, ['subtitle-burn']]);
-  // The stream starts at its third segment, at 12 seconds. The box is shown from 13 to 15 and from 17 to 19 seconds,
-  // and not between. Read where it sits, and above it.
-  const third = await startsOf(t.id, 2);
-  near(third.video, 12, 0.05);
-  assert.equal(third.packets, 6 * 24);
-  const grey = async (at: number, y: number) => {
-    const { stdout } = await promisify(execFile)(resolveBin('ffmpeg'), ['-v', 'error', '-copyts', '-i', join(dir, `probe-${t.id}-2.mp4`), '-vf', `select='gte(t,${at})',crop=2:2:160:${y},format=gray`, '-frames:v', '1', '-f', 'rawvideo', '-'], { encoding: 'buffer' });
+  // How bright the picture is at a moment and a height, read from the segment that holds that moment.
+  const grey = async (id: string, time: number, y: number) => {
+    const n = Math.floor(time / 2);
+    const segment = await startsOf(id, n);
+    near(segment.video, n * 2, 0.05);
+    assert.equal(segment.packets, 2 * 24);
+    const { stdout } = await promisify(execFile)(resolveBin('ffmpeg'), ['-v', 'error', '-copyts', '-i', join(dir, `probe-${id}-${n}.mp4`), '-vf', `select='gte(t,${time})',crop=2:2:160:${y},format=gray`, '-frames:v', '1', '-f', 'rawvideo', '-'], { encoding: 'buffer' });
     return stdout[0]!;
   };
-  const [shown, between, again, above] = [await grey(13.5, 145), await grey(15.5, 145), await grey(17.5, 145), await grey(13.5, 60)];
+  // The stream starts at 12 seconds. The box is shown from 13 to 15 and from 17 to 19 seconds, and not between. Read
+  // where it sits, and above it.
+  const [shown, above, between, again] = [await grey(t.id, 13.5, 145), await grey(t.id, 13.5, 60), await grey(t.id, 15.5, 145), await grey(t.id, 17.5, 145)];
   assert.ok(shown > 200 && again > 200, `the box is white where it is shown: ${shown}, ${again}`);
   assert.ok(between < 90 && above < 90, `and the picture is itself elsewhere: ${between}, ${above}`);
   await call('DELETE', `/api/video/transcodes/${t.id}`, 'ana');
   // A stream that starts while the box is on screen (at 6 seconds, inside 5 to 7) has it from its first frame, as a
   // stream from the start would: the subtitles are read from before the picture.
   const mid = (await begin(f!.id, 'ana', { profile: plays, burnSubtitleStreamIndex: 2, startMs: 7000 })).json() as { id: string };
-  const second = await startsOf(mid.id, 1);
-  near(second.video, 6, 0.05);
-  const at = async (time: number) => (await promisify(execFile)(resolveBin('ffmpeg'), ['-v', 'error', '-copyts', '-i', join(dir, `probe-${mid.id}-1.mp4`), '-vf', `select='gte(t,${time})',crop=2:2:160:145,format=gray`, '-frames:v', '1', '-f', 'rawvideo', '-'], { encoding: 'buffer' })).stdout[0]!;
-  const [first, gone, back] = [await at(6.1), await at(8), await at(9.5)];
+  const [first, gone, back] = [await grey(mid.id, 6.1, 145), await grey(mid.id, 8.1, 145), await grey(mid.id, 9.5, 145)];
   assert.ok(first > 200 && back > 200 && gone < 90, `on screen at the first frame, off at 8 seconds, on again at 9.5: ${first}, ${gone}, ${back}`);
   await call('DELETE', `/api/video/transcodes/${mid.id}`, 'ana');
 });
