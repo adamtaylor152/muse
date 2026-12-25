@@ -53,8 +53,8 @@ const lines = (v: Stream) => {
   const w = v.width ?? 0;
   return w >= 3800 ? '2160p' : w >= 2500 ? '1440p' : w >= 1900 ? '1080p' : w >= 1260 ? '720p' : v.height ? `${v.height}p` : '';
 };
-/** The file Play starts for an episode: the largest, as the server picks it. */
-export const playedFile = (files: FileStreams[] | undefined, unitId: string) =>
+/** The file an episode's row describes: the largest, which Play starts too unless this person is part way through another. */
+export const playedFile = <F extends { unitIds: string[]; size: number | null }>(files: F[] | undefined, unitId: string) =>
   files?.filter((f) => f.unitIds.includes(unitId)).sort((a, b) => (b.size ?? 0) - (a.size ?? 0))[0];
 const length = (ms: number) => (ms < 60000 ? `${Math.max(1, Math.round(ms / 1000))} sec` : `${Math.round(ms / 60000)} min`);
 const left = (ms: number) => {

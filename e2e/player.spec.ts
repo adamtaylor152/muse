@@ -80,7 +80,7 @@ test.beforeAll(async ({ browserName }) => {
   // One film in two sizes: the bigger file is what plays until another is chosen.
   versions = await work('movie', 'Two Sizes');
   copyFileSync(files.film, join(dir, `Two Sizes 180p.${box}`));
-  await db.query(`insert into file (work_id, path, size) values ($1, $2, 5000), ($1, $3, 1000)`, [versions, join(dir, `Two Sizes 180p.${box}`),
+  await db.query(`insert into file (work_id, path, size, facts) values ($1, $2, 5000, '{"resolution":"180p"}'), ($1, $3, 1000, '{"resolution":"90p"}')`, [versions, join(dir, `Two Sizes 180p.${box}`),
     make(`Two Sizes 90p.${box}`, ['-i', files.film, '-vf', 'scale=160:90', ...vp9, '-c:a', 'copy'])]);
   surround = await work('movie', 'Surround Test');
   await add(surround, files.surround);
@@ -343,7 +343,7 @@ test('a file the browser cannot play says why instead of failing', async ({ page
     await playing(page);
     expect(await time(page)).toBeGreaterThan(14);
     await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
-    await page.getByRole('radiogroup', { name: 'Subtitles' }).getByRole('radiogroup', { name: 'Subtitles' }).getByRole('radio', { name: 'Off' }).click();
+    await page.getByRole('radiogroup', { name: 'Subtitles' }).getByRole('radio', { name: 'Off' }).click();
     await expect(drawn).toHaveCount(0);
     return;
   }
@@ -841,9 +841,13 @@ test('another version of a film is chosen in the player, carries on from the sam
   await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
   const choice = page.getByRole('radiogroup', { name: 'Version' });
   await expect(choice.getByRole('radio', { name: /^180p/ })).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('k'); // paused, and it stays so
+  await expect(video(page)).toHaveJSProperty('paused', true);
   await choice.getByRole('radio', { name: /^90p/ }).click();
   await expect.poll(() => video(page).evaluate((v: HTMLVideoElement) => v.videoWidth).catch(() => 0)).toBe(160);
   await expect.poll(() => time(page)).toBeGreaterThan(13);
+  await expect(video(page)).toHaveJSProperty('paused', true);
+  await page.keyboard.press('k');
   await playing(page);
   await page.goto('/#/library');
   await expect(video(page)).toHaveCount(0);

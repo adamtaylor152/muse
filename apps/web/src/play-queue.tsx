@@ -5,6 +5,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { api } from './api.ts';
 import { toast } from './library.ts';
+import { playedFile } from './play-info.tsx';
 import { setSleep } from './play-sleep.ts';
 
 export type QueueItem = { workId: string; unitId?: string | null; title: string; sub?: string | null };
@@ -114,7 +115,11 @@ export function ShuffleShow({ workId, name, season, className }: { workId: strin
     setBusy(true);
     try {
       const { seasons } = await api<{ seasons: { number: number; episodes: { id: string; number: number; title: string | null; hasFile: boolean }[] }[] }>(`/works/${workId}`);
-      const items = shuffled(seasons.filter((s) => (season === undefined ? s.number > 0 : s.number === season)).flatMap((s) => s.episodes.filter((e) => e.hasFile)
+      // A file that holds two episodes is played once, from the first of them.
+      const files = await api<{ fileId: string; unitIds: string[]; size: number | null }[]>(`/works/${workId}/streams`).catch(() => []);
+      const taken = new Set<string>();
+      const again = (id: string) => { const f = playedFile(files, id)?.fileId; if (!f) return false; const had = taken.has(f); taken.add(f); return had; };
+      const items = shuffled(seasons.filter((s) => (season === undefined ? s.number > 0 : s.number === season)).flatMap((s) => s.episodes.filter((e) => e.hasFile && !again(e.id))
         .map((e): QueueItem => ({ workId, unitId: e.id, title: name, sub: `S${s.number} E${e.number}${e.title ? ` ${e.title}` : ''}` }))));
       if (!items.length) return toast('Muse has no file to play for these yet.');
       setQueue({ name: `${name}, shuffled`, items, index: 0 });

@@ -150,7 +150,7 @@ type Chosen = { quality: Quality; audioIdx: number | null; audioConvert: boolean
 function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   const [load, setLoad] = useState<Loaded>({ subs: [], links: [] });
   // Asked for again after it stopped: opened afresh, at the place it had reached.
-  const [again, setAgain] = useState<{ n: number; at?: number; refused?: 'file' | 'streams'; chosen?: Chosen; file?: string }>({ n: 0 });
+  const [again, setAgain] = useState<{ n: number; at?: number; refused?: 'file' | 'streams'; chosen?: Chosen; file?: string; paused?: boolean }>({ n: 0 });
   // The app underneath is out of reach of Tab and screen readers while the player covers it.
   useEffect(() => {
     const app = document.getElementById('root');
@@ -216,7 +216,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   return <Stage target={target as Target & { file: NonNullable<Target['file']> }} decision={decision} subs={subs} links={links} onClose={close}
     onSubs={(now) => setLoad((l) => (l.target === target ? { ...l, subs: now } : l))}
     refused={again.refused} chosen={again.chosen} onAgain={(at, refused, chosen) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at, refused, chosen, file: target.file!.id })); }}
-    onVersion={(file, at) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at, file })); }} />;
+    paused={again.paused} onVersion={(file, at, paused) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at, file, paused })); }} />;
 }
 
 /** Why there is nothing to watch, and where else it can be watched. From a queue, the next one in it is a button away. */
@@ -319,7 +319,7 @@ function Seek({ previews, time, duration, buffered, chapters, onSeek }: { previe
 // ---------- The player itself ----------
 type AudioTrackList = { length: number; [i: number]: { enabled: boolean } };
 
-function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgain, onVersion, onSubs }: { onSubs: (subs: Sub[]) => void; onVersion: (fileId: string, atSec: number) => void; refused?: 'file' | 'streams'; chosen?: Chosen; target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void; onAgain: (atSec: number, refused?: 'file' | 'streams', chosen?: Chosen) => void }) {
+function Stage({ target, decision, subs, links, refused, chosen, paused, onClose, onAgain, onVersion, onSubs }: { onSubs: (subs: Sub[]) => void; onVersion: (fileId: string, atSec: number, paused: boolean) => void; paused?: boolean; refused?: 'file' | 'streams'; chosen?: Chosen; target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void; onAgain: (atSec: number, refused?: 'file' | 'streams', chosen?: Chosen) => void }) {
   const navigate = useNavigate();
   const root = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -396,7 +396,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
   // Where the next source starts: at first where this person left off (unless that is the very start or the very end), later where the last one stopped.
   const resumeAt = useRef(start > 5 && (!target.file.durationMs || start < target.file.durationMs / 1000 - 10) ? start : 0);
   const loads = useRef(0);
-  const wasPlaying = useRef(true);
+  const wasPlaying = useRef(!paused);
   const retries = useRef(0);
   const good = useRef<{ quality: Quality; autoKbps: number | null; audioIdx: number | null; audioConvert: boolean; burn: number | null; subId: string | null } | undefined>(undefined);
   // The last stream being let go of: the next one waits for that, so it never finds the server still at its limit.
@@ -727,7 +727,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
           // The film ran out on the device: finished, as when it ends here.
           if (s.duration > 0 && at.current.time >= s.duration - 3) {
             report('stop');
-            follow();
+            followNow.current();
           }
           // Back in this browser where the device left off, paused.
           remote.current = undefined;
@@ -802,12 +802,16 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
       setSleep(undefined);
       setCountdown(null);
       if (remote.current) { if (!remote.current.paused()) remote.current.toggle(); } else video.current?.pause();
+      // Between two sources (the line is down, another quality) there is nothing to pause: it must not start again when it loads.
+      wasPlaying.current = false;
+      at.current.paused = true;
       setNotice('Paused by the sleep timer');
     }, Math.max(0, sleep.at - Date.now()));
     return () => clearTimeout(timer);
   }, [sleep, s.started]);
   // At the end of a title nothing follows by itself, and the timer has done its work.
-  const follow = () => { if (sleepAtEnd) { setSleep(undefined); setNotice('Stopped by the sleep timer'); } else if (next && autoNext) setCountdown(UP_NEXT_SEC); };
+  const followNow = useRef(() => {}); // (the cast device calls back long after the render that started it)
+  const follow = followNow.current = () => { if (sleepAtEnd) { setSleep(undefined); setNotice('Stopped by the sleep timer'); } else if (next && autoNext) setCountdown(UP_NEXT_SEC); };
   const next = place >= 0 ? (queued ? { label: queueLabel(queued) } : null) : target.next ? { label: episodeLabel(target.next) } : null;
   const goNext = useCallback(() => {
     if (place >= 0) jumpTo(place + 1);
@@ -993,7 +997,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
     const el = e.target as HTMLElement | null;
     const input = el?.tagName === 'INPUT' ? (el as HTMLInputElement).type : el?.tagName === 'SELECT' || el?.tagName === 'TEXTAREA' ? 'text' : null;
     // Typing belongs to a text field; a slider keeps its arrows and a checkbox its space, and the rest still work.
-    if (input && !['range', 'checkbox'].includes(input)) return;
+    if (input && !['range', 'checkbox'].includes(input) && !(el?.tagName === 'SELECT' && e.key === 'Escape')) return;
     if (input === 'range' && e.key.startsWith('Arrow')) return;
     if (input === 'checkbox' && e.key === ' ') return;
     if (el?.closest('[role="slider"]') && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
@@ -1044,7 +1048,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
     }
     if (first && resumeAt.current > 0) setNotice(`Resumed at ${clock(resumeAt.current)}`);
     // A browser may refuse to start without a click: the play button is there. A change of quality while paused stays paused.
-    if (first || wasPlaying.current) void v.play().catch(() => undefined);
+    if ((first && !paused) || wasPlaying.current) void v.play().catch(() => undefined);
     sync();
   };
 
@@ -1274,7 +1278,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
           {target.versions && !casting && <section role="radiogroup" aria-labelledby="pl-menu-version">
             <h2 id="pl-menu-version">Version</h2>
             {target.versions.map((v) => (
-              <button key={v.fileId} type="button" role="radio" aria-checked={v.fileId === target.file.id} onClick={() => { if (v.fileId !== target.file.id) onVersion(v.fileId, loads.current > 0 ? at.current.time : resumeAt.current); }}>
+              <button key={v.fileId} type="button" role="radio" aria-checked={v.fileId === target.file.id} onClick={() => { if (v.fileId !== target.file.id) onVersion(v.fileId, loads.current > 0 ? at.current.time : resumeAt.current, loads.current > 0 && at.current.paused); }}>
                 <i>{v.fileId === target.file.id && I.check}</i><span>{v.label}</span><small>{bytes(v.size)}</small>
               </button>
             ))}
@@ -1285,7 +1289,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
               <button type="button" role="radio" aria-checked={!sleep} onClick={() => setSleep(undefined)}>Off</button>
               {SLEEP_MINUTES.map((m) => <button key={m} type="button" role="radio" aria-checked={sleep?.minutes === m} aria-label={`${m} minutes`} onClick={() => setSleep(m)}>{m}</button>)}
             </div>
-            <button type="button" role="radio" aria-checked={sleepAtEnd} onClick={() => setSleep(null)}><i>{sleepAtEnd && I.check}</i><span>At the end of this {target.unit ? 'episode' : target.extra ? 'video' : 'film'}</span></button>
+            <button type="button" role="radio" aria-checked={sleepAtEnd} onClick={() => { setSleep(null); setCountdown(null); }}><i>{sleepAtEnd && I.check}</i><span>At the end of this {target.unit ? 'episode' : target.extra ? 'video' : 'film'}</span></button>
             <p className="pl-menu-note" role="status">{sleep?.at ? `Pauses at ${new Date(sleep.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.` : 'Minutes until it pauses.'}</p>
           </section>
           <section>

@@ -2,6 +2,7 @@
 // saved beside the video for everyone, so, as there, only admins are offered it.
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
+import { toast } from './library.ts';
 import { LANG_OPTIONS, PROVIDER_LABELS, type SubCandidate } from './subtitles-panel.tsx';
 
 type Unit = { season: number; episode: number } | null;
@@ -15,8 +16,11 @@ export function FindSubtitles({ workId, fileId, unit, language, onSaved }: { wor
   /** There is a file for this language already: asked about before it is replaced. */
   const [replace, setReplace] = useState<SubCandidate>();
   const select = useRef<HTMLSelectElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(false);
   const asked = useRef(0); // an answer to an earlier question, or to a menu that has closed, changes nothing
-  useEffect(() => { if (open) select.current?.focus(); }, [open]);
+  // The keyboard stays here when what it was on goes away.
+  useEffect(() => { if (open) select.current?.focus(); else if (wasOpen.current) opener.current?.focus(); wasOpen.current = open; }, [open]);
   useEffect(() => () => { asked.current = -1; }, []);
 
   const search = async (code: string) => {
@@ -33,6 +37,7 @@ export function FindSubtitles({ workId, fileId, unit, language, onSaved }: { wor
   };
   const save = async (c: SubCandidate, force = false) => {
     const n = ++asked.current;
+    if (force) select.current?.focus();
     setReplace(undefined); setSaid(''); setBusy('Downloading…');
     try {
       const code = c.language || lang;
@@ -41,14 +46,14 @@ export function FindSubtitles({ workId, fileId, unit, language, onSaved }: { wor
       if (asked.current !== n) return;
       setFound(undefined); setOpen(false);
     } catch (e) {
-      if (asked.current !== n) return;
+      if (asked.current !== n) { toast(`The subtitles were not saved. ${(e as Error).message}`); return; } // the menu has closed
       if (e instanceof ApiError && e.status === 409) setReplace(c);
       else setSaid((e as Error).message);
     }
     if (asked.current === n) setBusy('');
   };
 
-  if (!open) return <button type="button" onClick={() => { setOpen(true); void search(lang); }}><i /><span>Find subtitles online</span></button>;
+  if (!open) return <button type="button" ref={opener} onClick={() => { setOpen(true); void search(lang); }}><i /><span>Find subtitles online</span></button>;
   return (
     <div className="pl-find" role="group" aria-label="Find subtitles online">
       <p>
@@ -62,7 +67,7 @@ export function FindSubtitles({ workId, fileId, unit, language, onSaved }: { wor
         <div className="pl-find-replace" role="alert">
           <span>This video already has a subtitle file in that language. The old one is kept as a backup.</span>
           <button type="button" onClick={() => void save(replace, true)}>Replace it</button>
-          <button type="button" onClick={() => setReplace(undefined)}>Keep it</button>
+          <button type="button" onClick={() => { setReplace(undefined); select.current?.focus(); }}>Keep it</button>
         </div>
       )}
       <p className="pl-find-said" role="status">{busy || said}</p>
