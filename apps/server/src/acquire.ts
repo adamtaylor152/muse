@@ -4037,7 +4037,7 @@ const sessionsByServer = new Map<string, { state?: string; local?: boolean }[]>(
 const heardAt = new Map<string, number>();
 /** Whether someone is watching on a connected server. One not heard from for three minutes (it is asked every half minute) is off or out of reach, and counts for nothing. */
 export const streamingElsewhere = (now = Date.now()) =>
-  [...sessionsByServer].some(([id, sessions]) => now - (heardAt.get(id) ?? 0) < 3 * 60_000 && sessions.some((s) => s.state !== 'paused'));
+  [...sessionsByServer].some(([id, sessions]) => id !== 'muse' && now - (heardAt.get(id) ?? 0) < 3 * 60_000 && sessions.some((s) => s.state !== 'paused'));
 
 /** Applies or releases speed throttling across every enabled download client that supports it. */
 export async function applyDownloadThrottle(
