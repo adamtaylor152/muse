@@ -2,11 +2,12 @@ import { useId, useState } from 'react';
 import { api, useApi } from '../api.ts';
 import { reloadLibrary, toast } from '../library.ts';
 import { useFocusBack } from '../ui.tsx';
-import { Empty, Form, LoadError, Panel, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
+import { Empty, Form, LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
 
 // ---------- Libraries: named groups of folders of one kind ----------
 type Kind = 'movie' | 'series' | 'music';
-type Library = { id: string; name: string; kind: Kind; isDefault: boolean; works: number; folders?: { id: string; path: string }[] };
+type Options = { showOnHome?: boolean; showInSearch?: boolean; scan?: 'live' | 'periodic' | 'manual' };
+type Library = { id: string; name: string; kind: Kind; isDefault: boolean; works: number; options?: Options; folders?: { id: string; path: string }[] };
 const KINDS: [Kind, string][] = [['movie', 'Movies'], ['series', 'TV shows'], ['music', 'Music']];
 const NOUN: Record<Kind, string> = { movie: 'movies', series: 'TV shows', music: 'music' };
 const count = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
@@ -50,6 +51,43 @@ function FolderLine({ folder, library, others, done }: { folder: { id: string; p
   );
 }
 
+const SCAN: [NonNullable<Options['scan']>, string][] = [['live', 'As soon as files change'], ['periodic', 'Only with the regular scan'], ['manual', 'Only when I scan it']];
+
+/** How one library behaves. Each choice is saved as it is made. */
+function LibraryOptions({ library, done }: { library: Library; done: () => void }) {
+  const options = library.options ?? {};
+  const [busy, setBusy] = useState(false);
+  const save = async (change: Options, said: string) => {
+    // The whole object is replaced, so send what is there now; a value from before these were checked is left behind.
+    const { showOnHome, showInSearch, scan, ...rest } = options;
+    const kept = { ...(typeof showOnHome === 'boolean' && { showOnHome }), ...(typeof showInSearch === 'boolean' && { showInSearch }), ...(SCAN.some(([v]) => v === scan) && { scan }) };
+    setBusy(true);
+    try {
+      await api(`/libraries/${library.id}`, { method: 'PATCH', json: { options: { ...rest, ...kept, ...change } } });
+      toast(said);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+      done();
+    }
+  };
+  return (
+    <div className="settings-list">
+      <SettingSwitch label="Show on Home" hint="Its titles appear in Recently added, in the Films and Shows rows and among suggestions. What someone is part way through, episodes coming up and collections stay on Home either way."
+        checked={options.showOnHome !== false} disabled={busy} onChange={(on) => void save({ showOnHome: on }, on ? `${library.name} is on Home.` : `${library.name} is off Home.`)} />
+      <SettingSwitch label="Show in search" hint="When off, the search box and Muse’s own apps leave its titles out. They are still there when you browse the library. To keep someone out of a library altogether, set what they can see under People."
+        checked={options.showInSearch !== false} disabled={busy} onChange={(on) => void save({ showInSearch: on }, on ? `${library.name} is in search.` : `${library.name} is left out of search.`)} />
+      <SettingRow label="Look for new files" hint="The regular scan is under Health and tasks. Scanning by hand always works, whatever is chosen here."
+        control={(ids) => (
+          <select {...ids} value={options.scan ?? 'live'} disabled={busy} onChange={(e) => void save({ scan: e.target.value as Options['scan'] }, { live: `${library.name} is scanned as soon as files change.`, periodic: `${library.name} is scanned with the regular scan only.`, manual: `${library.name} is scanned only when you scan it.` }[e.target.value as NonNullable<Options['scan']>])}>
+            {SCAN.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+          </select>
+        )} />
+    </div>
+  );
+}
+
 export function Libraries() {
   const { data, error, reload } = useApi<Library[]>('/libraries', ['activity']);
   // Titles with no folder belong to no library; the count comes from the same filter the library pages use.
@@ -59,11 +97,11 @@ export function Libraries() {
   const music = useApi<{ total: number }>(noFolder('music'), ['activity']);
   const loose = [{ label: 'Movies', href: '#/movies', n: movies.data?.total ?? 0 }, { label: 'TV', href: '#/tv', n: shows.data?.total ?? 0 }, { label: 'Music', href: '#/music', n: music.data?.total ?? 0 }].filter((x) => x.n > 0);
   const looseTotal = loose.reduce((n, x) => n + x.n, 0);
-  const [open, setOpen] = useState<{ form: 'new' } | { form: 'rename' | 'folder'; id: string }>();
+  const [open, setOpen] = useState<{ form: 'new' } | { form: 'rename' | 'folder' | 'options'; id: string }>();
   useFocusBack(open ? `${open.form}:${'id' in open ? open.id : ''}` : false);
   const refresh = () => { reload(); void reloadLibrary(); };
   const done = () => { setOpen(undefined); refresh(); };
-  const toggle = (form: 'rename' | 'folder', id: string) => setOpen(open && open.form === form && open.id === id ? undefined : { form, id });
+  const toggle = (form: 'rename' | 'folder' | 'options', id: string) => setOpen(open && open.form === form && open.id === id ? undefined : { form, id });
 
   const remove = async (l: Library) => {
     if (!confirm(`Remove the library “${l.name}”? Its titles and files are not touched.`)) return;
@@ -117,10 +155,12 @@ export function Libraries() {
                         <small className="muted">
                           {count(l.works, 'title', 'titles')} in {count(folders.length, 'folder', 'folders')}
                           {l.isDefault && '. Folders added without choosing a library go here.'}
+                          {(l.options?.showOnHome === false || l.options?.showInSearch === false) && `${l.isDefault ? '' : '.'} Left out of ${[l.options.showOnHome === false && 'Home', l.options.showInSearch === false && 'search'].filter(Boolean).join(' and ')}.`}
                         </small>
                       </div>
                       <div className="row-actions">
                         <button className="pill pill-glass pill-sm" aria-expanded={open?.form === 'folder' && open.id === l.id} onClick={() => toggle('folder', l.id)}>Add a folder</button>
+                        <button className="pill pill-glass pill-sm" aria-expanded={open?.form === 'options' && open.id === l.id} onClick={() => toggle('options', l.id)}>Options</button>
                         <button className="pill pill-glass pill-sm" aria-expanded={open?.form === 'rename' && open.id === l.id} onClick={() => toggle('rename', l.id)}>Rename</button>
                         {/* The server refuses to remove a library that still has folders, so say so instead of offering it. */}
                         {folders.length === 0 && <button className="pill pill-glass pill-sm pill-danger" onClick={() => void remove(l)}>Remove</button>}
@@ -135,7 +175,7 @@ export function Libraries() {
                       {folders.length > 0 && !l.isDefault && <p className="settings-note library-wide">To remove this library, move its folders to another one first.</p>}
                       {open && open.form !== 'new' && open.id === l.id && (
                         <div className="settings-subcard library-wide">
-                          {open.form === 'rename' ? (
+                          {open.form === 'options' ? <LibraryOptions key={l.id} library={l} done={refresh} /> : open.form === 'rename' ? (
                             <Form
                               key="rename"
                               submit="Rename"

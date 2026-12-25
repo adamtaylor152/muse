@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { visibleWorks, withinScope, type Scope } from './access.ts';
+import { shownOn, visibleWorks, withinScope, type Scope } from './access.ts';
 import { cachedJson, type Aggregator, type MuseEntityRecord } from '@muse/cache';
 import { detectRedirect, episodeOrderings, isTmdbNotFoundError, Tvdb, type Tmdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
@@ -269,6 +269,8 @@ export type LibraryQuery = {
   type: 'movie' | 'tv' | 'music'; kind?: 'artist' | 'album' | 'track'; q?: string; status?: 'available' | 'wanted' | 'skipped'; decade?: number; genre?: string; tag?: string; monitored?: boolean;
   targetId?: string; rootFolderId?: string;
   sort?: 'added' | 'title' | 'year' | 'size'; dir?: 'asc' | 'desc'; offset?: number; limit?: number;
+  /** Leaves out libraries an admin keeps off Home, or out of search. */
+  shown?: 'home' | 'search';
 };
 
 const SORTS = { added: 'added_at', title: 'lower(title)', year: 'year', size: 'size' } as const;
@@ -302,6 +304,7 @@ function buildLibraryFilter(q: LibraryQuery, allowed: Allowed) {
     else where.push('false');
   }
   if (allowed) where.push(withinAllowed(arg(allowed)));
+  if (q.shown) where.push(shownOn(q.shown));
   const isArtist = q.type === 'music' && q.kind !== 'album' && q.kind !== 'track';
   const statusClause = q.status ? `where ${q.status === 'available' ? AVAILABLE : `not ${AVAILABLE} and ${q.status === 'wanted' ? '' : 'not '}monitored`}` : '';
   return { kinds, args, where, isArtist, statusClause };
@@ -333,14 +336,15 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   );
   const byId = new Map((await db.query<Row>(`${SELECT} and w.id = any ($1) and ${withinAllowed('$2')}`, [ids.map((r) => r.id), allowed])).rows.map((r) => [r.id, r]));
   const rows = ids.flatMap((r) => byId.get(r.id) ?? []);
+  const shown = q.shown ? ` and ${shownOn(q.shown)}` : '';
   const { rows: d } = await db.query<{ decade: number }>(
-    `select distinct (year / 10 * 10)::int as decade from work w where added_at is not null and status = 'active' and kind = any ($1) and year is not null and ${withinAllowed('$2')} order by 1 desc`, [kinds, allowed],
+    `select distinct (year / 10 * 10)::int as decade from work w where added_at is not null and status = 'active' and kind = any ($1) and year is not null and ${withinAllowed('$2')}${shown} order by 1 desc`, [kinds, allowed],
   );
   const { rows: g } = await db.query<{ genre: string }>(
-    `select distinct unnest(genres) as genre from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')} order by 1`, [kinds, allowed],
+    `select distinct unnest(genres) as genre from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')}${shown} order by 1`, [kinds, allowed],
   );
   const { rows: tg } = await db.query<{ tag: string }>(
-    `select distinct unnest(tags) as tag from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')} order by 1`, [kinds, allowed],
+    `select distinct unnest(tags) as tag from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')}${shown} order by 1`, [kinds, allowed],
   );
   // ponytail: an offset past the end reports total 0; clients only page forward from 0.
   return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade), genres: g.map((r) => r.genre), tags: tg.map((r) => r.tag) };
@@ -431,8 +435,9 @@ export async function libraryLookup(db: Db, keys: string[], allowed: Allowed = n
 }
 
 /** Quick search over the whole library (exact MuseID, exact title, then starts-with, then contains); without a query, the latest added. */
-export async function librarySearch(db: Db, q: string | undefined, limit: number, allowed: Allowed = null) {
+export async function librarySearch(db: Db, q: string | undefined, limit: number, allowed: Allowed = null, shown?: LibraryQuery['shown']) {
   const text = q?.trim().toLowerCase();
+  const only = shown ? ` and ${shownOn(shown)}` : '';
   const { rows } = text
     ? await db.query<{ id: string }>(
         `select id from work w
@@ -442,7 +447,7 @@ export async function librarySearch(db: Db, q: string | undefined, limit: number
              or lower(coalesce(w.muse_id, '')) = $1
              or exists (select 1 from external_id me where me.work_id = w.id and me.provider = 'muse' and lower(me.value) = $1)
            )
-           and ${withinAllowed('$3')}
+           and ${withinAllowed('$3')}${only}
          order by case
            when lower(coalesce(w.muse_id, '')) = $1 then 0
            when lower(title) = $1 then 1
@@ -451,7 +456,7 @@ export async function librarySearch(db: Db, q: string | undefined, limit: number
          end, added_at desc limit $2`,
         [text, limit, allowed, likePattern(text)],
       )
-    : await db.query<{ id: string }>(`select id from work w where added_at is not null and status = 'active' and kind <> 'album' and ${withinAllowed('$2')} order by added_at desc limit $1`, [limit, allowed]);
+    : await db.query<{ id: string }>(`select id from work w where added_at is not null and status = 'active' and kind <> 'album' and ${withinAllowed('$2')}${only} order by added_at desc limit $1`, [limit, allowed]);
   const entries = await entriesFor(db, rows.map((r) => r.id), allowed);
   return rows.flatMap((r) => entries.get(r.id) ?? []);
 }

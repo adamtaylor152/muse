@@ -18,7 +18,8 @@ export type Library = {
 
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 const nameProp = { type: 'string', minLength: 1, maxLength: 120, pattern: '\\S' } as const;
-const optionsProp = { type: 'object' } as const;
+/** What Muse reads. Other keys are stored and left alone. (`enum`, as a `boolean` would quietly turn null into false.) */
+const optionsProp = { type: 'object', properties: { showOnHome: { enum: [true, false] }, showInSearch: { enum: [true, false] }, scan: { enum: ['live', 'periodic', 'manual'] } } } as const;
 const MAX_OPTIONS_BYTES = 16 * 1024;
 const optionsTooBig = (o?: Record<string, unknown>) => o !== undefined && Buffer.byteLength(JSON.stringify(o)) > MAX_OPTIONS_BYTES;
 
@@ -96,6 +97,7 @@ export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
         [req.params.id, req.body.name?.trim() ?? null, req.body.options ? JSON.stringify(req.body.options) : null],
       );
       if (!r.rowCount) return reply.code(404).send({ error: 'Library not found' });
+      if (req.body.options) (app as FastifyInstance & { watchRoots?: () => void }).watchRoots?.();
       const [library] = await listLibraries(db, { id: req.params.id, admin: true });
       return library ?? reply.code(404).send({ error: 'Library not found' }); // deleted in between
     } catch (err) {
@@ -124,6 +126,7 @@ export function libraryRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
         `update root_folder set library_id = $2 where id = $1 returning id, path, kind, library_id as "libraryId"`,
         [req.params.id, req.body.libraryId],
       );
+      if (row) (app as FastifyInstance & { watchRoots?: () => void }).watchRoots?.(); // its new library may be scanned another way
       return row ?? reply.code(404).send({ error: 'Folder not found' });
     } catch (err) {
       if (pgCode(err) === '23503') return libraryMismatch(db, req.body.libraryId, reply);

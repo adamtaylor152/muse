@@ -468,7 +468,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     let live = true;
     const ctrl = new AbortController();
     const t = setTimeout(() => {
-      api<Entry[]>(`/library/search?q=${encodeURIComponent(term)}&limit=8`, { signal: ctrl.signal })
+      api<Entry[]>(`/library/search?shown=search&q=${encodeURIComponent(term)}&limit=8`, { signal: ctrl.signal })
         .then((list) => { remember(list); if (live) setMine(list.map(entryToItem)); })
         .catch(() => live && setMine([]));
     }, 120);

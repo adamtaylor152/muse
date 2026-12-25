@@ -5,7 +5,7 @@ import { cachedJson } from '@muse/cache';
 import type { Tmdb } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { scopeFor, visibleWorks, withinScope } from './access.ts';
+import { scopeFor, shownOn, visibleWorks, withinScope } from './access.ts';
 import { metadataCooldownRemainingMs, publish } from './jobs.ts';
 import { playUrlFor } from './routes-mediaserver.ts';
 import { allowedRatings, capTop, certification, withinCap } from './routes-people.ts';
@@ -160,7 +160,7 @@ export function discoveryPersonalRoutes(app: FastifyInstance, { db, tmdb }: { db
        left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
        left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
        where w.added_at is not null and w.status = 'active' and w.kind in ('movie', 'series')
-         and exists (select 1 from file f where f.work_id = w.id)
+         and exists (select 1 from file f where f.work_id = w.id) and ${shownOn('home')}
          and not (w.id = any ($2::uuid[]))
          and ($1::text[] is null or coalesce(tmdb_certification(s.payload), w.metadata->>'certification') = any ($1::text[]))
        limit 250`,
