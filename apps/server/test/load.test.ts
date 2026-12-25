@@ -1,15 +1,18 @@
 // Load: many people browsing and direct playing at once, with as many conversions as the server allows, round after
 // round over real HTTP. What is measured is whether the server gives back what it took: open files, ffmpeg processes,
 // folders of segments, and memory that does not climb from one round to the next. Response times are printed.
-// MUSE_LOAD_ROUNDS=30 for a longer run than the suite's; run node with --expose-gc for memory figures after a collection.
+// MUSE_LOAD_ROUNDS=30 for a longer run than the suite's.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { promisify } from 'node:util';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
@@ -35,13 +38,15 @@ let direct: { id: string; size: number };
 let converted: string;
 let titles: string[];
 const cookies: string[] = [];
+const open = new Set<Socket>();
 
 const ffmpegs = async () => (await run('ps', ['-axo', 'pid=,command='])).stdout.split('\n').filter((l) => /ffmpeg/.test(l) && l.includes(dir)).length;
-const settled = async (ok: () => Promise<boolean>) => { for (let i = 0; i < 150 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 200)); return ok(); };
-const gc = (globalThis as { gc?: () => void }).gc;
-/** What the process holds now: open files (and sockets), and memory after a collection where node was started with one to call. */
+const settled = async (ok: () => Promise<boolean>) => { for (let i = 0; i < 60 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 200)); return ok(); };
+setFlagsFromString('--expose-gc');
+const gc = runInNewContext('gc') as () => void;
+/** What the process holds now: open files (and sockets), and memory after a collection. */
 const sample = () => {
-  gc?.();
+  gc();
   const m = process.memoryUsage();
   return { fds: readdirSync('/dev/fd').length, heapMb: Math.round(m.heapUsed / 2 ** 20), rssMb: Math.round(m.rss / 2 ** 20) };
 };
@@ -55,6 +60,7 @@ before(async () => {
   process.env.MUSE_TRICKPLAY = 'off';
   ({ db, drop } = await testDb('load'));
   app = buildApp({ db });
+  app.server.on('connection', (s: Socket) => { open.add(s); s.once('close', () => open.delete(s)); });
   base = await app.listen({ port: 0, host: '127.0.0.1' });
   const lavfi = (size: string, seconds: number) => ['-v', 'error', '-f', 'lavfi', '-i', `testsrc2=size=${size}:rate=24:duration=${seconds}`, '-f', 'lavfi', '-i', `sine=frequency=440:duration=${seconds}`];
   // One a browser plays as it is (tens of megabytes, so a range is real reading), one that has to be converted.
@@ -156,37 +162,36 @@ test('load: browsing, direct play ranges and conversions at the limit, round aft
   ]);
 
   await round(); // the first round opens what stays open (database connections, caches)
-  await settled(async () => sample().fds > 0);
-  const samples = [sample()];
-  for (let r = 0; r < ROUNDS; r++) { await round(); samples.push(sample()); }
-  // Every stream stopped, as their sessions ending or the idle clock would stop them.
-  const mine = (await db.query<{ id: string }>(`select id from app_user`)).rows;
-  assert.ok(mine.length === PEOPLE);
-  for (let who = 0; who < PEOPLE; who++) {
-    const open = (await (await call(who, 'GET', '/api/video/transcodes')).json().catch(() => [])) as { id: string }[];
-    for (const t of Array.isArray(open) ? open : []) await call(who, 'DELETE', `/api/video/transcodes/${t.id}`);
-  }
+  // Measured with the connections clients keep for their next request closed. One that asked for something and is still
+  // there after that is held by the server. (The test's client also opens a few it then never uses: those are let go.)
+  const quiet = async () => {
+    const used = () => [...open].filter((s) => s.bytesRead > 0).length;
+    assert.ok(await settled(async () => { app.server.closeIdleConnections(); return used() === 0; }), `${used()} connections are held`);
+    for (const s of open) s.destroy();
+    await settled(async () => open.size === 0);
+    return sample();
+  };
+  const first = await quiet();
+  for (let r = 0; r < ROUNDS; r++) await round();
+  const last = await quiet();
   const report = {
     rounds: ROUNDS + 1, ...seen,
     ms: Object.fromEntries(Object.entries(times).map(([k, v]) => [k, { p50: centile(v, 0.5), p95: centile(v, 0.95), max: centile(v, 1) }])),
-    first: samples[0], last: samples.at(-1), collected: !!gc,
+    first, last,
   };
   console.log('load:', JSON.stringify(report));
 
   assert.ok(seen.browses >= BROWSES * ROUNDS && seen.ranges > RANGES * ROUNDS * 0.7 && seen.streams >= SLOTS && seen.busy > 0 && seen.segments > 0, 'the load did real work, at the limit on conversions');
-  // Sockets are kept alive between rounds, so the count moves a little; a file or socket leaked per request would be hundreds.
-  const fds = samples.map((s) => s.fds);
-  assert.ok(Math.max(...fds.slice(1)) <= fds[0]! + 40, `open files climbed: ${fds.join(', ')}`);
-  // Memory, where it could be measured after a collection: the last rounds no higher than the early ones, give or take.
-  if (gc && samples.length >= 4) {
-    const heap = samples.map((s) => s.heapMb);
-    assert.ok(heap.at(-1)! <= Math.max(...heap.slice(0, 2)) + 40, `memory climbed: ${heap.join(', ')} MB`);
-  }
+  // A file or connection leaked by one request in ten would be over a hundred.
+  assert.ok(last.fds <= first.fds + 20, `open files climbed from ${first.fds} to ${last.fds}`);
+  assert.ok(last.heapMb <= first.heapMb + 20, `memory climbed from ${first.heapMb} to ${last.heapMb} MB`);
+  await round(); // and now with players and conversions still going
   // Players that left part way still hold their connections; a stop does not wait for them.
   const closing = performance.now();
   await app.close();
   assert.ok(performance.now() - closing < 7000, `the server took ${Math.round(performance.now() - closing)} ms to stop`);
-  assert.ok(await settled(async () => (await ffmpegs()) === 0), 'no ffmpeg is left running');
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.equal(await ffmpegs(), 0, 'no ffmpeg is left running');
   const left = existsSync(process.env.MUSE_TRANSCODE_DIR!) ? await readdir(process.env.MUSE_TRANSCODE_DIR!) : [];
   assert.deepEqual(left, [], 'no folder of segments is left');
 });

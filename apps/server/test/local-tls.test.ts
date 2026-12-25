@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -132,4 +133,20 @@ test('report → name and certificate from the aggregator; the hand-off code sig
   } finally {
     await app.close();
   }
+});
+
+test('a stop also closes connections that have said nothing yet, or stopped part way through a handshake', async () => {
+  const server = createServer();
+  acceptTlsOnSamePort(server, () => undefined);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address() as AddressInfo;
+  const silent = connect(port, '127.0.0.1');
+  const half = connect(port, '127.0.0.1', () => half.write(Buffer.from([0x16, 3, 1, 2, 0])));
+  for (const s of [silent, half]) s.on('error', () => undefined);
+  await new Promise((r) => setTimeout(r, 200));
+  const started = Date.now();
+  const closed = new Promise((r) => server.close(r));
+  server.closeAllConnections();
+  await closed;
+  assert.ok(Date.now() - started < 2000);
 });
