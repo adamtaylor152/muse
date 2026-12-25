@@ -20,6 +20,9 @@ import {
 import type { MetadataKeys } from './routes-acquire.ts';
 import { unsealRecord } from './secrets.ts';
 
+/** A title's details as an admin set them, in place of the catalogue's (work.metadata.custom). */
+export type CustomDetails = { title?: string; year?: number; overview?: string; poster_path?: string; backdrop_path?: string };
+
 export type TmdbType = 'movie' | 'tv';
 type Db = pg.Pool | pg.ClientBase;
 export type Alias = { provider: string; namespace: string; value: string; status?: 'current' | 'redirected'; redirectTo?: string };
@@ -45,6 +48,8 @@ export type LibraryEntry = {
   overview: string | null;
   posterPath: string | null;
   backdropPath: string | null;
+  /** What an admin typed for this title in place of the catalogue's: each key present is kept through a refresh. */
+  custom?: CustomDetails | null;
   rating?: number | null;
   contentRating?: string | null;
   scores?: LibraryScores | null;
@@ -153,8 +158,10 @@ const SELECT = `
          w.metadata->>'albumMbid' as album_mbid,
          case when coalesce(w.metadata->>'lengthMs', '') ~ '^\\d+$' then (w.metadata->>'lengthMs')::int end as length_ms,
          w.metadata->>'parentWorkId' as parent_work_id,
-         coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
+         w.metadata->'custom' as custom,
+         coalesce(w.metadata->'custom'->>'overview', s.payload->>'overview', w.metadata->>'overview') as overview,
          coalesce(
+           w.metadata->'custom'->>'poster_path',
            s.payload->>'poster_path',
            w.metadata->>'poster_path',
            aa.fallback_cover,
@@ -185,7 +192,7 @@ const SELECT = `
 type Row = {
   id: string; muse_id: string | null; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; root_folder_id: string | null; target_id: string | null; ordering: string; versions: string[]; tags: string[]; tmdb_id: string | null; mbid: string | null;
   artist_name: string | null; album_title: string | null; album_mbid: string | null; length_ms: number | null; parent_work_id: string | null;
-  overview: string | null; poster_path: string | null; backdrop_path: string | null; rating: number | null; content_rating: string | null; scores: LibraryScores | null; size: number; files: number; total: number | null; have: number | null;
+  custom?: CustomDetails | null; overview: string | null; poster_path: string | null; backdrop_path: string | null; rating: number | null; content_rating: string | null; scores: LibraryScores | null; size: number; files: number; total: number | null; have: number | null;
   track_total: number | null; track_have: number | null; album_total: number | null; album_have: number | null;
   resolution: string | null; audio_format: string | null;
 };
@@ -217,6 +224,7 @@ const toEntry = (r: Row): LibraryEntry => {
     // A series is available once every aired, monitored episode has a file; artists, albums, and tracks are available when files exist.
     status: r.files > 0 && (r.total ?? 0) === (r.have ?? 0) ? 'available' : r.monitored ? 'wanted' : 'skipped',
     overview: r.overview,
+    ...(r.custom && Object.keys(r.custom).length ? { custom: r.custom } : {}),
     posterPath: r.poster_path,
     backdropPath: r.backdrop_path,
     ...(rating != null ? { rating } : {}),
@@ -455,9 +463,10 @@ export async function librarySearch(db: Db, q: string | undefined, limit: number
 
 /** Slim list of everything in the library, for status badges and quick search: no overviews, sizes or episodes. */
 export async function libraryIndex(db: Db, allowed: Allowed = null) {
-  const { rows } = await db.query<{ id: string; muse_id: string | null; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; tmdb_id: string | null; poster_path: string | null; available: boolean }>(
-    `select w.id, w.muse_id, w.kind, w.title, w.year, w.monitored, w.added_at, e.value as tmdb_id,
+  const { rows } = await db.query<{ id: string; muse_id: string | null; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; tmdb_id: string | null; poster_path: string | null; available: boolean; custom: CustomDetails | null }>(
+    `select w.id, w.muse_id, w.kind, w.title, w.year, w.monitored, w.added_at, e.value as tmdb_id, nullif(w.metadata->'custom', '{}'::jsonb) as custom,
             coalesce(
+              w.metadata->'custom'->>'poster_path',
               s.payload->>'poster_path',
               w.metadata->>'poster_path',
               case when w.kind = 'album' and mb.value is not null then 'https://coverartarchive.org/release-group/' || mb.value || '/front-500' end
@@ -482,6 +491,7 @@ export async function libraryIndex(db: Db, allowed: Allowed = null) {
     monitored: r.monitored,
     addedAt: r.added_at.toISOString(),
     posterPath: r.poster_path,
+    ...(r.custom ? { custom: r.custom } : {}),
     status: r.available ? ('available' as const) : r.monitored ? ('wanted' as const) : ('skipped' as const),
   }));
 }
@@ -1783,9 +1793,9 @@ export async function hydratePageArtwork(
     rating: number | null; content_rating: string | null; scores: LibraryScores | null;
   }>(
     `select w.id, w.muse_id,
-            coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
-            coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
-            coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
+            coalesce(w.metadata->'custom'->>'poster_path', s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
+            coalesce(w.metadata->'custom'->>'backdrop_path', s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
+            coalesce(w.metadata->'custom'->>'overview', s.payload->>'overview', w.metadata->>'overview') as overview,
             e.value as tmdb_id,
             coalesce(nullif(s.payload->>'vote_average', '')::float8, nullif(w.metadata->>'vote_average', '')::float8) as rating,
             coalesce(tmdb_certification(s.payload), nullif(w.metadata->>'certification', '')) as content_rating,

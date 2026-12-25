@@ -25,9 +25,9 @@ type CardRow = {
 // A film or show with its artwork and, for a film, where this person is in it. `$1` is the scope, `$2` the person.
 const CARDS = `
   select w.id, w.kind, w.title, w.year, w.added_at as "addedAt",
-         coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster,
-         coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop,
-         coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
+         coalesce(w.metadata->'custom'->>'poster_path', s.payload->>'poster_path', w.metadata->>'poster_path') as poster,
+         coalesce(w.metadata->'custom'->>'backdrop_path', s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop,
+         coalesce(w.metadata->'custom'->>'overview', s.payload->>'overview', w.metadata->>'overview') as overview,
          coalesce(tmdb_certification(s.payload), nullif(w.metadata->>'certification', '')) as rating,
          case when s.payload->>'runtime' ~ '^[0-9]+$' then (s.payload->>'runtime')::int end as runtime,
          (select array_agg(g->>'name') from jsonb_array_elements(case when jsonb_typeof(s.payload->'genres') = 'array' then s.payload->'genres' else '[]' end) g where g->>'name' is not null) as genres,

@@ -1,4 +1,5 @@
 import { constants as fsConstants } from 'node:fs';
+import { moveRefused } from './folder-import.ts';
 import { copyFile, link, lstat, mkdir, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import type { Aggregator } from '@muse/cache';
@@ -12,7 +13,7 @@ import { findDuplicates, removeDuplicates } from './cleanup.ts';
 import { dispatchAutomationHooks } from './hooks.ts';
 import { enqueue, events, logActivity, publish, resolve, type AttentionAction } from './jobs.ts';
 import { libraryMismatch } from './libraries.ts';
-import { entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, removeFromLibrary, runMuseIdLinkTick, upsertWork, claimFolder } from './library.ts';
+import { type CustomDetails, entryById, getMuseIdLinkState, hydratePageArtwork, hydrateSeriesEpisodes, linkLibraryMuseIds, museIdCoverageStats, refreshMetadata, removeFromLibrary, runMuseIdLinkTick, upsertWork, claimFolder } from './library.ts';
 import { ffprobeAvailable, mediaInfoPatch } from './mediainfo.ts';
 import { probeFileStreams } from './streams.ts';
 import { exportLibraryNfoSidecars, writeWorkNfoSidecars } from './nfo.ts';
@@ -358,7 +359,7 @@ export function coreRoutes(
     const canManageIssues = can(req.user, 'manage_issues');
     const uid = req.user?.id ?? null;
     const [files, units, activity, requests, issues, origLang, workMeta, extIds] = await Promise.all([
-      db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
+      db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt", extra from file where work_id = $1 order by path`, [id]),
       db.query(
         `select u.id, u.parent_id as "parentId", u.muse_id as "museId", u.kind, u.title, u.air_date as "airDate", u.numbering, u.monitored, u.status,
                 u.metadata->>'poster' as poster, u.metadata->>'still' as still, u.metadata->>'overview' as overview, (u.metadata->>'runtime')::int as runtime,
@@ -467,14 +468,32 @@ export function coreRoutes(
     return { entry, externalIds, files: visibleFiles, seasons, tracks, music, activity: activity.rows, requests: requests.rows, issues: issues.rows, upgradeStatus };
   });
 
-  app.patch<{ Params: { id: string }; Body: { monitored?: boolean; targetId?: string | null; ordering?: 'aired' | 'dvd' | 'absolute'; versions?: string[]; tags?: string[] } }>('/api/works/:id', {
+  app.patch<{ Params: { id: string }; Body: { monitored?: boolean; targetId?: string | null; ordering?: 'aired' | 'dvd' | 'absolute'; versions?: string[]; tags?: string[]; custom?: { [K in keyof CustomDetails]?: CustomDetails[K] | null } } }>('/api/works/:id', {
     schema: { params: uuidParam, body: { type: 'object', additionalProperties: false, properties: {
       monitored: { type: 'boolean' }, targetId: { type: ['string', 'null'], format: 'uuid' }, ordering: { enum: ['aired', 'dvd', 'absolute'] },
       versions: { type: 'array', maxItems: 4, uniqueItems: true, items: { type: 'string', format: 'uuid' } },
       tags: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 40 } },
+      // The admin's own details for a film or show. A value sets and locks that field; null unlocks it, and the next refresh brings the catalogue's back.
+      custom: { type: 'object', additionalProperties: false, minProperties: 1, properties: {
+        title: { type: ['string', 'null'], minLength: 1, maxLength: 300, pattern: '\\S' }, year: { type: ['integer', 'null'], minimum: 1870, maximum: 2200 },
+        overview: { type: ['string', 'null'], minLength: 1, maxLength: 4000, pattern: '\\S' },
+        poster_path: { type: ['string', 'null'], pattern: '^/[A-Za-z0-9_.-]+\\.(jpg|png|webp)$' }, backdrop_path: { type: ['string', 'null'], pattern: '^/[A-Za-z0-9_.-]+\\.(jpg|png|webp)$' },
+      } },
     } } },
   }, async (req, reply) => {
-    const { monitored, targetId, ordering, versions, tags } = req.body;
+    const { monitored, targetId, ordering, versions, tags, custom } = req.body;
+    if (custom) {
+      if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can edit a title’s details' });
+      if (!Object.keys(custom).length) return reply.code(400).send({ error: 'Nothing to change' }); // unknown fields are dropped before this runs
+      const set = Object.fromEntries(Object.entries(custom).filter(([, v]) => v !== null).map(([k, v]) => [k, typeof v === 'string' ? v.trim() : v]));
+      // Films and shows only: music has its own cover and edition choices. The trigger work_keep_custom puts a typed
+      // title and year on the row in this same write.
+      const r = await db.query(
+        `update work set metadata = jsonb_set(metadata, '{custom}', (coalesce(metadata->'custom', '{}'::jsonb) - $2::text[]) || $3::jsonb), updated_at = now()
+         where id = $1 and kind in ('movie', 'series')`, [req.params.id, Object.keys(custom), set]);
+      if (!r.rowCount) return reply.code(400).send({ error: 'Details can be edited for films and shows' });
+      publish('library', { workId: req.params.id });
+    }
     if (versions) {
       if (versions.length) {
         const { rows: [wk] } = await db.query<{ kind: string }>(`select kind from work where id = $1`, [req.params.id]);
@@ -1143,6 +1162,30 @@ export function coreRoutes(
   });
 
   /** Manual match: point a file at episodes or tracks by hand. Kept on later scans. */
+  /**
+   * A file that was filed under the wrong title goes to the right one: it is moved into that title's folder and named
+   * like its other files, by the same import that brings in loose files. ponytail: the old title forgets the file at
+   * once; if the move fails the file is still on disk and the next scan of its folder finds it again.
+   */
+  app.post<{ Params: { id: string }; Body: { workId: string; season?: number; episodes?: number[] } }>('/api/files/:id/move', {
+    schema: { params: uuidParam, body: { type: 'object', required: ['workId'], additionalProperties: false, properties: {
+      workId: { type: 'string', format: 'uuid' }, season: { type: 'integer', minimum: 0 }, episodes: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'integer', minimum: 0 } },
+    } } },
+  }, async (req, reply) => {
+    if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can move a file to another title' });
+    const { rows: [f] } = await db.query<{ work_id: string; path: string; extra: string | null; facts: Parameters<typeof moveRefused>[1]['facts'] }>(`select work_id, path, extra, facts from file where id = $1`, [req.params.id]);
+    if (!f) return reply.code(404).send({ error: 'File not found' });
+    if (f.extra) return reply.code(400).send({ error: 'A trailer or other extra belongs to the folder it is in. Move it into the other title’s folder and scan the library' });
+    const { rows: [to] } = await db.query<{ title: string; kind: string }>(`select title, kind from work where id = $1 and status = 'active' and kind in ('movie', 'series')`, [req.body.workId]);
+    if (!to || req.body.workId === f.work_id) return reply.code(400).send({ error: 'Choose another film or show in the library' });
+    if (to.kind === 'series' && !req.body.episodes?.length) return reply.code(400).send({ error: 'Say which season and episode this file is' });
+    const item = { fileId: req.params.id, path: f.path, workId: req.body.workId, ...(to.kind === 'series' ? { season: req.body.season ?? 1, episodes: req.body.episodes } : {}) };
+    const no = await moveRefused(db, { ...item, facts: f.facts });
+    if (no) return reply.code(409).send({ error: no });
+    await enqueue(db, 'import-files', { items: [item], mode: 'move' }, { priority: 10, dedupeKey: `move:${req.params.id}` });
+    return reply.code(202).send({ queued: true, title: to.title });
+  });
+
   app.patch<{ Params: { id: string }; Body: { unitIds: string[] } }>('/api/files/:id', {
     schema: { params: uuidParam, body: { type: 'object', required: ['unitIds'], additionalProperties: false, properties: { unitIds: { type: 'array', items: { type: 'string', format: 'uuid' } } } } },
   }, async (req, reply) => {
