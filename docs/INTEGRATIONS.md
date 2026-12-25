@@ -157,9 +157,12 @@ Settings → Move from another app checks a connected server first and shows wha
 | People | Plex: the people the owner's account shares with and Home users. Jellyfin and Emby: the server's users | A MUSE person linked to that account, or a link on the person who is already there (same email for Plex, same username for Jellyfin and Emby) |
 | Watched and resume points | Play history; Jellyfin and Emby played and resume state | Plays in MUSE's history, watched marks and resume points for linked people |
 | Collections | Plex collections per section; Jellyfin and Emby box sets | A MUSE collection holding the titles MUSE has matched. Once brought in it is left as it is. |
-| Playlists | Jellyfin and Emby playlists per person | That person's own MUSE playlist. Plex playlists are not read. |
+| Ratings and favourites | Plex star ratings of films and shows; Jellyfin and Emby favourites (each counts as 9 out of 10, as in the sync) | That person's rating in MUSE, where they have not rated or cleared the title there |
+| Playlists | Video playlists per person | That person's own MUSE playlist. Once brought in it is left as it is. |
 
-Not brought in: which libraries each person may see on the other server, ratings and favourites, and Plex playlists.
+Plex shows a person's playlists and ratings only to that person, so those come in for people who have signed in to MUSE with Plex.
+
+Not brought in: which libraries each person may see on the other server. A smart playlist comes in as what it holds at that moment.
 
 ## Sign-in providers
 

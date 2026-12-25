@@ -6,6 +6,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
+import { seal } from '../src/secrets.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -36,6 +37,7 @@ const servers = (films: string) => (async (input: string | URL | Request, init: 
     if (u.pathname === '/Items' && u.searchParams.get('ParentId') === 'box-1') return items([{ Id: 'k-birch' }, { Id: 'k-unmatched' }, { Id: 'k-alder' }]);
     if (u.pathname === '/Items' && u.searchParams.get('ParentId') === 'box-2') return items([{ Id: 'k-alder' }]);
     if (u.pathname === '/Items' && u.searchParams.get('ParentId') === 'box-3') return items([{ Id: 'k-nowhere' }]);
+    if (u.pathname === '/Users/jf-sam/Items' && u.searchParams.get('IsFavorite')) return items([{ Id: 'k-alder', UserData: { IsFavorite: true } }, { Id: 'k-birch', UserData: { IsFavorite: true } }, { Id: 'k-nowhere', UserData: { IsFavorite: true } }]);
     if (u.pathname === '/Users/jf-sam/Items') return items([{ Id: 'pl-1', Name: 'Road trip', Type: 'Playlist' }, { Id: 'pl-2', Name: 'Songs', Type: 'Playlist' }]);
     if (u.pathname.startsWith('/Users/') && u.pathname.endsWith('/Items')) return items([]);
     if (u.pathname === '/Playlists/pl-1/Items') return items([{ Id: 'k-ep', PlaylistItemId: 'a' }, { Id: 'k-alder', PlaylistItemId: 'b' }, { Id: 'k-ep', PlaylistItemId: 'c' }]);
@@ -44,9 +46,15 @@ const servers = (films: string) => (async (input: string | URL | Request, init: 
   if (u.host === 'plex.test') {
     const mc = (o: object) => Response.json({ MediaContainer: o });
     if (u.pathname === '/library/sections') return mc({ Directory: [{ key: '1', title: 'Movies', type: 'movie', Location: [{ path: films }] }] });
+    // Playlists and ratings are the person's own: the server answers by whose token it is.
+    const token = new Headers(init.headers).get('x-plex-token') ?? u.searchParams.get('X-Plex-Token');
+    if (u.pathname === '/playlists') return mc({ Metadata: token === 'sam-here' ? [{ ratingKey: '70', title: 'Rainy days', smart: true }] : [{ ratingKey: '71', title: 'The owner’s' }] });
+    if (u.pathname === '/playlists/70/items') return mc({ Metadata: [{ ratingKey: 'p-cedar' }, { ratingKey: 'p-alder' }] });
+    if (u.pathname === '/library/sections/1/all') return mc({ totalSize: 3, Metadata: [{ ratingKey: 'p-alder', type: 'movie', title: 'Alder', userRating: 4 }, { ratingKey: 'p-cedar', type: 'movie', title: 'Cedar', ...(token === 'sam-here' && { userRating: 7 }) }, { ratingKey: 'p-x', type: 'movie', title: 'X' }] });
     if (u.pathname === '/library/sections/1/collections') return mc({ Metadata: [{ ratingKey: '900', title: 'Tree films', subtype: 'movie', childCount: 2 }] });
     if (u.pathname === '/library/collections/900/children') return mc({ Metadata: [{ ratingKey: 'p-alder' }, { ratingKey: 'p-cedar' }] });
   }
+  if (u.host === 'plex.tv' && u.pathname.endsWith('/resources')) return Response.json([{ name: 'Attic', clientIdentifier: 'm', provides: 'server', accessToken: 'sam-here', connections: [] }]);
   return new Response('not found', { status: 404 });
 }) as typeof fetch;
 
@@ -81,7 +89,7 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   const counts = async () => (await db.query(
     `select (select count(*) from library)::int as libraries, (select count(*) from root_folder)::int as folders, (select count(*) from app_user)::int as people,
             (select count(*) from collection)::int as collections, (select count(*) from collection_item)::int as "collectionItems",
-            (select count(*) from video_playlist)::int as playlists, (select count(*) from video_playlist_item)::int as "playlistItems",
+            (select count(*) from video_playlist)::int as playlists, (select count(*) from video_playlist_item)::int as "playlistItems", (select count(*) from user_rating)::int as ratings,
             (select count(*) from job)::int as jobs, (select count(*) from setting)::int as settings, (select count(*) from activity)::int as activity,
             (select md5(string_agg(settings::text, '' order by id)) from media_server) as servers`)).rows[0];
   type Report = { ran: boolean; parts: { key: string; changes: number; error?: string; lines: { action: string; text: string }[] }[] };
@@ -102,7 +110,7 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   const before = await counts();
   const plan = (await call('GET', `/api/migration/${jf}/plan`, admin)).json() as Report;
   assert.equal(plan.ran, false);
-  assert.deepEqual(plan.parts.map((p) => [p.key, p.error]), [['libraries', undefined], ['people', undefined], ['watched', undefined], ['collections', undefined], ['playlists', undefined]]);
+  assert.deepEqual(plan.parts.map((p) => [p.key, p.error]), [['libraries', undefined], ['people', undefined], ['watched', undefined], ['ratings', undefined], ['collections', undefined], ['playlists', undefined]]);
   assert.deepEqual(await counts(), before, 'a dry run writes nothing');
   assert.equal((await db.query(`select jellyfin_id from app_user where id = $1`, [samId])).rows[0].jellyfin_id, null);
 
@@ -118,13 +126,17 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   assert.match(texts(plan, 'collections', 'skip')[0]!, /^Not here: none of its 1 title is in Muse 360/);
   assert.deepEqual(texts(plan, 'playlists', 'add'), [], 'sam is not linked until the run adds people');
 
+  // sam cleared a rating of Birch in Muse: that is their choice, and stays.
+  await db.query(`insert into user_rating (user_id, work_id, rating) values ($1, $2, null)`, [samId, birch]);
+  before.ratings++;
+
   // ----- the run does it -----
   const ran = (await call('POST', `/api/migration/${jf}/run`, admin, {})).json() as Report;
   assert.equal(ran.ran, true);
-  assert.deepEqual(ran.parts.map((p) => p.error), [undefined, undefined, undefined, undefined, undefined]);
+  assert.deepEqual(ran.parts.map((p) => p.error), Array(6).fill(undefined));
   const after1 = await counts();
   // Three jobs: the new folder's scan, the history import and the watched sync. One setting: when it last ran.
-  assert.deepEqual(after1, { ...before, libraries: before.libraries + 1, folders: before.folders + 1, people: before.people + 1, collections: 1, collectionItems: 2, playlists: 1, playlistItems: 3,
+  assert.deepEqual(after1, { ...before, libraries: before.libraries + 1, folders: before.folders + 1, people: before.people + 1, collections: 1, collectionItems: 2, playlists: 1, playlistItems: 3, ratings: before.ratings + 1,
     jobs: before.jobs + 3, settings: before.settings + 1, activity: before.activity + 1 });
   const { rows: [folder] } = await db.query(`select r.path, l.name, l.kind from root_folder r join library l on l.id = r.library_id`);
   assert.deepEqual(folder, { path: films, name: 'Family films', kind: 'movie' });
@@ -137,6 +149,9 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   assert.deepEqual(await colItems(), [birch, alder]);
   assert.deepEqual(texts(ran, 'playlists', 'add'), ['sam: Road trip, a new playlist with 3 of its 3 items.']);
   assert.match(texts(ran, 'playlists', 'skip')[0]!, /^sam: Songs has no film, show or episode/);
+  assert.deepEqual(texts(ran, 'ratings', 'add'), ['sam: 1 favourite, each as a rating of 9 out of 10. 1 title they already rated in Muse 360 stays as it is; 1 title not in Muse 360’s library is left out.']);
+  const stars = async () => Object.fromEntries((await db.query<{ title: string; rating: number | null }>(`select w.title, r.rating from user_rating r join work w on w.id = r.work_id where r.user_id = $1`, [samId])).rows.map((r) => [r.title, r.rating]));
+  assert.deepEqual(await stars(), { Alder: 9, Birch: null });
   const samNow = await as('sam');
   const [pl] = (await call('GET', '/api/playlists', samNow)).json() as { id: string; name: string }[];
   assert.equal(pl!.name, 'Road trip');
@@ -148,7 +163,7 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   const again = (await call('POST', `/api/migration/${jf}/run`, admin, {})).json() as Report;
   // The watched jobs are found again by their keys, so nothing is queued twice; the run itself is one more line of activity.
   assert.deepEqual(await counts(), { ...after1, activity: after1.activity + 1 }, 'a second run adds nothing');
-  for (const key of ['libraries', 'people', 'collections', 'playlists']) assert.equal(part(again, key).changes, 0, key);
+  for (const key of ['libraries', 'people', 'ratings', 'collections', 'playlists']) assert.equal(part(again, key).changes, 0, key);
   assert.match(texts(again, 'collections', 'keep').join('\n'), /Tree films: brought in before \(2 titles now\)\. It is left as it is/);
   assert.match(texts(again, 'playlists', 'keep').join('\n'), /sam: Road trip is already in Muse 360 \(3 items\)/);
 
@@ -181,7 +196,7 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   assert.match(texts(plexPlan, 'libraries', 'keep')[0]!, /^Movies: .* is already a Muse 360 folder, in the library Family films/);
   assert.match(texts(plexPlan, 'people', 'skip')[0]!, /^Sign in to Plex/);
   assert.deepEqual(texts(plexPlan, 'collections', 'update'), ['Tree films: already in Muse 360; 1 title is added to it.']);
-  assert.match(texts(plexPlan, 'playlists', 'skip')[0]!, /does not read playlists from Plex yet/);
+  assert.match(texts(plexPlan, 'playlists', 'note').join('\n'), /Nobody in Muse 360 is linked to a Plex account yet/);
   const beforePlex = await counts();
   const plexParts = { parts: ['libraries', 'people', 'collections', 'playlists'] };
   assert.equal((await call('POST', `/api/migration/${plex}/run`, admin, plexParts)).statusCode, 200);
@@ -192,6 +207,19 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   const plexAgain = (await call('POST', `/api/migration/${plex}/run`, admin, plexParts)).json() as Report;
   assert.match(texts(plexAgain, 'collections', 'keep')[0]!, /^Tree films: brought in before \(1 title now\)/);
   assert.deepEqual(await colItems(), [cedar]);
+
+  // ----- Plex playlists and ratings are read as each person, so only for those who signed in with Plex -----
+  await db.query(`update app_user set plex_id = 'plex-sam' where id = $1`, [samId]);
+  await db.query(`update app_user set plex_id = 'plex-guest' where username = 'guest'`);
+  await db.query(`insert into identity (user_id, provider, external_id, token) values ($1, 'plex', 'plex-sam', $2) on conflict (user_id, provider) do update set token = excluded.token`, [samId, seal('sam-plex-tv')]);
+  const own = { parts: ['ratings', 'playlists'] };
+  const mine = (await call('POST', `/api/migration/${plex}/run`, admin, own)).json() as Report;
+  assert.deepEqual(texts(mine, 'playlists', 'add'), ['sam: Rainy days, a new playlist with 2 of its 2 items.']);
+  assert.match(texts(mine, 'playlists', 'skip')[0]!, /^guest: Plex shows playlists only to the person themselves/);
+  assert.match(texts(mine, 'ratings', 'add')[0]!, /^sam: 1 rating\. 1 title they already rated in Muse 360 stays as it is\.$/);
+  assert.deepEqual(await stars(), { Alder: 9, Birch: null, Cedar: 7 });
+  const twice = (await call('POST', `/api/migration/${plex}/run`, admin, own)).json() as Report;
+  assert.deepEqual(twice.parts.map((p) => p.changes), [0, 0]);
 
   // ----- neither server was ever written to -----
   assert.ok(sent.length > 20);
