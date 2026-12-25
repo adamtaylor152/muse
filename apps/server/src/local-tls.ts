@@ -62,6 +62,7 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
   let state: Stored = {};
   let ctx: tls.SecureContext | undefined;
   let busy: Promise<void> | undefined;
+  let moving: Promise<unknown> = Promise.resolve(); // the latest change of address, done or not
 
   const load = async () => {
     state = (await getSetting<Stored>(db, 'localTls')) ?? {};
@@ -104,18 +105,27 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
     ready,
     enabled: Boolean(agg),
     status: () => ({ host: state.host ?? null, ready: Boolean(ctx) }),
-    address: () => state.ip ?? null,
     secureContext: () => ctx,
-    /** A signed-in browser reached us on `ip`: point our name there (first time: get a name) and make sure we have a certificate. */
-    async report(ip: string) {
+    /**
+     * A signed-in browser reached us on `ip`: point our name there (first time: get a name) and make sure we have a
+     * certificate. Only an admin (`mayMove`) sets the address, the first one included: anyone else could point
+     * everybody's HTTPS name at another machine on the network.
+     */
+    async report(ip: string, mayMove: boolean) {
       if (!agg) throw Object.assign(new Error('Local HTTPS needs the MUSE aggregator'), { statusCode: 501 });
       if (!isPrivateIpv4(ip)) throw Object.assign(new Error('Only private (LAN) IPv4 addresses can be used'), { statusCode: 400 });
       await ready;
-      if (state.ip !== ip || !state.host) {
+      // One at a time, each looking at what the one before it left: of two at once, the address saved here is then
+      // also the one the name was pointed at last, and nobody is let through on an address that has just changed.
+      const move = moving.then(async () => {
+        if (state.ip === ip && state.host) return;
+        if (!mayMove) throw Object.assign(new Error('Only an admin can set the address this server is reached on'), { statusCode: 403 });
         const { host } = await agg.json<{ host: string }>('/v1/local-tls/address', { ip });
         if (host !== state.host) ctx = undefined; // a new name needs a new certificate
         await save(host === state.host ? { ...state, ip } : { key: state.key, host, ip }); // new name: new CSR and certificate
-      }
+      });
+      moving = move.catch(() => undefined);
+      await move;
       await ensureCert();
       return { host: state.host!, ready: Boolean(ctx) };
     },
@@ -181,12 +191,7 @@ export function localTlsRoutes(app: FastifyInstance, { db, tls: lt }: { db: pg.P
   }, async (req, reply) => {
     if (!lt?.enabled) return off(reply);
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
-    // The first address may come from anyone signed in; moving the name to another one is the admin's to do, or one
-    // member could point everybody's HTTPS name at another machine on the network.
-    await lt.ready; // the saved address is read at start: until it is, there is nothing to compare with
-    const now = lt.address();
-    if (now && now !== req.body.ip && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change the address this server is reached on' });
-    return lt.report(req.body.ip);
+    return lt.report(req.body.ip, can(req.user, 'admin'));
   });
 
   app.post('/api/me/local-https/handoff', async (req, reply) => {
