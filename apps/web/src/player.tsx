@@ -487,8 +487,9 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
   // ----- The source: set here, not in the markup, so a change of quality or audio keeps the place -----
   // ponytail: a change of quality or audio track waits until it plays here again; a cast device gets what was chosen when it started.
   const source = casting ? `cast/${casting.via}/${casting.link.url}` : direct ? 'direct' : `${cap ?? ''}/${audioIdx ?? ''}/${burn ?? ''}`;
-  const sourceNow = useRef<string | undefined>(source);
-  useEffect(() => { sourceNow.current = source; return () => { sourceNow.current = undefined; }; }, [source]);
+  const tryingNow = useRef<string | undefined>(undefined);
+  useEffect(() => { tryingNow.current = `${source}#${attempt}`; return () => { tryingNow.current = undefined; }; }, [source, attempt]);
+  const failedNow = useRef((_e: StreamError) => {}); // the newest render's: a stream outlives many, and what was chosen since
   const speed = useRef((_kbps: number) => {});
   const measured = useRef<number | undefined>(undefined);
   speed.current = (kbps) => {
@@ -541,7 +542,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
           streamId.current = made.id;
           setConverted(made);
           tell({ transcodeId: made.id });
-          const end = await playHls(v, new URL(rel(made.playlist), document.baseURI).href, resumeAt.current, () => live, (e) => { if (live) streamFailed(e); }, (kbps) => speed.current(kbps));
+          const end = await playHls(v, new URL(rel(made.playlist), document.baseURI).href, resumeAt.current, () => live, (e) => { if (live) failedNow.current(e); }, (kbps) => speed.current(kbps));
           if (live) stop = end; else end();
         } catch (e) {
           if (live) cannotStart(e as Error);
@@ -571,7 +572,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
   const recover = (giveUp: () => void) => {
     // Not a stream Muse ended on purpose (that says why and waits to be asked), and not one a cast device is
     // fetching: starting again would end the stream under the device.
-    if (halted) return;
+    if (haltedNow.current) return;
     if (casting) return giveUp();
     // A person with a limit on streams gets the file only while a session is playing it: one the server let go
     // (a long sleep), or never started (opened paused), is started before the file is asked for again.
@@ -603,16 +604,20 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
   };
   /**
    * The file could not be opened. A browser says the same of a file it cannot play and of one it could not fetch, so
-   * it is tried once more, and then Muse is asked for its first byte: only a file that arrives is one it cannot play.
+   * it is tried again, and Muse is asked for its first byte: only one that arrives and then fails twice is a file it
+   * cannot play.
    */
+  const unopened = useRef({ source: '', times: 0 });
   const cannotOpen = async (line: string) => {
-    const playing = source, gone = lost('The connection to Muse was lost.');
-    if (loadedFor.current.replace(/#\d+$/, '') === playing || retries.current === 0) return recover(gone);
-    const there = await fetch(`api/video/files/${target.file.id}/stream`, { headers: { range: 'bytes=0-0' } }).then((r) => r.ok, () => false);
-    if (sourceNow.current !== playing) return; // closed, or something else chosen, meanwhile
-    if (there) cannotDecode(line); else recover(gone);
+    const gone = lost('The connection to Muse was lost.'), trying = `${source}#${attempt}`;
+    if (loadedFor.current.replace(/#\d+$/, '') === source || retries.current === 0) return recover(gone);
+    const there = await fetch(`api/video/files/${target.file.id}/stream`, { headers: { range: 'bytes=0-0' }, signal: AbortSignal.timeout(10_000) }).then((r) => r.ok, () => false);
+    if (tryingNow.current !== trying) return; // closed, tried again, or something else chosen, meanwhile
+    unopened.current = { source, times: there ? (unopened.current.source === source ? unopened.current.times : 0) + 1 : 0 };
+    if (unopened.current.times >= 2) cannotDecode(line); else recover(gone);
   };
   const streamFailed = (e: StreamError) => (e.media ? cannotDecode(e.message) : recover(lost(e.message)));
+  failedNow.current = streamFailed;
   const cannotStart = (e: Error) => {
     const was = good.current;
     // A change the server would not make (a quality, another audio track, subtitles drawn in): say why and carry on as before.
@@ -1016,7 +1021,7 @@ function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgai
     : s.duration >= PARTS_FROM_SEC ? Array.from({ length: PARTS }, (_, i) => ({ startMs: Math.round((s.duration * 1000 * i) / PARTS), endMs: Math.round((s.duration * 1000 * (i + 1)) / PARTS), title: null })) : [];
 
   if (failed) {
-    return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading={failed.heading} lines={[failed.line]} note={failed.note} links={links} onClose={onClose} onAgain={failed.again ? () => onAgain(at.current.time) : undefined} />;
+    return <Blocked at={{ workId: target.workId, unitId: target.unit?.id }} title={target.title} heading={failed.heading} lines={[failed.line]} note={failed.note} links={links} onClose={onClose} onAgain={failed.again ? () => onAgain(at.current.time, undefined, good.current) : undefined} />;
   }
 
   // The qualities on offer: the file's own, automatic, and each step below the file's bitrate (and the one in use, whatever it is).
