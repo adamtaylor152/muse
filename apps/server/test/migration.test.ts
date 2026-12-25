@@ -21,6 +21,7 @@ after(async () => { if (url) { await drop(); await rm(dir, { recursive: true, fo
 
 // Every request the stand-in servers were sent: the migration must only ever read them.
 const sent: { method: string; url: string }[] = [];
+const moreUsers: object[] = []; // accounts that turn up on Den later
 let starting = false; // the Plex server is up but has not loaded its libraries yet
 const servers = (films: string) => (async (input: string | URL | Request, init: RequestInit = {}) => {
   const u = new URL(String(input));
@@ -32,7 +33,7 @@ const servers = (films: string) => (async (input: string | URL | Request, init: 
       { ItemId: 'lib-photos', Name: 'Holiday photos', CollectionType: 'homevideos', Locations: ['/srv/photos'] },
       { ItemId: 'lib-kids', Guid: 'guid-kids', Name: 'Kids', CollectionType: 'tvshows', Locations: ['/srv/films'] },
     ]);
-    if (u.pathname === '/Users') return Response.json([{ Id: 'jf-sam', Name: 'sam', Policy: { IsAdministrator: true } }, { Id: 'jf-new', Name: 'Robin', Policy: { EnableAllFolders: false, EnabledFolders: ['LIB-films', 'guid-kids'] } }, { Id: 'jf-wren', Name: 'Wren', Policy: { EnableAllFolders: false, EnabledFolders: ['lib-kids'] } }]);
+    if (u.pathname === '/Users') return Response.json([{ Id: 'jf-sam', Name: 'sam', Policy: { IsAdministrator: true } }, { Id: 'jf-new', Name: 'Robin', Policy: { EnableAllFolders: false, EnabledFolders: ['LIB-films', 'guid-kids'] } }, { Id: 'jf-wren', Name: 'Wren', Policy: { EnableAllFolders: false, EnabledFolders: ['lib-kids'] } }, ...moreUsers]);
     if (u.pathname === '/Items' && u.searchParams.get('IncludeItemTypes') === 'BoxSet') return items([{ Id: 'box-1', Name: 'Tree films', ChildCount: 3 }, { Id: 'box-2', Name: 'Leaving Soon', ChildCount: 1 }, { Id: 'box-3', Name: 'Not here', ChildCount: 1 }]);
     if (u.pathname === '/Items' && u.searchParams.get('Ids')) return items([{ Id: u.searchParams.get('Ids') }]);
     if (u.pathname === '/Items' && u.searchParams.get('ParentId') === 'box-1') return items([{ Id: 'k-birch' }, { Id: 'k-unmatched' }, { Id: 'k-alder' }]);
@@ -274,6 +275,16 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   assert.equal(await mark(), 'waiting');
   assert.equal((await call('PATCH', `/api/users/${wren}`, admin, { libraryAccess: 'selected', libraryIds: [] })).statusCode < 300, true);
   assert.equal(await mark(), null);
+  // Someone who sees everything on Den gets what is Den's, not every library, as Muse has others; and libraries the
+  // server does not list say nothing about what a person may see.
+  moreUsers.push({ Id: 'jf-otto', Name: 'Otto', Policy: { EnableAllFolders: true } }, { Id: 'jf-iris', Name: 'Iris', Policy: { EnableAllFolders: false, EnabledFolders: ['gone'] } });
+  await db.query(`insert into library (name, kind) values ('Private', 'movie')`);
+  const { rows: late } = await db.query<{ id: string }>(`insert into app_user (username, roles, jellyfin_id, library_access) values ('Otto', '{request}', 'jf-otto', 'selected'), ('Iris', '{request}', 'jf-iris', 'all') returning id`);
+  await db.query(`update setting set value = value || jsonb_build_object($1::text, 'waiting') where key = 'migration.access'`, [late[0]!.id]);
+  const den = (await call('POST', `/api/migration/${jf}/run`, admin, { parts: ['access'] })).json() as Report;
+  assert.match(texts(den, 'access', 'update').join('\n'), /^Otto: Den shares .* with them\. Here they see only Family films/);
+  assert.deepEqual((await db.query(`select library_access as mode, (select array_agg(l.name) from user_library x join library l on l.id = x.library_id where x.user_id = u.id) as libs from app_user u where username = 'Otto'`)).rows[0], { mode: 'selected', libs: ['Family films'] });
+  assert.match(texts(den, 'access', 'skip').join('\n'), /Iris: Jellyfin limits them to libraries it does not list\. They see every library here/);
   const opened = (await call('POST', `/api/migration/${plex}/run`, admin, { parts: ['access'] })).json() as Report;
   assert.deepEqual(texts(opened, 'access', 'update'), ['guest: Attic shares Movies with them. Here they see only Family films, instead of every library.']);
   assert.deepEqual(await guest(), { mode: 'selected', n: 1 });

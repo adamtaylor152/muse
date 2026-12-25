@@ -160,7 +160,7 @@ async function access(ctx: Ctx): Promise<Line[]> {
   // While it starts up a server can answer with no libraries at all, and then nothing it says about them means anything.
   if (!libs.length) return [{ action: 'skip', text: `${row.name} lists no libraries right now, so nobody’s access is changed.` }];
   const { rows: libraries } = await db.query<{ id: string; name: string; kind: string; paths: string[] }>(
-    `select l.id, l.name, l.kind, array_agg(r.path) as paths from library l join root_folder r on r.library_id = l.id group by l.id order by l.name`);
+    `select l.id, l.name, l.kind, array_agg(r.path) as paths from library l left join root_folder r on r.library_id = l.id group by l.id order by l.name`); // one with no folder yet matches nothing
   const column = row.kind === 'plex' ? 'plex_id' : 'jellyfin_id';
   const { rows: people } = await db.query<{ id: string; username: string; account: string; mode: string; n: number }>(
     `select id, username, ${column} as account, library_access as mode, (select count(*) from user_library l where l.user_id = app_user.id)::int as n
@@ -199,8 +199,10 @@ async function access(ctx: Ctx): Promise<Line[]> {
     try {
       await c.query('begin');
       // An admin may have changed it while the server was being read.
-      const { rows: [still] } = await c.query<{ mode: string; n: number }>(`select library_access as mode, (select count(*) from user_library l where l.user_id = u.id)::int as n from app_user u where id = $1 for update`, [u.id]);
-      if (still?.mode !== u.mode || (waiting && still.n)) throw new Error('it was just changed in Muse 360');
+      await c.query(`select 1 from app_user where id = $1 for update`, [u.id]);
+      const { rows: [still] } = await c.query<{ mode: string; n: number; mark: string | null }>(
+        `select library_access as mode, (select count(*) from user_library l where l.user_id = u.id)::int as n, (select value->>$1 from setting where key = $2) as mark from app_user u where id = $1::uuid`, [u.id, ACCESS]);
+      if (still?.mode !== u.mode || (waiting && (still.n || still.mark !== WAITING))) throw new Error('it was just changed in Muse 360');
       const saved = await setLibraryAccess(c, u.id, every ? 'all' : 'selected', may.map((l) => l.id));
       if (saved !== 'ok') throw new Error(saved);
       await markAccess(c, { [u.id]: row.id });
