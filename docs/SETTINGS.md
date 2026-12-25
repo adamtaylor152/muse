@@ -8,15 +8,15 @@ Everyone sees **Player**, **Audio and subtitles**, **Lists**, **Devices**, **Not
 
 **Libraries.** Named groups of folders. Add and rename libraries, and choose for each whether its titles appear on Home and in search, when it is scanned and when its files are analysed. See [Looking after your library](LIBRARY.md#libraries).
 
-**Folders.** Where your films, shows and music are, how much each folder holds and what is left on its disk. Add a folder, scan one now, or review what was found before it is added.
+**Folders.** Where your films, shows and music are, how much each folder holds and how much space the library uses. Add a folder, scan one now, or review what was found before it is added.
 
 **Plex and Jellyfin.** The media servers Muse 360 works beside: Plex, Jellyfin, Emby and Navidrome. It tells them about new files and reads what has been watched. The page also has the address to paste into the server's webhooks, so plays are heard of at once; the address contains a secret, so treat it like a password. **Poster overlays** draws 4K, HDR, Atmos, rating and leaving-soon badges on those servers' posters and keeps every original.
 
 **Naming and files.** How folders and files are named, from a preset or your own patterns, with an example that changes as you type. **Preview library rename** shows what would change first. Below it: hardlinks, extra files such as subtitles, `.nfo` files, and how long replaced files stay in the recycle bin.
 
-**Subtitles.** Which languages are fetched when a file has none, and whether sound descriptions and adverts are taken out. Fetching needs an OpenSubtitles key under **Metadata keys**.
+**Subtitles.** Which languages are fetched when a file has none, and whether sound descriptions and adverts are taken out. You need an OpenSubtitles key of your own, under **Metadata keys**, only if Muse 360's cloud service is turned off.
 
-**Storage and clean-up.** What uses the most space. Titles everyone has watched can wait in a **Leaving soon** collection for a number of days and then move to the recycle bin, unless you choose to keep one. **Free up space automatically** is off until you turn it on, and **Preview only** lists what it would do without doing it.
+**Storage and clean-up.** What uses the most space. Titles everyone has watched can wait in a **Leaving soon** collection for a number of days. Turn on **Move titles to the recycle folder when the days run out** to have them removed after that, and choose **Keep** for any that should stay. **Free up space automatically** is off until you turn it on, and **Preview only** lists what it would do without doing it.
 
 ## Playback
 
@@ -26,14 +26,16 @@ Everyone sees **Player**, **Audio and subtitles**, **Lists**, **Devices**, **Not
 
 **Watched and resume.** How far through counts as watched, how soon something joins Continue watching, and how long it stays there.
 
-**Transcoder.** How video is converted for a device that cannot play the file. Choose the graphics chip or software, how many streams may be converted at once, and how far ahead to convert. **Test it** converts two seconds and says what did the work. See [FFMPEG.md](FFMPEG.md).
+**Transcoder.** How video is converted for a device that cannot play the file. Choose the graphics chip or software, how many streams may be converted at once, and whether to stay just ahead of the viewer or convert the whole film. **Test it** converts two seconds and says what did the work. See [FFMPEG.md](FFMPEG.md).
 
 **Stream rules.** Limits on what people play.
 
-- **Streams at once** counts a person's streams in Muse 360 and on every connected server together. In Muse 360 the extra stream does not start and the player says why; on a connected server it is stopped with a message. Music is not counted, and a profile counts as its own person. Each person can have their own limit under **People**.
+- **Streams at once** counts a person's films and episodes in Muse 360 and on every connected server together. Turn on **Stop streams over that limit** to enforce it: in Muse 360 the extra stream does not start and the player says why, and on a connected server it is stopped with a message. Here music is not counted, and a profile counts as its own person.
+- **A limit for one person** is set under **People**. It applies to new streams in Muse 360, counts music too, and is shared by everyone on that account. Admins are not held to it.
 - **Paused streams** can be stopped after a number of minutes, in Muse 360 and on connected servers.
-- **4K transcodes** on a connected server can raise an alert, ask for a 1080p copy or be stopped. This does not cover what Muse 360 converts itself.
-- **Dry run**, on to begin with, writes what these rules would have stopped to Activity and stops nothing. A limit set for one person always applies.
+- **4K transcodes** on a connected server, for someone away from home, can raise an alert, ask for a 1080p copy or be stopped. This does not cover what Muse 360 converts itself.
+- **Dry run**, on to begin with, writes what these rules would have stopped to Activity and stops nothing. A limit set for one person applies all the same.
+- **People who are never stopped** are left alone by all of these.
 
 **Direct play.** Files whose container, sound or subtitles make devices convert them, with a fix that does not re-encode the picture.
 

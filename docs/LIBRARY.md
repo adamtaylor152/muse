@@ -4,7 +4,7 @@ How Muse 360 groups, scans and presents what you own, and how to put right what 
 
 ## Libraries
 
-A library is a named group of folders of one kind: films, shows or music. A title belongs to the library its folder is in. Every server starts with **Movies**, **TV shows** and **Music**; add more under **Settings → Libraries**, for example Family films or Documentaries, and give each its own folders.
+A library is a named group of folders of one kind: films, shows or music. A title belongs to the library its folder is in. The first folder of each kind makes a library for it: **Movies**, **TV shows** or **Music**. Add more under **Settings → Libraries**, for example Family films or Documentaries, and give each its own folders.
 
 What a library holds cannot be changed after it is made. To remove one, move its folders to another library first. To keep someone out of a library altogether, set what they can see under **Settings → People**: that covers search, Home, statistics and playing, not only the library's own page.
 
@@ -28,20 +28,20 @@ Changing an option removes nothing that was already made.
 
 ## Folders and scanning
 
-**Settings → Folders** lists every folder, how much is in it and what is left on its disk. Muse 360 watches the folders and adds a new file soon after it has finished copying. It also scans them all on a schedule, for changes it was not told about, such as on a network share. **Scan now** scans one folder at once.
+**Settings → Folders** lists every folder, how many titles it holds and how much space the whole library uses. **Settings → Dashboard** shows what is left on each folder's disk. Muse 360 watches the folders and adds a new file soon after it has finished copying. It also scans them all on a schedule, for changes it was not told about, such as on a network share. **Scan now** scans one folder at once.
 
-When a disk is disconnected, its titles stay where they are; nothing is removed because a folder cannot be read.
+Scanning never deletes a file of yours. If a library folder cannot be read, or is completely empty because its disk is away, a scan changes nothing. If only some title folders are missing or unreadable, those titles stay in the library but show as having no file until a later scan finds them again.
 
 ### When the background work runs
 
-**Settings → Health and tasks → Background tasks** lists everything Muse 360 does on its own. Most tasks can be given a schedule in place of their usual interval:
+**Settings → Health and tasks → Background tasks** lists the main things Muse 360 does on its own. Most can be given a schedule in place of their usual interval:
 
 - **every so many hours**;
 - **once a day** at a time you pick, on the server's clock;
-- **between two times**, for long work such as making seek pictures. It stops at the end time and carries on the next night;
-- **only when started by hand**.
+- **between two times**, in place of once a day, for long work such as making seek pictures. It stops at the end time and carries on the next day;
+- **only when started by hand**, except for the two checks playback and downloads rely on: reading the tracks in your files, and checking connections and folders.
 
-A server that was off at the chosen time runs the task if it is back within the hour, and otherwise the next day. Tasks that keep downloads and playback working have a fixed schedule. Making seek pictures and finding intros and credits wait while anyone is watching, unless an admin starts them.
+A server that was off at the chosen time runs a once-a-day task if it is back within the hour, and otherwise the next day; a task with an end time starts whenever the server is back before then. Some tasks, such as checking downloads, have a fixed schedule. Making seek pictures and finding intros and credits wait while anyone is watching, unless an admin starts them.
 
 ## Putting a title right
 
@@ -62,15 +62,15 @@ A collection groups films and shows for the whole household. **More → Collecti
 
 - **Made by hand.** An admin chooses **New collection**, then **Edit** to add titles, set the order and write a description. The order is the one you set, or by title, year or newest addition.
 - **Filled by rules.** Kept up to date from what is in the library, and shown while in season.
-- **From a list you follow.** It holds the titles of the list that are in the library.
+- **From a list you follow,** when that list is set to be kept as a collection. It holds the titles of the list that are in the library.
 
-**Play** starts the first title that has a file, with the rest queued behind it; the queue is in the player's menu. People see only the titles they are allowed to see, and a collection with nothing for them is not shown to them.
+**Play** starts the first title that has a file, with the rest queued behind it; the queue is in the player's menu. People see only the titles they are allowed to see, and a collection with nothing for them is not shown to them. Admins also see the empty ones made by hand, to fill them.
 
-These collections are Muse 360's own. Collections kept in Plex or Jellyfin are left alone.
+Collections made by hand stay in Muse 360. Those filled by rules or from a list are also kept up to date on your connected servers.
 
 ## Playlists
 
-A playlist is your own running order of films and episodes, and only you see it. Everyone has their own, under the **Playlists** tab beside Collections. **Add to** on any film, show or episode puts it on a playlist; a show plays whatever is next for you. Reorder or remove items on the playlist's page.
+A playlist is your own running order of films and episodes, and only you see it. Everyone has their own, under the **Playlists** tab beside Collections. **Add to** on a film or show, or on an episode you have, puts it on a playlist; a show plays whatever is next for you. Reorder or remove items on the playlist's page.
 
 ## Your Home
 
@@ -92,7 +92,7 @@ Under **Settings → Home**, each person chooses which rows their Home shows and
 | Browse by genre | The genres in the library, each opening a filtered list. |
 | Coming soon | Films out soon, and more lists to explore. |
 
-A row with nothing in it is left off until it has something to show. The rows from outside the library are offered only while **Build Home from your libraries** is off.
+A row with nothing in it is left off until it has something to show. Collections is off until you turn it on, and so are Films and Shows unless Home is built from your libraries. The rows from outside the library are offered only while **Build Home from your libraries** is off.
 
 ## Moving in from Plex, Jellyfin or Emby
 
@@ -101,8 +101,8 @@ Connect the server under **Settings → Plex and Jellyfin**, then open **Setting
 | Part | What comes over |
 | :--- | :--- |
 | Libraries and folders | Libraries of the same name and kind, with the folders Muse 360 can read. |
-| People | Everyone on the server, linked to the person who is already here when it is clearly the same one. |
-| Library access | Which libraries each person may see. It is set once, for people who are new or still see every library, and it is never made wider than it was. |
+| People | The people on the server, linked to the person who is already here when it is clearly the same one. A name that clashes is left out and reported. |
+| Library access | Which libraries each person may see. It is set once, for people who are new or still see every library; a limit you set here is never loosened. Plex's label limits do not come over. Keep this part ticked when you bring people in, or new people start with what new accounts get. |
 | Watched and resume points | What each linked person has watched, and where they stopped. |
 | Ratings and favourites | Each person's own, where they have not rated the title here. |
 | Collections | With the titles Muse 360 has matched. |

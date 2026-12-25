@@ -36,7 +36,7 @@ Every page is listed in `apps/web/src/settings/pages.ts` with its group, its nam
 
 - A setting is a row: the label and its help on the left, the control on the right, a hairline between rows. `SettingRow` and `SettingSwitch` in `settings-primitives.tsx` draw it and tie the help to the control for screen readers.
 - Settings few people need sit under **Advanced**, closed. Search opens it when the match is inside.
-- Links to parts of the page appear when it has three or more.
+- Links to parts of the page appear, for admins, when it has three or more.
 - A page that cannot load says what failed and offers to try again.
 
 ## Phones, keyboards and motion
