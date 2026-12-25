@@ -214,7 +214,7 @@ function AccessRows({ who, libraryIds, rules, see, hours, patch }: {
         <SettingSwitch label="Play away from home" hint="Away is anywhere outside your home network." checked={rules.remote !== false} disabled={rules.play === false} onChange={allow('remote')} />
         {hours}
         <SettingSwitch label="Convert files their device can’t play" hint="Converting uses this server’s processor. When off, they can only play files as they are." checked={rules.transcode !== false} disabled={rules.play === false} onChange={allow('transcode')} />
-        <SettingSwitch label="Download music to play offline" checked={rules.download !== false} disabled={rules.play === false} onChange={allow('download')} />
+        <SettingSwitch label="Download to play offline" checked={rules.download !== false} disabled={rules.play === false} onChange={allow('download')} />
         <SettingRow label="Streams at once" hint="Up to 10. Counted across their profiles, with what they are watching on Plex, Jellyfin or Emby."
           control={(ids) => (
             <input {...ids} type="number" min={1} max={10} step={1} placeholder="No limit" defaultValue={rules.maxStreams ?? ''} key={rules.maxStreams ?? 'none'}
