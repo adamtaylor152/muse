@@ -51,6 +51,7 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(copy, /-ss 7\.502 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film\.mkv -map 0:0 -map 0:2 /, 'the seek lands on the keyframe or before it');
   assert.match(copy, /-c:v copy -tag:v hvc1 -bsf:v noise=drop='lt\(pts\*tb,7\.498\)' -c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts\*tb,7\.498\)'/, 'and what comes before it is dropped');
   assert.match(copy, /-hls_time 0\.001 .*-hls_fmp4_init_filename init\.4\.mp4 .*-start_number 3 \/t\/run\.4\.m3u8$/, 'files are numbered by group of pictures');
+  assert.match(ffmpegArgs({ path: '/m/film.mkv', plan, segments: s, dir: '/t' }, 0, 1).join(' '), /-c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts,0\)'/, 'from the start, the sound’s run-up before zero is left out');
   const encode = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
   assert.doesNotMatch(encode, /-ss |noise=/);
   assert.match(encode, /-c:v libx264 .*-maxrate 3808k .*scale=-2:720 .*-force_key_frames expr:gte\(t,n_forced\*6\) -c:a aac -ac 2 .*-hls_time 6 /);
@@ -158,6 +159,8 @@ async function startsOf(id: string, i: number, who = 'ana') {
   const [init, seg] = await Promise.all([call('GET', `/api/video/transcodes/${id}/init.mp4`, who), call('GET', `/api/video/transcodes/${id}/${i}.m4s`, who)]);
   assert.deepEqual([init.statusCode, seg.statusCode, seg.headers['content-type']], [200, 200, 'video/mp4'], seg.body.slice(0, 200));
   assert.equal(Number(seg.headers['content-length']), seg.rawPayload.length);
+  // Every fragment says when it starts, and none before zero: that would be an enormous time, which Safari will not play.
+  for (let at = seg.rawPayload.indexOf('tfdt'); at > 0; at = seg.rawPayload.indexOf('tfdt', at + 4)) assert.ok(seg.rawPayload.readBigUInt64BE(at + 8) < 2n ** 40n, 'a fragment starts before zero');
   const path = join(dir, `probe-${id}-${i}.mp4`);
   await writeFile(path, Buffer.concat([init.rawPayload, seg.rawPayload]));
   const { stdout } = await run(resolveBin('ffprobe'), ['-v', 'error', '-show_entries', 'packet=stream_index,pts_time:stream=index,codec_name,height', '-of', 'json', path]);

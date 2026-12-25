@@ -140,9 +140,11 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
       ...(mapped ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] : []),
       '-force_key_frames', `expr:gte(t,n_forced*${SEGMENT_SEC})`]; // t counts from where this run starts
   // AAC from a transport stream carries its header on every packet; MP4 wants it once.
-  const audioFilters = [...(plan.audioCodec === 'aac' ? ['aac_adtstoasc'] : []), ...(drop ? [drop] : [])];
-  const audio = plan.audio === 'copy' ? ['-c:a', 'copy', ...(audioFilters.length ? ['-bsf:a', audioFilters.join(',')] : [])]
-    : plan.audio === 'aac' ? ['-c:a', 'aac', '-ac', '2', '-b:a', `${AUDIO_KBPS}k`] : [];
+  // AAC begins with a packet or two of run-up before zero. A fragment's time cannot be negative: written anyway it
+  // becomes an enormous one, and Safari gives up on the whole stream. They hold no sound, so they are left out.
+  const audioFilters = [...(plan.audio === 'copy' && plan.audioCodec === 'aac' ? ['aac_adtstoasc'] : []), plan.audio === 'copy' && drop ? drop : "noise=drop='lt(pts,0)'"];
+  const audio = [...(plan.audio === 'copy' ? ['-c:a', 'copy'] : plan.audio === 'aac' ? ['-c:a', 'aac', '-ac', '2', '-b:a', `${AUDIO_KBPS}k`] : []),
+    ...(plan.audio ? ['-bsf:a', audioFilters.join(',')] : [])];
   return [
     '-nostdin', '-v', 'error', ...(hw?.input() ?? []),
     ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-protocol_whitelist', 'file', '-i', t.path,
