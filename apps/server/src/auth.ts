@@ -248,11 +248,11 @@ const SIGN_IN_DEFAULTS = 'sign-in-defaults';
 const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
 
 /** Creates an account. Plex usernames may clash with local ones, so those get a number added instead of taking over the other account. */
-async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; oidcSub?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null; uninvited?: boolean; noLibraries?: boolean }) {
+export async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; oidcSub?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null; uninvited?: boolean; noLibraries?: boolean; parental?: Parental }) {
   let name = u.username;
   for (let i = 2; !u.exactUsername && (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [name])).rowCount; i++) name = `${u.username}${i}`;
   // An account nobody invited (a Plex share, a Jellyfin or single sign-on account signing in for the first time, or
-  // one an admin brings in from Plex or Jellyfin in bulk) starts with what the admin chose for such accounts
+  // one an admin brings in from Plex, Jellyfin or a request manager in bulk) starts with what the admin chose for such accounts
   // (SIGN_IN_DEFAULTS), in the one statement that makes it: there is no moment at which it has more. `noLibraries`
   // (someone the other server limits to chosen folders) starts with none, whatever the choice. A stored value that
   // is not what the route writes gives fewer, never more: anything but an absent `libraryIds` is "chosen libraries".
@@ -260,8 +260,8 @@ async function addUser(db: Q, u: { username: string; email: string | null; roles
     const { rows: [made] } = await db.query<{ id: string }>(
       `with d as (select coalesce((select value from setting where key = '${SIGN_IN_DEFAULTS}'), '{}'::jsonb) as v),
        made as (
-         insert into app_user (username, email, plex_id, jellyfin_id, oidc_sub, avatar, password_hash, roles, rating_cap, playback, library_access)
-         select $1, $2, $3, $4, $5, $6, $7, $8, $9, case when jsonb_typeof(d.v->'playback') = 'object' then jsonb_strip_nulls(d.v->'playback') else '{}'::jsonb end,
+         insert into app_user (username, email, plex_id, jellyfin_id, oidc_sub, avatar, password_hash, roles, rating_cap, parental, playback, library_access)
+         select $1, $2, $3, $4, $5, $6, $7, $8, $9, $11::jsonb, case when jsonb_typeof(d.v->'playback') = 'object' then jsonb_strip_nulls(d.v->'playback') else '{}'::jsonb end,
                 case when $10::boolean or coalesce(jsonb_typeof(d.v->'libraryIds'), 'null') <> 'null' then 'selected' else 'all' end from d
          returning id),
        libs as (
@@ -269,7 +269,7 @@ async function addUser(db: Q, u: { username: string; email: string | null; roles
          select made.id, l.id from made, library l
          where not $10::boolean and l.id::text in (select lower(x) from d, jsonb_array_elements_text(case when jsonb_typeof(d.v->'libraryIds') = 'array' then d.v->'libraryIds' else '[]'::jsonb end) x))
        select id from made`,
-      [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.oidcSub ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null, !!u.noLibraries],
+      [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.oidcSub ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null, !!u.noLibraries, JSON.stringify(u.parental ?? {})],
     );
     return made!.id;
   }
@@ -351,6 +351,19 @@ export function jellyfinRatingCap(maxRating?: number): string | undefined {
   if (maxRating <= 8) return 'PG-13';
   if (maxRating <= 9) return 'R';
   return undefined;
+}
+
+/**
+ * The tags a Jellyfin or Emby account is limited by, as Muse's own settings for a new person, or undefined for none.
+ * Both compare tags ignoring case, and Muse stores them in lower case (cleanParental); the text is otherwise kept.
+ * "Block unrated" needs nothing stored: under a rating limit Muse hides unrated titles unless told otherwise.
+ */
+export function jellyfinParental(ju: { blockedTags?: string[]; allowedTags?: string[] }): Parental | undefined {
+  const fit = (t?: string[]) => t?.map((x) => x.trim().slice(0, 60)).filter(Boolean).slice(0, 100);
+  const p = cleanParental({ blockedTags: fit(ju.blockedTags) ?? null, allowedTags: fit(ju.allowedTags) ?? null });
+  if (typeof p === 'string') return undefined;
+  const kept = Object.fromEntries(Object.entries(p).filter(([, v]) => v !== null)) as Parental;
+  return Object.keys(kept).length ? kept : undefined;
 }
 
 /**
@@ -665,8 +678,9 @@ const plexPeopleOf = async (ownerToken: string, f: Fetch) => {
 
 /** What bringing a person in did, or with `dryRun` would do: a new account, a link to one that is already here, or nothing. */
 // `clash`: a Muse account has the name and is not linked; nothing is changed. `limited`: the old server limited
-// which libraries they saw, so they start with none here until an admin chooses.
-export type PersonImport = { name: string; action: 'add' | 'link' | 'keep' | 'clash'; limited?: boolean };
+// which libraries they saw, so they start with none here until an admin chooses. `limits`: the old server's blocked
+// or allowed tags, or its hiding of unrated titles under a rating limit, came with them.
+export type PersonImport = { name: string; action: 'add' | 'link' | 'keep' | 'clash'; limited?: boolean; limits?: boolean };
 
 /**
  * Adds everyone the owner shares Plex with. Matching emails link to existing accounts. With `dryRun` nothing is
@@ -713,12 +727,15 @@ export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: 
   const people: PersonImport[] = [];
   for (const ju of await (o.client ?? srv.client).users()) {
     const limited = !ju.isAdmin && ju.enableAllFolders === false;
-    const act = (action: PersonImport['action']) => people.push({ name: ju.name, action, ...(action === 'add' && limited ? { limited } : {}) });
+    const cap = jellyfinRatingCap(ju.maxParentalRating);
+    // Only for a new person: one already in Muse keeps the limits an admin gave them here.
+    const parental = jellyfinParental(ju);
+    const limits = !!parental || (!!ju.blockUnrated && !!cap);
+    const act = (action: PersonImport['action']) => people.push({ name: ju.name, action, ...(action === 'add' && limited ? { limited } : {}), ...(action === 'add' && limits ? { limits } : {}) });
     if ((await db.query(`select 1 from app_user where jellyfin_id = $1`, [ju.id])).rowCount) { act('keep'); continue; }
     const { rows: [same] } = await db.query<{ id: string; admin: boolean }>(`select id, 'admin' = any (roles) as admin from app_user where lower(username) = lower($1) and jellyfin_id is null and parent_id is null limit 1`, [ju.name]);
     if (same && !(same.admin && ju.isAdmin)) { act('clash'); continue; }
     if (o.dryRun) { act(same ? 'link' : 'add'); continue; }
-    const cap = jellyfinRatingCap(ju.maxParentalRating);
     const avatarData = ju.hasAvatar ? await fetchJellyfinAvatarDataUrl(srv.client, ju.id) : null;
     const r = await db.query(
       `update app_user set jellyfin_id = $2, rating_cap = coalesce(rating_cap, $3), avatar = coalesce(avatar, $4)
@@ -727,7 +744,7 @@ export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: 
       [same?.id ?? null, ju.id, cap ?? null, avatarData],
     );
     if (r.rowCount) { await clampProfiles(db, r.rows[0].id, r.rows[0].cap); act('link'); continue; }
-    await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true, noLibraries: limited });
+    await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true, noLibraries: limited, parental });
     act('add');
   }
   return { added: people.filter((x) => x.action === 'add').length, linked: people.filter((x) => x.action === 'link').length, kind: srv.kind, people };
@@ -1284,7 +1301,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const done = await importJellyfinPeople(db, f);
     if (!done) return reply.code(400).send({ error: 'Connect Jellyfin or Emby first (Settings → Plex and Jellyfin).' });
     // `notLinked`: a Muse account has the name and is not linked (left alone; link it by hand). `limited`: added with no libraries.
-    return { added: done.added, linked: done.linked, kind: done.kind, notLinked: done.people.filter((p) => p.action === 'clash').map((p) => p.name), limited: done.people.filter((p) => p.limited).map((p) => p.name) };
+    // `limitsCarried`: added with the old server's tag limits, or its hiding of unrated titles.
+    const names = (which: (p: PersonImport) => unknown) => done.people.filter(which).map((p) => p.name);
+    return { added: done.added, linked: done.linked, kind: done.kind, notLinked: names((p) => p.action === 'clash'), limited: names((p) => p.limited), limitsCarried: names((p) => p.limits) };
   });
 
   /** Accounts on Plex and on Jellyfin or Emby that a MUSE account can be linked to, for the People page. */
@@ -1305,7 +1324,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     reply: FastifyReply,
     srv: { kind: 'jellyfin' | 'emby'; settings: { url: string } },
     jfClient: JellyfinServer,
-    auth: { token: string; user: { id: string; name: string; isAdmin: boolean; maxParentalRating?: number; hasAvatar?: boolean; enableAllFolders?: boolean } },
+    auth: { token: string; user: { id: string; name: string; isAdmin: boolean; maxParentalRating?: number; hasAvatar?: boolean; enableAllFolders?: boolean; blockedTags?: string[]; allowedTags?: string[] } },
     fallbackUsername: string,
     invite?: string,
   ): Promise<{ ok: true } | { done: true } | ReturnType<FastifyReply['send']>> => {
@@ -1358,7 +1377,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
           const id = await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true,
             // As on import: someone the server limits to chosen libraries starts with none here, until an admin chooses
             // (whatever the admin's choice for new accounts gives: fewer, never more).
-            noLibraries: !auth.user.isAdmin && auth.user.enableAllFolders === false });
+            noLibraries: !auth.user.isAdmin && auth.user.enableAllFolders === false,
+            parental: jellyfinParental(auth.user) });
           return id;
         } catch (e) {
           if ((e as { code?: string }).code === '23505') {

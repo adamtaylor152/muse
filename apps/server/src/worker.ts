@@ -3,7 +3,7 @@ import { mayCarryOn } from './schedules.ts';
 import { isTmdbNotFoundError, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { activeIndexers, ALT_TITLES_SQL, checkQueue, retryDownloadDataDelete, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, normTitle, processPendingReleases, resolveIndexerCategories, searchWork } from './acquire.ts';
+import { activeIndexers, TITLES_SQL, checkQueue, retryDownloadDataDelete, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, normTitle, processPendingReleases, resolveIndexerCategories, searchWork } from './acquire.ts';
 import { importTrackedDownload } from './tracked-downloads.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
@@ -131,7 +131,7 @@ export function coreHandlers(
 
       const [{ rows: works }, { rows: extIds }, { rows: cursorRows }] = await Promise.all([
         db.query<{ id: string; kind: string; titles: string[]; artist: string | null }>(
-          `select w.id, w.kind, array[w.title] || ${ALT_TITLES_SQL} as titles, w.metadata->>'artistName' as artist from work w
+          `select w.id, w.kind, ${TITLES_SQL} as titles, w.metadata->>'artistName' as artist from work w
            left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
            left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
            where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series', 'album', 'track')`,

@@ -4,8 +4,12 @@ import { img, tmdbImg, type Item, type Status } from './data.ts';
 import { api, onLive } from './api.ts';
 
 /** Slim library entry from /library/index: enough for status badges, quick search and posters. */
+/** A title's details as an admin set them in place of the catalogue's. Each key present is kept through a refresh. */
+export type CustomDetails = { title?: string; year?: number; overview?: string; poster_path?: string; backdrop_path?: string };
+
 export type IndexEntry = {
   id: string;
+  custom?: CustomDetails;
   museId?: string | null;
   type: 'movie' | 'tv' | 'music';
   kind: string;

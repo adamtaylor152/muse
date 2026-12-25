@@ -7170,3 +7170,29 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 .task-when { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
 .task-when select { width: 270px; max-width: 100%; }
 .task-when input[type='time'] { width: auto; }
+
+/* Edit details and Move a file (manage-title.tsx): Settings' rows inside a sheet. */
+.manage { display: grid; gap: 28px; }
+.manage section { display: grid; gap: 14px; padding-top: 20px; border-top: 1px solid var(--hairline); }
+.manage section:first-child { padding-top: 0; border-top: 0; }
+.manage h3 { font-size: 17px; font-weight: 620; }
+.manage h4 { font-size: 13px; font-weight: 600; color: var(--muted); }
+.manage form { display: grid; gap: 18px; }
+.manage p { font-size: 14px; max-width: 68ch; }
+.manage-field { display: grid; gap: 6px; }
+.manage-field label, .manage-pair label { display: grid; gap: 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.manage input, .manage textarea {
+  font: inherit; font-size: 15px; font-weight: 400; color: var(--text); background: var(--surface-2);
+  border: 1px solid var(--hairline-strong); border-radius: 6px; padding: 9px 11px; width: 100%; max-width: 560px;
+}
+.manage textarea { max-width: 68ch; resize: vertical; line-height: 1.5; }
+.manage input.manage-year { width: 7ch; box-sizing: content-box; }
+.manage-pair { display: flex; gap: 16px; }
+.manage-kept { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; color: var(--text); }
+.manage-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--brand-cyan); align-self: center; }
+.manage-art { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
+.manage-art-backdrop { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+.manage-art button { display: block; padding: 0; border-radius: 6px; overflow: hidden; outline: 2px solid transparent; outline-offset: 2px; }
+.manage-art button[aria-pressed='true'] { outline-color: var(--brand-cyan); }
+.manage-art img { display: block; width: 100%; aspect-ratio: 2 / 3; object-fit: cover; background: var(--surface-2); }
+.manage-art-backdrop img { aspect-ratio: 16 / 9; }
