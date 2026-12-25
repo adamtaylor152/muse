@@ -240,7 +240,7 @@ export async function checkFileIntegrity(
   }
 
   try {
-    const { stderr } = await runner('ffmpeg', ['-v', 'error', '-i', f.path, '-t', '5', '-f', 'null', '-'], 30_000);
+    const { stderr } = await runner('ffmpeg', ['-v', 'error', '-protocol_whitelist', 'file', '-i', f.path, '-t', '5', '-f', 'null', '-'], 30_000);
     const warnings = stderr.trim();
     const ok = warnings.length === 0;
     const detail = ok ? 'Container header and initial stream decode passed cleanly.' : warnings.slice(0, 500);
@@ -306,7 +306,7 @@ export async function optimizeMediaFile(
     }
   }
 
-  const args: string[] = ['-y', '-v', 'error', '-i', f.path];
+  const args: string[] = ['-y', '-v', 'error', '-protocol_whitelist', 'file', '-i', f.path];
   let detail = '';
 
   if (action === 'remux-mkv') {
@@ -322,7 +322,7 @@ export async function optimizeMediaFile(
     // Determine existing audio stream count so we target the appended output track by numeric index (ffmpeg has no `:last` specifier).
     let audioCount = ((f.facts?.mediaInfo as MediaInfo | undefined)?.audioCodecs?.length) || 1;
     try {
-      const { stdout } = await runner('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 'a', f.path], 15_000);
+      const { stdout } = await runner('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 'a', '-protocol_whitelist', 'file', f.path], 15_000);
       const parsed = JSON.parse(stdout || '{}') as { streams?: unknown[] };
       if (Array.isArray(parsed.streams) && parsed.streams.length > 0) audioCount = parsed.streams.length;
     } catch {

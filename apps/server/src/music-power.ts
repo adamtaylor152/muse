@@ -246,7 +246,7 @@ export async function fetchCoverArtFile(
 
 /** Writes canonical metadata tags using ffmpeg (stream copy, atomic replace) when ffmpeg is available. */
 async function writeAudioTags(filePath: string, meta: Record<string, string | null | undefined>): Promise<boolean> {
-  const args = ['-y', '-v', 'error', '-i', filePath, '-map', '0', '-c', 'copy'];
+  const args = ['-y', '-v', 'error', '-protocol_whitelist', 'file', '-i', filePath, '-map', '0', '-c', 'copy'];
   for (const [k, v] of Object.entries(meta)) {
     if (v && v.trim()) args.push('-metadata', `${k}=${v.trim()}`);
   }

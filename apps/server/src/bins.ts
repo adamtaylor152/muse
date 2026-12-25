@@ -1,7 +1,18 @@
 // Unified resolver for external CLI tools (ffmpeg, ffprobe, fpcalc, 7z/unrar/bsdtar, pg_dump/pg_restore).
 // Order: explicit env var -> bundled MUSE_BIN_DIR / PG_BIN -> system PATH (handling Windows .exe and 7zz/tar.exe).
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
+import { promisify } from 'node:util';
+
+/**
+ * Refuses a file whose contents point at other files or addresses (a playlist named like a film), before a tool that
+ * opens media itself and cannot be told to read local files only. ffprobe, held to local files, says what it is.
+ */
+export async function assertPlainMedia(path: string): Promise<void> {
+  const { stdout } = await promisify(execFile)(resolveBin('ffprobe'), ['-v', 'error', '-show_entries', 'format=format_name', '-of', 'csv=p=0', '-protocol_whitelist', 'file', '-i', path], { timeout: 60_000 });
+  if (!stdout.trim() || /\b(hls|applehttp|concat|dash|sdp|rtsp|imf)\b/.test(stdout)) throw new Error('This file is a playlist, not media');
+}
 
 export type ManagedTool =
   | 'ffmpeg'
