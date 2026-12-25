@@ -753,10 +753,10 @@ test.describe('when the stream breaks off', () => {
     test.skip(!(await converts(page)), 'this browser plays nothing Muse converts to');
     // The first two pieces arrive and every later one fails, as when the converter dies under the stream.
     let dead = true; // (the first two: Safari wants a second piece in hand before it starts, and a browser may ask for one twice)
-    const let2 = new Set<string>();
+    const served = new Set<string>();
     const starts: number[] = [];
     page.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/api/video/transcodes')) starts.push((r.postDataJSON() as { startMs: number }).startMs); });
-    await page.route(/\/api\/video\/transcodes\/[\w-]+\/\d+\.m4s/, (r) => (dead && !let2.has(r.request().url()) && (let2.size >= 2 || !let2.add(r.request().url())) ? r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Muse could not convert this part of the file."}' }) : r.continue()));
+    await page.route(/\/api\/video\/transcodes\/[\w-]+\/\d+\.m4s/, (r) => (dead && !served.has(r.request().url()) && (served.size >= 2 || !served.add(r.request().url())) ? r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Muse could not convert this part of the file."}' }) : r.continue()));
     const seen: string[] = [];
     page.on('response', (r) => { if (r.url().includes('/api/video/transcodes')) seen.push(`${r.request().method()} ${r.url().split('/api/video/transcodes')[1]} ${r.status()}`); });
     page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') seen.push(`console ${m.text().slice(0, 200)}`); });
