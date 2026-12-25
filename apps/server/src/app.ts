@@ -153,6 +153,10 @@ export function buildApp({
   // default is no limit, which lets a client hold a connection open by sending a body one byte at a time.
   const app = Fastify({ requestTimeout: (Number(process.env.MUSE_REQUEST_TIMEOUT_MINUTES) || 60) * 60_000, rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
 
+  // A stop waits for answers being sent, and someone part way through a film never finishes theirs: after two seconds
+  // what is left is cut, so conversions are stopped and the database closed before whoever asked for the stop gives up.
+  app.addHook('preClose', async () => { setTimeout(() => app.server.closeAllConnections(), 2000).unref(); });
+
   // Every route's own validation schema doubles as the public API description at /api/openapi.json.
   const routes: { method: string | string[]; url: string; schema?: Record<string, unknown> }[] = [];
   app.addHook('onRoute', (r) => { if (r.url.startsWith('/api/')) routes.push({ method: r.method, url: r.url, schema: r.schema as Record<string, unknown> | undefined }); });

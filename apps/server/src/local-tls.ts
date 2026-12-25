@@ -10,7 +10,8 @@
 import type { Aggregator } from '@muse/cache';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import type { Server, Socket } from 'node:net';
+import type { Server } from 'node:http';
+import type { Socket } from 'node:net';
 import * as tls from 'node:tls';
 import type pg from 'pg';
 import { can, isBrowserSession, startSession } from './auth.ts';
@@ -140,7 +141,14 @@ export function acceptTlsOnSamePort(server: Server, secureContext: () => tls.Sec
   const forName = (name: string) => (!lanHost || name.toLowerCase() === lanHost()?.toLowerCase() ? secureContext() : undefined);
   const tlsServer = tls.createServer({ key: own?.key, cert: own?.cert, handshakeTimeout: 10_000, SNICallback: (name, cb) => cb(null, forName(name)) }, toHttp);
   tlsServer.on('tlsClientError', (_err, s) => s.destroy());
+  // The HTTP server knows only the connections handed to it. One that has said nothing yet, or is part way through its
+  // TLS handshake, would hold up a stop for as long as its own time limit: closing all connections closes those too.
+  const open = new Set<Socket>();
+  const closeHttp = server.closeAllConnections.bind(server);
+  server.closeAllConnections = () => { closeHttp(); for (const s of open) s.destroy(); };
   server.on('connection', (sock: Socket) => {
+    open.add(sock);
+    sock.once('close', () => open.delete(sock));
     // A socket that never says anything shouldn't sit here forever.
     sock.setTimeout(30_000, () => sock.destroy());
     sock.once('data', (buf: Buffer) => {
