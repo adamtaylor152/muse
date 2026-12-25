@@ -1,5 +1,6 @@
 // Per-stream media facts (file_stream) and a keyframe index (file_keyframes), filled from ffprobe at scan time and by a
 // background sweep, so playback can choose tracks and cut segments without probing at play time.
+import { extraName } from './extras.ts';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { FastifyInstance } from 'fastify';
@@ -329,14 +330,16 @@ const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 
 
 type FileStreams = {
   fileId: string; workId: string; unitIds: string[]; durationMs: number | null; probedAt: string | null;
+  /** Set when the file is an extra of its title (a trailer, a featurette), with the name to show for it. */
+  extra: string | null; name: string | null;
   streams: FileStream[];
   keyframes: { streamIndex: number; count: number; indexedAt: string } | null;
 };
 
 async function fileStreams(db: pg.Pool, where: 'f.id = $1' | 'f.work_id = $1', id: string, allowed: Allowed): Promise<FileStreams[]> {
-  const { rows } = await db.query<FileStreams>(
+  const { rows } = await db.query<FileStreams & { path: string }>(
     `select f.id as "fileId", f.work_id as "workId", f.unit_ids as "unitIds", f.duration_ms::float8 as "durationMs",
-            f.streams_probed_at as "probedAt", f.size::float8 as size,
+            f.streams_probed_at as "probedAt", f.size::float8 as size, f.extra, f.path,
             coalesce((select json_agg(s order by s.idx) from (select ${STREAM_COLS} from file_stream where file_id = f.id) s), '[]') as streams,
             (select json_build_object('streamIndex', k.stream_idx, 'count', cardinality(k.pts_ms), 'indexedAt', k.indexed_at)
                from file_keyframes k where k.file_id = f.id) as keyframes
@@ -345,7 +348,8 @@ async function fileStreams(db: pg.Pool, where: 'f.id = $1' | 'f.work_id = $1', i
       order by f.path`,
     [id, allowed],
   );
-  return rows;
+  // The path stays on the server: only the extra's own name goes out.
+  return rows.map(({ path, ...f }) => ({ ...f, name: f.extra ? extraName(path) : null }));
 }
 
 export function streamRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
