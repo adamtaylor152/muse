@@ -250,30 +250,37 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   // must be a real folder of ours alone (0700); when it is not, a fresh private one is used instead and the server
   // carries on.
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  // Folders a crashed server may have been using besides this one: none when the admin named the folder.
+  let others: string[] = [];
   if (opts.root === undefined && process.env.MUSE_TRANSCODE_DIR?.trim()) {
     try { chmodSync(root, 0o700); } catch { /* a share that keeps its own permissions */ }
   } else {
+    // The private folders made at earlier starts, and the default: whichever of them are real folders of ours alone.
+    others = [...readdirSync(tmpdir()).filter((n) => /^muse-transcode-[A-Za-z0-9]{6}$/.test(n)).map((n) => join(tmpdir(), n)), join(tmpdir(), 'muse-transcode')].filter(oursAlone);
     try {
       if (!oursAlone(root)) throw new Error('not ours');
       if (process.platform !== 'win32') chmodSync(root, 0o700);
     } catch {
       const was = root;
-      // One made at an earlier start is used again, so what a crashed server left in it is found and removed below.
-      const earlier = readdirSync(tmpdir()).filter((n) => /^muse-transcode-[A-Za-z0-9]{6}$/.test(n)).map((n) => join(tmpdir(), n)).find(oursAlone);
-      root = earlier ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
+      // One made at an earlier start is used again, rather than a new one at every start.
+      root = others.find((p) => p !== join(tmpdir(), 'muse-transcode')) ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
       if (process.platform !== 'win32') chmodSync(root, 0o700);
       if (opts.root === undefined) inPlaceOfDefault = root; // the settings page and the health check look where the video is
       recordLog('warn', 'transcode', `The converting folder ${was} is a link, belongs to someone else or cannot be made private. Using ${root} instead; set MUSE_TRANSCODE_DIR to a folder of Muse's own.`);
     }
   }
-  if (!swept.has(root)) for (const name of readdirSync(root)) {
-    if (!/^\d+(\.\d+)?$/.test(name)) continue;
-    const pid = Number(name.split('.')[0]);
-    let alive = Number.isInteger(pid) && pid !== process.pid;
-    if (alive) try { process.kill(pid, 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; }
-    if (!alive) rmSync(join(root, name), { recursive: true, force: true });
+  // Every one of them is cleared, not only the one in use: the server that crashed may have been using another.
+  for (const dir of new Set([root, ...others])) {
+    if (swept.has(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      if (!/^\d+(\.\d+)?$/.test(name)) continue;
+      const pid = Number(name.split('.')[0]);
+      let alive = Number.isInteger(pid) && pid !== process.pid;
+      if (alive) try { process.kill(pid, 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; }
+      if (!alive) rmSync(join(dir, name), { recursive: true, force: true });
+    }
+    swept.add(dir);
   }
-  swept.add(root);
   const mine = join(root, `${process.pid}.${instances++}`);
   mkdirSync(mine, { recursive: true, mode: 0o700 });
 

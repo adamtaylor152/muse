@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { promisify } from 'node:util';
 import pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
-import { resolveBin } from '../src/bins.ts';
+import { assertPlainMedia, resolveBin } from '../src/bins.ts';
 import { migrate } from '../src/migrate.ts';
 import {
   analyzeAudioFile,
@@ -19,6 +20,8 @@ import {
   parseEbur128Summary,
   resolveTranscodeSpec,
 } from '../src/music-audio.ts';
+import { buildFfmpegSurgeryArgs } from '../src/music-surgery.ts';
+import { testDb } from './db.ts';
 
 const execFileP = promisify(execFile);
 const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
@@ -243,5 +246,38 @@ test('Audio analysis worker, album loudness rollup, audio-meta API, adaptive tra
     const dropPool = new pg.Pool({ connectionString: url });
     await dropPool.query(`drop schema if exists ${schema} cascade`);
     await dropPool.end();
+  }
+});
+
+test('a library file that is really a playlist is not followed to another file or to the network', { skip: !url && 'DATABASE_URL not set' }, async (t) => {
+  try { await execFileP(resolveBin('ffmpeg'), ['-version'], { timeout: 3000 }); } catch { return t.skip('ffmpeg is not installed'); }
+  const { db, drop } = await testDb('maudio_local');
+  const tmp = await mkdtemp(join(tmpdir(), 'muse-audio-local-'));
+  let asked = 0;
+  const web = createServer((_req, res) => { asked++; res.end(makeSynthWav(8000, 1)); });
+  await new Promise<void>((done) => web.listen(0, '127.0.0.1', done));
+  try {
+    const real = join(tmp, 'elsewhere.wav');
+    await writeFile(real, makeSynthWav(8000, 1));
+    const { rows: [album] } = await db.query<{ id: string }>(`insert into work (kind, title, added_at, status) values ('album', 'Not Music', now(), 'active') returning id`);
+    const port = (web.address() as { port: number }).port;
+    for (const [name, target] of [['local.m3u8', real], ['remote.m3u8', `http://127.0.0.1:${port}/a.wav`]] as const) {
+      const path = join(tmp, name);
+      await writeFile(path, `#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:1,\n${target}\n#EXT-X-ENDLIST\n`);
+      const { rows: [f] } = await db.query<{ id: string }>(`insert into file (work_id, path, size) values ($1, $2, 1) returning id`, [album!.id, path]);
+      const got = await analyzeAudioFile(db, f!.id);
+      assert.deepEqual([got?.trackLufs ?? null, got?.durationSec || 0], [null, 0], `${name}: nothing was read from what it points at`);
+    }
+    assert.equal(asked, 0, 'nothing was fetched');
+    // Tools that open media themselves are not given such a file at all; real sound is let through.
+    for (const name of ['local.m3u8', 'remote.m3u8']) await assert.rejects(assertPlainMedia(join(tmp, name)), name);
+    await assertPlainMedia(real);
+    assert.equal(asked, 0, 'nothing was fetched');
+    const args = buildFfmpegSurgeryArgs('embed-cover', { path: '/m/a.flac' } as Parameters<typeof buildFfmpegSurgeryArgs>[1], '/m/out.flac', { coverPath: '/m/cover.jpg' });
+    for (const [i, arg] of args.entries()) if (arg === '-i') assert.deepEqual(args.slice(i - 2, i), ['-protocol_whitelist', 'file'], `input ${args[i + 1]} is held to local files`);
+  } finally {
+    web.close();
+    await rm(tmp, { recursive: true, force: true });
+    await drop();
   }
 });
