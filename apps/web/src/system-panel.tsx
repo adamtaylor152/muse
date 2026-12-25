@@ -750,9 +750,9 @@ export function SystemHealthPanel() {
                     {[t.shortest ? '' : `${t.interval}.`,
                       t.running > 0 || t.queued > 0 ? '' : t.lastError ? `Last run failed: ${t.lastError}` : t.lastFinishedAt ? `Last finished ${ago(t.lastFinishedAt)}.` : ''].filter(Boolean).join(' ')}
                   </small>
+                  {t.shortest && <TaskSchedule task={t} onSaved={reloadStatus} />}
                 </div>
                 <div className="row-actions">
-                  {t.shortest && <TaskSchedule task={t} onSaved={reloadStatus} />}
                   <button
                     type="button"
                     className="pill pill-glass pill-sm"
