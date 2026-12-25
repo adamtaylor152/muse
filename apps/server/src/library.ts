@@ -169,7 +169,7 @@ const SELECT = `
          ep.total, ep.have,
          tr.total as track_total, tr.have as track_have,
          aa.total as album_total, aa.have as album_have,
-         (select f.facts->>'resolution' from file f where f.work_id = w.id and f.facts ? 'resolution'
+         (select f.facts->>'resolution' from file f where f.work_id = w.id and f.extra is null and f.facts ? 'resolution'
           group by 1 order by count(*) desc, array_position(array['2160p','1080p','720p','576p','480p'], f.facts->>'resolution') limit 1) as resolution,
          case when w.kind in ('album', 'track') then ${AUDIO_FORMAT_SQL} end as audio_format
   from work w

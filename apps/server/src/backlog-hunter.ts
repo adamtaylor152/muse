@@ -199,9 +199,9 @@ async function selectUpgradeCandidates(db: pg.Pool, cfg: HunterConfig, limit: nu
     id: string; title: string; year: number | null; kind: HunterKind; currentRes: string | null; goalRes: string | null; currentSrc: string | null; goalSrc: string | null;
   }>(
     `select w.id, w.title, w.year, w.kind,
-            (select f.facts->>'resolution' from file f where f.work_id = w.id order by f.size desc limit 1) as "currentRes",
+            (select f.facts->>'resolution' from file f where f.work_id = w.id and f.extra is null order by f.size desc limit 1) as "currentRes",
             coalesce(qt.config->'upgrade'->'until'->>'resolution', dt.config->'upgrade'->'until'->>'resolution') as "goalRes",
-            (select f.facts->>'source' from file f where f.work_id = w.id order by f.size desc limit 1) as "currentSrc",
+            (select f.facts->>'source' from file f where f.work_id = w.id and f.extra is null order by f.size desc limit 1) as "currentSrc",
             coalesce(qt.config->'upgrade'->'until'->>'source', dt.config->'upgrade'->'until'->>'source') as "goalSrc"
      from work w
      left join quality_target qt on qt.id = w.target_id

@@ -1,5 +1,6 @@
 // Video for Muse's own players: the file itself over HTTP with Range (so a browser can seek in a large file), short-lived
 // signed URLs for clients that cannot send a cookie or API key with a media request, and the playback decision.
+import { extraName } from './extras.ts';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { extname } from 'node:path';
@@ -50,6 +51,8 @@ export type PlayTarget = {
   file: { id: string; durationMs: number | null } | null;
   /** Where this person left off, and whether they have already seen it. */
   positionMs: number; watched: boolean;
+  /** Set when what plays is one of the title's extras: no watched state, no history, nothing after it. */
+  extra?: true;
   /** The episode after this one that has a file. */
   next: { unitId: string; season: number; episode: number; title: string | null } | null;
 };
@@ -67,12 +70,19 @@ export async function playTarget(db: pg.Pool, user: (Viewer & { id?: string }) |
   );
   if (!work) return undefined;
   const base = { workId: work.id, kind: work.kind, title: work.title, year: work.year };
+  // An extra of the title (a trailer, a making-of) is asked for by its file id in the episode's place. It plays from
+  // the start each time and never counts towards the title being watched (recordProgress).
+  if (unitId) {
+    const { rows: [x] } = await db.query<{ id: string; path: string; durationMs: number | null }>(
+      `select id, path, duration_ms::float8 as "durationMs" from file where id = $1 and work_id = $2 and extra is not null`, [unitId, work.id]);
+    if (x) return { ...base, title: `${work.title}: ${extraName(x.path)}`, unit: null, file: { id: x.id, durationMs: x.durationMs }, positionMs: 0, watched: false, next: null, extra: true };
+  }
   const me = user?.id ?? null;
   if (work.kind === 'movie') {
     const { rows: [f] } = await db.query<{ id: string; durationMs: number | null; watched: boolean | null; positionMs: number | null }>(
       `select f.id, f.duration_ms::float8 as "durationMs", ws.watched, ws.position_ms::float8 as "positionMs"
          from file f left join watch_state ws on ws.user_id = $2 and ws.work_id = f.work_id and ws.unit_id is null
-        where f.work_id = $1 order by f.size desc nulls last limit 1`, [work.id, me]);
+        where f.work_id = $1 and f.extra is null order by f.size desc nulls last limit 1`, [work.id, me]);
     return { ...base, unit: null, file: f ? { id: f.id, durationMs: f.durationMs } : null, positionMs: f?.positionMs ?? 0, watched: f?.watched ?? false, next: null };
   }
   // Every episode that has a file, in order, specials last.
@@ -80,7 +90,7 @@ export async function playTarget(db: pg.Pool, user: (Viewer & { id?: string }) |
     `select u.id, u.title, (u.numbering->'aired'->>'season')::int as season, (u.numbering->'aired'->>'episode')::int as episode,
             f.id as "fileId", f.duration_ms as "durationMs", coalesce(ws.watched, false) as watched, coalesce(ws.position_ms, 0)::float8 as "positionMs", ws.updated_at as "updatedAt"
        from unit u
-       join lateral (select f.id, f.duration_ms::float8 as duration_ms from file f where u.id = any (f.unit_ids) order by f.size desc nulls last limit 1) f on true
+       join lateral (select f.id, f.duration_ms::float8 as duration_ms from file f where u.id = any (f.unit_ids) and f.extra is null order by f.size desc nulls last limit 1) f on true
        left join watch_state ws on ws.user_id = $2 and ws.work_id = u.work_id and ws.unit_id = u.id
       where u.work_id = $1 and u.kind = 'episode' and u.numbering->'aired'->>'season' is not null
       order by (u.numbering->'aired'->>'season')::int = 0, 3, 4`, [work.id, me]);

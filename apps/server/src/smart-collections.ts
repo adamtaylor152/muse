@@ -167,8 +167,8 @@ export async function evaluateSmartCollection(
        e.value as "tmdbId",
        coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as "posterPath",
        ${ratingExpr} as rating,
-       (select f.facts->>'resolution' from file f where f.work_id = w.id order by f.size desc limit 1) as resolution,
-       coalesce((select array(select jsonb_array_elements_text(coalesce(f.facts->'hdr', '[]'::jsonb))) from file f where f.work_id = w.id order by f.size desc limit 1), '{}') as hdr
+       (select f.facts->>'resolution' from file f where f.work_id = w.id and f.extra is null order by f.size desc limit 1) as resolution,
+       coalesce((select array(select jsonb_array_elements_text(coalesce(f.facts->'hdr', '[]'::jsonb))) from file f where f.work_id = w.id and f.extra is null order by f.size desc limit 1), '{}') as hdr
      from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
