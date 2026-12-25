@@ -155,6 +155,7 @@ Settings → Move from another app checks a connected server first and shows wha
 |---|---|---|
 | Libraries and folders | Plex library sections and their locations; Jellyfin and Emby virtual folders | A library of the same name and kind with the folders MUSE can read. A folder the server sees under another path needs a folder mapping first. |
 | People | Plex: the people the owner's account shares with and Home users. Jellyfin and Emby: the server's users | A MUSE person linked to that account, or a link on the person who is already there (same email for Plex, same username for Jellyfin and Emby) |
+| Library access | Plex shares; the libraries each Jellyfin or Emby user may open | The libraries that person may see in MUSE, set once. A MUSE library counts only when every folder in it is shared with them. Libraries already chosen in MUSE, and admins, are left alone. |
 | Watched and resume points | Play history; Jellyfin and Emby played and resume state | Plays in MUSE's history, watched marks and resume points for linked people |
 | Collections | Plex collections per section; Jellyfin and Emby box sets | A MUSE collection holding the titles MUSE has matched. Once brought in it is left as it is. |
 | Ratings and favourites | Plex star ratings of films and shows; Jellyfin and Emby favourites (each counts as 9 out of 10, as in the sync) | That person's rating in MUSE, where they have not rated or cleared the title there |
@@ -162,7 +163,7 @@ Settings → Move from another app checks a connected server first and shows wha
 
 Plex shows a person's playlists and ratings only to that person, so those come in for people who have signed in to MUSE with Plex, and the report gives the number of their playlists, not the names. A Plex rating with a decimal is a score a tool wrote and is left out. A tool that writes whole numbers cannot be told from a person, so look at the numbers in the dry run. This is a one-off the admin asks for: each person's own "bring in my ratings" switch, which is for the lasting sync, does not hold it back.
 
-Not brought in: which libraries each person may see on the other server. A smart playlist comes in as what it holds at that moment.
+A smart playlist comes in as what it holds at that moment.
 
 ## Sign-in providers
 

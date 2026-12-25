@@ -1,5 +1,5 @@
 // Moving in from Plex, Jellyfin or Emby: one guided pass over a server that is already connected, bringing its
-// libraries and folders, its people, what they watched and rated, its collections and their playlists into Muse.
+// libraries and folders, its people and which libraries each may see, what they watched and rated, its collections and their playlists into Muse.
 //
 // Three promises hold for every part:
 //   - It is a dry run first. `plan` and `run` are the same code; `run` is the only one that writes.
@@ -8,22 +8,22 @@
 //   - It only reads the other server. Every call below is a read: nothing is created,
 //     changed or removed there. (A Jellyfin or Emby server connected with a username and password is signed in to
 //     once per pass, as it is for every sync.)
-import { HttpError, type JellyfinServer, type PlexServer } from '@muse/mediaserver';
+import { HttpError, plexShares, type JellyfinServer, type PlexServer } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type pg from 'pg';
-import { can, importJellyfinPeople, importPlexPeople } from './auth.ts';
-import { enqueue, getSetting, logActivity } from './jobs.ts';
+import { can, importJellyfinPeople, importPlexPeople, setLibraryAccess } from './auth.ts';
+import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { normalizeRootPath } from './paths.ts';
 import { getRetentionConfig } from './retention.ts';
 import { connect, fromServerPath, withPlex, type ServerRow } from './routes-mediaserver.ts';
-import { userPlexToken } from './identity.ts';
+import { accountToken, userPlexToken } from './identity.ts';
 import { probeLocalDirectory } from './storage-audit.ts';
 import { invalidateServerToken, serverToken } from './watched.ts';
 
 type Fetch = typeof fetch;
 type Deps = { db: pg.Pool; fetch?: Fetch; watchRoots?: () => void };
 
-export const PARTS = ['libraries', 'people', 'watched', 'ratings', 'collections', 'playlists'] as const;
+export const PARTS = ['libraries', 'people', 'access', 'watched', 'ratings', 'collections', 'playlists'] as const;
 export type PartKey = typeof PARTS[number];
 /** One thing the migration looked at: `add` and `update` change Muse, `keep` is already as it should be, `skip` is left out and says why, `note` explains. */
 export type Line = { action: 'add' | 'update' | 'keep' | 'skip' | 'note'; text: string };
@@ -31,7 +31,7 @@ export type Part = { key: PartKey; title: string; lines: Line[]; /** How many li
 export type Report = { server: { id: string; kind: string; name: string }; ran: boolean; parts: Part[] };
 
 const TITLES: Record<PartKey, string> = {
-  libraries: 'Libraries and folders', people: 'People', watched: 'Watched and resume points', ratings: 'Ratings and favourites', collections: 'Collections', playlists: 'Playlists',
+  libraries: 'Libraries and folders', people: 'People', access: 'Library access', watched: 'Watched and resume points', ratings: 'Ratings and favourites', collections: 'Collections', playlists: 'Playlists',
 };
 const KIND_NAME: Record<string, string> = { plex: 'Plex', jellyfin: 'Jellyfin', emby: 'Emby' };
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -99,12 +99,83 @@ async function people({ db, fetch: f, row, apply, jf }: Ctx): Promise<Line[]> {
   if (!done) return [{ action: 'skip', text: 'Sign in to Plex under Plex and Jellyfin first: Muse 360 reads who the server is shared with from the owner’s Plex account.' }];
   const on = KIND_NAME[row.kind];
   return done.people.map((p): Line => p.action === 'add' ? { action: 'add', text: `${p.name}: a new person in Muse 360, linked to their ${on} account. ${p.limited
-    ? `${on} limited which libraries they saw, so they start with none here: choose theirs under People.`
-    : `They may request titles and report problems, and see every library here, whatever ${on} shared with them: limit that under People.`}${p.limits
+    ? `${on} limited which libraries they saw, so they start with none here. Library access, below, gives them the same ones; or choose theirs under People.`
+    : `They may request titles and report problems. They see every library here unless library access, below, is brought in too, or you limit it under People.`}${p.limits
     ? ` ${on}’s limits by tag, or its hiding of unrated titles under a rating limit, come with them.` : ''}` }
     : p.action === 'clash' ? { action: 'skip', text: `${p.name}: Muse 360 already has an account with this name that is not linked to ${on}. Nothing was changed, because a name alone does not show it is the same person: link it under People, then run this again to bring their watched titles and playlists.` }
     : p.action === 'link' ? { action: 'update', text: `${p.name}: already in Muse 360, now linked to their ${on} account.` }
       : { action: 'keep', text: `${p.name}: already in Muse 360 and linked.` });
+}
+
+/**
+ * Which libraries each linked person may see, as on the other server. Set once for each person: after that, and for
+ * anyone whose libraries were already chosen in Muse, it is an admin's to change. A Muse library counts as shared only
+ * when every folder in it was, so nobody comes to see more here than there. Admins see everything and are left out.
+ */
+async function access(ctx: Ctx): Promise<Line[]> {
+  const { db, fetch: f, row, apply, jf } = ctx;
+  const on = KIND_NAME[row.kind];
+  // What the server shares with whom: for each account, the folders of its libraries (undefined: every library).
+  const shared = new Map<string, string[] | undefined>();
+  const here = (locations: string[]) => locations.map((l) => normalizeRootPath(fromServerPath(l, row.settings.folders)));
+  if (row.kind === 'plex') {
+    const token = await accountToken(db);
+    if (!token || !row.settings.machineId) return [{ action: 'skip', text: 'Sign in to Plex under Plex and Jellyfin first: Muse 360 reads who the server is shared with from the owner’s Plex account.' }];
+    const sections = await plex(ctx, (p) => p.sections());
+    for (const s of await plexShares(token, row.settings.machineId, { fetch: f })) {
+      const theirs = sections.filter((x) => s.libraryKeys.includes(x.key));
+      shared.set(String(s.userId), theirs.length === sections.length ? undefined : theirs.flatMap((x) => here(x.locations)));
+    }
+  } else {
+    const same = (id: string) => id.replaceAll('-', '').toLowerCase(); // ids come with and without dashes
+    const libs = await jf.libraries();
+    for (const u of await jf.users()) {
+      const ids = new Set((u.enabledFolders ?? []).map(same));
+      shared.set(u.id, u.isAdmin || u.enableAllFolders !== false ? undefined : libs.filter((l) => l.id && ids.has(same(l.id))).flatMap((l) => here(l.locations)));
+    }
+  }
+  const { rows: libraries } = await db.query<{ id: string; name: string; paths: string[] }>(
+    `select l.id, l.name, array_agg(r.path) as paths from library l join root_folder r on r.library_id = l.id group by l.id order by l.name`);
+  const { rows: people } = await db.query<{ id: string; username: string; account: string; mode: string; chosen: number }>(
+    `select u.id, u.username, u.${row.kind === 'plex' ? 'plex_id' : 'jellyfin_id'} as account, u.library_access as mode, (select count(*) from user_library l where l.user_id = u.id)::int as chosen
+       from app_user u where u.${row.kind === 'plex' ? 'plex_id' : 'jellyfin_id'} is not null and not 'admin' = any (u.roles) order by u.username`);
+  const lines: Line[] = apply ? [] : [{ action: 'note', text: 'People and libraries this run adds are not counted here yet.' }];
+  const DONE = `migration.access.${row.id}`;
+  const done = new Set(await getSetting<string[]>(db, DONE));
+  for (const u of people) {
+    if (!shared.has(u.account)) { lines.push({ action: 'skip', text: `${u.username}: ${row.name} is not shared with them, so what they see here is left as it is.` }); continue; }
+    if (done.has(u.id)) { lines.push({ action: 'keep', text: `${u.username}: set from ${row.name} before. It is left as it is.` }); continue; }
+    if (u.chosen) { lines.push({ action: 'keep', text: `${u.username}: their libraries were chosen in Muse 360. They are left as they are.` }); continue; }
+    const folders = shared.get(u.account);
+    if (!folders) {
+      // Someone given no library in Muse is not opened up to all of them.
+      lines.push({ action: 'keep', text: `${u.username}: ${on} shares every library with them. ${u.mode === 'all' ? 'They see every library here too' : 'Here they see none: choose theirs under People'}.` });
+      continue;
+    }
+    const may = libraries.filter((l) => l.paths.every((p) => folders.includes(p)));
+    const part = libraries.filter((l) => !may.includes(l) && l.paths.some((p) => folders.includes(p)));
+    lines.push({ action: 'update', text: `${u.username}: sees ${may.length ? `${may.map((l) => l.name).join(', ')} and no other library` : 'no library'} from now on, as on ${row.name}.${
+      part.length ? ` ${part.map((l) => l.name).join(', ')} ${part.length === 1 ? 'is' : 'are'} left out for also holding folders that were not shared with them.` : ''}${
+      may.length ? '' : ' Choose theirs under People.'}` });
+    if (!apply) continue;
+    const c = await db.connect();
+    try {
+      await c.query('begin');
+      const saved = await setLibraryAccess(c, u.id, 'selected', may.map((l) => l.id));
+      if (saved !== 'ok') throw new Error(saved);
+      done.add(u.id);
+      await setSetting(c, DONE, [...done]);
+      await c.query('commit');
+    } catch (e) {
+      await c.query('rollback');
+      done.delete(u.id);
+      lines[lines.length - 1] = { action: 'skip', text: `${u.username}: their library access could not be set (${message(e)}).` };
+    } finally {
+      c.release();
+    }
+  }
+  if (!people.length) lines.push({ action: 'note', text: `Nobody in Muse 360 is linked to a ${on} account yet, apart from admins, who see every library.` });
+  return lines;
 }
 
 /**
@@ -384,7 +455,7 @@ async function playlists(ctx: Ctx): Promise<Line[]> {
   return lines;
 }
 
-const STEPS: Record<PartKey, (c: Ctx) => Promise<Line[]>> = { libraries, people, watched, ratings, collections, playlists };
+const STEPS: Record<PartKey, (c: Ctx) => Promise<Line[]>> = { libraries, people, access, watched, ratings, collections, playlists };
 
 /** The whole migration from one server: what it would do (`apply` false), or doing it. One part failing does not stop the rest. */
 export async function migrate(d: Deps, row: ServerRow, o: { apply: boolean; parts?: readonly PartKey[]; userId?: string | null }): Promise<Report> {
