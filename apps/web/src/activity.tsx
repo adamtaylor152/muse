@@ -364,7 +364,7 @@ export function Attention() {
     <div className="page">
       <div className="page-title-block">
         <h1 className="page-title">
-          Needs attention
+          Needs attention{' '}
           {summary && summary.total > 0 && (
             <span className="page-title-count">{summary.total.toLocaleString()}</span>
           )}
