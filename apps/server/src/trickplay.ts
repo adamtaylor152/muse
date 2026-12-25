@@ -86,13 +86,13 @@ export const trickplayComing = async (fileId: string) => trickplayEnabled() && a
 // One film at a time, however many are asked for.
 let last: Promise<unknown> = Promise.resolve();
 const queued = new Map<string, Promise<Trickplay | null>>();
-/** Makes a file's previews unless they exist, are being made, or failed in the last day. */
-export function makeTrickplay(db: pg.Pool, file: Source): Promise<Trickplay | null> {
+/** Makes a file's previews unless they exist, are being made, or failed in the last day. `go` is asked when its turn comes: a no leaves it for later. */
+export function makeTrickplay(db: pg.Pool, file: Source, go = async () => true): Promise<Trickplay | null> {
   let job = queued.get(file.id);
   if (!job) {
     job = last.then(async () => {
       const have = await trickplayOf(file);
-      if (have || !(await trickplayComing(file.id))) return have;
+      if (have || !(await trickplayComing(file.id)) || !(await go())) return have;
       const { rows: [video] } = await db.query<{ hdr: string[] }>(`select hdr from file_stream where file_id = $1 and kind = 'video' order by idx limit 1`, [file.id]);
       return video ? generate(file, video.hdr.length > 0) : null;
     }).catch(() => null).finally(() => queued.delete(file.id));
@@ -111,7 +111,7 @@ export function makeTrickplay(db: pg.Pool, file: Source): Promise<Trickplay | nu
  * to notice. A file changed in place is only noticed when it is next played. Two Muse servers with different
  * databases must not share a cache folder: each would clear the other's previews.
  */
-export async function sweepTrickplay(db: pg.Pool, { budgetMs = 5 * 60_000, added = false, go = async () => true }: { budgetMs?: number; added?: boolean; go?: () => Promise<boolean> } = {}): Promise<{ made: number; remaining: boolean }> {
+export async function sweepTrickplay(db: pg.Pool, { budgetMs = 5 * 60_000, added = false, go = async () => true }: { budgetMs?: number; added?: number | false; go?: () => Promise<boolean> } = {}): Promise<{ made: number; remaining: boolean }> {
   const deadline = Date.now() + budgetMs;
   const { rows } = await db.query<Omit<Source, 'path'> & { path: string | null }>(
     `select f.id, f.size::float8 as size, f.duration_ms::float8 as "durationMs",
@@ -134,7 +134,8 @@ export async function sweepTrickplay(db: pg.Pool, { budgetMs = 5 * 60_000, added
     if (Date.now() >= deadline || !(await go())) return { made, remaining: true };
     // A disk that is away: passed over without starting ffmpeg, so the pass gets to the files that are there.
     if (!(await stat(f.path).catch(() => null))) continue;
-    if (await makeTrickplay(db, { ...f, path: f.path })) made++;
+    if (await makeTrickplay(db, { ...f, path: f.path }, go)) made++;
+    else if (!(await go())) return { made, remaining: true };
   }
   return { made, remaining: false };
 }

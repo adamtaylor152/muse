@@ -28,14 +28,14 @@ test('one pass over the videos at a time: the next waits in the queue, not on a 
   await enqueue(db, 'analyze-video', { n: 2 });
   await enqueue(db, 'other');
   const ran: string[] = [];
-  let nested = false;
+  let nested = false, under = 0;
   const handlers = {
     other: async () => void ran.push('other'),
     'analyze-video': async () => {
+      assert.equal(under++, 0, 'no pass starts while another is under way');
       ran.push('pass');
-      if (nested) return;
-      nested = true;
-      while (await runOne(db, handlers)); // what the other workers find while this one is under way
+      if (!nested) { nested = true; while (await runOne(db, handlers)); } // what the other workers find meanwhile
+      under--;
     },
   };
   while (await runOne(db, handlers));

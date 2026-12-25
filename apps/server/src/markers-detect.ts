@@ -214,7 +214,7 @@ export function sweepMarkers(...args: Parameters<typeof sweep>): ReturnType<type
   lastSweep = next.catch(() => undefined);
   return next;
 }
-async function sweep(db: pg.Pool, { budgetMs = 5 * 60_000, added = false, go = async () => true }: { budgetMs?: number; added?: boolean; go?: () => Promise<boolean> } = {}): Promise<{ seasons: number; found: number; remaining: boolean }> {
+async function sweep(db: pg.Pool, { budgetMs = 5 * 60_000, added = false, go = async () => true }: { budgetMs?: number; added?: number | false; go?: () => Promise<boolean> } = {}): Promise<{ seasons: number; found: number; remaining: boolean }> {
   const deadline = Date.now() + budgetMs;
   const episodes = `file f join unit u on u.id = f.unit_ids[1] and u.kind = 'episode' and u.numbering->'aired'->>'season' is not null
     where f.streams_probed_at is not null and f.chapters_read_at is not null and f.duration_ms > 60000

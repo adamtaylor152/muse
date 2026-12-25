@@ -11,9 +11,12 @@ export type Analysis = 'previews' | 'markers';
 const choiceOf = (kind: Analysis, file: string) =>
   `coalesce((select al.options->>'${kind}' from work aw join root_folder ar on ar.id = aw.root_folder_id join library al on al.id = ar.library_id where aw.id = ${file}.work_id), 'scheduled')`;
 
-/** SQL: file `f` may be analysed in this pass. `added`: the pass for what has just come in, which only some libraries want. */
-export const analysed = (kind: Analysis, added = false, file = 'f') =>
-  added ? `${choiceOf(kind, file)} = 'added' and ${file}.imported_at > now() - interval '1 day'` : `${choiceOf(kind, file)} <> 'never'`;
+/**
+ * SQL: file `f` may be analysed in this pass. `added`: the pass for what had just come in at that time (ms), which only
+ * some libraries want. The time stays the same however long the pass has to wait, so what it was queued for stays in it.
+ */
+export const analysed = (kind: Analysis, added: number | false = false, file = 'f') =>
+  added !== false ? `${choiceOf(kind, file)} = 'added' and ${file}.imported_at > to_timestamp(${Number(added) / 1000}) - interval '1 day'` : `${choiceOf(kind, file)} <> 'never'`;
 
 /** Whether a file someone has just started playing may get its pictures now, rather than wait for the task's hours. */
 export async function mayAnalyseNow(db: Db, kind: Analysis, fileId: string): Promise<boolean> {
@@ -22,10 +25,11 @@ export async function mayAnalyseNow(db: Db, kind: Analysis, fileId: string): Pro
 }
 
 /** Called when a file's tracks have been read: has a new one analysed soon, in a library that asks for it. */
-export async function analyseAdded(db: pg.Pool, fileId: string) {
-  const { rowCount } = await db.query(`select 1 from file f where f.id = $1 and ((${analysed('previews', true)}) or (${analysed('markers', true)}))`, [fileId]);
-  // A minute on, so a season that arrives together is gone over together.
-  if (rowCount) await enqueue(db, 'analyze-video', { added: true }, { dedupeKey: 'analyze-video:added', runAfter: new Date(Date.now() + 60_000) });
+export async function analyseAdded(db: pg.Pool, fileId: string, now = Date.now()) {
+  const { rowCount } = await db.query(`select 1 from file f where f.id = $1 and ((${analysed('previews', now)}) or (${analysed('markers', now)}))`, [fileId]);
+  // A minute on, so a season that arrives together is gone over together. One pass for each minute files came in: by the
+  // time it runs its minute is over, so nothing new can be put down to a pass that has already looked.
+  if (rowCount) await enqueue(db, 'analyze-video', { added: now }, { dedupeKey: `analyze-video:added:${Math.floor(now / 60_000)}`, runAfter: new Date(now + 60_000) });
 }
 
 /** Whether anyone is watching, on Muse or on a connected server. A paused stream does not count. */

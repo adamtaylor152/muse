@@ -551,7 +551,7 @@ test('scrub previews: asking for them makes them, the background pass makes the 
   const orphan = join(dir, 'cache', 'trickplay', crypto.randomUUID());
   await mkdir(orphan, { recursive: true });
   assert.deepEqual(await sweepTrickplay(db, { go: async () => false }), { made: 0, remaining: true }, 'told to stop, it stops before the next file');
-  assert.deepEqual(await sweepTrickplay(db, { added: true }), { made: 0, remaining: false }, 'no library here asks for it as files are added');
+  assert.deepEqual(await sweepTrickplay(db, { added: Date.now() }), { made: 0, remaining: false }, 'no library here asks for it as files are added');
   const swept = await sweepTrickplay(db);
   assert.ok(swept.made >= 1 && !swept.remaining, JSON.stringify(swept));
   // Twenty-six seconds: a third picture for the last six, though the keyframes may stop before them.

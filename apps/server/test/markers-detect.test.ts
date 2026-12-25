@@ -85,7 +85,7 @@ test('a season’s intro and credits are found in each episode to within a secon
   await db.query(`update file set markers_fixed = '{credits}' where id = $1`, [ids[3]]);
 
   assert.deepEqual(await sweepMarkers(db, { go: async () => false }), { seasons: 0, found: 0, remaining: true }, 'told to stop, it stops before the season');
-  assert.deepEqual(await sweepMarkers(db, { added: true }), { seasons: 0, found: 0, remaining: false }, 'no library here asks for it as files are added');
+  assert.deepEqual(await sweepMarkers(db, { added: Date.now() }), { seasons: 0, found: 0, remaining: false }, 'no library here asks for it as files are added');
   const [pass, second] = await Promise.all([sweepMarkers(db), sweepMarkers(db)]);
   assert.equal(second.seasons, 0, 'two passes at once: the season is listened to once');
   assert.deepEqual([pass.seasons, pass.remaining], [1, false]);

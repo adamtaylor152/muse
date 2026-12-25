@@ -520,8 +520,8 @@ export function coreHandlers(
     // What takes a video file's whole length to work out (analysis.ts). Within the task's hours, unless the file has just
     // been added to a library that wants it at once; and between streams, unless an admin started it by hand.
     'analyze-video': async (payload) => {
-      const added = payload.added === true;
-      const inHours = async () => added || (await mayCarryOn(db, 'analyze-video', payload)).ok;
+      const added = typeof payload.added === 'number' && payload.added;
+      const inHours = async () => added !== false || (await mayCarryOn(db, 'analyze-video', payload)).ok;
       const quiet = async () => payload.manual === true || !(await someoneWatching(db));
       const go = async () => (await inHours()) && (await quiet());
       if (!(await inHours()) || !(await ffprobeAvailable())) return;
@@ -531,7 +531,7 @@ export function coreHandlers(
       const previews = trickplayEnabled() && !(markers?.remaining && markers.seasons > 0) ? await sweepTrickplay(db, { added, go }) : undefined;
       const progress = Boolean(markers?.seasons || previews?.made);
       // A file that came in during a pass for new ones was not on its list: such a pass goes round until it finds nothing.
-      if (!markers?.remaining && !previews?.remaining && !(added && progress)) return;
+      if (!markers?.remaining && !previews?.remaining && !(added !== false && progress)) return;
       if (!(await inHours())) return;
       if (!(await quiet())) return { rescheduleAfterMs: 5 * 60_000 };
       return { rescheduleAfterMs: progress ? 1000 : 5 * 60_000 };
