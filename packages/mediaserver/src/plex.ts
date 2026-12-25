@@ -819,6 +819,18 @@ export class PlexServer {
     }
   }
 
+  /** The video playlists of the account whose token this is. */
+  async videoPlaylists(): Promise<{ ratingKey: string; title: string }[]> {
+    const mc = await this.#get('/playlists?playlistType=video');
+    return ((mc.Metadata ?? []) as { ratingKey: string | number; title?: string }[]).map((p) => ({ ratingKey: String(p.ratingKey), title: String(p.title ?? '') }));
+  }
+
+  /** The rating keys in a playlist, in its order (one listed twice stays twice). A smart playlist answers what it holds now. */
+  async playlistItems(ratingKey: string): Promise<string[]> {
+    const mc = await this.#get(`/playlists/${encodeURIComponent(ratingKey)}/items`);
+    return ((mc.Metadata ?? []) as { ratingKey: string | number }[]).map((m) => String(m.ratingKey));
+  }
+
   /** Creates an audio playlist in Plex from rating keys (tracks or albums); returns its rating key. */
   async createAudioPlaylist(o: { machineId: string; title: string; keys: string[] }): Promise<string> {
     const body = await requestJson<{ MediaContainer?: { Metadata?: { ratingKey: string | number }[] } }>(

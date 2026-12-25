@@ -11,6 +11,9 @@ Muse 360 is a media server and library manager for films, shows and music. It pl
 | [Integrations](INTEGRATIONS.md) | Every service Muse 360 can talk to: media servers, metadata providers, sign-in, notifications, smart home, and optional download software. |
 | [Running it day to day](OPERATIONS.md) | Health checks, backing up and restoring, upgrading, and reading the logs. |
 | [ffmpeg, codecs and hardware transcoding](FFMPEG.md) | What Muse 360's ffmpeg build contains, its licences, and how to give a container a graphics chip. |
+| [How the server protects itself](SECURITY.md) | Who can reach what, and what is knowingly left open. |
+| [What is new](../CHANGELOG.md) | Changes in each release. |
+| [Ready for 1.0?](READINESS.md) | What is proven, what is not, and what it waits on. |
 
 ## Building on Muse 360
 
