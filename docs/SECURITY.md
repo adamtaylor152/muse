@@ -31,7 +31,8 @@ exactly as an id that does not exist.
 - Someone limited to chosen libraries or tags may call only an allowlist of routes, each of which applies the limits.
 - Someone with only a rating limit is kept off the routes that apply none (statistics, franchises, smart collections,
   tags, what is playing now, season packs, quality targets).
-- A person brought in from Jellyfin or Emby who was limited to chosen libraries there starts with none here. A Muse
+- A person brought in from Jellyfin or Emby who was limited to chosen libraries there starts with none here, until an
+  admin chooses theirs or runs the Library access part of Move from another app. A Muse
   account is linked to a Jellyfin account by name only when both are administrators.
 
 ## Streams, subtitles, previews and converted video
@@ -231,7 +232,9 @@ exactly as an id that does not exist.
   rebinding reaches only the public routes, without the person's cookie.
 - **Shared temporary folder on a multi-user machine:** set `MUSE_TRANSCODE_DIR` and the backup folder to folders of
   the server's own.
-- **Imports** do not bring Plex's per-friend library shares (the dry run says so). A person new to Muse comes from
+- **Imports** set which libraries a person sees only through the Library access part of Move from another app, once,
+  and only for someone who is new or still sees every library. Importing people under Settings, People does not bring
+  Plex's per-friend library shares. Plex label filters never come over. A person new to Muse comes from
   Jellyfin or Emby with their blocked and allowed tags (the dry run says so); one already in Muse keeps the limits
   they have here. "Block unrated" has an effect only under a rating limit, where Muse hides unrated titles anyway:
   someone with that rule and no rating limit sees unrated titles here. At most 100 tags of 60 letters are kept. Check each

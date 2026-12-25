@@ -6,6 +6,7 @@ import { notifyHook, removeServerStreamThrottle, syncServerStreamThrottle } from
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { accountToken } from './identity.ts';
+import { serverStreams, streamsOnServers } from './playback-policy.ts';
 import { getRetentionConfig, rescueFromRetention } from './retention.ts';
 import { connect, withPlex } from './routes-mediaserver.ts';
 import { sanitizeErrorMessage } from './secrets.ts';
@@ -18,6 +19,7 @@ type StopOutcome = 'stopped' | 'preview' | 'unsupported' | 'failed';
 type Live = {
   session: string; ratingKey: string; state: string; pos: number; recordedAt: number; seenAt: number;
   pausedSince?: number; credits?: number; alertedTranscode?: boolean;
+  /** When a rule ended it. It may be listed a moment longer without counting; an app that ignores the stop counts again after a minute. */ endedAt?: number;
   policyStopped?: boolean; policyPreviewed?: boolean; policyAttempts?: number;
   last: PlexSession;
 };
@@ -162,6 +164,7 @@ export class ServerActivity {
 
   stop() {
     this.#stopped = true;
+    serverStreams.delete(this.row.id);
     clearInterval(this.#timer);
     clearInterval(this.#keepAlive);
     clearTimeout(this.#poke);
@@ -405,6 +408,7 @@ export class ServerActivity {
       }
       Object.assign(live, { state, pos, seenAt: now, pausedSince, last: s });
     }
+    if (!this.#stopped) serverStreams.set(this.row.id, { at: Date.now(), accounts: [...this.active.values()].filter((l) => !justEnded(l) && l.last.type !== 'track').map((l) => accountOf(l.last.user?.id, owner)) });
     if (stopped) await refreshPlaysSoon(this.db);
     await syncServerStreamThrottle(
       this.db,
@@ -467,6 +471,8 @@ export class ServerActivity {
         message: `Auto-stopped ${who}’s stream of ${s.title} (${trigger})`,
         data: { serverId: this.row.id, trigger, sessionId },
       });
+      const live = this.active.get(s.sessionKey);
+      if (live) live.endedAt = Date.now();
       return 'stopped';
     } catch (e) {
       await logActivity(this.db, {
@@ -502,8 +508,15 @@ export class ServerActivity {
     const policy = await getPlaybackPolicy(this.db).catch(() => DEFAULT_PLAYBACK_POLICY);
     const limit = policy.concurrentLimit;
     const acct = accountOf(s.user?.id, owner);
-    if (limit > 0) {
-      const count = [...this.active.values()].filter((x) => accountOf(x.last.user?.id, owner) === acct).length;
+    if (limit > 0 && s.type !== 'track') {
+      // One person's films and episodes, wherever they are: here, on the other servers, and in Muse itself (a session
+      // there reports every ten seconds: one silent for a minute has most likely moved here).
+      const here = [...this.active.values()].filter((x) => !justEnded(x) && x.last.type !== 'track' && accountOf(x.last.user?.id, owner) === acct).length;
+      const { rows: [person] } = await this.db.query<{ accounts: string[]; muse: number }>(
+        `select array_remove(array[plex_id, jellyfin_id], null) as accounts,
+                (select count(*) from playback_session p where p.user_id = u.id and p.stopped_at is null and p.updated_at > now() - interval '1 minute' and not ${MUSIC('p')})::int as muse
+           from app_user u where $1 in (plex_id, jellyfin_id) limit 1`, [acct]);
+      const count = here + streamsOnServers(person?.accounts ?? [acct], this.row.id) + (person?.muse ?? 0);
       if (count > limit) {
         const lastAlert = concurrentAlertAt.get(`${this.row.id}:${acct}`) ?? 0;
         if (now - lastAlert > 15 * 60_000) {
@@ -512,7 +525,7 @@ export class ServerActivity {
             type: 'playback.concurrent',
             workId,
             user: who,
-            message: `${count} active streams on ${this.row.name} (limit ${limit}).`,
+            message: count > here ? `${count} active streams, ${here} of them on ${this.row.name} (limit ${limit}).` : `${count} active streams on ${this.row.name} (limit ${limit}).`,
           }).catch(() => {});
         }
         if (policy.enforceConcurrent && !(await this.#isExempt(acct, policy))) {
@@ -631,6 +644,10 @@ export class ServerActivity {
   }
 }
 
+const justEnded = (l: { endedAt?: number }) => Date.now() - (l.endedAt ?? -Infinity) < 60_000;
+/** SQL: a Muse session playing music, which the limit on streams at once leaves alone. */
+export const MUSIC = (session: string) => `exists (select 1 from work w where w.id = ${session}.work_id and w.kind = 'album')`;
+
 const watchers = new Map<string, ServerActivity>();
 
 /** Starts a watcher for every media server and keeps the list current (servers added, removed or moved). */
@@ -652,6 +669,18 @@ export function startActivity(db: pg.Pool, f?: Fetch) {
   void sync().catch(() => {});
   const t = setInterval(() => void sync().catch(() => {}), 5 * 60_000);
   return () => { clearInterval(t); for (const w of watchers.values()) w.stop(); watchers.clear(); };
+}
+
+/**
+ * Looks again at the servers where these accounts were last seen watching, for up to three seconds: someone who has
+ * just stopped there to go on in Muse should not be told they are still playing.
+ */
+export async function lookAgain(accounts: string[]) {
+  const seen = [...watchers].filter(([id]) => serverStreams.get(id)?.accounts.some((a) => accounts.includes(a))).map(([, w]) => w.poll());
+  if (!seen.length) return;
+  let t: NodeJS.Timeout | undefined;
+  await Promise.race([Promise.allSettled(seen), new Promise((r) => { t = setTimeout(r, 3_000); })]);
+  clearTimeout(t);
 }
 
 /** A webhook said something started or stopped: every watcher looks now. */
