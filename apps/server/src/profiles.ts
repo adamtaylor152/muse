@@ -206,7 +206,7 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
         [req.params.id, me.id, b.name?.trim() ?? null, b.avatar !== undefined, b.avatar ?? null, b.ratingCap !== undefined, b.ratingCap ?? null,
           b.pin !== undefined, b.pin ? await hashPassword(b.pin) : null, limits.parental, limits.playback]);
       if (!r.rowCount) return reply.code(404).send({ error: 'That profile isn’t in your household' });
-      if (b.ratingCap !== undefined || limits.parental) authEvents.emit('user-revoked', req.params.id);
+      if (b.ratingCap !== undefined || limits.parental || limits.playback) authEvents.emit('user-revoked', req.params.id);
       return { ok: true };
     } catch (e) {
       if ((e as { code?: string }).code === '23505') return reply.code(409).send(TAKEN);

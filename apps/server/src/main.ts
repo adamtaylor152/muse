@@ -153,13 +153,18 @@ const stopWorker = workerOn ? startWorker(db, coreHandlers(db, tmdb, outbound, a
 
 // Filesystem watcher, re-armed whenever root folders change.
 let unwatch = () => {};
+let armed = 0;
 app.watchRoots = () => {
-  void db.query<RootFolder>(`select id, path, kind from root_folder`).then(({ rows }) => {
+  if (!workerOn) return;
+  const turn = ++armed;
+  // A library set to be checked twice a day, or only by hand, is not watched.
+  void db.query<RootFolder>(`select r.id, r.path, r.kind from root_folder r join library l on l.id = r.library_id where coalesce(l.options->>'scan', 'live') = 'live'`).then(({ rows }) => {
+    if (turn !== armed) return; // a later change has been read since
     unwatch();
     unwatch = watchRoots(db, rows);
   }).catch((e: unknown) => app.log.error(e, 'could not re-arm the folder watcher'));
 };
-if (workerOn) app.watchRoots();
+app.watchRoots();
 // Live play recording from every Plex server.
 const stopActivity = workerOn ? startActivity(db) : () => {};
 // Dedicated sequential migration/import queue runner (never blocks main job worker).
@@ -176,6 +181,8 @@ const web = resolve(
 if (existsSync(join(web, 'index.html'))) app.register(async (scope) => serveWeb(scope, web));
 
 await app.listen({ port, host });
+// More connections than this are refused rather than left to use up the process's files. MUSE_MAX_CONNECTIONS changes it.
+app.server.maxConnections = Number(process.env.MUSE_MAX_CONNECTIONS) > 0 ? Number(process.env.MUSE_MAX_CONNECTIONS) : 2000;
 // TLS on the same port: the local HTTPS name for browsers, and the server's own certificate for apps that pinned it at pairing.
 acceptTlsOnSamePort(app.server, () => lanTls?.secureContext(), ownCert, () => lanTls?.status().host);
 console.log(`MUSE server on http://localhost:${port}${tmdb ? '' : ' (no TMDB_API_KEY and the metadata cache is off: discovery and adding are disabled)'}`);
@@ -190,13 +197,17 @@ async function shutdown(signal: string) {
   const hardExit = setTimeout(() => process.exit(1), 8000);
   hardExit.unref();
   try {
-    // The router's port goes back while the database is still there to note it. Not worth holding up a stop for long.
-    await Promise.race([reach.stop(), new Promise((r) => setTimeout(r, 4000).unref())]).catch(() => undefined);
-    await stopImportQueue();
-    await stopWorker();
+    // All at once, so nothing slow here keeps the server from closing its connections and ending its conversions in the
+    // time there is. The database goes last: each of these may still have something to note in it. The router's port is
+    // given back, but not worth holding up a stop for long.
     stopActivity();
     unwatch();
-    await app.close();
+    await Promise.all([
+      app.close(),
+      Promise.race([reach.stop(), new Promise((r) => setTimeout(r, 4000).unref())]).catch(() => undefined),
+      stopImportQueue(),
+      stopWorker(),
+    ]);
     await db.end();
   } catch (err) {
     console.error('Shutdown error:', (err as Error).message);

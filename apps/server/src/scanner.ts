@@ -28,6 +28,7 @@ import { mediaInfoPatch, mergeMediaInfo, parseFfprobeOutput, probeRaw, type Ffpr
 import { saveFileStreams } from './streams.ts';
 import { mapMusicFiles } from './music.ts';
 import { getSceneMappings, sceneToCanonical } from './xem.ts';
+import { extraKind } from './extras.ts';
 
 export type RootFolder = { id: string; path: string; kind: 'movie' | 'series' | 'music' };
 
@@ -251,7 +252,7 @@ async function mapFileUnitsUnlocked(db: pg.Pool | pg.ClientBase, workId: string)
   if (mappings.length > 0) {
     const [filesRes, unitsRes, workRes] = await Promise.all([
       db.query<{ id: string; facts: { season?: number; episodes?: number[]; absoluteEpisodes?: number[]; manual?: boolean } }>(
-        `select id, facts from file where work_id = $1 and (facts ? 'episodes' or facts ? 'absoluteEpisodes') and not coalesce((facts->>'manual')::boolean, false)`,
+        `select id, facts from file where work_id = $1 and extra is null and (facts ? 'episodes' or facts ? 'absoluteEpisodes') and not coalesce((facts->>'manual')::boolean, false)`,
         [workId],
       ),
       db.query<{ id: string; aired_s: number | null; aired_e: number | null; dvd_s: number | null; dvd_e: number | null; abs: number | null }>(
@@ -314,7 +315,7 @@ async function mapFileUnitsUnlocked(db: pg.Pool | pg.ClientBase, workId: string)
        end
      ), '{}')
      from (select coalesce(metadata->>'ordering', 'aired') as o, case when metadata->>'ordering' = 'dvd' then 'dvd' else 'aired' end as k from work where id = $1) w
-     where f.work_id = $1 and (f.facts ? 'episodes' or f.facts ? 'absoluteEpisodes') and not coalesce((f.facts->>'manual')::boolean, false)`,
+     where f.work_id = $1 and f.extra is null and (f.facts ? 'episodes' or f.facts ? 'absoluteEpisodes') and not coalesce((f.facts->>'manual')::boolean, false)`,
     [workId],
   );
 }
@@ -339,6 +340,16 @@ export async function withScannerExclusion<T>(workId: string, fn: () => Promise<
 }
 
 /** Scans one title folder: identifies it, records new or changed files, forgets files gone from disk. Never deletes anything on disk. */
+/**
+ * Whether a video under a title's folder is an extra. In a show, a numbered file in a plain Extras folder is still an
+ * episode (specials are often kept there); a named folder such as Featurettes or a name ending says otherwise.
+ */
+function extraOf(kind: 'movie' | 'series', dir: string, path: string) {
+  const extra = extraKind(dir, path);
+  if (kind === 'series' && extra === 'other' && fileFacts(path).episodes?.length) return null;
+  return extra;
+}
+
 export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: RootFolder, dir: string, probeRunner?: ProbeRunner, opts: ScanOptions = {}): Promise<ScanResult> {
   const result: ScanResult = { added: 0, removed: 0, unchanged: 0 };
   const media = root.kind === 'music' ? AUDIO : VIDEO;
@@ -348,13 +359,17 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
     const s = await stat(p).catch(() => undefined);
     if (!s) continue;
     if (SAMPLE.test(basename(p)) && s.size < 300 * 2 ** 20) continue;
-    files.push({ path: p, size: s.size, mtime: s.mtime });
+    files.push({ path: p, size: s.size, mtime: s.mtime, extra: root.kind === 'music' ? null : extraOf(root.kind, dir, p) });
   }
+  // A film whose own name ends like an extra's (“…-Short”) is still the film: with nothing else in the folder to be
+  // the film, a file called an extra only by how its name ends is not one.
+  if (!files.some((f) => !f.extra)) for (const f of files) if (dirname(f.path) === dir) f.extra = null;
 
   let workId = (await db.query<{ id: string }>(`select id from work where path = $1`, [dir])).rows[0]?.id;
   if (workId && isWorkExcludedFromScan(workId)) return result;
   if (!workId && files.length) {
-    const largest = [...files].sort((a, b) => b.size - a.size)[0]?.path;
+    // A long making-of must not be what names the folder.
+    const largest = [...files].sort((a, b) => Number(!!a.extra) - Number(!!b.extra) || b.size - a.size)[0]?.path;
     workId = await identify(db, tmdb, root, dir, largest, files.map((f) => f.path), opts);
   }
   if (!workId || isWorkExcludedFromScan(workId)) return result;
@@ -427,6 +442,15 @@ export async function scanFolder(db: pg.Pool, tmdb: Tmdb | undefined, root: Root
       }
     }
     result.added = changed.length;
+  }
+  // Extras are marked on every scan, not only for new files, so a library scanned before this existed catches up.
+  if (root.kind !== 'music' && files.length) {
+    await db.query(
+      // An extra is nobody's episode: a deleted scene named S01E03 must not make that episode look present.
+      `update file f set extra = t.e, unit_ids = case when t.e is null then f.unit_ids else '{}' end
+       from unnest($1::text[], $2::text[]) as t(p, e) where f.path = t.p and (f.extra is distinct from t.e or (t.e is not null and f.unit_ids <> '{}'))`,
+      [files.map((f) => f.path), files.map((f) => f.extra)],
+    );
   }
   const gonePaths = root.kind === 'music' ? [...byPath.keys()].filter((p) => isInside(dir, p)) : [...byPath.keys()];
   if (gonePaths.length) {
@@ -545,7 +569,7 @@ export function watchRoots(db: pg.Pool, roots: RootFolder[]): () => void {
         const dir = join(root.path, top);
         clearTimeout(timers.get(dir));
         // Wait for copies to settle before scanning.
-        timers.set(dir, setTimeout(() => void enqueue(db, 'scan-folder', { rootId: root.id, dir }, { dedupeKey: `scan-folder:${dir}` }), 5000));
+        timers.set(dir, setTimeout(() => void enqueue(db, 'scan-folder', { rootId: root.id, dir }, { dedupeKey: `scan-folder:${dir}` }).catch((e: Error) => console.error(`could not queue a scan of a changed folder: ${e.message}`)), 5000).unref());
       }));
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOSPC' && process.platform === 'linux') {
@@ -561,10 +585,8 @@ export function watchRoots(db: pg.Pool, roots: RootFolder[]): () => void {
       // ponytail: unwatchable roots (some network shares) rely on the scheduled full scan.
     }
   }
-  return () => {
-    watchers.forEach((w) => w.close());
-    timers.forEach(clearTimeout);
-  };
+  // A change already seen is still scanned: this also runs when the folders are only being read again.
+  return () => watchers.forEach((w) => w.close());
 }
 
 export const isInside = (root: string, p: string) => !relative(root, p).startsWith('..');

@@ -14,6 +14,7 @@ import type { QueueRow } from './activity.tsx';
 import { Face, markWatched, useWorkPlays, Watchers, WatchHistory } from './history.tsx';
 import { PlexWorkTab } from './plex-panel.tsx';
 import { SubtitlesTab } from './subtitles-panel.tsx';
+import { EditDetails, MoveFile } from './manage-title.tsx';
 import { SceneMappingsTab } from './power-intelligence-panels.tsx';
 
 type Unit = { id: string; museId?: string | null; title: string | null; airDate: string | null; monitored: boolean; status: string; hasFile: boolean; number: number; numbering?: { absolute?: number; dvd?: { season: number; episode: number } }; poster?: string | null; still?: string | null; overview?: string | null; runtime?: number | null };
@@ -26,7 +27,7 @@ type MediaInfoFacts = {
   subtitleLanguages?: string[]; embeddedSubCodecs?: string[]; hasImageSubtitles?: boolean; hasTextSubtitles?: boolean;
   audioBitDepth?: number; audioSampleRateKhz?: number; musicFormat?: string; probedAt?: string;
 };
-type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string; mediaInfo?: MediaInfoFacts }; importedAt: string | null };
+type FileRow = { id: string; path: string; extra?: string | null; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string; mediaInfo?: MediaInfoFacts }; importedAt: string | null };
 type TrackRow = { id: string; museId?: string | null; title: string | null; disc: number; track: number; lengthMs: number | null; recordingMbid: string | null; monitored: boolean; status: string; hasFile: boolean };
 export type WorkExternalIds = {
   muse?: string | null;
@@ -289,6 +290,8 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   const [search, setSearch] = useState<{ season?: number; episode?: number; label: string }>();
   const [rename, setRename] = useState(false);
   const [edition, setEdition] = useState(false);
+  const [details, setDetails] = useState(false);
+  const [moving, setMoving] = useState<{ id: string; name: string }>();
   const [showHistory, setShowHistory] = useState(false);
   const [hubTab, setHubTab] = useState<'file' | 'subtitles' | 'scene' | 'watch' | 'log' | 'plex'>();
   const [tagDraft, setTagDraft] = useState('');
@@ -383,6 +386,9 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
     : data.files.length ? undefined
     : e.monitored ? 'Not downloaded yet. Muse 360 is looking for it.' : 'Not downloaded, and new releases aren’t being downloaded.';
 
+  const moveButton = (f: FileRow, small = false) => <button type="button" className={small ? 'link-btn small' : 'link-btn'} onClick={() => setMoving({ id: f.id, name: f.path.split('/').pop()! })}>Move to another title</button>;
+  const moveModal = moving && <Modal title="Move a file to another title" onClose={() => setMoving(undefined)}><MoveFile fileId={moving.id} name={moving.name} from={workId} onMoved={() => { setMoving(undefined); reload(); }} /></Modal>;
+
   const unmatchedCallout = admin && unmatched.length > 0 && (
     <div className="callout">
       <strong>{unmatched.length} {unmatched.length === 1 ? 'file isn’t' : 'files aren’t'} matched to an episode</strong>
@@ -395,6 +401,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
               <option value="">Pick an episode…</option>
               {data.seasons.map((s) => <optgroup key={s.id} label={s.number === 0 ? 'Specials' : `Season ${s.number}`}>{s.episodes.map((ep) => <option key={ep.id} value={ep.id}>{ep.number}. {ep.title ?? `Episode ${ep.number}`}</option>)}</optgroup>)}
             </select>
+            {moveButton(f)}
           </li>
         ))}
       </ul>
@@ -470,6 +477,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                           {ep.hasFile && leftAt(ep.id) != null && <Link className="link-btn small" to="/play/$id/$unit" params={{ id: workId, unit: ep.id }}>Resume from {playClock(leftAt(ep.id)!)}</Link>}
                           {me && <button className="link-btn small" aria-pressed={mine.has(ep.id)} onClick={() => mark({ watched: !mine.has(ep.id), unitId: ep.id })}>{mine.has(ep.id) ? 'Watched ✓' : 'Mark watched'}</button>}
                           {ep.hasFile && <AddToButton workId={workId} unitId={ep.id} small />}
+                          {admin && fileOf.get(ep.id)?.path && moveButton(fileOf.get(ep.id)!, true)}
                         </div>
                         <span className="ep-watchers" aria-label={who.length ? `Watched by ${who.map((w) => w.name).join(', ')}` : undefined}>
                           {who.slice(0, 3).map((w) => <span key={w.account} title={`${w.name}: ${w.finished ? 'watched' : 'started'}, ${ago(w.lastAt)}`}><Ring name={w.name} avatar={w.avatar} share={w.finished ? 1 : 0.5} size={24} /></span>)}
@@ -494,6 +502,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
           )}
         </div>
         {search && <ReleaseSearch workId={workId} seasons={data.seasons} {...search} onClose={() => setSearch(undefined)} />}
+        {moveModal}
       </div>
     );
   }
@@ -572,6 +581,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                 {probing ? 'Inspecting…' : 'Inspect files'}
               </button>
             )}
+            {admin && (e.kind === 'movie' || e.kind === 'series') && <button className="pill pill-glass hub-btn" onClick={() => setDetails(true)}>Edit details</button>}
             {admin && e.kind === 'album' && <button className="pill pill-glass hub-btn" onClick={() => setEdition(true)}>Choose an edition</button>}
             <ReportProblem workId={workId} title={e.title} defaultKind={e.type === 'music' ? 'audio' : 'video'} />
           </div>
@@ -621,10 +631,9 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                 data.files.length > 0 ? (
                   <ul className="hub-files">
                     {data.upgradeStatus && (
-                      <li className="hub-file" style={{ padding: '0.6rem 0.85rem', background: 'var(--surface-2)', borderRadius: 'var(--radius)' }}>
-                        <span className={data.upgradeStatus.wanted ? 's-wanted' : 's-available'}>
-                          {data.upgradeStatus.wanted ? `Upgrade watching: ${data.upgradeStatus.summary}` : `Quality goal reached — ${data.upgradeStatus.summary}`}
-                        </span>
+                      <li className="hub-file hub-goal">
+                        <span className={`status-pill ${data.upgradeStatus.wanted ? 's-wanted' : 's-available'}`}>{data.upgradeStatus.wanted ? 'Looking for a better copy' : 'Quality goal reached'}</span>
+                        <span className="muted">{data.upgradeStatus.summary}</span>
                       </li>
                     )}
                     {data.files.map((f) => (
@@ -639,6 +648,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                         </dl>
                         <div className="hub-file-foot">
                           <span className="file-name">{f.path?.split('/').pop()}</span>
+                          {admin && e.kind === 'movie' && f.path && !f.extra && moveButton(f)}
                           <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, f.importedAt && `Added ${ago(f.importedAt)}`, f.facts.releaseGroup && `Released by ${f.facts.releaseGroup}`].filter(Boolean).join(' · ')}</small>
                         </div>
                       </li>
@@ -754,6 +764,8 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
       {search && <ReleaseSearch workId={workId} seasons={series ? data.seasons : undefined} {...search} onClose={() => setSearch(undefined)} />}
       {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}
       {rename && <RenamePreview workId={workId} onClose={() => { setRename(false); reload(); }} />}
+      {details && <Modal title={`Details of ${e.title}`} onClose={() => { setDetails(false); reload(); }}><EditDetails entry={e} onChanged={reload} /></Modal>}
+      {moveModal}
     </>
   );
 }

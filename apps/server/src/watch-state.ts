@@ -5,6 +5,7 @@ import type pg from 'pg';
 import { type Scope, withinScope } from './access.ts';
 import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
+import { tellProgress } from './client-events.ts';
 
 type Db = pg.Pool | pg.ClientBase;
 export type WatchTarget = { workId: string; unitId: string | null };
@@ -32,7 +33,7 @@ export async function getWatchingConfig(db: Db): Promise<WatchingConfig> {
  * point, and stays even though older plays exist. Returns what was marked; empty when the title has nothing to mark.
  */
 export async function setWatched(db: Db, userId: string, workId: string, sel: { season?: number; unitId?: string }, watched: boolean): Promise<WatchTarget[]> {
-  return (await db.query<WatchTarget>(
+  const { rows } = await db.query<WatchTarget>(
     `with targets as (
        select w.id as work_id, null::uuid as unit_id from work w
         where w.id = $2 and w.kind = 'movie' and $3::int is null and $4::uuid is null
@@ -51,7 +52,10 @@ export async function setWatched(db: Db, userId: string, workId: string, sel: { 
        position_ms = 0, updated_at = now(), cleared_at = excluded.cleared_at
      returning work_id as "workId", unit_id as "unitId"`,
     [userId, workId, sel.season ?? null, sel.unitId ?? null, watched],
-  )).rows;
+  );
+  // Their other devices hear of it (client-events.ts): the episode, or the title when more than one of its episodes changed.
+  if (rows.length) tellProgress({ userId, workId, unitId: rows.length === 1 ? rows[0]!.unitId : null }, true);
+  return rows;
 }
 
 /**
@@ -61,6 +65,8 @@ export async function setWatched(db: Db, userId: string, workId: string, sel: { 
  */
 export async function recordProgress(db: Db, p: { userId: string; workId: string | null; unitId: string | null; fileId?: string | null; positionMs: number; durationMs: number | null }): Promise<boolean> {
   if (!p.workId) return false;
+  // A trailer or other extra of a title says nothing about the title itself.
+  if (p.fileId && (await db.query(`select 1 from file where id = $1 and extra is not null`, [p.fileId])).rowCount) return false;
   const length = p.durationMs !== null && p.durationMs > 0 ? p.durationMs : null;
   const done = length !== null && (p.positionMs >= ((await getWatchingConfig(db)).watchedPercent / 100) * length
     // Credits that start in the second half: a marker anywhere else is not where the story ends.
@@ -78,7 +84,10 @@ export async function recordProgress(db: Db, p: { userId: string; workId: string
      returning (select o.watched from watch_state o where o.user_id = ws.user_id and o.item_id = ws.item_id) as was`,
     [p.userId, p.workId, p.unitId, p.positionMs, p.durationMs, done],
   );
-  return Boolean(row) && done && !row!.was;
+  const finished = Boolean(row) && done && !row!.was;
+  // Their other devices hear of it (client-events.ts): at once when they finished it, otherwise every so often.
+  if (row) tellProgress(p, finished);
+  return finished;
 }
 
 /** The newest play_event there is: read before refreshing play_history, then handed to foldPeerPlays. */

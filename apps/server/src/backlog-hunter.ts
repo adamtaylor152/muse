@@ -60,15 +60,15 @@ export async function getHunterConfig(db: pg.Pool): Promise<HunterConfig> {
   };
 }
 
-async function activeRemoteStreamCount(db: pg.Pool): Promise<number> {
+export async function activeRemoteStreamCount(db: pg.Pool): Promise<number> {
   const { rows: [r] } = await db.query<{ n: number }>(
     `select count(*)::int as n from (
-       select distinct on (server_id, session) state, stream
+       select distinct on (server_id, session) server_id, state, stream, player
        from play_event
        where source = 'live' and at > now() - interval '2 minutes'
        order by server_id, session, at desc, id desc
      ) s
-     where s.state <> 'stopped' and coalesce(s.stream->>'location', '') = 'wan'`,
+     where s.state <> 'stopped' and (s.stream->>'location' = 'wan' or (s.server_id is null and s.player->'local' = 'false'))`,
   );
   return r?.n ?? 0;
 }
@@ -199,9 +199,9 @@ async function selectUpgradeCandidates(db: pg.Pool, cfg: HunterConfig, limit: nu
     id: string; title: string; year: number | null; kind: HunterKind; currentRes: string | null; goalRes: string | null; currentSrc: string | null; goalSrc: string | null;
   }>(
     `select w.id, w.title, w.year, w.kind,
-            (select f.facts->>'resolution' from file f where f.work_id = w.id order by f.size desc limit 1) as "currentRes",
+            (select f.facts->>'resolution' from file f where f.work_id = w.id and f.extra is null order by f.size desc limit 1) as "currentRes",
             coalesce(qt.config->'upgrade'->'until'->>'resolution', dt.config->'upgrade'->'until'->>'resolution') as "goalRes",
-            (select f.facts->>'source' from file f where f.work_id = w.id order by f.size desc limit 1) as "currentSrc",
+            (select f.facts->>'source' from file f where f.work_id = w.id and f.extra is null order by f.size desc limit 1) as "currentSrc",
             coalesce(qt.config->'upgrade'->'until'->>'source', dt.config->'upgrade'->'until'->>'source') as "goalSrc"
      from work w
      left join quality_target qt on qt.id = w.target_id

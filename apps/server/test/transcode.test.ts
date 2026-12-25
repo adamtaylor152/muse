@@ -1,6 +1,7 @@
 // Converting while playing: the playlist known up front, segments that line up wherever ffmpeg starts, and who may use it.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -623,6 +624,52 @@ test('transcoder settings: an admin sees what hardware there is and chooses; nob
   }
 });
 
+test('an ffmpeg paused when its server crashed is ended at the next start, and no other one', { skip: skip || process.platform === 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'muse-transcode-orphans-'));
+  const elsewhere = await mkdtemp(join(tmpdir(), 'muse-transcode-elsewhere-'));
+  const pids: number[] = [];
+  // A stand-in for a server: starts ffmpeg on a stream of its own, pauses it, and then crashes or runs on.
+  const server = async (at: string, crash: boolean, name?: string) => {
+    const proc = spawn(process.execPath, ['-e', `
+      const [bin, at, name] = process.argv.slice(1);
+      const dir = at + '/' + (name || process.pid + '.0') + '/${randomUUID()}';
+      require('node:fs').mkdirSync(dir, { recursive: true });
+      const p = require('node:child_process').spawn(bin, ['-nostdin', '-v', 'error', '-re', '-f', 'lavfi', '-i', 'testsrc=size=64x64', '-f', 'hls', dir + '/run.1.m3u8'], { stdio: 'ignore' });
+      p.on('spawn', () => { p.kill('SIGSTOP'); console.log(p.pid); });
+      setInterval(() => {}, 1000);
+    `, resolveBin('ffmpeg'), at, name ?? ''], { stdio: ['ignore', 'pipe', 'inherit'] });
+    pids.push(proc.pid!);
+    const pid = Number(await new Promise<string>((r) => proc.stdout.once('data', (d) => r(String(d)))));
+    pids.push(pid);
+    if (crash) await new Promise((r) => { proc.once('exit', r); proc.kill('SIGKILL'); });
+    return pid;
+  };
+  const there = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  try {
+    const orphan = await server(root, true);
+    const others = {
+      'a running server’s': await server(root, false),
+      'one whose folder names no process here, but whose server runs (a container)': await server(root, false, '999999999.0'),
+      'one left in another folder': await server(elsewhere, true),
+    };
+    // Someone else's command line, written to look like another row of the process list that names a bystander.
+    const idle = (...args: string[]) => { const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ...args], { stdio: 'ignore' }); pids.push(p.pid!); return p.pid!; };
+    const bystander = idle();
+    for (const newline of ['\n', '\r', '\u2028', '\u2029']) idle(`x${newline}${bystander} 1 ${process.getuid!()} ffmpeg ${root}/999999999.0/${randomUUID()}/run.1.m3u8`);
+    await new Promise((r) => setTimeout(r, 300));
+    Object.assign(others, { 'a process somebody else pointed at': bystander });
+    const { LANG } = process.env;
+    process.env.LANG = 'en_US.UTF-8'; // ps prints such characters as they are
+    try { await createTranscoder({ root }).close(); } finally { if (LANG === undefined) delete process.env.LANG; else process.env.LANG = LANG; }
+    for (let i = 0; i < 50 && there(orphan); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(there(orphan), false, 'the crashed server’s ffmpeg is gone');
+    for (const [what, pid] of Object.entries(others)) assert.ok(there(pid), what);
+  } finally {
+    for (const pid of pids) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+    for (const d of [root, elsewhere]) await rm(d, { recursive: true, force: true });
+  }
+});
+
 test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later, a crashed server’s folders go at the next start', { skip }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'muse-transcode-root-'));
   await run('mkdir', ['-p', join(root, '999999999', 'left-behind')]); // no process has this id
@@ -635,9 +682,16 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
     const other = await mkdtemp(join(tmpdir(), 'muse-transcode-other-'));
     await run('mkdir', ['-p', join(other, 'not-ours')]);
     await run('ln', ['-s', other, join(other, 'trap')]);
+    // Two private folders from earlier starts, each with what a crashed server left: both are cleared, not only the one used.
+    const earlier = [await mkdtemp(join(tmpdir(), 'muse-transcode-')), await mkdtemp(join(tmpdir(), 'muse-transcode-'))];
+    for (const e of earlier) await run('mkdir', ['-p', join(e, '999999999.0', 'left-behind'), join(e, 'not-ours')]);
     const wary = createTranscoder({ root: join(other, 'trap') });
     assert.deepEqual((await readdir(other)).sort(), ['not-ours', 'trap'], 'nothing was written through the link');
     await wary.close();
+    for (const e of earlier) {
+      assert.deepEqual([existsSync(join(e, '999999999.0')), existsSync(join(e, 'not-ours'))], [false, true]);
+      await rm(e, { recursive: true, force: true });
+    }
     await (createTranscoder({ root: other })).close();
     assert.ok(existsSync(join(other, 'not-ours')));
     await rm(other, { recursive: true, force: true });

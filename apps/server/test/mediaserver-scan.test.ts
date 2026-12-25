@@ -81,7 +81,9 @@ test('a Plex server keeps all its addresses, maps folders, scans in the right li
   // A folder Plex has no library for: scan everything and say so.
   await refreshMediaServers(db, ['/srv/other/Up (2009)'], fakePlex);
   assert.deepEqual(scans.splice(0), ['remote.plex.direct:32400 1 (all)', 'remote.plex.direct:32400 2 (all)']);
-  assert.match((await db.query(`select title from attention where kind = 'media-server-paths'`)).rows[0].title, /no library folder for \/srv\/other\/Up \(2009\)/);
+  const { rows: [notice] } = await db.query(`select title, detail from attention where kind = 'media-server-paths'`);
+  assert.match(notice.title, /no library folder for “Up \(2009\)”/);
+  assert.match(notice.detail, /The folder is \/srv\/other\/Up \(2009\)\./);
 
   // Its address stops working; plex.tv has a new one.
   down.add('https://remote.plex.direct:32400');

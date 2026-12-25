@@ -1,9 +1,10 @@
 import { EventEmitter } from 'node:events';
+import { runOwnSchedules, scheduleRules } from './schedules.ts';
 import { parseCooldownUntilMs } from '@muse/metadata';
 import type pg from 'pg';
 import { sanitizeErrorMessage } from './secrets.ts';
 
-type Db = pg.Pool | pg.ClientBase;
+export type Db = pg.Pool | pg.ClientBase;
 export type HandlerMeta = { attempts: number; maxAttempts: number };
 export type HandlerResult = void | { rescheduleAfterMs?: number };
 export type Handler = (payload: Record<string, unknown>, meta?: HandlerMeta) => Promise<HandlerResult>;
@@ -256,10 +257,18 @@ export function startWorker(
   });
   const concurrency = Math.max(1, Math.min(opts.concurrency ?? 4, 8));
   const timers = schedules.map((s) => {
-    const tick = () => void enqueue(db, s.kind, {}, { dedupeKey: `schedule:${s.kind}` }).catch(() => undefined);
+    // A task an admin gave its own schedule is left to runOwnSchedules, below.
+    const tick = () => void scheduleRules(db)
+      .then((own) => (own.has(s.kind) ? undefined : enqueue(db, s.kind, {}, { dedupeKey: `schedule:${s.kind}` })))
+      .catch(() => undefined);
     tick();
     return setInterval(tick, s.everyMs);
   });
+  if (schedules.length) {
+    const own = () => void runOwnSchedules(db, schedules.map((s) => s.kind)).catch((e: unknown) => logHook.record?.('warn', 'schedules', (e as Error).message));
+    own();
+    timers.push(setInterval(own, 60_000));
+  }
   const loopPromise = (async () => {
     // Jobs left running by a crash go back to the queue, queued refresh-metadata jobs jump ahead of heavy episode syncs,
     // and previously rate-limited refresh-metadata failures recover automatically on startup.
@@ -332,7 +341,7 @@ export function plainDetail(detail: string) {
       // A plain-text body is usually the service's own explanation: keep it after a colon.
       return `${host} ${what} (HTTP ${status})${markup === undefined ? ': ' : ''}`;
     })
-    .replace(/: (?=\.|$)/, '');
+    .replace(/: (?=\.\s|\.?$)/, ''); // a full stop left on its own, never the dot that starts a folder's name
 }
 
 /**

@@ -9,14 +9,58 @@ import { Advanced, Empty, KindTag, LoadError, Panel, SettingRow, SettingSwitch, 
 type DiskRow = { id: string; path: string; kind: string; works: number; exists: boolean; totalBytes: number; freeBytes: number; usedBytes: number; usedPct: number; lowSpace: boolean };
 type IndexerHealth = { id: string; name: string; implementation: string; enabled: boolean; disabledUntil: string | null; failing: boolean };
 type ClientHealth = { id: string; name: string; implementation: string; enabled: boolean; category: string | null };
-type TaskRow = { kind: string; label: string; description: string; interval: string; lastStatus: string | null; lastFinishedAt: string | null; lastError: string | null; queued: number; running: number };
+type Schedule = { every: number } | { at: string; until?: string } | { off: true };
+type TaskRow = { kind: string; label: string; description: string; interval: string; schedule?: Schedule | null; shortest?: number; longest?: number; long?: boolean; needed?: boolean; lastStatus: string | null; lastFinishedAt: string | null; lastError: string | null; queued: number; running: number };
 type SystemStatus = {
-  runtime: { museVersion?: string; nodeVersion: string; platform: string; uptimeSeconds: number; memoryRssBytes: number; ffprobeAvailable: boolean; workerEnabled: boolean; pendingReleases: number };
+  runtime: { museVersion?: string; nodeVersion: string; platform: string; uptimeSeconds: number; memoryRssBytes: number; ffprobeAvailable: boolean; workerEnabled: boolean; pendingReleases: number; timeZone?: string };
   disks: DiskRow[];
   indexers: IndexerHealth[];
   clients: ClientHealth[];
   tasks: TaskRow[];
 };
+
+const hours = (n: number) => (n === 1 ? 'Every hour' : n === 24 ? 'Every day' : n === 168 ? 'Every week' : n % 24 === 0 ? `Every ${n / 24} days` : `Every ${n} hours`);
+
+const said = (s: Schedule) => ('off' in s ? 'only when you start it' : 'every' in s ? hours(s.every).toLowerCase() : s.until ? `between ${s.at} and ${s.until}` : `once a day at ${s.at}`);
+
+/** When one task runs: its usual interval, one of the admin's own, or a time of day. Kept only when saved, so looking through the choices changes nothing. */
+function TaskSchedule({ task, onSaved }: { task: TaskRow; onSaved: () => Promise<void> }) {
+  const own = task.schedule ?? null;
+  const [draft, setDraft] = useState<Schedule | null>();
+  const [busy, setBusy] = useState(false);
+  const select = useRef<HTMLSelectElement>(null);
+  const now = draft === undefined ? own : draft;
+  const changed = JSON.stringify(now) !== JSON.stringify(own);
+  const save = async () => {
+    setBusy(true);
+    try {
+      await api(`/system/tasks/${encodeURIComponent(task.kind)}/schedule`, now ? { method: 'PUT', json: now } : { method: 'DELETE' });
+      await onSaved();
+      toast(now ? `“${task.label}” now runs ${said(now)}.` : `“${task.label}” runs as usual again.`);
+      select.current?.focus(); // the Save button is gone
+      setDraft(undefined);
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const every = [...new Set([1, 2, 3, 6, 12, 24, 48, 168, ...(own && 'every' in own ? [own.every] : [])])].filter((n) => n >= (task.shortest ?? 1) && n <= (task.longest ?? 168)).sort((a, b) => a - b);
+  return (
+    <form className="task-when" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+      <select ref={select} aria-label={`When to run ${task.label}`} value={!now ? 'usual' : 'off' in now ? 'off' : 'at' in now ? 'at' : String(now.every)}
+        onChange={(e) => { const v = e.target.value; setDraft(v === 'usual' ? null : v === 'off' ? { off: true } : v === 'at' ? (own && 'at' in own ? own : task.long ? { at: '01:00', until: '07:00' } : { at: '03:00' }) : { every: Number(v) }); }}>
+        <option value="usual">As usual: {task.interval.charAt(0).toLowerCase() + task.interval.slice(1)}</option>
+        {every.map((n) => <option key={n} value={n}>{hours(n)}</option>)}
+        <option value="at">{task.long ? 'Only between two times' : 'Once a day at a set time'}</option>
+        {!task.needed && <option value="off">Only when I start it</option>}
+      </select>
+      {now && 'at' in now && <input type="time" required aria-label={task.long ? `Time to start ${task.label}` : `Time of day to run ${task.label}`} value={now.at} onChange={(e) => setDraft({ ...now, at: e.target.value })} />}
+      {now && 'at' in now && now.until !== undefined && <><span className="muted">to</span><input type="time" required aria-label={`Time to stop ${task.label}`} value={now.until} onChange={(e) => setDraft({ ...now, until: e.target.value })} /></>}
+      {changed && <button className="pill pill-white pill-sm" disabled={busy} aria-label={`Save when to run ${task.label}`}>Save</button>}
+    </form>
+  );
+}
 
 type LogEntry = { id: number; at: string; level: 'info' | 'warn' | 'error'; source: string; message: string };
 type UpdateStatus = {
@@ -693,7 +737,7 @@ export function SystemHealthPanel() {
 
       <Panel
         title="Background tasks"
-        lede="Jobs Muse 360 runs on a schedule, each of which you can also start now."
+        lede={`Work Muse 360 does on its own. Choose when each task runs, or start one now.${status?.runtime.timeZone ? ` Times are the server’s, in ${status.runtime.timeZone.replace(/_/g, ' ')}.` : ''}`}
       >
         {statusError && <LoadError what={status ? 'the latest task status' : 'background tasks'} error={statusError} retry={reloadStatus} />}
         {!status ? (!statusError && <p className="settings-note">Loading tasks…</p>) : status.tasks.length === 0 ? (
@@ -713,12 +757,10 @@ export function SystemHealthPanel() {
                   </span>
                   <small className="muted row-sub">{t.description}</small>
                   <small className={t.lastError && t.running === 0 && t.queued === 0 ? 's-problem' : 'muted'}>
-                    {t.interval}
-                    {t.running > 0 || t.queued > 0 ? ''
-                      : t.lastError ? ` · last run failed: ${t.lastError}`
-                      : t.lastFinishedAt ? ` · last finished ${ago(t.lastFinishedAt)}`
-                      : ''}
+                    {[t.shortest ? '' : `${t.interval}.`,
+                      t.running > 0 || t.queued > 0 ? '' : t.lastError ? `Last run failed: ${t.lastError}` : t.lastFinishedAt ? `Last finished ${ago(t.lastFinishedAt)}.` : ''].filter(Boolean).join(' ')}
                   </small>
+                  {t.shortest && <TaskSchedule task={t} onSaved={reloadStatus} />}
                 </div>
                 <div className="row-actions">
                   <button

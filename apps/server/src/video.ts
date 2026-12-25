@@ -1,5 +1,6 @@
 // Video for Muse's own players: the file itself over HTTP with Range (so a browser can seek in a large file), short-lived
 // signed URLs for clients that cannot send a cookie or API key with a media request, and the playback decision.
+import { extraName } from './extras.ts';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { extname } from 'node:path';
@@ -8,7 +9,7 @@ import type pg from 'pg';
 import { getSetting } from './jobs.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
 import { capToQuality, decidePlayback, type CapabilityProfile } from './playback-decision.ts';
-import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
+import { applyPolicy, fileKbps, hasStreamLimit, isRemote, playbackRefusal, policyOf, UNCOUNTED_CHECK_MS, uncountedStreamRefusal } from './playback-policy.ts';
 import { DEVICE, pickAudio, pickSubtitle, titleChoice, withTitleChoice, preferencesFor } from './playback-preferences.ts';
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
@@ -50,6 +51,8 @@ export type PlayTarget = {
   file: { id: string; durationMs: number | null } | null;
   /** Where this person left off, and whether they have already seen it. */
   positionMs: number; watched: boolean;
+  /** Set when what plays is one of the title's extras: no watched state, no history, nothing after it. */
+  extra?: true;
   /** The episode after this one that has a file. */
   next: { unitId: string; season: number; episode: number; title: string | null } | null;
 };
@@ -67,12 +70,19 @@ export async function playTarget(db: pg.Pool, user: (Viewer & { id?: string }) |
   );
   if (!work) return undefined;
   const base = { workId: work.id, kind: work.kind, title: work.title, year: work.year };
+  // An extra of the title (a trailer, a making-of) is asked for by its file id in the episode's place. It plays from
+  // the start each time and never counts towards the title being watched (recordProgress).
+  if (unitId) {
+    const { rows: [x] } = await db.query<{ id: string; path: string; durationMs: number | null }>(
+      `select id, path, duration_ms::float8 as "durationMs" from file where id = $1 and work_id = $2 and extra is not null`, [unitId, work.id]);
+    if (x) return { ...base, title: `${work.title}: ${extraName(x.path)}`, unit: null, file: { id: x.id, durationMs: x.durationMs }, positionMs: 0, watched: false, next: null, extra: true };
+  }
   const me = user?.id ?? null;
   if (work.kind === 'movie') {
     const { rows: [f] } = await db.query<{ id: string; durationMs: number | null; watched: boolean | null; positionMs: number | null }>(
       `select f.id, f.duration_ms::float8 as "durationMs", ws.watched, ws.position_ms::float8 as "positionMs"
          from file f left join watch_state ws on ws.user_id = $2 and ws.work_id = f.work_id and ws.unit_id is null
-        where f.work_id = $1 order by f.size desc nulls last limit 1`, [work.id, me]);
+        where f.work_id = $1 and f.extra is null order by f.size desc nulls last limit 1`, [work.id, me]);
     return { ...base, unit: null, file: f ? { id: f.id, durationMs: f.durationMs } : null, positionMs: f?.positionMs ?? 0, watched: f?.watched ?? false, next: null };
   }
   // Every episode that has a file, in order, specials last.
@@ -80,7 +90,7 @@ export async function playTarget(db: pg.Pool, user: (Viewer & { id?: string }) |
     `select u.id, u.title, (u.numbering->'aired'->>'season')::int as season, (u.numbering->'aired'->>'episode')::int as episode,
             f.id as "fileId", f.duration_ms as "durationMs", coalesce(ws.watched, false) as watched, coalesce(ws.position_ms, 0)::float8 as "positionMs", ws.updated_at as "updatedAt"
        from unit u
-       join lateral (select f.id, f.duration_ms::float8 as duration_ms from file f where u.id = any (f.unit_ids) order by f.size desc nulls last limit 1) f on true
+       join lateral (select f.id, f.duration_ms::float8 as duration_ms from file f where u.id = any (f.unit_ids) and f.extra is null order by f.size desc nulls last limit 1) f on true
        left join watch_state ws on ws.user_id = $2 and ws.work_id = u.work_id and ws.unit_id = u.id
       where u.work_id = $1 and u.kind = 'episode' and u.numbering->'aired'->>'season' is not null
       order by (u.numbering->'aired'->>'season')::int = 0, 3, 4`, [work.id, me]);
@@ -236,25 +246,48 @@ export async function streamsFor(db: pg.Pool, user: Viewer | undefined, fileId: 
   return { file, streams };
 }
 
-export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
-  const send = async (req: Parameters<typeof sendAudioFileWithRange>[0], reply: Parameters<typeof sendAudioFileWithRange>[1], file: PlayableFile) => {
-    const st = await stat(file.path).catch(() => null);
-    if (!st?.isFile()) return reply.code(404).send({ error: 'The file is missing on disk' });
-    const type = VIDEO_MIME[extname(file.path).toLowerCase()] ?? 'application/octet-stream';
-    const headers = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
-    // A HEAD answers with the headers alone: sending the stream would read the whole file off the disk for nothing.
-    if (req.method === 'HEAD') {
-      reply.hijack(); // Fastify would report an empty body as zero bytes long
-      reply.raw.writeHead(200, { ...headers, 'accept-ranges': 'bytes', 'cache-control': 'private, no-store', 'content-type': type, 'content-length': String(st.size) }).end();
-      return reply;
-    }
-    return sendAudioFileWithRange(req, reply, file.path, type, { cacheControl: 'private, no-store', extraHeaders: headers });
-  };
+/** The mime type a video file is sent as, by its extension. */
+export const videoMime = (path: string) => VIDEO_MIME[extname(path).toLowerCase()] ?? 'application/octet-stream';
 
+/**
+ * Sends a video file, with Range. It checks nothing: the caller has already asked playableFile and the person's
+ * playback rules. Every route that sends a film or episode as it is (the stream, signed links, cast links, a download
+ * kept on a device) sends it through here.
+ */
+export async function sendVideoFile(req: FastifyRequest, reply: FastifyReply, file: PlayableFile) {
+  const st = await stat(file.path).catch(() => null);
+  if (!st?.isFile()) return reply.code(404).send({ error: 'The file is missing on disk' });
+  const type = videoMime(file.path);
+  const headers = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
+  // A HEAD answers with the headers alone: sending the stream would read the whole file off the disk for nothing.
+  if (req.method === 'HEAD') {
+    reply.hijack(); // Fastify would report an empty body as zero bytes long
+    reply.raw.writeHead(200, { ...headers, 'accept-ranges': 'bytes', 'cache-control': 'private, no-store', 'content-type': type, 'content-length': String(st.size) }).end();
+    return reply;
+  }
+  return sendAudioFileWithRange(req, reply, file.path, type, { cacheControl: 'private, no-store', extraHeaders: headers });
+}
+
+export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
+  const send = sendVideoFile;
   /** Answers 403 with the reason when this person's playback rules (playback-policy.ts) do not let them play this file from here. */
   const policyRefused = (req: FastifyRequest, reply: FastifyReply, user: Parameters<typeof playbackRefusal>[1], file: PlayableFile) => {
     const why = playbackRefusal(req, user, { file });
     return why ? reply.code(403).send({ error: why, code: 'playback-policy' }) : undefined;
+  };
+
+  /**
+   * Answers 409 when this person has a limit on streams at once and has read this title too long with no session
+   * playing it. A response that goes out is looked at again every minute, since one request can carry a whole film.
+   */
+  const uncounted = async (req: FastifyRequest, reply: FastifyReply, user: Parameters<typeof uncountedStreamRefusal>[1], file: PlayableFile) => {
+    if (req.method === 'HEAD' || !hasStreamLimit(user)) return undefined; // a HEAD sends none of the film
+    const why = await uncountedStreamRefusal(db, user, file);
+    if (why) return reply.code(409).send(why);
+    const again = setInterval(() => void uncountedStreamRefusal(db, user, file).then((no) => { if (no) reply.raw.destroy(); }, () => undefined), UNCOUNTED_CHECK_MS);
+    again.unref();
+    reply.raw.once('close', () => clearInterval(again));
+    return undefined;
   };
 
   /** What to play for a title: the file, where this person left off, and the episode after it. */
@@ -266,7 +299,7 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   app.get<{ Params: { id: string } }>('/api/video/files/:id/stream', { schema: { params: idParam } }, async (req, reply) => {
     const file = await playableFile(db, req.user, req.params.id);
     if (!file) return reply.code(404).send({ error: 'File not found' });
-    return policyRefused(req, reply, req.user, file) ?? send(req, reply, file);
+    return policyRefused(req, reply, req.user, file) ?? await uncounted(req, reply, req.user, file) ?? send(req, reply, file);
   });
 
   /** A signed URL for the same stream, for a player that cannot send a cookie or key with its media requests. */
@@ -290,7 +323,7 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (given.length !== expected.length || !timingSafeEqual(given, expected) || e < Date.now() / 1000) return refused();
     const file = await playableFile(db, user.viewer, req.params.id); // their access as it is now, not as it was when the link was made
     if (!file) return refused();
-    return policyRefused(req, reply, user.viewer, file) ?? send(req, reply, file); // and their playback rules as they are now
+    return policyRefused(req, reply, user.viewer, file) ?? await uncounted(req, reply, user.viewer, file) ?? send(req, reply, file); // and their playback rules as they are now
   });
 
   /**

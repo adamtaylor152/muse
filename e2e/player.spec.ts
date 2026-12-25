@@ -2,6 +2,7 @@
 // for a file the browser cannot play. The clips are made here (a test pattern and a tone), in formats the test browser
 // plays without licensed codecs: VP9 and Opus.
 import { execFileSync } from 'node:child_process';
+import { copyFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -70,6 +71,9 @@ test.beforeAll(async ({ browserName }) => {
   const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
   film = await work('movie', 'Test Pattern');
   await add(film, files.film);
+  // An extra of the film, larger than the film itself: it must be listed as an extra and never be what Play starts.
+  copyFileSync(files.film, join(dir, 'Making of-featurette.mkv'));
+  await db.query(`insert into file (work_id, path, size, extra) values ($1, $2, 5000, 'featurette')`, [film, join(dir, 'Making of-featurette.mkv')]);
   surround = await work('movie', 'Surround Test');
   await add(surround, files.surround);
   show = await work('series', 'Colour Bars');
@@ -207,6 +211,12 @@ test('leaving part way and coming back resumes there, natively', async ({ page }
   await expect(before).toContainText(/Resumes\s*from 0:1\d/);
   await expect(before).toContainText('Plays as it is');
   await expect(before).toContainText('Audio');
+
+  // Its extra plays in the same player, from the start, and leaves the film's own place alone.
+  await page.getByRole('link', { name: 'Making of' }).click();
+  await expect(page.getByText('Test Pattern: Making of')).toBeVisible();
+  await playing(page);
+  await page.keyboard.press('k');
 
   await page.goto(`/#/play/${film}`);
   await page.reload();
@@ -783,4 +793,33 @@ test.describe('when the stream breaks off', () => {
     expect(await time(page)).toBeGreaterThan(starts[0]! / 1000 + 1);
     await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
   });
+});
+
+test('an admin changes a film’s title and overview on its page, and they stay through a refresh', async ({ page }) => {
+  await signIn(page);
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  const entry = async () => (await (await page.request.get(`/api/works/${film}`)).json()).entry as { title: string; custom?: { title?: string; overview?: string } };
+  const was = (await entry()).title;
+  try {
+    await db.query(`update app_user set roles = '{admin}' where username = $1`, [username]);
+    await page.goto(`/#/work/${film}`);
+    await page.getByRole('button', { name: 'Edit details' }).click();
+    const sheet = page.getByRole('dialog', { name: `Details of ${was}` });
+    await sheet.getByLabel('Title').fill('The long way home');
+    await sheet.getByLabel('Overview').fill('Two friends walk back from the coast.');
+    await sheet.getByRole('button', { name: 'Save details' }).click();
+    await expect(page.getByText('Saved. Your details are kept when the title is refreshed.')).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Details of The long way home' })).toContainText('Yours, kept when the title is refreshed.');
+    expect((await page.request.post(`/api/works/${film}/refresh`)).ok()).toBe(true);
+    expect((await entry()).custom).toEqual({ title: 'The long way home', overview: 'Two friends walk back from the coast.' });
+    expect((await entry()).title).toBe('The long way home');
+  } finally {
+    // Back as it was for anything that runs after this; the catalogue's title comes back at once.
+    await page.request.patch(`/api/works/${film}`, { data: { custom: { title: null, overview: null } } });
+    expect((await entry()).title).toBe(was);
+    await db.query(`update app_user set roles = '{request}' where username = $1`, [username]);
+    await db.end();
+  }
 });

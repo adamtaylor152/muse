@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { visibleWorks, withinScope, type Scope } from './access.ts';
+import { shownOn, visibleWorks, withinScope, type Scope } from './access.ts';
 import { cachedJson, type Aggregator, type MuseEntityRecord } from '@muse/cache';
 import { detectRedirect, episodeOrderings, isTmdbNotFoundError, Tvdb, type Tmdb, type TvdbEpisodeLike } from '@muse/metadata';
 import type pg from 'pg';
@@ -19,6 +19,9 @@ import {
 } from './jobs.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
 import { unsealRecord } from './secrets.ts';
+
+/** A title's details as an admin set them, in place of the catalogue's (work.metadata.custom). */
+export type CustomDetails = { title?: string; year?: number; overview?: string; poster_path?: string; backdrop_path?: string };
 
 export type TmdbType = 'movie' | 'tv';
 type Db = pg.Pool | pg.ClientBase;
@@ -45,6 +48,8 @@ export type LibraryEntry = {
   overview: string | null;
   posterPath: string | null;
   backdropPath: string | null;
+  /** What an admin typed for this title in place of the catalogue's: each key present is kept through a refresh. */
+  custom?: CustomDetails | null;
   rating?: number | null;
   contentRating?: string | null;
   scores?: LibraryScores | null;
@@ -153,8 +158,10 @@ const SELECT = `
          w.metadata->>'albumMbid' as album_mbid,
          case when coalesce(w.metadata->>'lengthMs', '') ~ '^\\d+$' then (w.metadata->>'lengthMs')::int end as length_ms,
          w.metadata->>'parentWorkId' as parent_work_id,
-         coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
+         w.metadata->'custom' as custom,
+         coalesce(w.metadata->'custom'->>'overview', s.payload->>'overview', w.metadata->>'overview') as overview,
          coalesce(
+           w.metadata->'custom'->>'poster_path',
            s.payload->>'poster_path',
            w.metadata->>'poster_path',
            aa.fallback_cover,
@@ -169,7 +176,7 @@ const SELECT = `
          ep.total, ep.have,
          tr.total as track_total, tr.have as track_have,
          aa.total as album_total, aa.have as album_have,
-         (select f.facts->>'resolution' from file f where f.work_id = w.id and f.facts ? 'resolution'
+         (select f.facts->>'resolution' from file f where f.work_id = w.id and f.extra is null and f.facts ? 'resolution'
           group by 1 order by count(*) desc, array_position(array['2160p','1080p','720p','576p','480p'], f.facts->>'resolution') limit 1) as resolution,
          case when w.kind in ('album', 'track') then ${AUDIO_FORMAT_SQL} end as audio_format
   from work w
@@ -185,7 +192,7 @@ const SELECT = `
 type Row = {
   id: string; muse_id: string | null; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; path: string | null; root_folder_id: string | null; target_id: string | null; ordering: string; versions: string[]; tags: string[]; tmdb_id: string | null; mbid: string | null;
   artist_name: string | null; album_title: string | null; album_mbid: string | null; length_ms: number | null; parent_work_id: string | null;
-  overview: string | null; poster_path: string | null; backdrop_path: string | null; rating: number | null; content_rating: string | null; scores: LibraryScores | null; size: number; files: number; total: number | null; have: number | null;
+  custom?: CustomDetails | null; overview: string | null; poster_path: string | null; backdrop_path: string | null; rating: number | null; content_rating: string | null; scores: LibraryScores | null; size: number; files: number; total: number | null; have: number | null;
   track_total: number | null; track_have: number | null; album_total: number | null; album_have: number | null;
   resolution: string | null; audio_format: string | null;
 };
@@ -217,6 +224,7 @@ const toEntry = (r: Row): LibraryEntry => {
     // A series is available once every aired, monitored episode has a file; artists, albums, and tracks are available when files exist.
     status: r.files > 0 && (r.total ?? 0) === (r.have ?? 0) ? 'available' : r.monitored ? 'wanted' : 'skipped',
     overview: r.overview,
+    ...(r.custom && Object.keys(r.custom).length ? { custom: r.custom } : {}),
     posterPath: r.poster_path,
     backdropPath: r.backdrop_path,
     ...(rating != null ? { rating } : {}),
@@ -261,6 +269,8 @@ export type LibraryQuery = {
   type: 'movie' | 'tv' | 'music'; kind?: 'artist' | 'album' | 'track'; q?: string; status?: 'available' | 'wanted' | 'skipped'; decade?: number; genre?: string; tag?: string; monitored?: boolean;
   targetId?: string; rootFolderId?: string;
   sort?: 'added' | 'title' | 'year' | 'size'; dir?: 'asc' | 'desc'; offset?: number; limit?: number;
+  /** Leaves out libraries an admin keeps off Home, or out of search. */
+  shown?: 'home' | 'search';
 };
 
 const SORTS = { added: 'added_at', title: 'lower(title)', year: 'year', size: 'size' } as const;
@@ -294,6 +304,7 @@ function buildLibraryFilter(q: LibraryQuery, allowed: Allowed) {
     else where.push('false');
   }
   if (allowed) where.push(withinAllowed(arg(allowed)));
+  if (q.shown) where.push(shownOn(q.shown));
   const isArtist = q.type === 'music' && q.kind !== 'album' && q.kind !== 'track';
   const statusClause = q.status ? `where ${q.status === 'available' ? AVAILABLE : `not ${AVAILABLE} and ${q.status === 'wanted' ? '' : 'not '}monitored`}` : '';
   return { kinds, args, where, isArtist, statusClause };
@@ -325,14 +336,15 @@ export async function libraryPage(db: Db, q: LibraryQuery, allowed: Allowed = nu
   );
   const byId = new Map((await db.query<Row>(`${SELECT} and w.id = any ($1) and ${withinAllowed('$2')}`, [ids.map((r) => r.id), allowed])).rows.map((r) => [r.id, r]));
   const rows = ids.flatMap((r) => byId.get(r.id) ?? []);
+  const shown = q.shown ? ` and ${shownOn(q.shown)}` : '';
   const { rows: d } = await db.query<{ decade: number }>(
-    `select distinct (year / 10 * 10)::int as decade from work w where added_at is not null and status = 'active' and kind = any ($1) and year is not null and ${withinAllowed('$2')} order by 1 desc`, [kinds, allowed],
+    `select distinct (year / 10 * 10)::int as decade from work w where added_at is not null and status = 'active' and kind = any ($1) and year is not null and ${withinAllowed('$2')}${shown} order by 1 desc`, [kinds, allowed],
   );
   const { rows: g } = await db.query<{ genre: string }>(
-    `select distinct unnest(genres) as genre from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')} order by 1`, [kinds, allowed],
+    `select distinct unnest(genres) as genre from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')}${shown} order by 1`, [kinds, allowed],
   );
   const { rows: tg } = await db.query<{ tag: string }>(
-    `select distinct unnest(tags) as tag from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')} order by 1`, [kinds, allowed],
+    `select distinct unnest(tags) as tag from work w where added_at is not null and status = 'active' and kind = any ($1) and ${withinAllowed('$2')}${shown} order by 1`, [kinds, allowed],
   );
   // ponytail: an offset past the end reports total 0; clients only page forward from 0.
   return { total: ids[0]?.n ?? 0, items: rows.map(toEntry), decades: d.map((r) => r.decade), genres: g.map((r) => r.genre), tags: tg.map((r) => r.tag) };
@@ -423,8 +435,9 @@ export async function libraryLookup(db: Db, keys: string[], allowed: Allowed = n
 }
 
 /** Quick search over the whole library (exact MuseID, exact title, then starts-with, then contains); without a query, the latest added. */
-export async function librarySearch(db: Db, q: string | undefined, limit: number, allowed: Allowed = null) {
+export async function librarySearch(db: Db, q: string | undefined, limit: number, allowed: Allowed = null, shown?: LibraryQuery['shown']) {
   const text = q?.trim().toLowerCase();
+  const only = shown ? ` and ${shownOn(shown)}` : '';
   const { rows } = text
     ? await db.query<{ id: string }>(
         `select id from work w
@@ -434,7 +447,7 @@ export async function librarySearch(db: Db, q: string | undefined, limit: number
              or lower(coalesce(w.muse_id, '')) = $1
              or exists (select 1 from external_id me where me.work_id = w.id and me.provider = 'muse' and lower(me.value) = $1)
            )
-           and ${withinAllowed('$3')}
+           and ${withinAllowed('$3')}${only}
          order by case
            when lower(coalesce(w.muse_id, '')) = $1 then 0
            when lower(title) = $1 then 1
@@ -443,16 +456,17 @@ export async function librarySearch(db: Db, q: string | undefined, limit: number
          end, added_at desc limit $2`,
         [text, limit, allowed, likePattern(text)],
       )
-    : await db.query<{ id: string }>(`select id from work w where added_at is not null and status = 'active' and kind <> 'album' and ${withinAllowed('$2')} order by added_at desc limit $1`, [limit, allowed]);
+    : await db.query<{ id: string }>(`select id from work w where added_at is not null and status = 'active' and kind <> 'album' and ${withinAllowed('$2')}${only} order by added_at desc limit $1`, [limit, allowed]);
   const entries = await entriesFor(db, rows.map((r) => r.id), allowed);
   return rows.flatMap((r) => entries.get(r.id) ?? []);
 }
 
 /** Slim list of everything in the library, for status badges and quick search: no overviews, sizes or episodes. */
 export async function libraryIndex(db: Db, allowed: Allowed = null) {
-  const { rows } = await db.query<{ id: string; muse_id: string | null; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; tmdb_id: string | null; poster_path: string | null; available: boolean }>(
-    `select w.id, w.muse_id, w.kind, w.title, w.year, w.monitored, w.added_at, e.value as tmdb_id,
+  const { rows } = await db.query<{ id: string; muse_id: string | null; kind: string; title: string; year: number | null; monitored: boolean; added_at: Date; tmdb_id: string | null; poster_path: string | null; available: boolean; custom: CustomDetails | null }>(
+    `select w.id, w.muse_id, w.kind, w.title, w.year, w.monitored, w.added_at, e.value as tmdb_id, nullif(w.metadata->'custom', '{}'::jsonb) as custom,
             coalesce(
+              w.metadata->'custom'->>'poster_path',
               s.payload->>'poster_path',
               w.metadata->>'poster_path',
               case when w.kind = 'album' and mb.value is not null then 'https://coverartarchive.org/release-group/' || mb.value || '/front-500' end
@@ -477,6 +491,7 @@ export async function libraryIndex(db: Db, allowed: Allowed = null) {
     monitored: r.monitored,
     addedAt: r.added_at.toISOString(),
     posterPath: r.poster_path,
+    ...(r.custom ? { custom: r.custom } : {}),
     status: r.available ? ('available' as const) : r.monitored ? ('wanted' as const) : ('skipped' as const),
   }));
 }
@@ -1778,9 +1793,9 @@ export async function hydratePageArtwork(
     rating: number | null; content_rating: string | null; scores: LibraryScores | null;
   }>(
     `select w.id, w.muse_id,
-            coalesce(s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
-            coalesce(s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
-            coalesce(s.payload->>'overview', w.metadata->>'overview') as overview,
+            coalesce(w.metadata->'custom'->>'poster_path', s.payload->>'poster_path', w.metadata->>'poster_path') as poster_path,
+            coalesce(w.metadata->'custom'->>'backdrop_path', s.payload->>'backdrop_path', w.metadata->>'backdrop_path') as backdrop_path,
+            coalesce(w.metadata->'custom'->>'overview', s.payload->>'overview', w.metadata->>'overview') as overview,
             e.value as tmdb_id,
             coalesce(nullif(s.payload->>'vote_average', '')::float8, nullif(w.metadata->>'vote_average', '')::float8) as rating,
             coalesce(tmdb_certification(s.payload), nullif(w.metadata->>'certification', '')) as content_rating,

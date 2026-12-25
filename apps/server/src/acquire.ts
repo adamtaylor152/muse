@@ -724,20 +724,25 @@ export type WorkInfo = {
   aliases: { provider: string; value: string }[]; runtime: number | null; original_language: string | null;
   /** Other names the title is released under (TMDB alternative and original titles). */
   alt_titles: string[];
+  /** The catalogue's title and year, where an admin typed their own: releases are named after these. */
+  catalogue?: { title?: string; year?: number | null } | null;
   release: ReleaseInfo | null;
 };
+const releasedAs = (w: WorkInfo) => ({ title: w.catalogue?.title ?? w.title, year: w.catalogue && 'year' in w.catalogue ? w.catalogue.year : w.year });
 export type ReleaseInfo = { status?: string; release_date?: string; release_dates?: { results?: { release_dates: { type: number; release_date: string }[] }[] } };
 
 /** TMDB's alternative and original titles, as SQL over a source_record payload `s`. */
 export const ALT_TITLES_SQL = `array(select t->>'title' from jsonb_array_elements(coalesce(s.payload->'alternative_titles'->'titles', s.payload->'alternative_titles'->'results', '[]')) t)
   || array_remove(array[s.payload->>'original_title', s.payload->>'original_name'], null)`;
+/** Every name a library title `w` goes by in release names, the catalogue's own included when an admin typed another. */
+export const TITLES_SQL = `array_remove(array[w.title, w.metadata->'customWas'->>'title'], null) || ${ALT_TITLES_SQL}`;
 
 export async function workInfo(db: pg.Pool, workId: string): Promise<WorkInfo | undefined> {
   const { rows: [w] } = await db.query<WorkInfo>(
     `select w.id, w.kind, w.title, w.year, w.path, w.root_folder_id, w.metadata->>'artistName' as artist, w.metadata->>'albumTitle' as album,
             coalesce((select json_agg(json_build_object('provider', provider, 'value', value)) from external_id where work_id = w.id and status = 'current'), '[]') as aliases,
             coalesce((s.payload->>'runtime')::int, (s.payload->'episode_run_time'->>0)::int) as runtime, s.payload->>'original_language' as original_language,
-            ${ALT_TITLES_SQL} as alt_titles,
+            ${ALT_TITLES_SQL} as alt_titles, w.metadata->'customWas' as catalogue,
             case when w.kind = 'movie' and s.payload is not null then jsonb_build_object('status', s.payload->'status', 'release_date', s.payload->'release_date', 'release_dates', s.payload->'release_dates') end as release
      from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
@@ -894,8 +899,8 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
         : w.kind === 'track'
         ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined, limit: 100, ...(categories ? { categories } : {}) }
         : w.kind === 'movie'
-        ? { type: 'movie' as const, q: `${w.title}${w.year ? ` ${w.year}` : ''}`, imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined, limit: 100, ...(categories ? { categories } : {}) }
-        : { type: 'tvsearch' as const, q: w.title, tvdbId: Number(alias('tvdb')) || undefined, tmdbId: Number(alias('tmdb')) || undefined, imdbId: alias('imdb'), season: querySeason, episode: queryEpisode, limit: 100, ...(categories ? { categories } : {}) };
+        ? { type: 'movie' as const, q: [releasedAs(w).title, releasedAs(w).year].filter(Boolean).join(' '), imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined, limit: 100, ...(categories ? { categories } : {}) }
+        : { type: 'tvsearch' as const, q: releasedAs(w).title, tvdbId: Number(alias('tvdb')) || undefined, tmdbId: Number(alias('tmdb')) || undefined, imdbId: alias('imdb'), season: querySeason, episode: queryEpisode, limit: 100, ...(categories ? { categories } : {}) };
       const found = await idx.search(q);
       for (const r of found) r.indexerId = row.id;
       out.push(...found);
@@ -1031,8 +1036,9 @@ function matches(
 ): boolean {
   // Music releases are "Artist - Album/Song (Year) [Format]": compare title after stripping release decorations.
   if (isMusicKind(w.kind)) return matchesMusicRelease(raw, w.title, w.artist, w.kind as 'album' | 'track');
-  if (![w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
-  if (w.kind === 'movie') return !rel.season && !rel.episodes && (!rel.year || !w.year || Math.abs(rel.year - w.year) <= 1);
+  const { title, year } = releasedAs(w);
+  if (![title, w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
+  if (w.kind === 'movie') return !rel.season && !rel.episodes && (!rel.year || !year || Math.abs(rel.year - year) <= 1);
   if (want.season !== undefined) {
     // Translate scene season/episode or absolute numbers to canonical numbering when XEM/manual mappings exist.
     // Once a rule translates an episode, never fall back to raw numbers if the translated pair disagrees with the want.
@@ -1519,9 +1525,9 @@ async function currentFile(db: pg.Pool, workId: string, unitIds: string[], versi
   const { rows: [f] } = await db.query<{ kind: string; release_title: string | null; path: string; facts: Partial<ReturnType<typeof parse>> & { mediaInfo?: { musicFormat?: string } }; size: string; first: Date }>(
     // The upgrade window runs from the first file for these episodes (or the movie), not the series' oldest file.
     `select w.kind, f.release_title, f.path, f.facts, f.size,
-            (select min(imported_at) from file where work_id = $1 and ($2::uuid[] = '{}' or unit_ids && $2::uuid[]) and ${sameVersion('facts', 3)}) as first
+            (select min(imported_at) from file where work_id = $1 and extra is null and ($2::uuid[] = '{}' or unit_ids && $2::uuid[]) and ${sameVersion('facts', 3)}) as first
      from file f join work w on w.id = f.work_id
-     where f.work_id = $1 and ($2::uuid[] = '{}' or f.unit_ids && $2::uuid[]) and ${sameVersion('f.facts', 3)} order by f.imported_at desc limit 1`,
+     where f.work_id = $1 and f.extra is null and ($2::uuid[] = '{}' or f.unit_ids && $2::uuid[]) and ${sameVersion('f.facts', 3)} order by f.imported_at desc limit 1`,
     [workId, unitIds, version],
   );
   if (!f) return undefined;
@@ -3781,7 +3787,7 @@ async function replaceOlder(db: pg.Pool, w: WorkInfo, newFileId: string, newPath
   // by the newly imported file (superset check `<@`), so importing S01E01.mkv never deletes S01E01-E02.mkv.
   const { rows } = await db.query<{ id: string; path: string }>(
     `select o.id, o.path from file o join file n on n.id = $1
-     where o.work_id = $2 and o.id <> n.id
+     where o.work_id = $2 and o.id <> n.id and o.extra is null -- a better copy of the film never bins its trailers
        and (($3 = 'movie') or (cardinality(o.unit_ids) > 0 and o.unit_ids <@ n.unit_ids))
        and coalesce(o.facts->>'version', '') = coalesce(n.facts->>'version', '')`,
     [newFileId, w.id, w.kind],
@@ -3800,7 +3806,7 @@ async function replaceOlder(db: pg.Pool, w: WorkInfo, newFileId: string, newPath
 export async function renamePlan(db: pg.Pool, workId: string) {
   const w = await workInfo(db, workId);
   if (!w) return [];
-  const { rows } = await db.query<{ id: string; path: string; facts: ReturnType<typeof parse> }>(`select id, path, facts from file where work_id = $1 order by path`, [workId]);
+  const { rows } = await db.query<{ id: string; path: string; facts: ReturnType<typeof parse> }>(`select id, path, facts from file where work_id = $1 and extra is null order by path`, [workId]); // extras keep the names they were given
   const out = [];
   // Never plan a rename onto another file: extras or numberless episodes can resolve to the same name, and rename() would overwrite.
   const taken = new Set(rows.map((r) => r.path));
@@ -3926,7 +3932,7 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
   };
 
   const { rows: works } = await db.query<{ id: string; kind: string; title: string; titles: string[]; artist: string | null }>(
-    `select w.id, w.kind, w.title, array[w.title] || ${ALT_TITLES_SQL} as titles, w.metadata->>'artistName' as artist
+    `select w.id, w.kind, w.title, ${TITLES_SQL} as titles, w.metadata->>'artistName' as artist
      from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
@@ -4022,6 +4028,8 @@ export type StreamThrottleState = {
   pendingClients: string[];
   /** Each client's own download limit (KB/s, 0 = unlimited) read before a cap was engaged; restored on release. */
   priorKbps?: Record<string, number>;
+  /** Set by hand: it holds with nobody streaming, until it is lifted by hand or a stream comes and goes. */
+  manual?: boolean;
 };
 
 /** Per-server active sessions so multi-server setups never flap throttle state. */
@@ -4031,7 +4039,7 @@ const sessionsByServer = new Map<string, { state?: string; local?: boolean }[]>(
 export async function applyDownloadThrottle(
   db: pg.Pool,
   limited: boolean,
-  opts: { limitKbps?: number; activeStreams?: number; reason?: string; fetch?: Fetch; onlyClients?: string[] } = {},
+  opts: { limitKbps?: number; activeStreams?: number; reason?: string; fetch?: Fetch; onlyClients?: string[]; manual?: boolean } = {},
 ): Promise<StreamThrottleState> {
   const [cfg, prev] = await Promise.all([
     getConfig(db, 'downloads'),
@@ -4084,6 +4092,7 @@ export async function applyDownloadThrottle(
     clientsUpdated,
     pendingClients,
     ...(Object.keys(priorKbps).length ? { priorKbps } : {}),
+    ...(limited && opts.manual ? { manual: true } : {}),
   };
   await setSetting(db, 'downloads.throttleState', state);
   publish('queue', { throttle: state });
@@ -4114,9 +4123,11 @@ export async function syncStreamThrottle(
   ]);
   const matching = sessions.filter((s) => s.state !== 'paused' && (!cfg.throttleRemoteOnly || s.local === false));
   const wantLimited = cfg.throttleWhileStreaming && matching.length > 0;
+  if (prev?.manual && !wantLimited) return prev;
   const prevDesired = prev?.desiredLimited ?? Boolean(prev?.limited);
   const stateChanged = Boolean(prev?.limited) !== wantLimited || prevDesired !== wantLimited;
-  const capChanged = wantLimited && prevDesired && (prev?.limitKbps ?? 0) !== cfg.throttleLimitKbps;
+  // A limit set by hand becomes the streams' own once someone streams, and ends with them.
+  const capChanged = wantLimited && prevDesired && (Boolean(prev?.manual) || (prev?.limitKbps ?? 0) !== cfg.throttleLimitKbps);
   const hasPending = (prev?.pendingClients?.length ?? 0) > 0;
   if (!stateChanged && !capChanged && !hasPending) return prev ?? null;
 
@@ -4143,6 +4154,12 @@ export async function syncServerStreamThrottle(
   sessionsByServer.set(serverId, sessions);
   const all = [...sessionsByServer.values()].flat();
   return syncStreamThrottle(db, all, f);
+}
+
+/** Whether every connected media server has said what it is playing since this process started. */
+export async function everyServerHeard(db: pg.Pool): Promise<boolean> {
+  const { rows } = await db.query<{ id: string }>(`select id from media_server where kind in ('plex', 'jellyfin', 'emby')`);
+  return rows.every((r) => sessionsByServer.has(r.id));
 }
 
 /** Removes a stopped/deleted media server from the session map and recomputes global throttle state immediately. */

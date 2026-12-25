@@ -3,12 +3,12 @@
 // when the picture is copied, in equal steps when it is re-encoded. A seek to a part that is not made yet restarts
 // ffmpeg there; timestamps stay the file's own, so segments from different runs fit one playlist.
 // In this process for now; everything goes through the object createTranscoder returns, so it can move to a worker.
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
@@ -18,7 +18,7 @@ import { createHardware, HARDWARE, testEncode, type HardwareChoice, type Hardwar
 import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
 import { AUDIO_KBPS, capToQuality, conversionKind, decidePlayback, type CapabilityProfile, type Conversion, type PlaybackDecision } from './playback-decision.ts';
-import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
+import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf, uncountedStreamRefusal } from './playback-policy.ts';
 import { isImageSubtitle } from './mediainfo.ts';
 import { keyframesOf, type FileStream } from './streams.ts';
 import { castHeaders, castViewer, playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
@@ -239,6 +239,51 @@ const oursAlone = (path: string) => {
   } catch { return false; }
 };
 
+/** Whether no process has this id any more. One that belongs to someone else (EPERM) is still there. */
+const gone = (pid: number) => {
+  try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EPERM'; }
+};
+
+/**
+ * Ends each ffmpeg a crashed server left behind. One that was paused at the time would otherwise stay until the
+ * machine restarts, and only SIGKILL ends a paused process. It is ours only when all of this holds: this user runs it,
+ * it is ffmpeg, it writes the playlist of a stream in this very folder, the server the stream's folder is named after
+ * is gone, and it has no parent left (the system's first process took it over, or the user's systemd). That last one
+ * spares a server in a container, whose process ids mean nothing here but whose ffmpeg still has its parent.
+ * ponytail: `ps` only, so nothing on Windows or in an image without it, as for cpuOf.
+ */
+function endOrphans(root: string) {
+  if (process.platform === 'win32' || !isAbsolute(root)) return; // a relative folder does not say whose it is
+  type Row = { pid: number; ppid: number; uid: number; args: string };
+  const ps = (...which: string[]) => {
+    try {
+      return execFileSync('ps', [...which, '-ww', '-o', 'pid=,ppid=,uid=,args='], { encoding: 'utf8', timeout: 2000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+        .split('\n').flatMap((line): Row[] => {
+          const m = /^ *(\d+) +(\d+) +(\d+) ([^]*)$/.exec(line);
+          return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), uid: Number(m[3]), args: m[4]!.trim() }] : [];
+        });
+    } catch { return []; }
+  };
+  const list = ps('-ax');
+  const adopters = new Set([1, ...list.filter((p) => /^(\S*\/)?systemd --user\b/.test(p.args)).map((p) => p.pid)]);
+  const folder = ` ${join(root, '/')}`;
+  const orphan = (p: Row) => {
+    if (p.uid !== process.getuid!() || p.ppid === process.pid || !adopters.has(p.ppid)) return false;
+    if (!p.args.startsWith(`${resolveBin('ffmpeg')} `) && !/^(\S*\/)?ffmpeg /.test(p.args)) return false;
+    // The playlist is the last thing on the command line (ffmpegArgs).
+    const at = p.args.lastIndexOf(folder);
+    const server = at < 0 ? null : /^(\d+)\.\d+\/[0-9a-f-]{36}\/run\.\d+\.m3u8$/.exec(p.args.slice(at + folder.length));
+    return !!server && (Number(server[1]) === process.pid || gone(Number(server[1])));
+  };
+  for (const p of list.filter(orphan)) {
+    // Asked again about that one process alone: whatever somebody put on a command line to look like a second row of
+    // the list, it says nothing about the process they want ended.
+    const [now] = ps('-p', String(p.pid));
+    if (now?.pid !== p.pid || !orphan(now)) continue;
+    try { process.kill(p.pid, 'SIGKILL'); } catch { /* it ended by itself */ }
+  }
+}
+
 let instances = 0;
 const swept = new Set<string>();
 
@@ -246,38 +291,44 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   const now = opts.now ?? Date.now;
   let root = opts.root ?? transcodeRoot();
   // Folders are named <process id>.<n>. Left behind by a server that crashed: those of processes that no longer exist,
-  // and those under this process's id from before it started. An ffmpeg that outlived such a server fails on its next
-  // write, once its folder is gone, and exits (one that was paused at the time stays until the machine restarts).
+  // and those under this process's id from before it started. An ffmpeg that outlived such a server is ended first; one
+  // that cannot be told for certain to be ours fails on its next write, once its folder is gone, and exits.
   // The folder holds what people are watching, and only folders with our own kind of name are ever removed from it.
   // One the admin named (MUSE_TRANSCODE_DIR) is theirs to arrange: it may be a link or a share with its own owner.
   // The default sits in the shared temporary folder, where anyone can leave something under that name first, so it
   // must be a real folder of ours alone (0700); when it is not, a fresh private one is used instead and the server
   // carries on.
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  // Folders a crashed server may have been using besides this one: none when the admin named the folder.
+  let others: string[] = [];
   if (opts.root === undefined && process.env.MUSE_TRANSCODE_DIR?.trim()) {
     try { chmodSync(root, 0o700); } catch { /* a share that keeps its own permissions */ }
   } else {
+    // The private folders made at earlier starts, and the default: whichever of them are real folders of ours alone.
+    others = [...readdirSync(tmpdir()).filter((n) => /^muse-transcode-[A-Za-z0-9]{6}$/.test(n)).map((n) => join(tmpdir(), n)), join(tmpdir(), 'muse-transcode')].filter(oursAlone);
     try {
       if (!oursAlone(root)) throw new Error('not ours');
       if (process.platform !== 'win32') chmodSync(root, 0o700);
     } catch {
       const was = root;
-      // One made at an earlier start is used again, so what a crashed server left in it is found and removed below.
-      const earlier = readdirSync(tmpdir()).filter((n) => /^muse-transcode-[A-Za-z0-9]{6}$/.test(n)).map((n) => join(tmpdir(), n)).find(oursAlone);
-      root = earlier ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
+      // One made at an earlier start is used again, rather than a new one at every start.
+      root = others.find((p) => p !== join(tmpdir(), 'muse-transcode')) ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
       if (process.platform !== 'win32') chmodSync(root, 0o700);
       if (opts.root === undefined) inPlaceOfDefault = root; // the settings page and the health check look where the video is
       recordLog('warn', 'transcode', `The converting folder ${was} is a link, belongs to someone else or cannot be made private. Using ${root} instead; set MUSE_TRANSCODE_DIR to a folder of Muse's own.`);
     }
   }
-  if (!swept.has(root)) for (const name of readdirSync(root)) {
-    if (!/^\d+(\.\d+)?$/.test(name)) continue;
-    const pid = Number(name.split('.')[0]);
-    let alive = Number.isInteger(pid) && pid !== process.pid;
-    if (alive) try { process.kill(pid, 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; }
-    if (!alive) rmSync(join(root, name), { recursive: true, force: true });
+  // Every one of them is cleared, not only the one in use: the server that crashed may have been using another.
+  for (const dir of new Set([root, ...others])) {
+    if (swept.has(dir)) continue;
+    endOrphans(dir);
+    for (const name of readdirSync(dir)) {
+      if (!/^\d+(\.\d+)?$/.test(name)) continue;
+      const pid = Number(name.split('.')[0]);
+      if (pid === process.pid || gone(pid)) rmSync(join(dir, name), { recursive: true, force: true });
+    }
+    swept.add(dir);
   }
-  swept.add(root);
   const mine = join(root, `${process.pid}.${instances++}`);
   mkdirSync(mine, { recursive: true, mode: 0o700 });
 
@@ -630,7 +681,7 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
   /** The playlist (index.m3u8), the init segment (init.mp4) and the segments (0.m4s, 1.m4s, …) of a transcode. */
   app.get<{ Params: { id: string; name: string } }>('/api/video/transcodes/:id/:name', {
     schema: { params: { type: 'object', properties: { id: uuid, name: { type: 'string', pattern: '^(index\\.m3u8|init\\.mp4|\\d{1,7}\\.m4s)$' } } } },
-  }, async (req, reply) => serve(req, reply, await own(req, req.params.id), req.params.name, Boolean(req.user)));
+  }, async (req, reply) => serve(req, reply, await own(req, req.params.id), req.params.name, Boolean(req.user), req.user));
 
   /** The same, for a cast device: by the ticket in its link, and only the stream of the file the ticket is for. */
   app.get<{ Params: { ticket: string; id: string; name: string } }>('/api/video/cast/:ticket/:id/:name', {
@@ -646,7 +697,7 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     return serve(req, reply, t?.file.id === cast.file.id ? t : undefined, req.params.name, true);
   });
 
-  const serve = async (req: FastifyRequest, reply: FastifyReply, t: Awaited<ReturnType<typeof own>>, name: string, signedIn: boolean) => {
+  const serve = async (req: FastifyRequest, reply: FastifyReply, t: Awaited<ReturnType<typeof own>>, name: string, signedIn: boolean, viewer?: User) => {
     if (!t) return reply.code(404).send({ error: 'This stream has ended. Start it again.', code: 'transcode-gone' });
     reply.header('x-content-type-options', 'nosniff');
     if (name === 'index.m3u8') return reply.header('cache-control', 'private, no-store').type('application/vnd.apple.mpegurl').send(playlist(t.segments));
@@ -655,6 +706,12 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     // The limit on streams at once is counted in playback sessions, so a stream cannot go far without one.
     if (i != null && signedIn && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS) {
       return reply.code(409).send({ error: 'Start a playback session for this stream to keep playing it.', code: 'no-session' });
+    }
+    // For a person with a limit on streams at once, the time without a session is counted for the title, not for
+    // each stream of it: one stream after another, a few parts each, would otherwise never need a session.
+    if (i != null && viewer && !t.sessionId && !t.served.has(i)) {
+      const why = await uncountedStreamRefusal(db, viewer, t.file);
+      if (why) return reply.code(409).send(why);
     }
     let open = true;
     reply.raw.once('close', () => { open = false; });
@@ -697,5 +754,9 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     return reply.code(204).send();
   });
 
-  return transcoder;
+  // `serve` is for a route of another kind that has made its own checks (a download kept on a device, downloads.ts).
+  return Object.assign(transcoder, { serve });
 }
+
+/** The transcoder as the routes hand it on: with `serve`, which sends one part of a converted stream. */
+export type TranscodeRoutes = ReturnType<typeof transcodeRoutes>;

@@ -21,7 +21,7 @@ export const GROUPS = [
     { id: 'folders', label: 'Folders', description: 'Where your movies, shows and music are stored. Muse 360 reads these folders and never deletes your files.' },
     { id: 'servers', label: 'Plex and Jellyfin', description: 'The media servers Muse 360 reads watch history from and keeps up to date.', panels: ['Plex, Jellyfin and Navidrome', 'Poster overlays'] },
     { id: 'files', label: 'Naming and files', description: 'How files and folders are named, and what happens to a file when it is imported.', panels: ['Naming', 'Importing files', 'Music import post-processing'] },
-    { id: 'subtitles', label: 'Subtitles', description: 'Which subtitles are fetched, and in which languages. Muse 360 looks after each import and every 6 hours.' },
+    { id: 'subtitles', label: 'Subtitles', description: 'Which subtitles are fetched, and in which languages. Muse 360 looks after each import and through the day.' },
     { id: 'cleanup', label: 'Storage and clean-up', description: 'See what uses the most space and remove titles everyone has finished watching.', panels: ['Remove watched titles', 'Disk space', 'Free up space automatically'] },
   ]],
   ['Playback', [
@@ -62,6 +62,7 @@ export const GROUPS = [
     { id: 'backup', label: 'Backup', description: 'Everything Muse 360 knows (library, history, settings and people) in one file. Your media files are not included.' },
   ]],
   ['You', [
+    { id: 'home', label: 'Home', description: 'Which rows your Home shows, and in what order. The choice is yours alone and follows you to every device you sign in on.', member: true },
     { id: 'profiles', label: 'Profiles', description: 'The people who share your account. Each has their own watch history, watchlist and limits.', member: true },
     { id: 'account', label: 'Your account', description: 'Your own preferences, connected services and how you sign in.', memberDescription: 'Your own preferences, connected services and how you sign in.', panels: ['Connected services', 'Sign-in and security'], member: true },
   ]],

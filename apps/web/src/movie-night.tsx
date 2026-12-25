@@ -167,7 +167,7 @@ export function MovieNightPage() {
     <div className="page mn">
       <div className="page-title-block">
         <h1 className="page-title">Movie night</h1>
-        <p className="lede">Tap who’s on the couch and what you’re in the mood for. We’ll land on something everyone can watch.</p>
+        <p className="lede">Choose who is watching and what you are in the mood for. Muse 360 picks a film from the library that everyone there can watch.</p>
       </div>
 
       <section className="mn-setup" aria-label="Tonight">

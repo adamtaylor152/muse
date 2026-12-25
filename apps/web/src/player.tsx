@@ -18,6 +18,7 @@ type Target = {
   unit: { id: string; season: number; episode: number; title: string | null } | null;
   file: { id: string; durationMs: number | null } | null;
   positionMs: number; watched: boolean;
+  extra?: boolean; // a trailer or other extra of the title: it has no watched state of its own
   next: { unitId: string; season: number; episode: number; title: string | null } | null;
 };
 type AudioTrack = { index: number; codec: string | null; language: string | null; title: string | null; channels: number | null; isDefault: boolean; playable: boolean; selectable: boolean };
@@ -564,6 +565,9 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
     // fetching: starting again would end the stream under the device.
     if (halted) return;
     if (casting) return giveUp();
+    // A person with a limit on streams gets the file only while a session is playing it: one the server let go
+    // (a long sleep), or never started (opened paused), is started before the file is asked for again.
+    if (!session.current) begin();
     if (retryTimer.current !== undefined) return; // one break is often reported twice, by the stream and by the <video>
     if (loads.current > 0) {
       resumeAt.current = at.current.time;
@@ -1252,7 +1256,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
               </label>
             )}
             <button type="button" aria-pressed={info} onClick={() => setInfo((on) => !on)}><i>{info && I.check}</i><span>Playback information</span></button>
-            <button type="button" onClick={() => void toggleWatched()}><i>{watched && I.check}</i><span>{watched ? 'Watched' : 'Mark as watched'}</span></button>
+            {!target.extra && <button type="button" onClick={() => void toggleWatched()}><i>{watched && I.check}</i><span>{watched ? 'Watched' : 'Mark as watched'}</span></button>}
           </section>
           <p className="pl-keys"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> skip · <kbd>↑</kbd><kbd>↓</kbd> volume · <kbd>M</kbd> mute · <kbd>C</kbd> subtitles · <kbd>F</kbd> full screen · <kbd>P</kbd> picture-in-picture · <kbd>I</kbd> information · <kbd>S</kbd> skip intro or credits · <kbd>N</kbd> next · <kbd>0</kbd>–<kbd>9</kbd> jump</p>
         </div>

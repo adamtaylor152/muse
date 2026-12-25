@@ -59,7 +59,7 @@ function Delta({ now, before }: { now: number; before: number }) {
   if (!before) return now ? <span className="delta">New this period</span> : null;
   const pct = Math.round(((now - before) / before) * 100);
   if (!pct) return <span className="delta muted">Same as the period before</span>;
-  return <span className={`delta ${pct > 0 ? 'up' : 'down'}`}>{pct > 0 ? '▲' : '▼'} {Math.abs(pct)}% <span className="muted">vs the period before</span></span>;
+  return <span className={`delta ${pct > 0 ? 'up' : 'down'}`}>{pct > 0 ? 'Up' : 'Down'} {Math.abs(pct)}% <span className="muted">on the period before</span></span>;
 }
 
 function Tile({ label, value, unit, now, before }: { label: string; value: string; unit?: string; now: number; before: number }) {
@@ -250,7 +250,7 @@ export function StatsPage() {
           <p className="lede">What everyone’s watching and listening to, and what your library holds.</p>
         </div>
         <div className="toolbar">
-          {me?.account && <button className="pill pill-brand" onClick={() => setWrapped('user')}>Your {new Date().getFullYear()} Wrapped</button>}
+          {me?.account && <button className="pill pill-glass" onClick={() => setWrapped('user')}>Your {new Date().getFullYear()} Wrapped</button>}
           {(admin || people.length >= 3) && <button className="pill pill-glass" onClick={() => setWrapped('household')}>Household {new Date().getFullYear()} Wrapped</button>}
         </div>
       </div>

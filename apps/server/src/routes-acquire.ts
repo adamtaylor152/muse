@@ -1421,7 +1421,7 @@ export function acquireRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.P
     },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can throttle downloads' });
-    return applyDownloadThrottle(db, req.body.limited, { limitKbps: req.body.limitKbps, reason: 'manual override', fetch: f });
+    return applyDownloadThrottle(db, req.body.limited, { limitKbps: req.body.limitKbps, reason: 'manual override', fetch: f, manual: true });
   });
 
   // ---------- Rename & Naming Format Studio 2.0 ----------

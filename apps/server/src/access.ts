@@ -251,7 +251,7 @@ export async function canUseMusic(db: Db, user: Viewer | undefined | null): Prom
 // Adding a route here is a security decision: read its handler first, and extend test/access.test.ts.
 const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
   GET: [
-    '/api/health', '/api/me', '/api/profiles', '/api/ratings', '/api/devices', '/api/me/logins', '/api/me/views', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id', '/api/settings/home',
+    '/api/health', '/api/me', '/api/profiles', '/api/ratings', '/api/devices', '/api/me/logins', '/api/me/views', '/api/me/home', '/api/push/key', '/api/img', '/api/libraries', '/api/libraries/:id', '/api/settings/home',
     '/api/library', '/api/library/index', '/api/library/search', '/api/library/page', '/api/library/ids',
     '/api/works/:id', '/api/works/:id/streams', '/api/works/:id/watch-state', '/api/works/:id/rating',
     '/api/files/:id/streams', '/api/files/:id/keyframes',
@@ -265,6 +265,9 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     // The Playback API for TV and mobile apps (client-api.ts): every title in every answer goes through withinScope.
     '/api/playback/home', '/api/playback/continue', '/api/playback/next-up', '/api/playback/libraries', '/api/playback/libraries/:id/titles', '/api/playback/search',
     '/api/playback/titles/:id', '/api/playback/titles/:id/seasons/:season', '/api/playback/episodes/:id',
+    // Downloads kept on a device (downloads.ts): the caller's own, each read through playableFile on every request.
+    // The event stream (client-events.ts) names a title only after the same check, made as each event is sent.
+    '/api/playback/downloads', '/api/playback/downloads/:id', '/api/playback/downloads/:id/file', '/api/playback/downloads/:id/conversion/:transcodeId/:name', '/api/playback/events',
     // Collections and playlists read every title through `members` (native-collections.ts), which applies the scope.
     '/api/collections', '/api/collections/:id', '/api/works/:id/collections', '/api/playlists', '/api/playlists/:id',
   ],
@@ -273,10 +276,11 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     '/api/playback/sessions', '/api/playback/sessions/:id/progress', '/api/playback/sessions/:id/pause',
     '/api/playback/sessions/:id/stop', '/api/playback/sessions/:id/heartbeat',
     '/api/playlists', '/api/playlists/:id/items', // their own playlists; a title they may not see cannot be added
+    '/api/playback/downloads', '/api/playback/downloads/:id/renew', '/api/playback/downloads/:id/conversion', // a title they may not see answers 404 (playTarget, playableFile)
   ],
-  PUT: ['/api/playlists/:id/items', '/api/me/views', '/api/me/play-target', '/api/works/:id/watched', '/api/works/:id/rating', '/api/works/:id/playback-choice'],
+  PUT: ['/api/playlists/:id/items', '/api/me/views', '/api/me/home', '/api/me/play-target', '/api/works/:id/watched', '/api/works/:id/rating', '/api/works/:id/playback-choice'],
   PATCH: ['/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/me/playback-preferences'],
-  DELETE: ['/api/me/api-key', '/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/library/:id', '/api/video/transcodes/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
+  DELETE: ['/api/me/api-key', '/api/me/home', '/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/library/:id', '/api/video/transcodes/:id', '/api/playback/downloads/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
 };
 const MUSIC_ROUTE = /^\/(api\/music|rest)(\/|$)/;
 const OWN_ACCOUNT = /^\/api\/auth\//; // sign-in, sign-out and the caller's own password and sessions
@@ -307,6 +311,39 @@ const UNSCOPED_ROUTES: Record<string, readonly string[]> = {
 /** False for a route that takes no account of a person's limits: nobody with a limit may call it. */
 export const limitedMayCall = (method: string, route: string): boolean => !UNSCOPED_ROUTES[method === 'HEAD' ? 'GET' : method]?.includes(route);
 
+/**
+ * Whether a person's limits close this route to them (`route` is the Fastify template). The guard refuses by it, and
+ * the menus leave out by it, so the two cannot disagree.
+ */
+export async function closedByLimits(db: Db, user: Viewer | undefined | null, method: string, route: string): Promise<boolean> {
+  if (isLibraryRestricted(user)) {
+    const verdict = restrictedMayCall(method, route);
+    if (verdict === 'deny' || (verdict === 'music' && !(await canUseMusic(db, user)))) return true;
+  }
+  // Anyone with any limit (a rating limit alone included) is kept off the routes that apply none.
+  return !!scopeFor(user) && !limitedMayCall(method, route);
+}
+
+/** The web app's pages that a limit can close, each with the route it cannot do without. */
+export const PAGE_ROUTES: Record<string, string> = {
+  '/music': '/api/music/lists', '/watchlist': '/api/watchlist', '/movie-night': '/api/movie-night/sessions', '/lists': '/api/lists', '/requests': '/api/requests',
+  '/calendar': '/api/calendar', '/stats': '/api/stats', '/history': '/api/history', '/downloads': '/api/downloads/overview',
+};
+export async function closedPages(db: Db, user: Viewer | undefined | null): Promise<string[]> {
+  const closed: string[] = [];
+  if (user) for (const [page, route] of Object.entries(PAGE_ROUTES)) if (await closedByLimits(db, user, 'GET', route)) closed.push(page);
+  return closed;
+}
+
 /** Routes the guard checks by id before the handler runs, whoever wrote the handler. */
 export const idCheckFor = (route: string): 'work' | 'file' | null =>
   /^\/api\/works\/:id(\/|$)/.test(route) ? 'work' : /^\/api\/files\/:id(\/|$)/.test(route) ? 'file' : null;
+
+/**
+ * SQL: work `w` is in a library that is shown on Home, or in search (Settings → Libraries, the options of each library).
+ * This is a preference, not a permission: the title is still in its library and opens as usual. `withinScope` decides who may see it.
+ * An album or track with no folder of its own goes by its artist's.
+ */
+export const shownOn = (place: 'home' | 'search') => `not exists (select 1 from root_folder srf join library sl on sl.id = srf.library_id
+  where sl.options->>'${place === 'home' ? 'showOnHome' : 'showInSearch'}' = 'false' and srf.id = coalesce(w.root_folder_id,
+    (select sp.root_folder_id from work sp where sp.id = case when w.metadata->>'parentWorkId' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then (w.metadata->>'parentWorkId')::uuid end)))`;

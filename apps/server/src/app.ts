@@ -21,6 +21,8 @@ import { profileRoutes } from './profiles.ts';
 import { deviceRoutes } from './devices.ts';
 import { deviceSignInRoutes } from './device-sign-in.ts';
 import { clientApiRoutes } from './client-api.ts';
+import { clientEventRoutes } from './client-events.ts';
+import { downloadRoutes, sweepDownloads } from './downloads.ts';
 import { serverCert, serverCertRoutes, type ServerCert } from './server-cert.ts';
 import { remoteAccess, remoteAccessRoutes, type RemoteAccess } from './remote-access.ts';
 import { playbackPreferenceRoutes } from './playback-preferences.ts';
@@ -149,7 +151,13 @@ export function buildApp({
   remoteAccess?: RemoteAccess;
 }) {
   // /api/v1/… is the stable public API: the same routes as /api/…, which the web app uses and which may move on.
-  const app = Fastify({ rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
+  // A request must arrive whole within an hour, or MUSE_REQUEST_TIMEOUT_MINUTES (a large backup being uploaded is the slow case); Fastify's own
+  // default is no limit, which lets a client hold a connection open by sending a body one byte at a time.
+  const app = Fastify({ requestTimeout: (Number(process.env.MUSE_REQUEST_TIMEOUT_MINUTES) || 60) * 60_000, rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
+
+  // A stop waits for answers being sent, and someone part way through a film never finishes theirs: after two seconds
+  // what is left is cut, so conversions are stopped and the database closed before whoever asked for the stop gives up.
+  app.addHook('preClose', async () => { setTimeout(() => app.server.closeAllConnections(), 2000).unref(); });
 
   // Every route's own validation schema doubles as the public API description at /api/openapi.json.
   const routes: { method: string | string[]; url: string; schema?: Record<string, unknown> }[] = [];
@@ -233,10 +241,10 @@ export function buildApp({
   app.post<{ Body: { keys: string[] } }>('/api/library/lookup', {
     schema: { body: { type: 'object', required: ['keys'], additionalProperties: false, properties: { keys: { type: 'array', maxItems: 500, items: { type: 'string', maxLength: 64 } } } } },
   }, async (req) => libraryLookup(db, req.body.keys, scopeFor(req.user)));
-  app.get<{ Querystring: { q?: string; limit?: number } }>('/api/library/search', {
-    schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } } },
+  app.get<{ Querystring: { q?: string; limit?: number; shown?: LibraryQuery['shown'] } }>('/api/library/search', {
+    schema: { querystring: { type: 'object', additionalProperties: false, properties: { q: { type: 'string', maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 50 }, shown: { enum: ['home', 'search'] } } } },
   }, async (req) => {
-    const items = await librarySearch(db, req.query.q, req.query.limit ?? 8, scopeFor(req.user));
+    const items = await librarySearch(db, req.query.q, req.query.limit ?? 8, scopeFor(req.user), req.query.shown);
     return hydratePageArtwork(db, tmdb, items, { agg, hasDirectTmdbKey: canDirectTmdb, inlineBudgetMs: 1200, inlineMax: 12 });
   });
   app.get<{ Querystring: LibraryQuery }>('/api/library/page', {
@@ -245,7 +253,7 @@ export function buildApp({
       decade: { type: 'integer', minimum: 1800, maximum: 2200 }, genre: { type: 'string', maxLength: 100 }, tag: { type: 'string', maxLength: 60 }, monitored: { type: 'boolean' },
       targetId: { type: 'string', maxLength: 64 }, rootFolderId: { type: 'string', maxLength: 64 },
       sort: { enum: ['added', 'title', 'year', 'size'] }, dir: { enum: ['asc', 'desc'] },
-      offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
+      offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 }, shown: { enum: ['home', 'search'] },
     } } },
   }, async (req) => {
     const page = await libraryPage(db, req.query, scopeFor(req.user));
@@ -316,6 +324,8 @@ export function buildApp({
   streamRoutes(app, { db });
   const transcoder = transcodeRoutes(app, { db });
   playbackRoutes(app, { db, transcoder });
+  downloadRoutes(app, { db, transcoder });
+  clientEventRoutes(app, { db, onKeepAlive: (user, deviceId) => sweepDownloads(db, user, deviceId) });
   coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });

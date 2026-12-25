@@ -580,3 +580,12 @@ test('Phase 4: Jellyfin/Emby transcodeReasons, mediaInfo markers, setFavorite & 
   assert.equal(unrated.isFavorite, false);
   assert.equal(unrated.likes, undefined, 'null UserData.Likes must not parse as false');
 });
+
+test('Emby’s tag list turned around means only those tags, not none of them', async () => {
+  const fetch = (async () => Response.json([
+    { Id: 'a', Name: 'Block', Policy: { BlockedTags: ['scary'], IsTagBlockingModeInclusive: false } },
+    { Id: 'b', Name: 'Only', Policy: { BlockedTags: ['kids'], IncludeTags: ['family'], IsTagBlockingModeInclusive: true } },
+  ])) as typeof globalThis.fetch;
+  const users = await new JellyfinServer({ url: 'http://emby.test', apiKey: 'k', flavor: 'emby', fetch }).users();
+  assert.deepEqual(users.map((u) => [u.blockedTags, u.allowedTags]), [[['scary'], undefined], [undefined, ['family', 'kids']]]);
+});

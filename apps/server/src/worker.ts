@@ -1,14 +1,15 @@
 import { IndexerError } from '@muse/acquire';
+import { mayCarryOn } from './schedules.ts';
 import { isTmdbNotFoundError, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
-import { activeIndexers, ALT_TITLES_SQL, checkQueue, retryDownloadDataDelete, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, normTitle, processPendingReleases, resolveIndexerCategories, searchWork } from './acquire.ts';
+import { activeIndexers, TITLES_SQL, checkQueue, retryDownloadDataDelete, considerRelease, emptyRecycleBin, importDownload, indexerFor, indexerOptions, matchesMusicRelease, normTitle, processPendingReleases, resolveIndexerCategories, searchWork } from './acquire.ts';
 import { importTrackedDownload } from './tracked-downloads.ts';
 import { importFiles, type ImportItem } from './folder-import.ts';
 import { getConfig } from './config.ts';
 import { recordIndexerOutcome, reserveIndexerSlot } from './indexer-health.ts';
 import { enqueue, getSetting, metadataCooldownRemainingMs, pruneJobs, setMetadataCooldown, setSetting, transientRateLimitDelaySec, type Handler } from './jobs.ts';
-import { pruneApiCache } from '@muse/cache';
+import { imageDir, pruneApiCache, pruneImageCache } from '@muse/cache';
 import { signOutExpiredDevices } from './auth.ts';
 import { parse } from '@muse/parser';
 import { ALL_EPISODES, ALL_FILES, backfillMetadata, refreshMetadata, resolveTvdbClient, runMuseIdLinkTick, syncEpisodes, syncTvdbOrderings, verifyTmdbDeletionSafe } from './library.ts';
@@ -50,7 +51,7 @@ import { indexStreamsJob, probeFileStreams } from './streams.ts';
 import { sweepTrickplay, trickplayEnabled } from './trickplay.ts';
 import { sweepChapters } from './markers.ts';
 import { canDetectMarkers, markerDetectionEnabled, sweepMarkers } from './markers-detect.ts';
-import { enforcePlaybackPolicy, reapStalePlayback } from './playback.ts';
+import { enforcePlaybackPolicy, reapStalePlayback, throttleForStreams } from './playback.ts';
 import { mapFileUnits, scanFolder, scanRoot, type RootFolder } from './scanner.ts';
 
 const root = async (db: pg.Pool, id: unknown) =>
@@ -77,8 +78,9 @@ export function coreHandlers(
       const r = await root(db, rootId);
       if (r) await scanFolder(db, tmdb, r, String(dir), undefined, { agg });
     },
-    'scan-all': async () => {
-      for (const r of (await db.query<RootFolder>(`select id, path, kind from root_folder`)).rows) await scanRoot(db, tmdb, r, { agg });
+    // Started by hand it reads every folder; on its schedule it leaves out libraries set to be scanned only by hand.
+    'scan-all': async ({ manual }) => {
+      for (const r of (await db.query<RootFolder>(`select r.id, r.path, r.kind from root_folder r join library l on l.id = r.library_id where $1 or l.options->>'scan' is distinct from 'manual'`, [manual === true])).rows) await scanRoot(db, tmdb, r, { agg });
     },
     'search-work': async ({ workId }) => searchWork(db, String(workId), f),
     'delete-download-data': async (payload, meta) => retryDownloadDataDelete(db, payload, meta, f),
@@ -102,6 +104,9 @@ export function coreHandlers(
     'prune-jobs': async () => {
       await pruneJobs(db);
       await pruneApiCache(db);
+      // Posters and covers, 5 GB unless MUSE_IMAGE_CACHE_MAX_MB says otherwise (0 = no limit).
+      const imageMb = Number(process.env.MUSE_IMAGE_CACHE_MAX_MB ?? 5000);
+      if (imageMb > 0) await pruneImageCache(imageDir(), imageMb * 1024 * 1024).catch(() => undefined);
       await pruneLibraryImportSessions(db);
       await pruneOrphanStagedImports(db);
       await db.query(`delete from session where expires_at < now()`).catch(() => undefined);
@@ -127,7 +132,7 @@ export function coreHandlers(
 
       const [{ rows: works }, { rows: extIds }, { rows: cursorRows }] = await Promise.all([
         db.query<{ id: string; kind: string; titles: string[]; artist: string | null }>(
-          `select w.id, w.kind, array[w.title] || ${ALT_TITLES_SQL} as titles, w.metadata->>'artistName' as artist from work w
+          `select w.id, w.kind, ${TITLES_SQL} as titles, w.metadata->>'artistName' as artist from work w
            left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
            left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
            where w.added_at is not null and w.monitored and w.status = 'active' and w.kind in ('movie', 'series', 'album', 'track')`,
@@ -309,7 +314,12 @@ export function coreHandlers(
     },
     'music-radar': async () => { await checkMusicRadar(db, musicF); },
     'sync-smart-mixes': async () => { await runScheduledSmartMixSync(db, musicF); },
-    'analyze-audio': async ({ limit }) => { await analyzePendingAudioFiles(db, typeof limit === 'number' ? limit : 15); },
+    'analyze-audio': async (payload) => {
+      const { ok, hours } = await mayCarryOn(db, 'analyze-audio', payload);
+      if (!ok) return;
+      const { processed } = await analyzePendingAudioFiles(db, typeof payload.limit === 'number' ? payload.limit : 15);
+      if (hours && processed && !payload.manual) return { rescheduleAfterMs: 1000 }; // its hours are all it gets, so it uses them
+    },
     'analyze-audio-file': async ({ fileId }) => { if (typeof fileId === 'string') await analyzeAudioFile(db, fileId); },
     'check-artist-concerts': async () => { await runConcertAlertsCheck(db, agg, f); },
     'sync-lb-playlists': async () => { await runListenBrainzPlaylistAutoSync(db, musicF); },
@@ -354,7 +364,8 @@ export function coreHandlers(
     'library-snapshot': async () => librarySnapshot(db),
     'plex-tokens': async () => { await refreshPlexTokens(db, f); },
     'import-plex-history': async ({ serverId }) => { await importServerHistory(db, String(serverId), f); },
-    'backfill-metadata': async () => {
+    'backfill-metadata': async (payload) => {
+      if (!(await mayCarryOn(db, 'backfill-metadata', payload)).ok) return;
       const res = await backfillMetadata(db, tmdb, agg, { hasDirectTmdbKey, fetch: f, fromWorker: true });
       // Return rescheduleAfterMs so runOne atomically requeues the running schedule:backfill-metadata row instead of
       // letting ON CONFLICT hit the running row and immediately mark it done.
@@ -500,7 +511,8 @@ export function coreHandlers(
       if (searchAfter) await enqueue(db, 'search-work', { workId: String(workId) }, { dedupeKey: `search-work:${workId}`, priority: 10 });
     },
     // Scrub previews go after the stream facts they depend on, and only once those are all in.
-    'index-streams': async () => {
+    'index-streams': async (payload) => {
+      if (!(await mayCarryOn(db, 'index-streams', payload)).ok) return;
       const more = await indexStreamsJob(db);
       if (more || !(await ffprobeAvailable())) return more;
       if (await sweepChapters(db)) return { rescheduleAfterMs: 1000 };
@@ -513,7 +525,7 @@ export function coreHandlers(
       const previews = await sweepTrickplay(db);
       if (previews.remaining && previews.made > 0) return { rescheduleAfterMs: 1000 };
     },
-    'reap-playback': async () => { await reapStalePlayback(db); await enforcePlaybackPolicy(db); },
+    'reap-playback': async () => { await reapStalePlayback(db); await enforcePlaybackPolicy(db); await throttleForStreams(db, f); },
     'push-watched': async (payload, meta) => pushWatchedJob(db, f, payload, meta),
     'probe-work': async ({ workId }) => {
       if (!(await ffprobeAvailable())) return;

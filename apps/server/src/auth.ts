@@ -1,4 +1,5 @@
 import { createHash, createPublicKey, randomBytes, scrypt as scryptCb, timingSafeEqual, verify as verifySig, type JsonWebKey } from 'node:crypto';
+import { isIP } from 'node:net';
 import { EventEmitter } from 'node:events';
 import { promisify } from 'node:util';
 import { checkPin, createPin, HttpError, JellyfinServer, plexFriends, plexHomeSwitch, plexHomeUsers, plexUser, type PlexHomeUser } from '@muse/mediaserver';
@@ -10,10 +11,13 @@ import { accountToken, plexClientId as installClientId, saveJellyfinToken, saveP
 import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
-import { cleanPolicy, clientAddress, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
-import { canAccessFile, canAccessWork, canUseMusic, capLabel, cleanParental, idCheckFor, isLibraryRestricted, limitedMayCall, isRatingLimit, overCap, restrictedMayCall, scopeFor, type Parental } from './access.ts';
+import { cleanPolicy, clientAddress, plainFromOutside, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
+import { canAccessFile, canAccessWork, canUseMusic, capLabel, cleanParental, closedByLimits, closedPages, idCheckFor, isLibraryRestricted, isRatingLimit, overCap, scopeFor, type Parental } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
+/** The rows of Home a person can reorder or turn off. What each one shows is the web app's business. */
+export const HOME_SECTIONS = ['continue', 'upnext', 'foryou', 'downloading', 'watchlist', 'recommended', 'collections', 'discover', 'recent', 'films', 'shows', 'top', 'genres', 'coming'] as const;
+
 /** How invites are emailed (tests swap it). */
 export const mail = { send: (o: MailOptions) => sendMail(o) };
 
@@ -157,6 +161,7 @@ export async function revokeHousehold(pool: pg.Pool, accountId: string, keepToke
     await revokeLeftovers(db, ids);
     await db.query(`delete from session where user_id = any ($1::uuid[]) and token <> $2`, [ids, keepTokenHash]);
     await db.query(`update mobile_device set revoked_at = now() where user_id = any ($1::uuid[]) and revoked_at is null and access_token_hash <> $2`, [ids, keepTokenHash]);
+    await endedDeviceDownloads(db);
     // The ways in that are not a session: an API key, a calendar link and an OpenSubsonic app password. Each is made
     // again from Muse in a browser. Someone who changes a password because it leaked expects all of them to stop.
     await db.query(`update app_user set api_key = null, calendar_token_hash = null where id = any ($1::uuid[])`, [ids]);
@@ -172,6 +177,14 @@ export async function revokeHousehold(pool: pg.Pool, accountId: string, keepToke
 }
 
 /**
+ * Removes the downloads (downloads.ts) of every device that has been signed out, the devices it paired included (the
+ * database revokes those, migration 0073). They were already unreachable, since a grant is only good with its
+ * device's token; this takes the rows away with the sign-in instead of leaving them for later.
+ */
+export const endedDeviceDownloads = (db: Q) =>
+  db.query(`delete from download_grant g using mobile_device m where m.id = g.device_id and m.revoked_at is not null`);
+
+/**
  * Devices paired from `deviceIds` are revoked with them by the database (migration 0073); this closes the event
  * streams those devices hold open, which the database cannot.
  */
@@ -185,8 +198,11 @@ export async function endPairedStreams(db: Q, deviceIds: string[]) {
 }
 
 /** An app whose sign-in has run out is signed out for good, which ends what it paired (migration 0073). Run daily. */
-export const signOutExpiredDevices = (db: Q) =>
-  db.query(`update mobile_device set revoked_at = now() where revoked_at is null and refresh_expires_at <= now()`);
+export const signOutExpiredDevices = async (db: Q) => {
+  const r = await db.query(`update mobile_device set revoked_at = now() where revoked_at is null and refresh_expires_at <= now()`);
+  await endedDeviceDownloads(db); // and whatever else was revoked without passing a route that clears them
+  return r;
+};
 
 /**
  * What a signed-out device could still use to get back in or keep playing: app pairing codes its person made but
@@ -244,11 +260,11 @@ const SIGN_IN_DEFAULTS = 'sign-in-defaults';
 const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
 
 /** Creates an account. Plex usernames may clash with local ones, so those get a number added instead of taking over the other account. */
-async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; oidcSub?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null; uninvited?: boolean; noLibraries?: boolean }) {
+export async function addUser(db: Q, u: { username: string; email: string | null; roles: string[]; plexId?: string; jellyfinId?: string; oidcSub?: string; avatar?: string | null; passwordHash?: string; exactUsername?: boolean; ratingCap?: string | null; uninvited?: boolean; noLibraries?: boolean; parental?: Parental }) {
   let name = u.username;
   for (let i = 2; !u.exactUsername && (await db.query(`select 1 from app_user where lower(username) = lower($1)`, [name])).rowCount; i++) name = `${u.username}${i}`;
   // An account nobody invited (a Plex share, a Jellyfin or single sign-on account signing in for the first time, or
-  // one an admin brings in from Plex or Jellyfin in bulk) starts with what the admin chose for such accounts
+  // one an admin brings in from Plex, Jellyfin or a request manager in bulk) starts with what the admin chose for such accounts
   // (SIGN_IN_DEFAULTS), in the one statement that makes it: there is no moment at which it has more. `noLibraries`
   // (someone the other server limits to chosen folders) starts with none, whatever the choice. A stored value that
   // is not what the route writes gives fewer, never more: anything but an absent `libraryIds` is "chosen libraries".
@@ -256,8 +272,8 @@ async function addUser(db: Q, u: { username: string; email: string | null; roles
     const { rows: [made] } = await db.query<{ id: string }>(
       `with d as (select coalesce((select value from setting where key = '${SIGN_IN_DEFAULTS}'), '{}'::jsonb) as v),
        made as (
-         insert into app_user (username, email, plex_id, jellyfin_id, oidc_sub, avatar, password_hash, roles, rating_cap, playback, library_access)
-         select $1, $2, $3, $4, $5, $6, $7, $8, $9, case when jsonb_typeof(d.v->'playback') = 'object' then jsonb_strip_nulls(d.v->'playback') else '{}'::jsonb end,
+         insert into app_user (username, email, plex_id, jellyfin_id, oidc_sub, avatar, password_hash, roles, rating_cap, parental, playback, library_access)
+         select $1, $2, $3, $4, $5, $6, $7, $8, $9, $11::jsonb, case when jsonb_typeof(d.v->'playback') = 'object' then jsonb_strip_nulls(d.v->'playback') else '{}'::jsonb end,
                 case when $10::boolean or coalesce(jsonb_typeof(d.v->'libraryIds'), 'null') <> 'null' then 'selected' else 'all' end from d
          returning id),
        libs as (
@@ -265,7 +281,7 @@ async function addUser(db: Q, u: { username: string; email: string | null; roles
          select made.id, l.id from made, library l
          where not $10::boolean and l.id::text in (select lower(x) from d, jsonb_array_elements_text(case when jsonb_typeof(d.v->'libraryIds') = 'array' then d.v->'libraryIds' else '[]'::jsonb end) x))
        select id from made`,
-      [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.oidcSub ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null, !!u.noLibraries],
+      [name, u.email, u.plexId ?? null, u.jellyfinId ?? null, u.oidcSub ?? null, u.avatar ?? null, u.passwordHash ?? null, u.roles, u.ratingCap ?? null, !!u.noLibraries, JSON.stringify(u.parental ?? {})],
     );
     return made!.id;
   }
@@ -347,6 +363,19 @@ export function jellyfinRatingCap(maxRating?: number): string | undefined {
   if (maxRating <= 8) return 'PG-13';
   if (maxRating <= 9) return 'R';
   return undefined;
+}
+
+/**
+ * The tags a Jellyfin or Emby account is limited by, as Muse's own settings for a new person, or undefined for none.
+ * Both compare tags ignoring case, and Muse stores them in lower case (cleanParental); the text is otherwise kept.
+ * "Block unrated" needs nothing stored: under a rating limit Muse hides unrated titles unless told otherwise.
+ */
+export function jellyfinParental(ju: { blockedTags?: string[]; allowedTags?: string[] }): Parental | undefined {
+  const fit = (t?: string[]) => t?.map((x) => x.trim().slice(0, 60)).filter(Boolean).slice(0, 100);
+  const p = cleanParental({ blockedTags: fit(ju.blockedTags) ?? null, allowedTags: fit(ju.allowedTags) ?? null });
+  if (typeof p === 'string') return undefined;
+  const kept = Object.fromEntries(Object.entries(p).filter(([, v]) => v !== null)) as Parental;
+  return Object.keys(kept).length ? kept : undefined;
 }
 
 /**
@@ -512,10 +541,33 @@ export async function setLibraryAccess(c: Q, userId: string, mode: 'all' | 'sele
 /** Paths reachable without signing in. */
 const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, /^\/api\/smart-home\/webhook\//, /^\/api\/music\/(?:mobile\/)?discovery$/, /^\/api\/music\/spotify\/callback$/, /^\/api\/music\/players\/stream\/[a-f0-9]{48,64}(?:\.[a-z0-9]{2,5})?$/, /^\/api\/music\/alexa\/webhook\/[a-f0-9]{32,64}$/, /^\/api\/music\/alexa\/stream\/[A-Za-z0-9_.-]+$/, /^\/api\/video\/signed\/[0-9a-fA-F-]{36}$/, /^\/api\/video\/cast\/[\w.-]+\//];
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
-const MEMBER_WRITES = [/^\/api\/video\/transcodes(\/[\w-]+)?$/, /^\/api\/video\/cast$/, /^\/api\/playlists(\/|$)/, /^\/api\/profiles(\/|$)/, /^\/api\/devices\/[^/]+$/, /^\/api\/devices\/sign-in\/(check|approve|refuse)$/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating|playback-choice)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/(decision|plan)$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
+const MEMBER_WRITES = [/^\/api\/video\/transcodes(\/[\w-]+)?$/, /^\/api\/video\/cast$/, /^\/api\/playlists(\/|$)/, /^\/api\/profiles(\/|$)/, /^\/api\/devices\/[^/]+$/, /^\/api\/devices\/sign-in\/(check|approve|refuse)$/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating|playback-choice)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/(decision|plan)$/, /^\/api\/playback\/downloads(\/|$)/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
+
+/** Routes whose body is a password or PIN: not accepted over plain HTTP from the internet, where anyone on the way reads it. */
+const SECRET_IN_BODY = new Set(['/api/auth/setup', '/api/auth/login', '/api/auth/mobile/login', '/api/auth/mobile/refresh', '/api/auth/mobile/pair/redeem',
+  '/api/auth/invite/:token', '/api/auth/jellyfin', '/api/auth/jellyfin/quick-connect/check', '/api/me/password', '/api/me/jellyfin', '/api/me/plex-home/:id',
+  '/api/users', '/api/users/:id', '/api/users/:id/jellyfin-provision', '/api/profiles', '/api/profiles/:id', '/api/profiles/:id/switch']);
+
+/**
+ * Is `host` (a Host header) a name only this network would use for the server: an address, `localhost`, a bare
+ * machine name, a name under a home-network suffix, or the one the owner configured? During first-run setup the API
+ * is open, and a web page on any site can aim a name of its own at the server's address (DNS rebinding) and talk to it
+ * from the visitor's browser; such a name is never one of these.
+ */
+export function isLocalHostName(host: string | undefined): boolean {
+  const name = (host ?? '').trim().toLowerCase().replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+  if (!name) return false;
+  if (isIP(name) || name === 'localhost' || !name.includes('.')) return true;
+  if (/\.(localhost|local|lan|home|internal|home\.arpa|test|ts\.net)$/.test(name)) return true;
+  return [process.env.MUSE_PUBLIC_URL, process.env.MUSE_LAN_URL].some((u) => {
+    try { return !!u && new URL(u).hostname.toLowerCase() === name; } catch { return false; }
+  });
+}
 
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
+  // Asked each time: a restore can put back a database with no account in it while the server runs.
+  const inSetup = async () => (await userCount(db)) === 0;
   app.addHook('onRequest', async (req, reply) => {
     // The router percent-decodes the path before matching, so decide on the decoded path and the matched route:
     // a raw-prefix test would let /%61pi/users through unauthenticated.
@@ -523,13 +575,30 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
     let path = raw;
     try { path = decodeURI(raw); } catch { /* the router answers a malformed path itself */ }
     if (!path.startsWith('/api/') && !req.routeOptions.url?.startsWith('/api/')) return;
-    req.user = await userFor(db, req);
-    if (PUBLIC.some((p) => p.test(path))) return;
-    if (!req.user) {
-      const n = await userCount(db);
-      if (n === 0) return;
-      return reply.code(401).send({ error: 'Sign in to continue' });
+    const changes = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+    // A browser says where a request came from. One that changes something and was sent by a page on another site
+    // (or a sibling of this one) is not the person's own doing, whatever cookie came with it. Apps and scripts send
+    // no such header, and a request that carries its own key or token is not riding on a cookie.
+    const site = req.headers['sec-fetch-site'];
+    const ownCredential = /^bearer\s+\S/i.test(req.headers.authorization ?? '') || !!String(req.headers['x-api-key'] ?? '').trim();
+    if (changes && (site === 'cross-site' || site === 'same-site') && !ownCredential) {
+      return reply.code(403).send({ error: 'This request came from another site and was not accepted.', code: 'cross-site' });
     }
+    if (changes && SECRET_IN_BODY.has(req.routeOptions.url ?? '') && process.env.MUSE_PLAIN_HTTP_SIGN_IN !== 'allow' && plainFromOutside(req)) {
+      return reply.code(403).send({ error: 'This connection is not encrypted, so a password sent over it could be read on the way. Open Muse with https:// instead of http:// and try again.', code: 'needs-https' });
+    }
+    req.user = await userFor(db, req);
+    // First-run setup: the API is open, so it answers only to a name this network would use for the server.
+    if (!req.user && path !== '/api/health' && await inSetup()) {
+      // A proxy in front may put its own name in Host; the name the browser used is then in X-Forwarded-Host.
+      const forwarded = String(req.headers['x-forwarded-host'] ?? '').split(',')[0]!.trim();
+      if (!isLocalHostName(req.headers.host) || (forwarded && !isLocalHostName(forwarded))) {
+        return reply.code(403).send({ error: 'Set Muse up from its address on your network (for example http://192.168.1.20:4000), or set MUSE_PUBLIC_URL to the address you are using.', code: 'setup-host' });
+      }
+      if (!PUBLIC.some((p) => p.test(path))) return;
+    }
+    if (PUBLIC.some((p) => p.test(path))) return;
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
     if (req.method !== 'GET' && req.method !== 'HEAD' && !req.user.roles.includes('admin')) {
       const memberOk = MEMBER_WRITES.some((p) => p.test(path))
         || (req.method === 'PUT' && /^\/api\/music\/lists\/exclusions\/[^/]+\/[^/]+$/.test(path))
@@ -540,16 +609,8 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
         || (req.method === 'DELETE' && req.routeOptions.url === '/api/library/:id' && can(req.user, 'delete')); // the handler checks they may see the title
       if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
     }
-    // Someone limited to chosen libraries reaches only the routes access.ts lists.
-    if (isLibraryRestricted(req.user)) {
-      const route = req.routeOptions.url ?? path;
-      const verdict = restrictedMayCall(req.method, route);
-      if (verdict === 'deny' || (verdict === 'music' && !(await canUseMusic(db, req.user)))) {
-        return reply.code(403).send({ error: 'Your account does not have access to this' });
-      }
-    }
-    // Anyone with any limit (a rating limit alone included) is kept off the routes that apply none.
-    if (scopeFor(req.user) && !limitedMayCall(req.method, req.routeOptions.url ?? path)) {
+    // Someone limited to chosen libraries reaches only the routes access.ts lists; anyone with a limit, only those that apply it.
+    if (await closedByLimits(db, req.user, req.method, req.routeOptions.url ?? path)) {
       return reply.code(403).send({ error: 'Your account does not have access to this' });
     }
     // Playback rules (playback-policy.ts): every route that plays or downloads is held to them here.
@@ -621,8 +682,9 @@ const plexPeopleOf = async (ownerToken: string, f: Fetch) => {
 
 /** What bringing a person in did, or with `dryRun` would do: a new account, a link to one that is already here, or nothing. */
 // `clash`: a Muse account has the name and is not linked; nothing is changed. `limited`: the old server limited
-// which libraries they saw, so they start with none here until an admin chooses.
-export type PersonImport = { name: string; action: 'add' | 'link' | 'keep' | 'clash'; limited?: boolean };
+// which libraries they saw, so they start with none here until an admin chooses. `limits`: the old server's blocked
+// or allowed tags, or its hiding of unrated titles under a rating limit, came with them.
+export type PersonImport = { name: string; action: 'add' | 'link' | 'keep' | 'clash'; limited?: boolean; limits?: boolean };
 
 /**
  * Adds everyone the owner shares Plex with. Matching emails link to existing accounts. With `dryRun` nothing is
@@ -669,12 +731,15 @@ export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: 
   const people: PersonImport[] = [];
   for (const ju of await (o.client ?? srv.client).users()) {
     const limited = !ju.isAdmin && ju.enableAllFolders === false;
-    const act = (action: PersonImport['action']) => people.push({ name: ju.name, action, ...(action === 'add' && limited ? { limited } : {}) });
+    const cap = jellyfinRatingCap(ju.maxParentalRating);
+    // Only for a new person: one already in Muse keeps the limits an admin gave them here.
+    const parental = jellyfinParental(ju);
+    const limits = !!parental || (!!ju.blockUnrated && !!cap);
+    const act = (action: PersonImport['action']) => people.push({ name: ju.name, action, ...(action === 'add' && limited ? { limited } : {}), ...(action === 'add' && limits ? { limits } : {}) });
     if ((await db.query(`select 1 from app_user where jellyfin_id = $1`, [ju.id])).rowCount) { act('keep'); continue; }
     const { rows: [same] } = await db.query<{ id: string; admin: boolean }>(`select id, 'admin' = any (roles) as admin from app_user where lower(username) = lower($1) and jellyfin_id is null and parent_id is null limit 1`, [ju.name]);
     if (same && !(same.admin && ju.isAdmin)) { act('clash'); continue; }
     if (o.dryRun) { act(same ? 'link' : 'add'); continue; }
-    const cap = jellyfinRatingCap(ju.maxParentalRating);
     const avatarData = ju.hasAvatar ? await fetchJellyfinAvatarDataUrl(srv.client, ju.id) : null;
     const r = await db.query(
       `update app_user set jellyfin_id = $2, rating_cap = coalesce(rating_cap, $3), avatar = coalesce(avatar, $4)
@@ -683,7 +748,7 @@ export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: 
       [same?.id ?? null, ju.id, cap ?? null, avatarData],
     );
     if (r.rowCount) { await clampProfiles(db, r.rows[0].id, r.rows[0].cap); act('link'); continue; }
-    await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true, noLibraries: limited });
+    await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true, noLibraries: limited, parental });
     act('add');
   }
   return { added: people.filter((x) => x.action === 'add').length, linked: people.filter((x) => x.action === 'link').length, kind: srv.kind, people };
@@ -721,6 +786,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     return {
       setup: n === 0,
       user: req.user ?? null,
+      closedPages: await closedPages(db, req.user), // menu entries the guard would refuse this person
       methods: { local: true, plex: true, jellyfin: Boolean(jellyfin), oidc: Boolean(oidc?.issuer) },
       imageCdn: { enabled: directEnabled, aggregatorUrl: directEnabled ? (aggregatorUrl ?? null) : null },
     };
@@ -1240,7 +1306,9 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     const done = await importJellyfinPeople(db, f);
     if (!done) return reply.code(400).send({ error: 'Connect Jellyfin or Emby first (Settings → Plex and Jellyfin).' });
     // `notLinked`: a Muse account has the name and is not linked (left alone; link it by hand). `limited`: added with no libraries.
-    return { added: done.added, linked: done.linked, kind: done.kind, notLinked: done.people.filter((p) => p.action === 'clash').map((p) => p.name), limited: done.people.filter((p) => p.limited).map((p) => p.name) };
+    // `limitsCarried`: added with the old server's tag limits, or its hiding of unrated titles.
+    const names = (which: (p: PersonImport) => unknown) => done.people.filter(which).map((p) => p.name);
+    return { added: done.added, linked: done.linked, kind: done.kind, notLinked: names((p) => p.action === 'clash'), limited: names((p) => p.limited), limitsCarried: names((p) => p.limits) };
   });
 
   /** Accounts on Plex and on Jellyfin or Emby that a MUSE account can be linked to, for the People page. */
@@ -1261,7 +1329,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     reply: FastifyReply,
     srv: { kind: 'jellyfin' | 'emby'; settings: { url: string } },
     jfClient: JellyfinServer,
-    auth: { token: string; user: { id: string; name: string; isAdmin: boolean; maxParentalRating?: number; hasAvatar?: boolean; enableAllFolders?: boolean } },
+    auth: { token: string; user: { id: string; name: string; isAdmin: boolean; maxParentalRating?: number; hasAvatar?: boolean; enableAllFolders?: boolean; blockedTags?: string[]; allowedTags?: string[] } },
     fallbackUsername: string,
     invite?: string,
   ): Promise<{ ok: true } | { done: true } | ReturnType<FastifyReply['send']>> => {
@@ -1314,7 +1382,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
           const id = await addUser(db, { username: displayName, email: null, jellyfinId: auth.user.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true,
             // As on import: someone the server limits to chosen libraries starts with none here, until an admin chooses
             // (whatever the admin's choice for new accounts gives: fewer, never more).
-            noLibraries: !auth.user.isAdmin && auth.user.enableAllFolders === false });
+            noLibraries: !auth.user.isAdmin && auth.user.enableAllFolders === false,
+            parental: jellyfinParental(auth.user) });
           return id;
         } catch (e) {
           if ((e as { code?: string }).code === '23505') {
@@ -1561,6 +1630,21 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     return { ok: true };
   });
 
+  /** This person's Home: the rows in their order, and the ones they turned off. Null until they change something, so Home is the usual one. */
+  app.get('/api/me/home', async (req) => (await getSetting(db, `home:${req.user?.id ?? 'setup'}`)) ?? null);
+  app.put<{ Body: { order: string[]; hidden: string[]; shown: string[] } }>('/api/me/home', { schema: { body: { type: 'object', required: ['order', 'hidden', 'shown'], additionalProperties: false, properties: {
+    order: { type: 'array', maxItems: HOME_SECTIONS.length, uniqueItems: true, items: { enum: [...HOME_SECTIONS] } },
+    hidden: { type: 'array', maxItems: HOME_SECTIONS.length, uniqueItems: true, items: { enum: [...HOME_SECTIONS] } },
+    shown: { type: 'array', maxItems: HOME_SECTIONS.length, uniqueItems: true, items: { enum: [...HOME_SECTIONS] } },
+  } } } }, async (req) => {
+    await setSetting(db, `home:${req.user?.id ?? 'setup'}`, req.body);
+    return req.body;
+  });
+  app.delete('/api/me/home', async (req) => {
+    await db.query(`delete from setting where key = $1`, [`home:${req.user?.id ?? 'setup'}`]);
+    return { ok: true };
+  });
+
   app.get('/api/users', async (req, reply) => adminOnly(req, reply) ?? (await db.query(
     `select ${USER_COLS}, plex_id as "plexId", jellyfin_id as "jellyfinId", plex_id is not null as plex, jellyfin_id is not null as jellyfin, oidc_sub is not null as sso, password_hash is not null as password, created_at as "createdAt", library_access as "libraryAccess",
             (select count(*) from request r where r.user_id = app_user.id)::int as requests from app_user order by created_at`,
@@ -1639,8 +1723,8 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
       if (r.rowCount && b.password) {
         const keepHash = req.user?.id === req.params.id ? (req.sessionTokenHash ?? '') : '';
         await revokeHousehold(db, req.params.id, keepHash);
-      } else if (r.rowCount && (b.roles !== undefined || accessChange || b.ratingCap !== undefined || parental)) {
-        authEvents.emit('user-revoked', req.params.id); // open event streams reconnect under the new roles or access
+      } else if (r.rowCount && (b.roles !== undefined || accessChange || b.ratingCap !== undefined || parental || rules)) {
+        authEvents.emit('user-revoked', req.params.id); // open event streams reconnect under the new roles, access or playback rules
       }
       return r.rowCount ? { ok: true } : reply.code(404).send({ error: 'User not found' });
     } catch (e) {

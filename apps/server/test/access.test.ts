@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
-import { canAccessFile, canAccessWork, canUseMusic, restrictedMayCall } from '../src/access.ts';
+import { canAccessFile, canAccessWork, canUseMusic, PAGE_ROUTES, restrictedMayCall } from '../src/access.ts';
 import { buildApp } from '../src/app.ts';
 import { hashPassword, type User } from '../src/auth.ts';
 import { skip, testDb, url } from './db.ts';
@@ -88,6 +88,17 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.equal((await app.inject({ url: `/api/works/${secret.id}`, headers: byKey })).statusCode, 404);
   assert.equal((await app.inject({ url: '/api/stats', headers: byKey })).statusCode, 403);
   assert.deepEqual((await get('/api/libraries', guest)).json().map((l: { name: string }) => l.name), ['Films'], 'only their libraries are named');
+
+  // Each person's Home layout is their own, a limited person may keep one too, and only rows Muse knows are stored.
+  const home = (headers: { cookie: string }, method: 'PUT' | 'DELETE', payload?: object) => app.inject({ method, url: '/api/me/home', headers, ...(payload ? { payload } : {}) });
+  assert.equal((await get('/api/me/home', guest)).json(), null, 'nothing saved: the usual Home');
+  const mine = { order: ['recent', 'continue'], hidden: ['discover'], shown: ['collections'] };
+  assert.equal((await home(guest, 'PUT', mine)).statusCode, 200);
+  assert.deepEqual([(await get('/api/me/home', guest)).json(), (await get('/api/me/home', mum)).json()], [mine, null]);
+  assert.equal((await home(guest, 'PUT', { order: ['recent', 'recent'], hidden: [], shown: [] })).statusCode, 400, 'a row twice');
+  assert.equal((await home(guest, 'PUT', { order: ['somewhere'], hidden: [], shown: [] })).statusCode, 400, 'a row Muse does not have');
+  assert.equal((await home(guest, 'DELETE')).statusCode, 200);
+  assert.equal((await get('/api/me/home', guest)).json(), null, 'back to the usual Home');
   assert.equal((await get(`/api/libraries/${vault}`, guest)).statusCode, 404);
   assert.deepEqual((await get('/api/libraries', none)).json(), []);
 
@@ -163,6 +174,7 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   for (const { path, method } of routes) {
     if (/^\/api\/auth\//.test(path) && method !== 'GET') continue; // would sign the guest out or change their password
     if (/^\/api\/music\//.test(path)) continue; // long-lived streams; covered by the music rule below
+    if (path === '/api/playback/events') continue; // a stream that never ends; what it tells a limited person is in playback-api-downloads-events.test.ts
     for (const id of [secret.id, secret.fileId]) {
       const res = await app.inject({ method: method as 'GET', url: path.replace(/\{[^}]+\}/g, id), headers: guest, ...(method === 'GET' ? {} : { payload: {} }) });
       if (res.statusCode === 403) refused++;
@@ -173,6 +185,23 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.deepEqual(leaks, []);
   assert.ok(refused > 200, 'routes that are not on the list are refused outright');
   assert.equal((await get('/api/calendar', guest)).statusCode, 403);
+  // The menus leave out exactly the pages whose route is refused, for everyone and every kind of limit.
+  const menus = async (who: string, headers: typeof guest) => {
+    const { closedPages } = (await get('/api/auth/status', headers)).json() as { closedPages: string[] };
+    for (const [page, route] of Object.entries(PAGE_ROUTES)) {
+      const { statusCode } = await get(route, headers);
+      assert.notEqual(statusCode, 404, `${route} is a route`);
+      assert.equal(closedPages.includes(page), statusCode === 403, `${who} ${page}`);
+    }
+    return closedPages;
+  };
+  for (const [who, headers] of Object.entries({ guest, none, mum, admin })) await menus(who, headers);
+  assert.equal((await patch(mumId, { ratingCap: 'PG' })).statusCode, 200);
+  assert.deepEqual(await menus('a rating limit', mum), ['/stats']);
+  assert.equal((await patch(mumId, { ratingCap: null, parental: { blockedTags: ['late'] } })).statusCode, 200);
+  assert.ok(!(await menus('a blocked tag', mum)).includes('/music'), 'a blocked tag does not close music');
+  assert.equal((await patch(mumId, { parental: { blockedTags: null } })).statusCode, 200);
+  assert.deepEqual(await menus('no limit', mum), []);
   assert.equal((await get('/api/stats', guest)).statusCode, 403);
   assert.equal((await get('/api/users', guest)).statusCode, 403);
   // Their own devices are theirs to see and sign out; the sign-in log and signing others out are not.
@@ -411,6 +440,22 @@ test('a TV signed in by someone with limits reaches nothing outside them through
   assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, taggedTv)).statusCode, 404);
   assert.equal((await post('/api/v1/playback/plan', taggedTv, { titleId: gentle.id, profile })).statusCode, 404);
   await db.query(`update work set tags = '{}' where id = $1`, [gentle.id]);
+  // Movie night goes by a person's full limits, not only a US rating: a film rated G in the US and 18 in the country
+  // whose ratings limit this person is not picked for them, and is left out of a ballot they are shown.
+  const abroad = await film(`${HIDDEN} Abroad`, loungeFolder, 'G');
+  await db.query(`insert into external_id (work_id, provider, namespace, value, status) values ($1, 'tmdb', 'movie', '990018', 'current')`, [abroad.id]);
+  await db.query(`insert into source_record (provider, namespace, value, payload) values ('tmdb', 'movie', '990018', $1)`,
+    [JSON.stringify({ release_dates: { results: [{ iso_3166_1: 'GB', release_dates: [{ certification: '18' }] }, { iso_3166_1: 'US', release_dates: [{ certification: 'G' }] }] } })]);
+  await user('tv-abroad', 'GB:12');
+  const abroadTv = await tvFor('tv-abroad');
+  const mixed = (await post('/api/v1/movie-night/sessions', parentTv, { candidateWorkIds: [gentle.id, abroad.id] })).json() as { id: string };
+  const shown = await get('/api/v1/movie-night/sessions', abroadTv);
+  assert.deepEqual([shown.body.includes(mixed.id), shown.body.includes(gentle.id), shown.body.includes(abroad.id), shown.body.includes(HIDDEN)], [true, true, false, false]);
+  // Every other title is left out: the order has chance in it, so with a full library either film may miss the first twenty.
+  const others = (await db.query<{ id: string }>(`select id from work where id <> all ($1::uuid[])`, [[gentle.id, abroad.id]])).rows.map((r) => r.id);
+  const picked = await post('/api/v1/movie-night/pick', abroadTv, { limit: 20, excludeWorkIds: others });
+  assert.deepEqual([picked.statusCode, picked.body.includes(gentle.id), picked.body.includes(HIDDEN)], [200, true, false]);
+  assert.ok((await post('/api/v1/movie-night/pick', parentTv, { limit: 20, excludeWorkIds: others })).body.includes(abroad.id), 'someone with no limits is still offered it');
   // What they may see still works end to end.
   assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, kidTv)).json().title, 'Lounge Gentle Film');
   assert.equal((await get(`/api/v1/playback/titles/${gentle.id}`, teenTv)).json().title, 'Lounge Gentle Film');
