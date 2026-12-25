@@ -263,8 +263,19 @@ export function playbackRefusal(req: FastifyRequest, user: Holder | undefined | 
 }
 
 /**
+ * Films and episodes playing on each connected Plex, Jellyfin and Emby server, by the account there, as last seen
+ * (plays.ts keeps it, asking every half minute). One not heard from for three minutes is off or out of reach, and counts for nothing. Music is left out: a Muse limit on streams is about video.
+ */
+export const serverStreams = new Map<string, { at: number; accounts: string[] }>();
+
+/** How many of those belong to one of these accounts (`plex_id`, `jellyfin_id`). `except`: a server counted another way. */
+export const streamsOnServers = (accounts: string[], except?: string, now = Date.now()): number =>
+  [...serverStreams].reduce((n, [server, playing]) => (server === except || now - playing.at > 3 * 60_000 ? n : n + playing.accounts.filter((a) => accounts.includes(a)).length), 0);
+
+/**
  * Why this person may not start another stream, or undefined. Their own limit counts their own open sessions; their
- * account's limit counts the whole household's (the account and its managed profiles). A session this person already
+ * account's limit counts the whole household's (the account and its managed profiles). What they are watching on a
+ * connected Plex, Jellyfin or Emby server counts as well. A session this person already
  * has open on `deviceId` is not counted: starting again there replaces it.
  */
 export async function streamLimitRefusal(db: pg.Pool | pg.PoolClient, user: (Holder & Pick<User, 'id' | 'parentId'>) | undefined | null, deviceId?: string): Promise<string | undefined> {
@@ -278,6 +289,10 @@ export async function streamLimitRefusal(db: pg.Pool | pg.PoolClient, user: (Hol
       where s.stopped_at is null and (u.id = $2 or u.parent_id = $2) and not (s.user_id = $1 and s.player->>'id' is not distinct from $3::text and $3::text is not null)`,
     [user.id, user.parentId ?? user.id, deviceId ?? null],
   );
+  const { rows: linked } = await db.query<{ id: string; accounts: string[] }>(
+    `select id, array_remove(array[plex_id, jellyfin_id], null) as accounts from app_user where id = $1 or parent_id = $1`, [user.parentId ?? user.id]);
+  n!.own += streamsOnServers(linked.find((u) => u.id === user.id)?.accounts ?? []);
+  n!.household += streamsOnServers(linked.flatMap((u) => u.accounts));
   const full = (count: number, limit: number | null) => limit != null && count >= limit;
   if (full(n!.own, own)) return `You are already playing on ${n!.own} ${n!.own === 1 ? 'device' : 'devices'}, the most this profile allows. Stop one to play here.`;
   if (full(n!.household, household)) return `${n!.household} ${n!.household === 1 ? 'stream is' : 'streams are'} already playing on this account, the most it allows. Stop one to play here.`;

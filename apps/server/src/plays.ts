@@ -6,6 +6,7 @@ import { notifyHook, removeServerStreamThrottle, syncServerStreamThrottle } from
 import { can } from './auth.ts';
 import { enqueue, getSetting, logActivity, setSetting } from './jobs.ts';
 import { accountToken } from './identity.ts';
+import { serverStreams, streamsOnServers } from './playback-policy.ts';
 import { getRetentionConfig, rescueFromRetention } from './retention.ts';
 import { connect, withPlex } from './routes-mediaserver.ts';
 import { sanitizeErrorMessage } from './secrets.ts';
@@ -162,6 +163,7 @@ export class ServerActivity {
 
   stop() {
     this.#stopped = true;
+    serverStreams.delete(this.row.id);
     clearInterval(this.#timer);
     clearInterval(this.#keepAlive);
     clearTimeout(this.#poke);
@@ -405,6 +407,7 @@ export class ServerActivity {
       }
       Object.assign(live, { state, pos, seenAt: now, pausedSince, last: s });
     }
+    serverStreams.set(this.row.id, { at: Date.now(), accounts: [...this.active.values()].filter((l) => !l.policyStopped && l.last.type !== 'track').map((l) => accountOf(l.last.user?.id, owner)) });
     if (stopped) await refreshPlaysSoon(this.db);
     await syncServerStreamThrottle(
       this.db,
@@ -503,7 +506,13 @@ export class ServerActivity {
     const limit = policy.concurrentLimit;
     const acct = accountOf(s.user?.id, owner);
     if (limit > 0) {
-      const count = [...this.active.values()].filter((x) => accountOf(x.last.user?.id, owner) === acct).length;
+      // One person's streams, wherever they are: here, on the other servers, and in Muse itself.
+      const here = [...this.active.values()].filter((x) => accountOf(x.last.user?.id, owner) === acct).length;
+      const { rows: [person] } = await this.db.query<{ accounts: string[]; muse: number }>(
+        `select array_remove(array[plex_id, jellyfin_id], null) as accounts,
+                (select count(*) from playback_session p where p.user_id = u.id and p.stopped_at is null)::int as muse
+           from app_user u where $1 in (plex_id, jellyfin_id) limit 1`, [acct]);
+      const count = here + streamsOnServers(person?.accounts ?? [acct], this.row.id) + (person?.muse ?? 0);
       if (count > limit) {
         const lastAlert = concurrentAlertAt.get(`${this.row.id}:${acct}`) ?? 0;
         if (now - lastAlert > 15 * 60_000) {
@@ -512,7 +521,7 @@ export class ServerActivity {
             type: 'playback.concurrent',
             workId,
             user: who,
-            message: `${count} active streams on ${this.row.name} (limit ${limit}).`,
+            message: count > here ? `${count} active streams, ${here} of them on ${this.row.name} (limit ${limit}).` : `${count} active streams on ${this.row.name} (limit ${limit}).`,
           }).catch(() => {});
         }
         if (policy.enforceConcurrent && !(await this.#isExempt(acct, policy))) {
