@@ -18,7 +18,7 @@ You can change any of this later under **Settings → Folders** and **Settings �
 
 ### When a title is not recognised
 
-A film that no catalogue matches is still added under its folder name, and it plays. Open it and pick the right match, or rename its folder to `Title (Year)` and it is matched on the next scan. Shows that are not recognised are listed under **Activity → Needs attention** with what to do about each; a show plays once it is matched. An artist is added under its folder name, and gets albums and artwork when that name matches MusicBrainz exactly, so name artist folders as MusicBrainz does.
+A film that no catalogue matches is still added under its folder name. Open it and pick the right match, or rename its folder to `Title (Year)` and it is matched on the next scan. Shows that are not recognised are listed under **Activity → Needs attention** with what to do about each; a show plays once it is matched. An artist is added under its folder name, and gets albums and artwork when that name matches MusicBrainz exactly, so name artist folders as MusicBrainz does.
 
 ### When a title is matched to the wrong thing
 

@@ -10,7 +10,7 @@ import { entryToItem, reloadLibrary, remember, toast, type Entry } from './libra
 import { LogoMark } from './logo.tsx';
 import { MassEditPanel, useShiftSelection, type QualityTargetOption, type RootFolderOption } from './mass-edit.tsx';
 import { Art, Badge, HeroTitleLogo, Icon, Shelf } from './ui.tsx';
-import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
+import { AddArtist, EditionPicker, ReleaseSearch } from './work.tsx';
 import { addToMusicQueue, ArtistConcertsBand, BuyLink, CompleteAlbumBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, startMusicRadio, type PlayableTrack } from './music-extras.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf } from './music-social.tsx';
 import { MusicDailyMixesShelf, MusicMobileAndScrobblePanel } from './music-mobile-mixes.tsx';
@@ -1763,11 +1763,11 @@ export function MusicAlbumPage() {
               </>
             ) : admin ? (
               <>
-                <Link className="pill pill-glass pill-lg" to="/work/$id" params={{ id: lib.workId }}>Manage files</Link>
+                <Link className="pill pill-glass pill-lg" to="/work/$id/files" params={{ id: lib.workId }}>Manage files</Link>
                 <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Editions and cover</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeAlbum()}>Remove</button>
               </>
-            ) : null}
+            ) : <Link className="pill pill-glass pill-lg" to="/work/$id/files" params={{ id: lib.workId }}>File details</Link>}
             {lib && (
               <button type="button" className="pill pill-glass pill-lg" onClick={() => void startMusicRadio({ artistMbid: data.artistMbid, artist: data.artistName, title: data.title })}>
                 Start radio
@@ -1906,8 +1906,6 @@ export function MusicAlbumPage() {
           </div>
         </section>
       )}
-
-      {lib && <WorkPanel workId={lib.workId} />}
 
       {data.moreByArtist.length > 0 && (
         <div className="shelves title-shelves">
@@ -2143,9 +2141,11 @@ export function MusicSongPage() {
                   </button>
                 )}
               </>
-            ) : standaloneWorkId && admin ? (
+            ) : standaloneWorkId && !admin ? (
+              <Link className="pill pill-glass pill-lg" to="/work/$id/files" params={{ id: standaloneWorkId }}>File details</Link>
+            ) : standaloneWorkId ? (
               <>
-                <Link className="pill pill-glass pill-lg" to="/work/$id" params={{ id: standaloneWorkId }}>Manage files</Link>
+                <Link className="pill pill-glass pill-lg" to="/work/$id/files" params={{ id: standaloneWorkId }}>Manage files</Link>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeSong()}>Remove</button>
               </>
             ) : null}
@@ -2250,8 +2250,6 @@ export function MusicSongPage() {
         lengthMs={data.lengthMs}
         credits={data.credits ?? []}
       />
-
-      {standaloneWorkId && <WorkPanel workId={standaloneWorkId} />}
 
       {data.appearsOn.length > 0 && (
         <div className="shelves title-shelves">

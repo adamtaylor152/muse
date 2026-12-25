@@ -10,7 +10,7 @@ import { StatsPage } from './stats.tsx';
 import { Home, Library, Title } from './pages.tsx';
 import { PersonPage } from './person.tsx';
 import { Requests } from './requests.tsx';
-import { SeasonPage, WorkPage } from './work.tsx';
+import { SeasonPage, WorkFilesPage, WorkPage } from './work.tsx';
 import { Blocklist, ImportFiles, Wanted } from './wanted.tsx';
 import { ActivityHub, Credits, Shell } from './shell.tsx';
 import { WatchlistPage } from './watchlist.tsx';
@@ -133,6 +133,7 @@ const routeTree = root.addChildren([
   page('/title/$id', Title),
   page('/person/$id', PersonPage),
   page('/work/$id', WorkPage),
+  page('/work/$id/files', WorkFilesPage),
   page('/work/$id/season/$season', SeasonPage),
   page('/requests', Requests),
   page('/movie-night', MovieNightPage),

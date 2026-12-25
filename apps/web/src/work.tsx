@@ -213,7 +213,6 @@ function MuseIdPill({
 export function WorkPage() {
   const { id } = useParams({ from: '/work/$id' });
   const navigate = useNavigate();
-  const me = useMe();
   const { data, error } = useApi<WorkDetail>(`/works/${id}`, ['activity']);
   useEffect(() => {
     if (!data) return;
@@ -232,16 +231,30 @@ export function WorkPage() {
     return <div className="hero hero-loading" aria-busy="true" />;
   }
   if (data.entry.kind === 'artist') return <Artist entry={data.entry} />;
-  const e = data.entry;
+  return <WorkFiles id={id} e={data.entry} />;
+}
+
+/** /work/:id/files: a title's files, searches and download rules. Album and song pages play music, so they link here instead of holding these. */
+export function WorkFilesPage() {
+  const { id } = useParams({ from: '/work/$id/files' });
+  const { data, error } = useApi<WorkDetail>(`/works/${id}`, ['activity']);
+  if (error) return <div className="page"><h1 className="page-title">Not found</h1><p className="empty">{error}</p></div>;
+  if (!data) return <div className="hero hero-loading" aria-busy="true" />;
+  return <WorkFiles id={id} e={data.entry} back />;
+}
+
+function WorkFiles({ id, e, back = false }: { id: string; e: WorkDetail['entry']; back?: boolean }) {
+  const me = useMe();
   return (
     <article className="page">
+      {back && <Link to="/work/$id" params={{ id }} className="back-link">‹ {e.title}</Link>}
       <div className="work-head">
         {e.posterPath ? <img className={e.type === 'music' ? 'work-cover square' : 'work-cover'} src={e.posterPath.startsWith('http') ? img(e.posterPath) : tmdbImg('w342', e.posterPath)} alt="" /> : <div className="work-cover art-fallback" style={{ '--h': hue(e.title) } as CSSProperties}><span>{e.title}</span></div>}
         <div>
           <h1 className="page-title">{e.title}</h1>
           <p className="muted">{[e.kind === 'track' ? 'Song' : e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.artistName, e.year, e.contentRating, e.rating ? `★ ${e.rating.toFixed(1)}` : null].filter(Boolean).join(' · ')}</p>
           <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album' && e.kind !== 'track'} rate />
-          {canDo(me, 'admin') && (e.kind === 'movie' || e.kind === 'series') && (
+          {canDo(me, 'admin') && !e.tmdbId && (e.kind === 'movie' || e.kind === 'series') && (
             <div className="work-identify">
               <p className="muted">No catalogue match yet, so this title has no artwork or details. Pick the match and Muse 360 fetches them.</p>
               <Identify workId={id} title={e.title} kind={e.kind} />
