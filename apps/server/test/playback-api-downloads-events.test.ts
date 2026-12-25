@@ -586,10 +586,17 @@ test('a converted copy is the converted stream, fetched part by part under the d
 
   // ----- two requests at once start one conversion; one household converts one download at a time -----
   const both = await Promise.all([1, 2].map(() => call('POST', `/playback/downloads/${d.id}/conversion`, tv.headers, { profile })));
-  assert.deepEqual(both.map((r) => r.statusCode).sort(), [201, 429]);
-  const refusedOne = both.find((r) => r.statusCode === 429)!;
-  assert.deepEqual([refusedOne.json().code, Number(refusedOne.headers['retry-after']) > 0], ['download-busy', true]);
-  const running = both.find((r) => r.statusCode === 201)!.json() as J;
+  // The second is refused while the first is being started, or, arriving after that, takes its place. Either way one is left.
+  const left: J[] = [];
+  for (const r of both) {
+    if (r.statusCode === 429) assert.deepEqual([r.json().code, Number(r.headers['retry-after']) > 0], ['download-busy', true]);
+    else {
+      assert.equal(r.statusCode, 201);
+      if ((await call('GET', `/video/transcodes/${r.json().id}/index.m3u8`, tv.headers)).statusCode === 200) left.push(r.json() as J);
+    }
+  }
+  assert.equal(left.length, 1);
+  const running = left[0]!;
   await db.query(`update work set metadata = '{"certification": "PG"}' where id = $1`, [work]);
   const [parentTv, childTv] = [await deviceOf('viewer'), await deviceOf('child')];
   const [pd, cd] = [await json(await call('POST', '/playback/downloads', parentTv.headers, { titleId: work, maxKbps: 400 }), 201), await json(await call('POST', '/playback/downloads', childTv.headers, { titleId: work, maxKbps: 400 }), 201)];
