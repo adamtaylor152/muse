@@ -7166,6 +7166,11 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
   .move-in-part li { grid-template-columns: minmax(0, 1fr); gap: 0; }
 }
 
+/* Settings → Health and tasks: when each task runs, on its own line under what the task does. */
+.task-when { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.task-when select { width: 270px; max-width: 100%; }
+.task-when input[type='time'] { width: auto; }
+
 /* Edit details and Move a file (manage-title.tsx): Settings' rows inside a sheet. */
 .manage { display: grid; gap: 28px; }
 .manage section { display: grid; gap: 14px; padding-top: 20px; border-top: 1px solid var(--hairline); }

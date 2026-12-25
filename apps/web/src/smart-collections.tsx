@@ -226,7 +226,7 @@ export function SmartCollectionsPanel() {
         <div className="panel" style={{ marginBottom: '1.25rem' }}>
           <div className="panel-head">
             <h2>Build a smart collection</h2>
-            <p className="muted">Rules evaluate live against your library and auto-sync to Plex Collections and Jellyfin/Emby BoxSets every 6 hours.</p>
+            <p className="muted">The rules always match your library as it is now. They are copied to Plex and Jellyfin collections on a schedule, set under Health and tasks.</p>
           </div>
           <div className="form">
             <label>Collection name<input aria-label="Collection name" placeholder="e.g. 4K Sci-Fi Classics" value={name} onChange={(e) => setName(e.target.value)} /></label>
