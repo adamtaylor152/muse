@@ -775,7 +775,7 @@ export function musicAudioRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) 
       const res = await analyzePendingAudioFiles(db, req.query.limit ?? 15);
       return { ok: true, mode: 'sync', ...res };
     }
-    await enqueue(db, 'analyze-audio', { limit: req.query.limit ?? 25 }, { dedupeKey: 'analyze-audio:manual' });
+    await enqueue(db, 'analyze-audio', { limit: req.query.limit ?? 25, manual: true }, { dedupeKey: 'analyze-audio:manual' });
     return { ok: true, mode: 'queued' };
   });
 

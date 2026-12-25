@@ -3,12 +3,12 @@
 // when the picture is copied, in equal steps when it is re-encoded. A seek to a part that is not made yet restarts
 // ffmpeg there; timestamps stay the file's own, so segments from different runs fit one playlist.
 // In this process for now; everything goes through the object createTranscoder returns, so it can move to a worker.
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
@@ -235,6 +235,51 @@ const oursAlone = (path: string) => {
   } catch { return false; }
 };
 
+/** Whether no process has this id any more. One that belongs to someone else (EPERM) is still there. */
+const gone = (pid: number) => {
+  try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EPERM'; }
+};
+
+/**
+ * Ends each ffmpeg a crashed server left behind. One that was paused at the time would otherwise stay until the
+ * machine restarts, and only SIGKILL ends a paused process. It is ours only when all of this holds: this user runs it,
+ * it is ffmpeg, it writes the playlist of a stream in this very folder, the server the stream's folder is named after
+ * is gone, and it has no parent left (the system's first process took it over, or the user's systemd). That last one
+ * spares a server in a container, whose process ids mean nothing here but whose ffmpeg still has its parent.
+ * ponytail: `ps` only, so nothing on Windows or in an image without it, as for cpuOf.
+ */
+function endOrphans(root: string) {
+  if (process.platform === 'win32' || !isAbsolute(root)) return; // a relative folder does not say whose it is
+  type Row = { pid: number; ppid: number; uid: number; args: string };
+  const ps = (...which: string[]) => {
+    try {
+      return execFileSync('ps', [...which, '-ww', '-o', 'pid=,ppid=,uid=,args='], { encoding: 'utf8', timeout: 2000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+        .split('\n').flatMap((line): Row[] => {
+          const m = /^ *(\d+) +(\d+) +(\d+) ([^]*)$/.exec(line);
+          return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), uid: Number(m[3]), args: m[4]!.trim() }] : [];
+        });
+    } catch { return []; }
+  };
+  const list = ps('-ax');
+  const adopters = new Set([1, ...list.filter((p) => /^(\S*\/)?systemd --user\b/.test(p.args)).map((p) => p.pid)]);
+  const folder = ` ${join(root, '/')}`;
+  const orphan = (p: Row) => {
+    if (p.uid !== process.getuid!() || p.ppid === process.pid || !adopters.has(p.ppid)) return false;
+    if (!p.args.startsWith(`${resolveBin('ffmpeg')} `) && !/^(\S*\/)?ffmpeg /.test(p.args)) return false;
+    // The playlist is the last thing on the command line (ffmpegArgs).
+    const at = p.args.lastIndexOf(folder);
+    const server = at < 0 ? null : /^(\d+)\.\d+\/[0-9a-f-]{36}\/run\.\d+\.m3u8$/.exec(p.args.slice(at + folder.length));
+    return !!server && (Number(server[1]) === process.pid || gone(Number(server[1])));
+  };
+  for (const p of list.filter(orphan)) {
+    // Asked again about that one process alone: whatever somebody put on a command line to look like a second row of
+    // the list, it says nothing about the process they want ended.
+    const [now] = ps('-p', String(p.pid));
+    if (now?.pid !== p.pid || !orphan(now)) continue;
+    try { process.kill(p.pid, 'SIGKILL'); } catch { /* it ended by itself */ }
+  }
+}
+
 let instances = 0;
 const swept = new Set<string>();
 
@@ -242,8 +287,8 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   const now = opts.now ?? Date.now;
   let root = opts.root ?? transcodeRoot();
   // Folders are named <process id>.<n>. Left behind by a server that crashed: those of processes that no longer exist,
-  // and those under this process's id from before it started. An ffmpeg that outlived such a server fails on its next
-  // write, once its folder is gone, and exits (one that was paused at the time stays until the machine restarts).
+  // and those under this process's id from before it started. An ffmpeg that outlived such a server is ended first; one
+  // that cannot be told for certain to be ours fails on its next write, once its folder is gone, and exits.
   // The folder holds what people are watching, and only folders with our own kind of name are ever removed from it.
   // One the admin named (MUSE_TRANSCODE_DIR) is theirs to arrange: it may be a link or a share with its own owner.
   // The default sits in the shared temporary folder, where anyone can leave something under that name first, so it
@@ -272,12 +317,11 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   // Every one of them is cleared, not only the one in use: the server that crashed may have been using another.
   for (const dir of new Set([root, ...others])) {
     if (swept.has(dir)) continue;
+    endOrphans(dir);
     for (const name of readdirSync(dir)) {
       if (!/^\d+(\.\d+)?$/.test(name)) continue;
       const pid = Number(name.split('.')[0]);
-      let alive = Number.isInteger(pid) && pid !== process.pid;
-      if (alive) try { process.kill(pid, 0); } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; }
-      if (!alive) rmSync(join(dir, name), { recursive: true, force: true });
+      if (pid === process.pid || gone(pid)) rmSync(join(dir, name), { recursive: true, force: true });
     }
     swept.add(dir);
   }

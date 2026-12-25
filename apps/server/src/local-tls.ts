@@ -10,7 +10,8 @@
 import type { Aggregator } from '@muse/cache';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import type { Server, Socket } from 'node:net';
+import type { Server } from 'node:http';
+import type { Socket } from 'node:net';
 import * as tls from 'node:tls';
 import type pg from 'pg';
 import { can, isBrowserSession, startSession } from './auth.ts';
@@ -62,6 +63,7 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
   let state: Stored = {};
   let ctx: tls.SecureContext | undefined;
   let busy: Promise<void> | undefined;
+  let moving: Promise<unknown> = Promise.resolve(); // the latest change of address, done or not
 
   const load = async () => {
     state = (await getSetting<Stored>(db, 'localTls')) ?? {};
@@ -70,31 +72,49 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
       try { ctx = tls.createSecureContext({ key: unseal(state.key), cert: state.cert }); } catch (err) { log(`Local HTTPS: stored certificate unusable (${(err as Error).message})`); }
     }
   };
-  const save = async (next: Stored) => {
-    state = next;
-    await setSetting(db, 'localTls', next);
+  /** One change at a time, each made to what the last one left, and only believed once it is stored. */
+  let saving: Promise<unknown> = Promise.resolve();
+  const save = (change: (s: Stored) => Stored) => {
+    const done = saving.then(async () => {
+      const next = change(state);
+      if (next === state) return;
+      await setSetting(db, 'localTls', next);
+      state = next;
+    });
+    saving = done.catch(() => undefined);
+    return done;
   };
 
   /** Fetches or renews the certificate when there's a name and it's missing or due. */
   const ensureCert = () => (busy ??= (async () => {
-    if (!agg || !state.host) return;
-    if (ctx && state.expiresAt && Date.parse(state.expiresAt) - Date.now() > RENEW_BEFORE_MS) return;
+    // Again when the name changed while its certificate was being made: that one is for a name that is no longer ours.
+    for (let i = 0; i < 3 && !(await orderCert()); i++);
+  })().catch((err) => log(`Local HTTPS: certificate not renewed (${(err as Error).message})`)).finally(() => { busy = undefined; }));
+  /** True when there is nothing more to do. */
+  const orderCert = async (): Promise<boolean> => {
+    const { host } = state;
+    const still = (change: Partial<Stored>) => save((s) => (s.host === host ? { ...s, ...change } : s));
+    if (!agg || !host) return true;
+    if (ctx && state.expiresAt && Date.parse(state.expiresAt) - Date.now() > RENEW_BEFORE_MS) return true;
     let keyPem = state.key ? unseal(state.key) : undefined;
     if (!keyPem) {
       keyPem = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
-      await save({ ...state, key: seal(keyPem) });
+      await still({ key: seal(keyPem) });
     }
     // Keep the CSR: ECDSA signatures differ every time, and the aggregator serves its stored certificate only for the same CSR.
     let csr = state.csr;
     if (!csr) {
-      csr = makeCsr(state.host, keyPem);
-      await save({ ...state, csr });
+      csr = makeCsr(host, keyPem);
+      await still({ csr });
     }
     // Let's Encrypt's DNS-01 check takes a while: give this one call two minutes.
     const res = await agg.json<{ host: string; cert: string; expiresAt: string }>('/v1/local-tls/cert', { csr }, { timeoutMs: 120_000 });
-    ctx = tls.createSecureContext({ key: keyPem, cert: res.cert });
-    await save({ ...state, cert: res.cert, expiresAt: res.expiresAt });
-  })().catch((err) => log(`Local HTTPS: certificate not renewed (${(err as Error).message})`)).finally(() => { busy = undefined; }));
+    const made = tls.createSecureContext({ key: keyPem, cert: res.cert });
+    await still({ cert: res.cert, expiresAt: res.expiresAt });
+    if (state.host !== host) return false;
+    ctx = made;
+    return true;
+  };
 
   const ready = load().then(ensureCert);
   // Twice a day is plenty: certificates last 90 days and we renew with 30 left.
@@ -104,18 +124,28 @@ export function localTls(db: pg.Pool, agg: Aggregator | undefined, { log = conso
     ready,
     enabled: Boolean(agg),
     status: () => ({ host: state.host ?? null, ready: Boolean(ctx) }),
-    address: () => state.ip ?? null,
     secureContext: () => ctx,
-    /** A signed-in browser reached us on `ip`: point our name there (first time: get a name) and make sure we have a certificate. */
-    async report(ip: string) {
+    /**
+     * A signed-in browser reached us on `ip`: point our name there (first time: get a name) and make sure we have a
+     * certificate. Only an admin (`mayMove`) sets the address, the first one included: anyone else could point
+     * everybody's HTTPS name at another machine on the network.
+     */
+    async report(ip: string, mayMove: boolean) {
       if (!agg) throw Object.assign(new Error('Local HTTPS needs the MUSE aggregator'), { statusCode: 501 });
       if (!isPrivateIpv4(ip)) throw Object.assign(new Error('Only private (LAN) IPv4 addresses can be used'), { statusCode: 400 });
       await ready;
-      if (state.ip !== ip || !state.host) {
+      // One at a time, each looking at what the one before it left: of two at once, the address saved here is then
+      // also the one the name was pointed at last, and nobody is let through on an address that has just changed.
+      const move = moving.then(async () => {
+        if (state.ip === ip && state.host) return;
+        if (!mayMove) throw Object.assign(new Error('Only an admin can set the address this server is reached on'), { statusCode: 403 });
         const { host } = await agg.json<{ host: string }>('/v1/local-tls/address', { ip });
-        if (host !== state.host) ctx = undefined; // a new name needs a new certificate
-        await save(host === state.host ? { ...state, ip } : { key: state.key, host, ip }); // new name: new CSR and certificate
-      }
+        const renamed = host !== state.host;
+        await save((s) => (renamed ? { key: s.key, host, ip } : { ...s, ip })); // new name: new CSR and certificate
+        if (renamed) ctx = undefined;
+      });
+      moving = move.catch(() => undefined);
+      await move;
       await ensureCert();
       return { host: state.host!, ready: Boolean(ctx) };
     },
@@ -140,7 +170,14 @@ export function acceptTlsOnSamePort(server: Server, secureContext: () => tls.Sec
   const forName = (name: string) => (!lanHost || name.toLowerCase() === lanHost()?.toLowerCase() ? secureContext() : undefined);
   const tlsServer = tls.createServer({ key: own?.key, cert: own?.cert, handshakeTimeout: 10_000, SNICallback: (name, cb) => cb(null, forName(name)) }, toHttp);
   tlsServer.on('tlsClientError', (_err, s) => s.destroy());
+  // The HTTP server knows only the connections handed to it. One that has said nothing yet, or is part way through its
+  // TLS handshake, would hold up a stop for as long as its own time limit: closing all connections closes those too.
+  const open = new Set<Socket>();
+  const closeHttp = server.closeAllConnections.bind(server);
+  server.closeAllConnections = () => { closeHttp(); for (const s of open) s.destroy(); };
   server.on('connection', (sock: Socket) => {
+    open.add(sock);
+    sock.once('close', () => open.delete(sock));
     // A socket that never says anything shouldn't sit here forever.
     sock.setTimeout(30_000, () => sock.destroy());
     sock.once('data', (buf: Buffer) => {
@@ -181,12 +218,7 @@ export function localTlsRoutes(app: FastifyInstance, { db, tls: lt }: { db: pg.P
   }, async (req, reply) => {
     if (!lt?.enabled) return off(reply);
     if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
-    // The first address may come from anyone signed in; moving the name to another one is the admin's to do, or one
-    // member could point everybody's HTTPS name at another machine on the network.
-    await lt.ready; // the saved address is read at start: until it is, there is nothing to compare with
-    const now = lt.address();
-    if (now && now !== req.body.ip && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only an admin can change the address this server is reached on' });
-    return lt.report(req.body.ip);
+    return lt.report(req.body.ip, can(req.user, 'admin'));
   });
 
   app.post('/api/me/local-https/handoff', async (req, reply) => {

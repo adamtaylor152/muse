@@ -9,6 +9,7 @@ export type Me = { id: string; username: string; email: string | null; roles: st
 type Status = {
   setup: boolean;
   user: Me | null;
+  closedPages?: string[];
   methods: { local: boolean; plex: boolean; jellyfin: boolean; oidc: boolean };
   imageCdn?: { enabled: boolean; aggregatorUrl: string | null };
 };
@@ -37,6 +38,8 @@ const useStatus = () => useSyncExternalStore((l) => (subs.add(l), () => subs.del
 
 /** Signed-in user, or undefined during setup / with the server offline (everything is allowed then). */
 export const useMe = () => useStatus()?.user ?? undefined;
+/** Whether a page is worth a menu entry: false when the person's limits close it (the server refuses it by the same rule). */
+export const usePageOpen = () => { const closed = useStatus()?.closedPages; return (path: string) => !closed?.includes(path); };
 export const canDo = (me: Me | undefined, role: string) => !me || me.roles.includes('admin') || me.roles.includes(role);
 export const signOut = async () => {
   try { sessionStorage.removeItem('muse.import.sawActive'); } catch { /* ignore storage restrictions */ }
