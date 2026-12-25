@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { api, useApi } from '../api.ts';
 import { toast } from '../library.ts';
+import { useEvery } from './dashboard.tsx';
 import { LoadError, Panel, SettingRow, SettingSwitch, StatusPill } from '../settings-primitives.tsx';
 
 type Encoder = { id: string; name: string; ok: boolean; error: string | null };
@@ -17,18 +18,18 @@ const PRESETS: [string, string][] = [['ultrafast', 'Fastest, roughest picture'],
 const KEEP: [number, string][] = [[60, '1 minute'], [300, '5 minutes'], [900, '15 minutes']];
 const size = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`);
 
-/** Every server converting on this network now, as they may share one machine. */
+/** Every server converting now, as they may share one machine. Muse's own are what counts towards the limit: sound only or repackaging included. */
 function ConvertingNow({ allowed }: { allowed: number }) {
-  const { data } = useApi<{ serverKind: string; serverName: string; decision: string | null }[]>('/now-playing', ['activity']);
-  const by = Map.groupBy((data ?? []).filter((s) => s.decision === 'transcode'), (s) => (s.serverKind === 'muse' ? 'Muse' : s.serverName));
-  const here = by.get('Muse')?.length ?? 0;
-  by.delete('Muse');
-  const others = [...by].map(([name, s]) => `${s.length} on ${name}`).join(', ');
+  const mine = useApi<{ state: string }[]>('/video/transcodes');
+  const live = useApi<{ serverId: string | null; serverName: string; decision: string | null }[]>('/now-playing');
+  useEvery(5000, mine.reload, live.reload);
+  const here = (mine.data ?? []).filter((c) => c.state === 'converting' || c.state === 'ahead').length;
+  const others = [...Map.groupBy((live.data ?? []).filter((s) => s.serverId && s.decision === 'transcode'), (s) => s.serverId).values()].map((s) => `${s.length} on ${s[0]!.serverName}`);
   return (
     <SettingRow
       name="converting" label="Converting now"
       hint="Plex, Jellyfin and Emby convert their own streams and are not held to the limit below. If they run on this machine, leave room for them."
-      control={(ids) => <output {...ids}>{!data ? '' : `${here} of ${allowed} here${others ? `, ${others}` : ''}`}</output>} />
+      control={(ids) => <output {...ids}>{mine.data ? [`${here} of ${allowed} here`, ...others].join(', ') : mine.error ? 'Could not be read' : ''}</output>} />
   );
 }
 

@@ -4022,6 +4022,8 @@ export type StreamThrottleState = {
   pendingClients: string[];
   /** Each client's own download limit (KB/s, 0 = unlimited) read before a cap was engaged; restored on release. */
   priorKbps?: Record<string, number>;
+  /** Set by hand: it holds with nobody streaming, until it is lifted by hand or a stream comes and goes. */
+  manual?: boolean;
 };
 
 /** Per-server active sessions so multi-server setups never flap throttle state. */
@@ -4031,7 +4033,7 @@ const sessionsByServer = new Map<string, { state?: string; local?: boolean }[]>(
 export async function applyDownloadThrottle(
   db: pg.Pool,
   limited: boolean,
-  opts: { limitKbps?: number; activeStreams?: number; reason?: string; fetch?: Fetch; onlyClients?: string[] } = {},
+  opts: { limitKbps?: number; activeStreams?: number; reason?: string; fetch?: Fetch; onlyClients?: string[]; manual?: boolean } = {},
 ): Promise<StreamThrottleState> {
   const [cfg, prev] = await Promise.all([
     getConfig(db, 'downloads'),
@@ -4084,6 +4086,7 @@ export async function applyDownloadThrottle(
     clientsUpdated,
     pendingClients,
     ...(Object.keys(priorKbps).length ? { priorKbps } : {}),
+    ...(limited && opts.manual ? { manual: true } : {}),
   };
   await setSetting(db, 'downloads.throttleState', state);
   publish('queue', { throttle: state });
@@ -4114,9 +4117,11 @@ export async function syncStreamThrottle(
   ]);
   const matching = sessions.filter((s) => s.state !== 'paused' && (!cfg.throttleRemoteOnly || s.local === false));
   const wantLimited = cfg.throttleWhileStreaming && matching.length > 0;
+  if (prev?.manual && !wantLimited) return prev;
   const prevDesired = prev?.desiredLimited ?? Boolean(prev?.limited);
   const stateChanged = Boolean(prev?.limited) !== wantLimited || prevDesired !== wantLimited;
-  const capChanged = wantLimited && prevDesired && (prev?.limitKbps ?? 0) !== cfg.throttleLimitKbps;
+  // A limit set by hand becomes the streams' own once someone streams, and ends with them.
+  const capChanged = wantLimited && prevDesired && (Boolean(prev?.manual) || (prev?.limitKbps ?? 0) !== cfg.throttleLimitKbps);
   const hasPending = (prev?.pendingClients?.length ?? 0) > 0;
   if (!stateChanged && !capChanged && !hasPending) return prev ?? null;
 
@@ -4143,6 +4148,12 @@ export async function syncServerStreamThrottle(
   sessionsByServer.set(serverId, sessions);
   const all = [...sessionsByServer.values()].flat();
   return syncStreamThrottle(db, all, f);
+}
+
+/** Whether every connected media server has said what it is playing since this process started. */
+export async function everyServerHeard(db: pg.Pool): Promise<boolean> {
+  const { rows } = await db.query<{ id: string }>(`select id from media_server where kind in ('plex', 'jellyfin', 'emby')`);
+  return rows.every((r) => sessionsByServer.has(r.id));
 }
 
 /** Removes a stopped/deleted media server from the session map and recomputes global throttle state immediately. */

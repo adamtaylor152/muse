@@ -50,7 +50,7 @@ const SIGN_IN: Record<SignIn['kind'], string> = { 'sign-in': 'Signed in', 'sign-
 const STATE: Record<Conversion['state'], string> = { converting: 'Converting', ahead: 'Waiting, far enough ahead', idle: 'Finished, kept while it plays', failed: 'Failed' };
 
 /** Asks again every `ms` while the page is open and the tab is in front. */
-function useEvery(ms: number, ...reloads: (() => Promise<void>)[]) {
+export function useEvery(ms: number, ...reloads: (() => Promise<void>)[]) {
   useEffect(() => {
     // A reload cuts off the one before it, so a tick waits for an answer that is still on its way.
     const busy = new Set<() => Promise<void>>();

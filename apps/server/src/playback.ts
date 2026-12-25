@@ -6,7 +6,7 @@ import type pg from 'pg';
 import { can, PRINTABLE } from './auth.ts';
 import { withinAllowed } from './library.ts';
 import { enqueue, logActivity } from './jobs.ts';
-import { syncServerStreamThrottle } from './acquire.ts';
+import { everyServerHeard, syncServerStreamThrottle } from './acquire.ts';
 import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, refreshPlaysSoon } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
@@ -40,14 +40,26 @@ export const STALE_AFTER_SEC = 180;
 /** While nothing changes, a session still writes a play_event this often, so Now Playing and watch time stay current. */
 const EVENT_EVERY_SEC = 30;
 
-/** Has the worker look at once at what is playing, rather than at its next minute, so downloads slow down as a stream starts. */
-const streamsChanged = (db: pg.Pool) => enqueue(db, 'reap-playback', {}, { dedupeKey: 'streams-changed', priority: 10 });
+/**
+ * Has the worker look at once at what is playing, rather than at its next minute, so downloads slow down as a stream
+ * starts. No dedupe key: a job already running has read the sessions, and would swallow a change that comes after.
+ */
+const streamsChanged = (db: pg.Pool | pg.PoolClient) => enqueue(db as pg.Pool, 'reap-playback', {}, { priority: 10 });
 
-/** What Muse plays itself, counted with the Plex and Jellyfin streams for "slow down downloads while someone is streaming". */
-export async function throttleForStreams(db: pg.Pool, f?: typeof fetch) {
-  const { rows } = await db.query<{ state: string; local?: boolean }>(
-    `select state, coalesce(player->'local' <> 'false', true) as local from playback_session where stopped_at is null`);
-  await syncServerStreamThrottle(db, 'muse', rows, f);
+let throttling: Promise<unknown> = Promise.resolve();
+/**
+ * What Muse plays itself, counted with the Plex and Jellyfin streams for "slow down downloads while someone is streaming".
+ * One at a time, so an older reading never lands after a newer one. A failure is only logged: ending stale sessions, in
+ * the same job, must not wait for a download client.
+ */
+export function throttleForStreams(db: pg.Pool, f?: typeof fetch): Promise<unknown> {
+  return (throttling = throttling.then(async () => {
+    const { rows } = await db.query<{ state: string; local: boolean }>(
+      `select state, coalesce(player->'local' <> 'false', true) as local from playback_session where stopped_at is null`);
+    // Just started: a server not heard from yet may have someone watching, so nothing is lifted on Muse's word alone.
+    if (process.uptime() < 120 && !rows.length && !(await everyServerHeard(db))) return;
+    await syncServerStreamThrottle(db, 'muse', rows, f);
+  }).catch((e: Error) => console.error(`could not set the download speed for streaming: ${e.message}`)));
 }
 
 /** Most sessions one person may have open at once (several devices, not a runaway client). */
@@ -139,7 +151,7 @@ async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unk
      select 1 from upd`,
     [...args, reason ?? null],
   );
-  if (rowCount) { await refreshPlaysSoon(db as pg.Pool); await streamsChanged(db as pg.Pool); } // only queries; inside a transaction they are queued with it
+  if (rowCount) { await refreshPlaysSoon(db as pg.Pool); await streamsChanged(db); } // only queries; inside a transaction they are queued with it
   return rowCount ?? 0;
 }
 
@@ -273,8 +285,8 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
         [req.user.id, b.fileId, file.workId, file.unitId, b.state ?? 'playing', b.positionMs ?? 0, duration, stream ? recorded(stream).decision : b.decision ?? 'direct play',
           b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player), stream ? stream.reasons : []],
       ));
+      await streamsChanged(c);
       await c.query('commit');
-      await streamsChanged(db);
       if (stream && s) await transcoder!.attach(stream, s.id);
     } catch (e) {
       await c.query('rollback').catch(() => undefined);

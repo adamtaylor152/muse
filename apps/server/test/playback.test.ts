@@ -5,10 +5,12 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
+import { applyDownloadThrottle } from '../src/acquire.ts';
 import { activeRemoteStreamCount } from '../src/backlog-hunter.ts';
 import { getSetting, setSetting } from '../src/jobs.ts';
 import { enforcePlaybackPolicy, MAX_OPEN_SESSIONS, reapStalePlayback, STALE_AFTER_SEC, throttleForStreams } from '../src/playback.ts';
 import { refreshPlays } from '../src/plays.ts';
+import { coreHandlers } from '../src/worker.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -250,18 +252,28 @@ test('a stream Muse plays slows downloads down, and holds back background search
   const limited = async () => { await throttleForStreams(db, fake); return (await getSetting<{ limited: boolean }>(db, 'downloads.throttleState'))?.limited ?? false; };
   await setSetting(db, 'config.downloads', { throttleWhileStreaming: true, throttleRemoteOnly: false, throttleLimitKbps: 500 });
 
+  const told = async () => (await db.query(`delete from job where kind = 'reap-playback'`)).rowCount;
+  await told();
   const home = (await post('', 'ana', { fileId: movieFile, device: { id: 'home' } })).json();
-  assert.equal((await db.query(`select 1 from job where dedupe_key = 'streams-changed' and status = 'queued'`)).rowCount, 1, 'the worker is told at once');
+  assert.equal(await told(), 1, 'the worker is told at once');
   assert.equal(await limited(), true);
   assert.equal(await activeRemoteStreamCount(db), 0);
   await setSetting(db, 'config.downloads', { throttleWhileStreaming: true, throttleRemoteOnly: true, throttleLimitKbps: 500 });
   assert.equal(await limited(), false, 'a stream at home leaves downloads alone when only remote ones count');
   await post(`/${home.id}/stop`, 'ana');
+  assert.equal(await told(), 1, 'and again when it stops');
 
   const away = (await app.inject({ method: 'POST', url: '/api/playback/sessions', headers: users.ana!.headers, remoteAddress: '203.0.113.9', payload: { fileId: movieFile, device: { id: 'away' } } })).json();
   assert.equal(await limited(), true);
   assert.equal(await activeRemoteStreamCount(db), 1);
   await post(`/${away.id}/stop`, 'ana');
+  // The job itself does it, along with ending what went quiet.
+  await coreHandlers(db, undefined, fake)['reap-playback']!({}, {} as never);
+  assert.equal((await getSetting<{ limited: boolean }>(db, 'downloads.throttleState'))!.limited, false);
+  // A limit an admin set by hand is not lifted because nobody is streaming.
+  await applyDownloadThrottle(db, true, { limitKbps: 300, manual: true, fetch: fake });
+  assert.equal(await limited(), true);
+  await applyDownloadThrottle(db, false, { manual: true, fetch: fake });
   assert.equal(await limited(), false);
   assert.equal(await activeRemoteStreamCount(db), 0);
 });
