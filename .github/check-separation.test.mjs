@@ -33,7 +33,8 @@ test('what is there today, and ordinary code, is not', () => {
   ]) assert.deepEqual(violations(file, text), [], `${file}: ${text}`);
 });
 
-test('an address or a pattern in a string does not hide what follows it', () => {
+test('an address, a pattern or a comment does not hide what follows it', () => {
   assert.ok(violations('apps/server/src/library.ts', "app.get('/api/*', h); reply.send(createReadStream(p)); /* end */").length);
+  assert.ok(violations('apps/server/src/library.ts', '// all under /* is sent\nreply.send(createReadStream(p));\n/** Next. */').length);
   assert.ok(violations('apps/web/src/work.tsx', "const u = 'https://example.test'; const v = <video src={u} />;").length);
 });

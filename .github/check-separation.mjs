@@ -25,7 +25,7 @@ const RULES = [
 
 // What a comment says is not what the code does. A comment starts a line or follows a space, so that an address
 // (https://…) or a pattern ('/*') in a string does not hide the code after it.
-const code = (text) => text.replace(/(^|[\s{])\/\*[\s\S]*?\*\//g, '$1').replace(/(^|\s)\/\/.*$/gm, '$1');
+const code = (text) => text.replace(/(^|[\s{])(?:\/\/.*$|\/\*[\s\S]*?\*\/)/gm, '$1'); // one pass: whichever starts first
 
 const checked = (file) => /^(?:apps|packages)\/(?!.*\/test\/)|^package\.json$/.test(file) && /\.(?:tsx?|m?js|json|html)$/.test(file);
 
