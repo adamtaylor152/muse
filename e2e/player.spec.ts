@@ -747,3 +747,32 @@ test.describe('when the stream breaks off', () => {
     await expect(page.getByRole('heading', { name: 'This stopped playing' })).toHaveCount(0);
   });
 });
+
+test('an admin changes a film’s title and overview on its page, and they stay through a refresh', async ({ page }) => {
+  await signIn(page);
+  const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+  const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+  await db.connect();
+  const entry = async () => (await (await page.request.get(`/api/works/${film}`)).json()).entry as { title: string; custom?: { title?: string; overview?: string } };
+  const was = (await entry()).title;
+  try {
+    await db.query(`update app_user set roles = '{admin}' where username = $1`, [username]);
+    await page.goto(`/#/work/${film}`);
+    await page.getByRole('button', { name: 'Edit details' }).click();
+    const sheet = page.getByRole('dialog', { name: `Details of ${was}` });
+    await sheet.getByLabel('Title').fill('The long way home');
+    await sheet.getByLabel('Overview').fill('Two friends walk back from the coast.');
+    await sheet.getByRole('button', { name: 'Save details' }).click();
+    await expect(page.getByText('Saved. Your details are kept when the title is refreshed.')).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Details of The long way home' })).toContainText('Yours, kept when the title is refreshed.');
+    expect((await page.request.post(`/api/works/${film}/refresh`)).ok()).toBe(true);
+    expect((await entry()).custom).toEqual({ title: 'The long way home', overview: 'Two friends walk back from the coast.' });
+    expect((await entry()).title).toBe('The long way home');
+  } finally {
+    // Back as it was for anything that runs after this; the catalogue's title comes back at once.
+    await page.request.patch(`/api/works/${film}`, { data: { custom: { title: null, overview: null } } });
+    expect((await entry()).title).toBe(was);
+    await db.query(`update app_user set roles = '{request}' where username = $1`, [username]);
+    await db.end();
+  }
+});
