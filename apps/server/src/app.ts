@@ -21,6 +21,8 @@ import { profileRoutes } from './profiles.ts';
 import { deviceRoutes } from './devices.ts';
 import { deviceSignInRoutes } from './device-sign-in.ts';
 import { clientApiRoutes } from './client-api.ts';
+import { clientEventRoutes } from './client-events.ts';
+import { downloadRoutes, sweepDownloads } from './downloads.ts';
 import { serverCert, serverCertRoutes, type ServerCert } from './server-cert.ts';
 import { remoteAccess, remoteAccessRoutes, type RemoteAccess } from './remote-access.ts';
 import { playbackPreferenceRoutes } from './playback-preferences.ts';
@@ -152,6 +154,10 @@ export function buildApp({
   // A request must arrive whole within an hour, or MUSE_REQUEST_TIMEOUT_MINUTES (a large backup being uploaded is the slow case); Fastify's own
   // default is no limit, which lets a client hold a connection open by sending a body one byte at a time.
   const app = Fastify({ requestTimeout: (Number(process.env.MUSE_REQUEST_TIMEOUT_MINUTES) || 60) * 60_000, rewriteUrl: (req) => (req.url?.startsWith('/api/v1/') ? `/api${req.url.slice(7)}` : req.url!) });
+
+  // A stop waits for answers being sent, and someone part way through a film never finishes theirs: after two seconds
+  // what is left is cut, so conversions are stopped and the database closed before whoever asked for the stop gives up.
+  app.addHook('preClose', async () => { setTimeout(() => app.server.closeAllConnections(), 2000).unref(); });
 
   // Every route's own validation schema doubles as the public API description at /api/openapi.json.
   const routes: { method: string | string[]; url: string; schema?: Record<string, unknown> }[] = [];
@@ -318,6 +324,8 @@ export function buildApp({
   streamRoutes(app, { db });
   const transcoder = transcodeRoutes(app, { db });
   playbackRoutes(app, { db, transcoder });
+  downloadRoutes(app, { db, transcoder });
+  clientEventRoutes(app, { db, onKeepAlive: (user, deviceId) => sweepDownloads(db, user, deviceId) });
   coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });

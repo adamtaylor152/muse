@@ -1,4 +1,5 @@
 import { IndexerError } from '@muse/acquire';
+import { mayCarryOn } from './schedules.ts';
 import { isTmdbNotFoundError, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
 import type pg from 'pg';
@@ -312,7 +313,12 @@ export function coreHandlers(
     },
     'music-radar': async () => { await checkMusicRadar(db, musicF); },
     'sync-smart-mixes': async () => { await runScheduledSmartMixSync(db, musicF); },
-    'analyze-audio': async ({ limit }) => { await analyzePendingAudioFiles(db, typeof limit === 'number' ? limit : 15); },
+    'analyze-audio': async (payload) => {
+      const { ok, hours } = await mayCarryOn(db, 'analyze-audio', payload);
+      if (!ok) return;
+      const { processed } = await analyzePendingAudioFiles(db, typeof payload.limit === 'number' ? payload.limit : 15);
+      if (hours && processed && !payload.manual) return { rescheduleAfterMs: 1000 }; // its hours are all it gets, so it uses them
+    },
     'analyze-audio-file': async ({ fileId }) => { if (typeof fileId === 'string') await analyzeAudioFile(db, fileId); },
     'check-artist-concerts': async () => { await runConcertAlertsCheck(db, agg, f); },
     'sync-lb-playlists': async () => { await runListenBrainzPlaylistAutoSync(db, musicF); },
@@ -357,7 +363,8 @@ export function coreHandlers(
     'library-snapshot': async () => librarySnapshot(db),
     'plex-tokens': async () => { await refreshPlexTokens(db, f); },
     'import-plex-history': async ({ serverId }) => { await importServerHistory(db, String(serverId), f); },
-    'backfill-metadata': async () => {
+    'backfill-metadata': async (payload) => {
+      if (!(await mayCarryOn(db, 'backfill-metadata', payload)).ok) return;
       const res = await backfillMetadata(db, tmdb, agg, { hasDirectTmdbKey, fetch: f, fromWorker: true });
       // Return rescheduleAfterMs so runOne atomically requeues the running schedule:backfill-metadata row instead of
       // letting ON CONFLICT hit the running row and immediately mark it done.
@@ -503,7 +510,8 @@ export function coreHandlers(
       if (searchAfter) await enqueue(db, 'search-work', { workId: String(workId) }, { dedupeKey: `search-work:${workId}`, priority: 10 });
     },
     // Scrub previews go after the stream facts they depend on, and only once those are all in.
-    'index-streams': async () => {
+    'index-streams': async (payload) => {
+      if (!(await mayCarryOn(db, 'index-streams', payload)).ok) return;
       const more = await indexStreamsJob(db);
       if (more || !(await ffprobeAvailable())) return more;
       if (await sweepChapters(db)) return { rescheduleAfterMs: 1000 };

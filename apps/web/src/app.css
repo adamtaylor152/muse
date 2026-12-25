@@ -612,7 +612,7 @@ img.avatar { object-fit: cover; flex: none; background: var(--surface-2); }
 
   .mobile-bar {
     position: fixed; inset: auto 0 0; z-index: 50;
-    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: center;
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); align-items: center;
     padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
     background: rgb(12 12 20 / 0.86);
     border-top: 1px solid var(--hairline);
@@ -7165,6 +7165,11 @@ html.desktop[data-music-standalone='1'] { --side-w: 0px; }
 @media (max-width: 560px) {
   .move-in-part li { grid-template-columns: minmax(0, 1fr); gap: 0; }
 }
+
+/* Settings → Health and tasks: when each task runs, on its own line under what the task does. */
+.task-when { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.task-when select { width: 270px; max-width: 100%; }
+.task-when input[type='time'] { width: auto; }
 
 /* Edit details and Move a file (manage-title.tsx): Settings' rows inside a sheet. */
 .manage { display: grid; gap: 28px; }
