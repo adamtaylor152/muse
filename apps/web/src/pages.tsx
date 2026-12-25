@@ -1,6 +1,6 @@
 import { PlayInfo } from './play-info.tsx';
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { queueLabel, type QueueRow } from './activity.tsx';
 import { api, bytes, onLive, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
@@ -54,6 +54,23 @@ const when = (iso: string) => {
   return days <= 0 ? 'today' : days === 1 ? 'tomorrow' : days < 7 ? d.toLocaleDateString(undefined, { weekday: 'long' }) : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 };
 
+export const HOME_SECTIONS = ['continue', 'upnext', 'foryou', 'downloading', 'watchlist', 'recommended', 'collections', 'discover', 'recent', 'films', 'shows', 'top', 'genres', 'coming'] as const;
+export type HomeSection = (typeof HOME_SECTIONS)[number];
+/** `hidden` and `shown` hold only what the person switched; every other row is as it usually is. */
+export type HomeLayout = { order: HomeSection[]; hidden: HomeSection[]; shown: HomeSection[] };
+/** The rows that come from outside the library. Never drawn when an admin has Home built from the library alone. */
+export const FROM_OUTSIDE: HomeSection[] = ['discover', 'top', 'coming'];
+/** The rows to draw, in order: the person's own choices over the usual Home. A row added to Muse since they saved goes last. */
+export function homeLayout(saved: HomeLayout | null | undefined, libraryOnly: boolean): { order: HomeSection[]; isOn: (id: HomeSection) => boolean } {
+  const order = (saved?.order ?? []).filter((id) => HOME_SECTIONS.includes(id));
+  // Usually off: Collections, and Films and Shows when Home also has the rows from outside the library.
+  const usuallyOff: HomeSection[] = libraryOnly ? ['collections'] : ['collections', 'films', 'shows'];
+  return {
+    order: [...order, ...HOME_SECTIONS.filter((id) => !order.includes(id))],
+    isOn: (id) => !(libraryOnly && FROM_OUTSIDE.includes(id)) && !saved?.hidden.includes(id) && (Boolean(saved?.shown.includes(id)) || !usuallyOff.includes(id)),
+  };
+}
+
 export function Home() {
   const lib = useLibrary();
   const me = useMe();
@@ -69,11 +86,16 @@ export function Home() {
   const known = Boolean(home || homeError); // if the setting cannot be read, Home is the usual one
   const own = home?.libraryOnly === true;
   // Asked for once the setting is known, so the Films and Shows rows never draw from the one-title page the genre links need.
-  const { data: movieGenres } = useApi<LibPage>(known ? `/library/page?type=movie&limit=${own ? 20 : 1}` : null);
-  const { data: tvGenres } = useApi<LibPage>(known ? `/library/page?type=tv&limit=${own ? 20 : 1}` : null);
+  const { data: saved, error: savedError } = useApi<HomeLayout | null>('/me/home');
+  const layout = homeLayout(saved, own);
+  const ready = known && (saved !== undefined || Boolean(savedError)); // a layout that cannot be read is the usual one
+  const { data: collections } = useApi<{ id: string; name: string; count: number; posters: string[] }[]>(ready && layout.isOn('collections') ? '/collections' : null);
+  // The Films and Shows rows take twenty titles; with those rows off, one title is enough to learn the genres.
+  const { data: movieGenres } = useApi<LibPage>(ready ? `/library/page?type=movie&limit=${own || layout.isOn('films') ? 20 : 1}` : null);
+  const { data: tvGenres } = useApi<LibPage>(ready ? `/library/page?type=tv&limit=${own || layout.isOn('shows') ? 20 : 1}` : null);
   const { data: musicGenres } = useApi<LibPage>('/library/page?type=music&limit=1');
   useEffect(() => { if (recent) remember(recent); }, [recent]);
-  if (!known || (own && !recent && !recentError)) return <div className="hero hero-loading" aria-busy="true" />;
+  if (!ready || (own && !recent && !recentError)) return <div className="hero hero-loading" aria-busy="true" />;
 
   const library = (recent ?? []).map(entryToItem);
   // Featured from the library: films and shows there is a file for and a backdrop to show, newest first.
@@ -85,6 +107,56 @@ export function Home() {
   const downloading = (queue ?? []).filter((q) => ['grabbed', 'downloading', 'importing'].includes(q.status));
   const asItem = (title: string, workId: string, backdrop: string | null): Item => ({ id: workId, workId, type: 'tv', title, overview: '', status: 'wanted', backdrop: backdrop ? tmdbImg('w780', backdrop) : undefined });
 
+  // Each row of Home by name; the person's own order and choices (Settings → Home) decide which are drawn and where.
+  const rows: Record<HomeSection, ReactNode> = {
+    continue: cont?.some((x) => entryOf(x.workId, lib)) && (
+          <Shelf title="Continue watching">
+            {cont.map((x) => {
+              const e = entryOf(x.workId, lib);
+              // A title Muse has a file for opens straight in the player; one that only a media server has opens its page.
+              return e && <WideCard key={x.workId} item={entryToItem(e)} label={continueLabel(x)} progress={x.positionMs !== null && x.durationMs ? x.positionMs / x.durationMs : undefined} play={x.playable ? { id: x.workId, unit: x.unitId ?? undefined } : undefined} />;
+            })}
+          </Shelf>
+        ),
+    upnext: upNext.length > 0 && (
+          <Shelf title="Up next" more={{ to: '/calendar', label: 'Calendar' }}>
+            {upNext.map(([r, ...rest]) => {
+              const next = r!.numbering.aired ? `S${r!.numbering.aired.season} E${r!.numbering.aired.episode}, ${when(r!.airDate)}` : `Out ${when(r!.airDate)}`;
+              return <WideCard key={r!.id} item={asItem(r!.seriesTitle, r!.workId, r!.backdropPath)} label={rest.length ? `${next}, then ${rest.length} more` : next} />;
+            })}
+          </Shelf>
+        ),
+    foryou: <ForYouShelf libraryOnly={own} />,
+    downloading: downloading.length > 0 && (
+          <Shelf title="Downloading" more={{ to: '/downloads', label: 'All downloads' }}>
+            {downloading.map((q) => {
+              const e = entryOf(q.workId, lib);
+              return <WideCard key={q.id} item={e ? entryToItem(e) : asItem(q.title, q.workId, null)} label={queueLabel(q)} progress={q.progress} stalled={q.state === 'stalled'} />;
+            })}
+          </Shelf>
+        ),
+    watchlist: <WatchlistShelf libraryOnly={own} />,
+    recommended: me && <RecommendedShelf />,
+    collections: (collections?.length ?? 0) > 0 && (
+      <Shelf title="Collections" more={{ to: '/collections', label: 'All collections' }}>
+        {collections!.filter((c) => c.count > 0).map((c) => (
+          <Link key={c.id} to="/collections/$id" params={{ id: c.id }} className="home-collection">
+            <span className="home-collection-art" aria-hidden="true">{c.posters.slice(0, 3).map((p) => <img key={p} src={tmdbImg('w154', p)} alt="" loading="lazy" />)}</span>
+            <span className="home-collection-name">{c.name}</span>
+            <span className="muted">{c.count === 1 ? '1 title' : `${c.count} titles`}</span>
+          </Link>
+        ))}
+      </Shelf>
+    ),
+    recent: library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>,
+    films: (movieGenres?.items.length ?? 0) > 0 && <Shelf title="Films" more={{ to: '/movies', label: 'All films' }}>{movieGenres!.items.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</Shelf>,
+    shows: (tvGenres?.items.length ?? 0) > 0 && <Shelf title="Shows" more={{ to: '/tv', label: 'All shows' }}>{tvGenres!.items.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</Shelf>,
+    discover: <TrendingShelves />,
+    top: <TopShelf />,
+    genres: <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} music={musicGenres?.genres ?? []} />,
+    coming: <ComingShelves />,
+  };
+
   return (
     <>
       {own ? <Hero items={featured} /> : <CatalogHero />}
@@ -94,45 +166,12 @@ export function Home() {
         {nothingYet && (admin
           ? <p className="muted home-empty">Nothing is in the library yet. <Link to="/settings" search={{ s: 'folders' }}>Add a folder</Link> of films, shows or music and Muse scans it, matches each title and plays the files.</p>
           : <p className="muted home-empty">Nothing is in the library yet. Films and shows appear here as they are added.</p>)}
-        {cont?.some((x) => entryOf(x.workId, lib)) && (
-          <Shelf title="Continue watching">
-            {cont.map((x) => {
-              const e = entryOf(x.workId, lib);
-              // A title Muse has a file for opens straight in the player; one that only a media server has opens its page.
-              return e && <WideCard key={x.workId} item={entryToItem(e)} label={continueLabel(x)} progress={x.positionMs !== null && x.durationMs ? x.positionMs / x.durationMs : undefined} play={x.playable ? { id: x.workId, unit: x.unitId ?? undefined } : undefined} />;
-            })}
-          </Shelf>
-        )}
-        {upNext.length > 0 && (
-          <Shelf title="Up next" more={{ to: '/calendar', label: 'Calendar' }}>
-            {upNext.map(([r, ...rest]) => {
-              const next = r!.numbering.aired ? `S${r!.numbering.aired.season} E${r!.numbering.aired.episode}, ${when(r!.airDate)}` : `Out ${when(r!.airDate)}`;
-              return <WideCard key={r!.id} item={asItem(r!.seriesTitle, r!.workId, r!.backdropPath)} label={rest.length ? `${next}, then ${rest.length} more` : next} />;
-            })}
-          </Shelf>
-        )}
-        <ForYouShelf libraryOnly={own} />
-        {downloading.length > 0 && (
-          <Shelf title="Downloading" more={{ to: '/downloads', label: 'All downloads' }}>
-            {downloading.map((q) => {
-              const e = entryOf(q.workId, lib);
-              return <WideCard key={q.id} item={e ? entryToItem(e) : asItem(q.title, q.workId, null)} label={queueLabel(q)} progress={q.progress} stalled={q.state === 'stalled'} />;
-            })}
-          </Shelf>
-        )}
-        {admin && <AttentionBanner />}
-        <WatchlistShelf libraryOnly={own} />
-        {me && <RecommendedShelf />}
-        {own ? (
-          <>
-            {library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
-            {(movieGenres?.items.length ?? 0) > 0 && <Shelf title="Films" more={{ to: '/movies', label: 'All films' }}>{movieGenres!.items.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</Shelf>}
-            {(tvGenres?.items.length ?? 0) > 0 && <Shelf title="Shows" more={{ to: '/tv', label: 'All shows' }}>{tvGenres!.items.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</Shelf>}
-            <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} music={musicGenres?.genres ?? []} />
-          </>
-        ) : (
-          <CatalogShelves recent={library} genres={<GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} music={musicGenres?.genres ?? []} />} />
-        )}
+        {layout.order.map((id) => (
+          <Fragment key={id}>
+            {layout.isOn(id) && rows[id]}
+            {id === 'downloading' && admin && <AttentionBanner />}
+          </Fragment>
+        ))}
       </div>
     </>
   );
@@ -145,11 +184,13 @@ function CatalogHero() {
   return <Hero items={c.trending.filter((i) => i.backdrop || !c.live).slice(0, 5)} />;
 }
 
-/** The rows that come from outside the library: followed lists, what is trending, popular and coming soon. */
-function CatalogShelves({ recent, genres }: { recent: Item[]; genres: ReactNode }) {
+const listIn = (lists: ReturnType<typeof useFeaturedLists>, id: string) => lists?.find((l) => l.id === id && l.items?.length);
+
+/** From outside the library: followed lists, and what is trending and popular. */
+function TrendingShelves() {
   const c = useCatalog();
   const lists = useFeaturedLists();
-  const list = (id: string) => lists?.find((l) => l.id === id && l.items?.length);
+  const list = (id: string) => listIn(lists, id);
   if (!c) return null;
   return (
     <>
@@ -159,10 +200,23 @@ function CatalogShelves({ recent, genres }: { recent: Item[]; genres: ReactNode 
       {list('muse-trending-movie') ? <><ListShelf list={list('muse-trending-movie')!} />{list('muse-trending-tv') && <ListShelf list={list('muse-trending-tv')!} />}</>
         : <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
       {c.popular.length > 0 && <Shelf title="Popular on Muse 360 this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
-      {recent.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{recent.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
-      {list('muse-top-movie') && <ListShelf list={list('muse-top-movie')!} />}
-      {genres}
-      {list('muse-coming-movie') ? <ListShelf list={list('muse-coming-movie')!} title="Coming soon" />
+    </>
+  );
+}
+
+function TopShelf() {
+  const list = listIn(useFeaturedLists(), 'muse-top-movie');
+  return list ? <ListShelf list={list} /> : null;
+}
+
+function ComingShelves() {
+  const c = useCatalog();
+  const lists = useFeaturedLists();
+  const coming = listIn(lists, 'muse-coming-movie');
+  if (!c) return null;
+  return (
+    <>
+      {coming ? <ListShelf list={coming} title="Coming soon" />
         : <Shelf title="Coming soon">{c.upcoming.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
       <ListCardsShelf title="Lists to explore" lists={(lists ?? []).filter((l) => !ON_HOME.includes(l.id))} />
     </>

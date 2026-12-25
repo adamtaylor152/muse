@@ -160,11 +160,11 @@ export async function renderOverlayImage(
     const vf = buildOverlayFiltergraph(badges, cfg);
     const ffmpeg = resolveBin('ffmpeg');
     try {
-      await execFileAsync(ffmpeg, ['-y', '-i', inFile, '-vf', vf, '-q:v', '2', outFile], { timeout: 15_000 });
+      await execFileAsync(ffmpeg, ['-y', '-protocol_whitelist', 'file', '-i', inFile, '-vf', vf, '-q:v', '2', outFile], { timeout: 15_000 });
     } catch {
       // Fallback if ffmpeg was compiled without libfreetype (drawtext): still composite clean drawbox pills.
       const boxOnly = vf.split(',').filter((f) => f.startsWith('drawbox=')).join(',');
-      await execFileAsync(ffmpeg, ['-y', '-i', inFile, '-vf', boxOnly, '-q:v', '2', outFile], { timeout: 15_000 });
+      await execFileAsync(ffmpeg, ['-y', '-protocol_whitelist', 'file', '-i', inFile, '-vf', boxOnly, '-q:v', '2', outFile], { timeout: 15_000 });
     }
     return new Uint8Array(await readFile(outFile));
   } finally {
