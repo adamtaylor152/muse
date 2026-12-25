@@ -119,10 +119,10 @@ test('an admin checks what moving in from Plex would change, then brings in the 
   await expect(panel.getByRole('heading', { name: 'What bringing in Mock Plex will do' })).toBeVisible();
   await expect(panel.getByRole('region', { name: 'Libraries and folders' })).toContainText('its folder is the whole disk');
   await expect(panel.getByRole('region', { name: 'Collections' })).toContainText('Mock shelf: none of its 1 title is in Muse 360');
-  await expect(panel.getByRole('region', { name: 'Playlists' })).toContainText('does not read playlists from Plex yet');
+  await expect(panel.getByRole('region', { name: 'Playlists' })).toContainText('Nobody in Muse 360 is linked to a Plex account yet');
 
   // Leave out the parts that would start work in the background; the run does only what is still ticked.
-  for (const part of ['Libraries and folders', 'People', 'Watched and resume points']) await panel.getByRole('checkbox', { name: part }).uncheck();
+  for (const part of ['Libraries and folders', 'People', 'Library access', 'Watched and resume points', 'Ratings and favourites']) await panel.getByRole('checkbox', { name: part }).uncheck();
   await expect(panel.getByText('Only collections, playlists.')).toBeVisible();
   await panel.getByRole('button', { name: 'Bring it in' }).click();
 
