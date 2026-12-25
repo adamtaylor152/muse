@@ -116,7 +116,7 @@ export function ShuffleShow({ workId, name, season, className }: { workId: strin
     try {
       const { seasons } = await api<{ seasons: { number: number; episodes: { id: string; number: number; title: string | null; hasFile: boolean }[] }[] }>(`/works/${workId}`);
       // A file that holds two episodes is played once, from the first of them.
-      const files = await api<{ fileId: string; unitIds: string[]; size: number | null }[]>(`/works/${workId}/streams`).catch(() => []);
+      const files = await api<{ fileId: string; unitIds: string[]; size: number | null }[]>(`/works/${workId}/streams`).catch(() => undefined);
       const taken = new Set<string>();
       const again = (id: string) => { const f = playedFile(files, id)?.fileId; if (!f) return false; const had = taken.has(f); taken.add(f); return had; };
       const items = shuffled(seasons.filter((s) => (season === undefined ? s.number > 0 : s.number === season)).flatMap((s) => s.episodes.filter((e) => e.hasFile && !again(e.id))
