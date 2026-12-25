@@ -20,6 +20,10 @@ You can change any of this later under **Settings → Folders** and **Settings �
 
 A film that no catalogue matches is still added under its folder name, and it plays. Open it and pick the right match, or rename its folder to `Title (Year)` and it is matched on the next scan. Shows that are not recognised are listed under **Activity → Needs attention** with what to do about each; a show plays once it is matched. An artist is added under its folder name, and gets albums and artwork when that name matches MusicBrainz exactly, so name artist folders as MusicBrainz does.
 
+### When a title is matched to the wrong thing
+
+Open the film or show, and under **Your copy** choose **Edit details**. There you can search for the right catalogue entry and pick it, refresh the title from the catalogue, and change what Muse 360 shows: the title, year, overview, poster and backdrop. Anything you change is yours from then on, and a refresh or a new match leaves it alone until you choose to use the catalogue's again. If a file is sitting under the wrong title, **Move to another title** beside the file sends it to the film or show it belongs to, and Muse 360 moves it into that title's folder.
+
 ## 2. Playing something
 
 Open a film or an episode and press **Play**. The title page says, before you press it, which file will play, whether it plays as it is or has to be converted for this device, and which audio and subtitle languages it has.
