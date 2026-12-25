@@ -6,7 +6,7 @@ Muse 360 makes it but does not read it back: to move or restore Muse 360 itself,
 | Who | Where | What is in it |
 |---|---|---|
 | Anyone | Settings → Your account → Your data, or `GET /api/me/export` | You, and the profiles on your account |
-| Admins | Settings → Backup → Move to another app, or `GET /api/export` | Everyone, and what was made before the first account |
+| Admins | Settings → Backup → Move to another app, or `GET /api/export` | Everyone, and what belongs to nobody (`shared`) |
 
 ## Shape
 
@@ -24,7 +24,7 @@ Muse 360 makes it but does not read it back: to move or restore Muse 360 itself,
     "playlists": [{ "kind": "video", "name": "Weekend", "createdAt": "", "updatedAt": "", "items": [] }],
     "likes": [{ "item": {}, "rating": 4, "likedAt": "" }]
   }],
-  "shared": { "playlists": [], "likes": [] }
+  "shared": { "history": [], "playlists": [], "likes": [] }
 }
 ```
 
@@ -34,16 +34,17 @@ Muse 360 makes it but does not read it back: to move or restore Muse 360 itself,
 - **`watched`**: where each person is now with a film or episode. `positionMs` is where to resume; 0 is the start.
   Someone can mark a title unwatched and still have plays of it in `history`.
 - **`ratings`** are 1 to 10. A like's `rating` is 1 to 5, or null when it was only liked.
-- **`playlists`**: `kind` is `video` or `music`, and `items` are in order. A music playlist also has `description`, and
-  `rules` when Muse 360 fills it from rules (in its own terms; `items` is what it held when exported).
-- **`shared`**: what belongs to nobody. Always empty in a person's own export.
+- **`playlists`**: `kind` is `video` or `music`, and `items` are in order. A music playlist also has `description`.
+- **`shared`**: what belongs to nobody: what was played and made while there were no accounts, and the music playlists of
+  people since removed. Always empty in a person's own export.
 - Times are ISO 8601 in UTC, durations are milliseconds, and any value may be null.
 
 ## Items
 
 An item is named by its title and its public ids, so it can be matched to another library. `ids` has any of `tmdb`,
-`imdb`, `tvdb` and `musicbrainz`, and is empty when Muse 360 never matched the title. TMDB numbers films and shows
-separately, so read `ids.tmdb` together with `type`.
+`imdb`, `tvdb` and `musicbrainz`, and is empty when Muse 360 has none for it: often for a single episode, whose `show` then has
+them. TMDB numbers films and shows separately, so read `ids.tmdb` together with `type`. A track's `musicbrainz` is its
+recording when that is known, otherwise its track on one release.
 
 ```json
 { "type": "movie", "title": "Big Buck Bunny", "year": 2008, "ids": { "tmdb": "10378" } }

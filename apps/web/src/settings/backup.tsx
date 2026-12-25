@@ -45,7 +45,7 @@ export function Backup() {
       <Panel title="Move to another app" lede="A backup can only be restored to Muse 360. This file is for taking everyone’s records somewhere else.">
         <div className="settings-list">
           <SettingRow label="Export everyone’s data"
-            hint="Names, playlists, watch and listening history, ratings and watchlists, as a JSON file. Passwords are never in it, so people choose a new one wherever you take it."
+            hint="Names, email addresses, playlists, watch and listening history, ratings and watchlists, as a JSON file. Passwords are never in it, so people choose a new one wherever you take it."
             control={(ids) => <a className="pill pill-glass pill-sm" aria-describedby={ids['aria-describedby']} href="api/export" download>Export</a>} />
         </div>
       </Panel>
