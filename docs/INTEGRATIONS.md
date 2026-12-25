@@ -159,6 +159,8 @@ Settings → Move from another app checks a connected server first and shows wha
 | Collections | Plex collections per section; Jellyfin and Emby box sets | A MUSE collection holding the titles MUSE has matched. Once brought in it is left as it is. |
 | Playlists | Jellyfin and Emby playlists per person | That person's own MUSE playlist. Plex playlists are not read. |
 
+A person new to MUSE also comes with their Jellyfin or Emby blocked and allowed tags, and someone limited to chosen libraries there starts with none here. People already in MUSE keep the limits they have.
+
 Not brought in: which libraries each person may see on the other server, ratings and favourites, and Plex playlists.
 
 ## Sign-in providers
