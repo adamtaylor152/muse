@@ -55,7 +55,7 @@ Three refusals can come from any route, each 403 with a `code`:
 ### Accounts and sign-in (`auth.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/auth/status` | Whether setup is needed and which sign-in methods are on. |
+| GET | `/api/auth/status` | Whether setup is needed, which sign-in methods are on, and who is signed in. `closedPages` lists the web app's pages that this person's limits close (such as `/calendar`), so a client can leave them out of its menus; the server refuses their routes with 403 either way. |
 | POST | `/api/auth/setup` | `{ username, password }`: creates the first admin. Only works before any account exists. |
 | POST | `/api/auth/login` | `{ username, password }`: starts a session. |
 | POST | `/api/auth/logout` | Ends the session, and the signed stream addresses made for that person. Called with an app's token, it signs that device out, with every device paired from it; 401 when that token is no longer good (get a new one and ask again). |
@@ -121,7 +121,7 @@ Gives the server its own HTTPS name on the LAN (`<id>.lan.muse360.tv`, same port
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/me/local-https` | Signed in. `{ enabled, host, ready }`: the name (or null) and whether a certificate is loaded. |
-| POST | `/api/me/local-https` | Signed in. `{ ip }` (private IPv4 the browser reached us on): points the name at it, gets a name the first time, fetches the certificate if missing or due. `{ host, ready }`. 400 for a public address, 403 when the name already points somewhere else and the caller is not an admin, 501 when off (no aggregator or `MUSE_LOCAL_HTTPS=off`). |
+| POST | `/api/me/local-https` | Signed in. `{ ip }` (private IPv4 the browser reached us on): points the name at it, gets a name the first time, fetches the certificate if missing or due. `{ host, ready }`. 400 for a public address, 403 when the name does not point there yet and the caller is not an admin (the first address included), 501 when off (no aggregator or `MUSE_LOCAL_HTTPS=off`). |
 | POST | `/api/me/local-https/handoff` | Signed in. `{ code }`: one-time code (60 s) to carry this session to the HTTPS name. Browser session only: 403 with an API key or an app's token. |
 | GET | `/api/auth/local-https/ping` | Public, `Access-Control-Allow-Origin: *`. `{ ok: true }`: the web app checks the HTTPS name reaches us before moving over. |
 | POST | `/api/auth/local-https/claim` | Public, HTTPS only. `{ code }`: trades a hand-off code for a session cookie. 400 over plain HTTP or for a used/expired code. |
@@ -674,6 +674,7 @@ A 404 or 409 on a report means the session has ended (the owner may have stopped
 |---|---|---|
 | GET | `/api/system/status` | Admin. Unified system diagnostics: Node runtime, `ffprobe` availability, root folder disk usage (`statfs`), indexer/client health, and scheduled task statuses. |
 | POST | `/api/system/tasks/:kind/run` | Admin. Manually queue any scheduled background task immediately (`202`), including `backfill-metadata` (Cover art & ratings backfill). |
+| PUT, DELETE | `/api/system/tasks/:kind/schedule` | Admin. When a task runs, in place of its usual interval: `{ every }` (hours, up to 168), `{ at }` (once a day, `HH:MM` on the server's clock), `{ at, until }` for a task marked `long`, which carries on while there is work and stops at `until`, or `{ off: true }` (only when started by hand). It counts within a minute. A server that was off at the chosen time runs the task if it is back within the hour (for `until`, before that time), and otherwise the next day. DELETE goes back to the usual interval, counted from when the server started. `400` for a task whose schedule is fixed, an interval outside its `shortest` and `longest`, or turning off one marked `needed`. `GET /api/system/status` lists each task with `interval` (the usual one, in words), `schedule` (yours, or `null`), `shortest` (left out when the schedule is fixed), `longest`, `long` and `needed`, and gives the server's `timeZone`. |
 | GET | `/api/system/hardlinks` | Admin. Check filesystem device parity across download client path mappings and library root folders to verify instant hardlink & atomic-move readiness. |
 | POST | `/api/system/hardlinks/check` | Admin. `{ sourcePath, targetPath }`: test whether any two local folders live on the same filesystem. |
 | GET | `/api/system/recycle-bin` | Admin. List recycled files across configured recycle bin(s) with size, original path, and deletion timestamp. |

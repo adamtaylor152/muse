@@ -1,6 +1,6 @@
 // What Muse 360 itself enforces about people: which libraries each person sees, what they may play, the devices
 // they are signed in on, and the profiles in a household.
-import { useEffect, useRef, useState, type FormEvent, type SelectHTMLAttributes } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode, type SelectHTMLAttributes } from 'react';
 import { ago, api, useApi } from '../api.ts';
 import { canDo, signOut as signOutHere, useMe } from '../auth.tsx';
 import { clearSessionOfflineCaches } from '../music-offline.ts';
@@ -141,14 +141,7 @@ function HoursEditor({ who, value, save }: { who: string; value: Hours[] | null 
 
 /** Inside a person on the People page: the libraries they can see and what they may play. */
 export function PersonAccess({ u, patch }: { u: Limited; patch: (body: object) => Promise<void> }) {
-  const { data: libraries, error: librariesError } = useApi<Library[]>('/libraries');
-  // The switches act on what was last chosen here, not on what the server last sent: two quick changes must not undo each other.
-  const [chosen, setChosen] = useState(u.libraryIds);
-  useEffect(() => setChosen(u.libraryIds), [u.libraryIds?.join()]); // eslint-disable-line react-hooks/exhaustive-deps
-  const choose = (ids: string[] | null) => { setChosen(ids); void patch(ids ? { libraryIds: ids } : { libraryAccess: 'all' }); };
   const rules = u.playback ?? {};
-  // A rule is stored only when it forbids or limits; null removes it.
-  const allow = (key: 'play' | 'remote' | 'transcode' | 'download') => (on: boolean) => void patch({ playback: { [key]: on ? null : false } });
   const see = <SeeRows cap={u.ratingCap} parental={u.parental} save={(change) => void patch(change)} />;
   const hours = <HoursEditor who={u.username} value={rules.schedule} save={(schedule) => void patch({ playback: { schedule } })} />;
   if (u.roles.includes('admin')) {
@@ -168,6 +161,20 @@ export function PersonAccess({ u, patch }: { u: Limited; patch: (body: object) =
       </>
     );
   }
+  return <AccessRows who={u.username} libraryIds={u.libraryIds} rules={rules} see={see} hours={hours} patch={patch} />;
+}
+
+/** The libraries and playback rules of a person, or of whoever signs in uninvited (`DefaultAccess`). `patch` takes what changed. */
+function AccessRows({ who, libraryIds, rules, see, hours, patch }: {
+  who: string; libraryIds: string[] | null; rules: Playback; see?: ReactNode; hours: ReactNode; patch: (body: object) => Promise<void>;
+}) {
+  const { data: libraries, error: librariesError } = useApi<Library[]>('/libraries');
+  // The switches act on what was last chosen here, not on what the server last sent: two quick changes must not undo each other.
+  const [chosen, setChosen] = useState(libraryIds);
+  useEffect(() => setChosen(libraryIds), [libraryIds?.join()]); // eslint-disable-line react-hooks/exhaustive-deps
+  const choose = (ids: string[] | null) => { setChosen(ids); void patch(ids ? { libraryIds: ids } : { libraryAccess: 'all' }); };
+  // A rule is stored only when it forbids or limits; null removes it.
+  const allow = (key: 'play' | 'remote' | 'transcode' | 'download') => (on: boolean) => void patch({ playback: { [key]: on ? null : false } });
   const setStreams = (box: HTMLInputElement) => {
     const text = box.value.trim();
     const n = Number(text);
@@ -189,7 +196,7 @@ export function PersonAccess({ u, patch }: { u: Limited; patch: (body: object) =
             </select>
           )} />
         {chosen && !!libraries?.length && (
-          <div className="setting-nested" role="group" aria-label={`Libraries ${u.username} can see`}>
+          <div className="setting-nested" role="group" aria-label={`Libraries ${who} can see`}>
             {libraries.map((l) => (
               <SettingSwitch key={l.id} label={l.name} checked={chosen.includes(l.id)}
                 onChange={(on) => choose(on ? [...chosen, l.id] : chosen.filter((id) => id !== l.id))} />
@@ -224,6 +231,39 @@ export function PersonAccess({ u, patch }: { u: Limited; patch: (body: object) =
           )} />
       </div>
     </>
+  );
+}
+
+/** Sign-in settings: what an account starts with when nobody invited it. */
+export function DefaultAccess() {
+  type Defaults = { libraryIds: string[] | null; playback: Playback };
+  const { data, error, reload } = useApi<Defaults>('/settings/sign-in-defaults');
+  const [now, setNow] = useState<Defaults>();
+  // The server takes the whole choice each time, so changes build on each other here and are sent one after another.
+  // `stored` is what it last said it has: shown again when the last change of a run could not be saved.
+  const latest = useRef<Defaults>(undefined);
+  const stored = useRef<Defaults>(undefined);
+  const sending = useRef(Promise.resolve());
+  useEffect(() => { if (data) { latest.current = stored.current = data; setNow(data); } }, [data]);
+  const patch = (body: { libraryIds?: string[]; libraryAccess?: 'all'; playback?: object }) => {
+    const was = latest.current!;
+    const playback = Object.fromEntries(Object.entries({ ...was.playback, ...body.playback }).filter(([, v]) => v !== null)) as Playback;
+    const next = { libraryIds: body.libraryAccess === 'all' ? null : body.libraryIds ?? was.libraryIds, playback };
+    latest.current = next;
+    setNow(next);
+    return (sending.current = sending.current.then(async () => {
+      try { stored.current = await api<Defaults>('/settings/sign-in-defaults', { method: 'PUT', json: next }); } catch (e) {
+        toast((e as Error).message);
+        if (latest.current === next) { latest.current = stored.current; setNow(stored.current); } // a later change is on its way with this one in it
+      }
+    }));
+  };
+  return (
+    <Panel title="New accounts" lede="What someone starts with when they sign in for the first time without an invitation, through Plex, Jellyfin, Emby or single sign-on, or when you bring people in from those servers. People already here don’t change.">
+      {!now ? error && <LoadError what="these settings" error={error} retry={reload} />
+        : <AccessRows who="new accounts" libraryIds={now.libraryIds} rules={now.playback} patch={patch}
+            hours={<HoursEditor who="new accounts" value={now.playback.schedule} save={(schedule) => void patch({ playback: { schedule } })} />} />}
+    </Panel>
   );
 }
 

@@ -68,7 +68,8 @@ exactly as an id that does not exist.
   (a process number, as `1234` or `1234.0`) whose process is no longer running, and any under its own process number
   from before it started. Without `MUSE_TRANSCODE_DIR` it does the same in the default folder and in every private
   folder made in its place at an earlier start, whichever it uses now, each only when it is a real folder of the
-  server's own. It does not check who made the entries, so a folder named in `MUSE_TRANSCODE_DIR` must be for one
+  server's own. An ffmpeg such a server left running or paused is ended too, where `ps` can say for certain that it
+  is one. It does not check who made the entries, so a folder named in `MUSE_TRANSCODE_DIR` must be for one
   Muse server and nothing else.
 - A backup file written during a restore is readable by the server's user only.
 
@@ -197,4 +198,6 @@ exactly as an id that does not exist.
   they have here. "Block unrated" has an effect only under a rating limit, where Muse hides unrated titles anyway:
   someone with that rule and no rating limit sees unrated titles here. At most 100 tags of 60 letters are kept. Check each
   imported person's limits.
-- A paused ffmpeg can outlive a server that crashed, until the machine restarts.
+- An ffmpeg left paused by a server that crashed is not ended where `ps` cannot say for certain what it is: on
+  Windows, when `MUSE_TRANSCODE_DIR` is a relative path or was changed since, or while its server's process number is
+  in use again.
