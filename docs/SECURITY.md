@@ -155,7 +155,8 @@ exactly as an id that does not exist.
   have linked an account of their own: check Settings, Account after changing a leaked password.
 - **Addresses given to speakers** (Sonos, DLNA, AirPlay and the like) carry a token for one track for six hours and
   are not tied to a person, so they do not end when the person is signed out or their hours are over: the track that is
-  playing finishes. The next one is refused, since each is started by a command held to the person's playback rules.
+  playing finishes. The next one is refused, since each is started by a command held to the person's playback rules. A radio station has
+  no end: on a speaker, or already playing in a browser, it goes on until someone stops it.
 - **Other overlay networks look like home.** ZeroTier, WireGuard, a Tailscale subnet router and any VPN or NAT that
   gives the viewer a private address are treated as the home network.
 - **ffmpeg runs that read no library file** are not limited to the `file` protocol: speech made for a speaker

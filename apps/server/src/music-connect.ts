@@ -1,7 +1,7 @@
 // Milestone 4A — Muse Connect (Session Handoff & Remote Control), Multi-Room Hardware Players
 // (Sonos S1/S2 + grouping, Google Cast, DLNA/UPnP, Local Server DAC / Jukebox),
 // Scoped Hardware Audio Stream Pipeline, and Muse Jam Collaborative LAN Queues.
-import { playbackRefusal } from './playback-policy.ts';
+import { playbackRefusal, policyOf } from './playback-policy.ts';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { unlink, writeFile } from 'node:fs/promises';
@@ -443,13 +443,15 @@ export function musicConnectRoutes(
     playerId: string;
     filePath: string;
     protocol: PlayerProtocol;
+    noConvert: boolean;
   }) {
     pruneExpiredTokens();
     const rawExt = extname(opts.filePath).toLowerCase();
     const rawMime = AUDIO_MIME[rawExt] ?? 'audio/mpeg';
     // Transcode uncommon formats (e.g. opus/ogg) to MP3 for Sonos/DLNA/AirPlay/HEOS/WiiM/MusicCast compatibility;
     // pass FLAC/MP3/AAC/WAV directly for lossless hi-res playback!
-    const needsCompatMp3 = ['sonos', 'dlna', 'airplay', 'heos', 'wiim', 'musiccast'].includes(opts.protocol)
+    // Someone who may not have files converted gets the file as it is, whether or not the speaker can play it.
+    const needsCompatMp3 = !opts.noConvert && ['sonos', 'dlna', 'airplay', 'heos', 'wiim', 'musiccast'].includes(opts.protocol)
       && !['.flac', '.mp3', '.m4a', '.aac', '.wav'].includes(rawExt);
     const token = randomBytes(32).toString('hex');
     streamTokens.set(token, {
@@ -604,6 +606,7 @@ export function musicConnectRoutes(
       playerId,
       filePath: fileRow.path,
       protocol: player.primaryProtocol,
+      noConvert: !policyOf(req.user).transcode,
     });
     const baseUrl = player.primaryProtocol === 'jukebox'
       ? `http://127.0.0.1:${(req.socket?.localPort || process.env.PORT || '4000')}`
@@ -1579,6 +1582,10 @@ export function musicConnectRoutes(
   }, async (req, reply) => {
     const code = req.params.code.trim().toUpperCase();
     const uid = req.user?.id ?? 'local';
+
+    // Moving to another track, or taking the playing one away, starts the next on the host's player: the same rules as `control`.
+    const why = ['jump', 'remove'].includes(req.body.op) && playbackRefusal(req, req.user);
+    if (why) return reply.code(403).send({ error: why, code: 'playback-policy' });
 
     // Validate track payload upfront before locking row.
     let validatedTrack: QueueTrack | undefined;
