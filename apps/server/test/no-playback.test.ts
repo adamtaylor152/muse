@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -37,17 +37,22 @@ test('no route sends a film or an episode, and music comes only from the routes 
   const spec = (await app.inject({ url: '/api/openapi.json', headers })).json() as { paths: Record<string, Record<string, unknown>> };
   // Left out: the event stream never ends, the backup copies the whole database, and remote access runs programs.
   const skipped = ['/api/events', '/api/backup', '/api/music/remote/status'];
-  const routes = [...Object.entries(spec.paths).filter(([, ops]) => 'get' in ops).map(([path]) => path), '/rest/stream', '/rest/download'].filter((p) => !skipped.includes(p));
+  // One route answers every /rest operation, so the operations are read from its source.
+  const rest = [...(await readFile(new URL('../src/opensubsonic.ts', import.meta.url), 'utf8')).matchAll(/^\s+case '(\w+)':/gm)].map((m) => `/rest/${m[1]}`);
+  assert.ok(rest.includes('/rest/stream') && rest.length > 20, 'the sweep sees the /rest operations');
+  const routes = [...Object.entries(spec.paths).filter(([, ops]) => 'get' in ops).map(([path]) => path), ...rest].filter((p) => !skipped.includes(p));
   assert.ok(routes.length > 150, 'the sweep sees the whole API');
   // An Alexa address is signed, so the sweep below cannot guess one: make a real one for each file.
   await db.query(`insert into setting (key, value) values ('music.alexa.config', $1)`, [JSON.stringify({ enabled: true, webhookToken: 'hook', streamSecret: 'secret' })]);
   const alexa = (id: string) => signAlexaStreamToken({ k: 't', id, fmt: 'mp3', br: 256, exp: Math.floor(Date.now() / 1000) + 600 }, 'secret');
-  const required = (path: string) => ((spec.paths[path]?.get as { parameters?: { name: string; in: string; required: boolean }[] } | undefined)?.parameters ?? []).filter((q) => q.in === 'query' && q.required).map((q) => q.name);
+  // Required values, so that the route gets past its checks, and any optional id, which may name a file.
+  const asked = (path: string) => ((spec.paths[path]?.get as { parameters?: { name: string; in: string; required: boolean }[] } | undefined)?.parameters ?? [])
+    .filter((q) => q.in === 'query' && (q.required || /id$/i.test(q.name))).map((q) => q.name);
   const sent = { film: new Set<string>(), song: new Set<string>() };
   const ask = async (path: string) => {
     for (const { bytes, ids } of [film, episode, song]) {
-      for (const id of path.includes('{') || required(path).length || path.startsWith('/rest/') ? ids : ids.slice(0, 1)) {
-        const query = path.startsWith('/rest/') ? `?id=${id}&apiKey=key&f=json` : `?${required(path).map((q) => `${q}=${id}`).join('&')}`;
+      for (const id of path.includes('{') || asked(path).length || path.startsWith('/rest/') ? ids : ids.slice(0, 1)) {
+        const query = path.startsWith('/rest/') ? `?id=${id}&apiKey=key&f=json` : `?${asked(path).map((q) => `${q}=${id}`).join('&')}`;
         const res = await app.inject({ url: path.replace('{signedToken}', alexa(id)).replace(/\{[^}]+\}/g, id) + query, headers });
         if (res.rawPayload.includes(bytes)) sent[bytes === song.bytes ? 'song' : 'film'].add(path);
       }

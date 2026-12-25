@@ -6,6 +6,7 @@ test('a new way to play the library is caught', () => {
   for (const [file, text] of [
     ['apps/server/src/library.ts', 'return reply.send(createReadStream(path));'],
     ['apps/server/src/routes-core.ts', "import { streamAudioWithProfile } from './music-audio.ts';"],
+    ['apps/server/src/web.ts', 'reply.send(createReadStream(page)); reply.send(createReadStream(film));'], // one is allowed
     ['apps/server/src/streams.ts', 'return reply.send(child.stdout);'],
     ['apps/server/src/music-audio.ts', "['-f', 'hls', out]"],
     ['apps/server/src/app.ts', "app.get('/api/video/files/:id/stream', h)"],
