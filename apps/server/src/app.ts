@@ -17,6 +17,7 @@ import { acquireRoutes } from './routes-acquire.ts';
 import { releaseDatesHook } from './acquire.ts';
 import { authRoutes, can } from './auth.ts';
 import { profileRoutes } from './profiles.ts';
+import { exportRoutes } from './export.ts';
 import { deviceRoutes } from './devices.ts';
 import { serverCert, serverCertRoutes, type ServerCert } from './server-cert.ts';
 import { remoteAccess, remoteAccessRoutes, type RemoteAccess } from './remote-access.ts';
@@ -296,6 +297,7 @@ export function buildApp({
   const musicFetch = agg ? agg.musicFetch(fetchImpl ?? fetch) : fetchImpl;
   authRoutes(app, { db, fetch: fetchImpl, aggregatorUrl: agg?.url ?? null });
   profileRoutes(app, { db });
+  exportRoutes(app, { db });
   deviceRoutes(app, { db });
   let ownCert: Promise<ServerCert> | undefined;
   // A failure is not kept: the next request tries again.

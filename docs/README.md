@@ -22,6 +22,7 @@ Muse 360 is a library manager for films, shows and music. It keeps the collectio
 | Reference | What it covers |
 | :--- | :--- |
 | [API reference](API.md) | Every route, for scripts and apps. |
+| [The export file](EXPORT.md) | The file that holds a household's history, playlists and accounts, for an app that wants to read it. |
 | [Engineering conventions](CONVENTIONS.md) | How the code is written and checked. |
 | [How Muse 360 looks, and why](DESIGN.md) | The design rules every page of the web app follows. |
 | [Running a demo locally](DEMO.md) | A populated preview library for design and UI work. |

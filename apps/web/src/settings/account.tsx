@@ -410,6 +410,16 @@ export function Account() {
       )}
 
       {me && (
+        <Panel title="Your data" lede="What Muse 360 has kept for you, in a file that other apps can read.">
+          <div className="settings-list">
+            <SettingRow label="Download your data"
+              hint="Your playlists, watch and listening history, ratings and watchlist, with those of the profiles on your account. Passwords and keys are never in the file."
+              control={(ids) => <a className="pill pill-glass pill-sm" aria-describedby={ids['aria-describedby']} href="api/me/export" download>Download</a>} />
+          </div>
+        </Panel>
+      )}
+
+      {me && (
         <Panel title="Sign-in and security" lede="How you sign in, and a key for scripts that use the Muse 360 API.">
           <div className="settings-list">
             <Logins />
