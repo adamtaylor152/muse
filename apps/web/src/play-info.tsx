@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Link } from '@tanstack/react-router';
 import { api, useApi } from './api.ts';
 import { browserProfile } from './player-profile.ts';
 
@@ -17,7 +18,7 @@ type Decision = {
   subtitles: { index: number; language: string | null; isForced: boolean; isHearingImpaired: boolean }[];
 };
 type Stream = { kind: 'video' | 'audio' | 'subtitle'; codec: string | null; width: number | null; height: number | null; hdr: string[] | null; channels: number | null; language: string | null; isDefault: boolean };
-type FileStreams = { fileId: string; unitIds: string[]; size: number | null; streams: Stream[] };
+type FileStreams = { fileId: string; unitIds: string[]; size: number | null; durationMs?: number | null; extra?: string | null; name?: string | null; streams: Stream[] };
 
 const names = typeof Intl.DisplayNames === 'function' ? new Intl.DisplayNames(undefined, { type: 'language' }) : undefined;
 const language = (code: string | null) => {
@@ -55,6 +56,7 @@ const lines = (v: Stream) => {
 /** The file Play starts for an episode: the largest, as the server picks it. */
 export const playedFile = (files: FileStreams[] | undefined, unitId: string) =>
   files?.filter((f) => f.unitIds.includes(unitId)).sort((a, b) => (b.size ?? 0) - (a.size ?? 0))[0];
+const length = (ms: number) => (ms < 60000 ? `${Math.max(1, Math.round(ms / 1000))} sec` : `${Math.round(ms / 60000)} min`);
 const left = (ms: number) => {
   const min = Math.max(1, Math.round(ms / 60000));
   return min >= 60 ? `${Math.floor(min / 60)} hr ${min % 60} min left` : ms < 60000 ? 'under a minute left' : `${min} min left`;
@@ -73,7 +75,10 @@ export function versionText(streams: Stream[]) {
 
 export function PlayInfo({ workId, unitId }: { workId: string; unitId?: string }) {
   const { data: target } = useApi<Target>(`/video/play/${workId}${unitId ? `?unit=${unitId}` : ''}`, ['activity', 'watched']);
-  const { data: files } = useApi<FileStreams[]>(`/works/${workId}/streams`);
+  const { data: all } = useApi<FileStreams[]>(`/works/${workId}/streams`);
+  // Trailers and other extras are listed on their own; they are not versions of the film.
+  const files = all?.filter((f) => !f.extra);
+  const extras = <Extras workId={workId} files={all?.filter((f) => f.extra) ?? []} />;
   const fileId = target?.file?.id;
   const [decision, setDecision] = useState<Decision>();
   const [blocked, setBlocked] = useState<string>();
@@ -91,7 +96,7 @@ export function PlayInfo({ workId, unitId }: { workId: string; unitId?: string }
       .then((d) => { if (live) setDecision(d); }, (e: Error) => { if (live) setBlocked(e.message); });
     return () => { live = false; };
   }, [fileId]);
-  if (!target?.file) return null;
+  if (!target?.file) return extras;
 
   const mine = files?.find((f) => f.fileId === fileId);
   // The other files of the same film or episode.
@@ -111,6 +116,7 @@ export function PlayInfo({ workId, unitId }: { workId: string; unitId?: string }
   const remaining = target.file.durationMs && target.positionMs > 0 ? Math.max(0, target.file.durationMs - target.positionMs) : null;
 
   return (
+    <>
     <div role="group" aria-label="Before you play">
     <dl className="play-info">
       {(target.unit || target.positionMs > 0 || target.watched) && (
@@ -152,5 +158,34 @@ export function PlayInfo({ workId, unitId }: { workId: string; unitId?: string }
       )}
     </dl>
     </div>
+    {extras}
+    </>
+  );
+}
+
+const EXTRA_KINDS: Record<string, string> = {
+  trailer: 'Trailer', featurette: 'Featurette', 'behind-the-scenes': 'Behind the scenes', 'deleted-scene': 'Deleted scene',
+  interview: 'Interview', scene: 'Scene', short: 'Short', other: 'Extra',
+};
+const ORDER = Object.keys(EXTRA_KINDS);
+
+/** The title's own extras (files in its Trailers, Featurettes and similar folders), each played in Muse's player. */
+function Extras({ workId, files }: { workId: string; files: FileStreams[] }) {
+  if (!files.length) return null;
+  const sorted = [...files].sort((a, b) => ORDER.indexOf(a.extra!) - ORDER.indexOf(b.extra!) || (a.name ?? '').localeCompare(b.name ?? ''));
+  return (
+    <section className="extras" aria-labelledby={`extras-${workId}`}>
+      <h2 id={`extras-${workId}`}>Extras</h2>
+      <ul>
+        {sorted.map((f) => (
+          <li key={f.fileId}>
+            {/* The player takes an extra's file id where an episode's id goes. */}
+            <Link to="/play/$id/$unit" params={{ id: workId, unit: f.fileId }}>{f.name}</Link>
+            <span className="muted">{EXTRA_KINDS[f.extra!] ?? 'Extra'}</span>
+            <span className="muted extras-length">{f.durationMs ? length(f.durationMs) : ''}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

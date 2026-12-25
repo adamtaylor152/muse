@@ -166,7 +166,7 @@ export async function evaluatePreImportQuality(
   const existingRows = workKind === 'movie'
     ? (await db.query<{ id: string; release_title: string | null; path: string; size: number; facts: Partial<ReturnType<typeof parse>> | null }>(
       `select id, release_title, path, size, facts from file
-       where work_id = $1 and coalesce(facts->>'version', '') = coalesce($2::text, '')`,
+       where work_id = $1 and extra is null and coalesce(facts->>'version', '') = coalesce($2::text, '')`,
       [workId, version],
     )).rows
     : unitIds.length > 0

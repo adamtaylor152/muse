@@ -24,6 +24,8 @@ A film that no catalogue matches is still added under its folder name, and it pl
 
 Open a film or an episode and press **Play**. The title page says, before you press it, which file will play, whether it plays as it is or has to be converted for this device, and which audio and subtitle languages it has.
 
+Trailers, featurettes, deleted scenes and other extras you keep with a title are listed under **Extras** on its page and play in the same player. Muse 360 finds them the way other media servers do: in a folder inside the title's folder named `Trailers`, `Featurettes`, `Behind The Scenes`, `Deleted Scenes`, `Interviews`, `Scenes`, `Shorts`, `Extras` or `Other`, or by a file name ending in `-trailer`, `-featurette`, `-behindthescenes`, `-deleted`, `-interview`, `-scene`, `-short` or `-other`. A file named just `trailer` counts too. In a show, numbered episodes kept in a plain `Extras` folder stay episodes. Playing an extra does not mark the title as watched and is not added to the history.
+
 - **Plays as it is** means the file is sent to the device untouched. This costs the server almost nothing.
 - **Converted** means the server changes the picture, the sound or the container while you watch, because the device cannot play the file as it is, or because a quality limit applies. Converting the picture is the heavy part.
 

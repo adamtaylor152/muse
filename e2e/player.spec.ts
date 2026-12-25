@@ -2,6 +2,7 @@
 // for a file the browser cannot play. The clips are made here (a test pattern and a tone), in formats the test browser
 // plays without licensed codecs: VP9 and Opus.
 import { execFileSync } from 'node:child_process';
+import { copyFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -21,6 +22,8 @@ let show: string;
 let surround: string;
 let marked: string;
 let markedNext: string;
+let long: string;
+let showFirst: string;
 
 test.beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'muse-e2e-player-'));
@@ -55,6 +58,9 @@ test.beforeAll(async () => {
   const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
   film = await work('movie', 'Test Pattern');
   await add(film, files.film);
+  // An extra of the film, larger than the film itself: it must be listed as an extra and never be what Play starts.
+  copyFileSync(files.film, join(dir, 'Making of-featurette.mkv'));
+  await db.query(`insert into file (work_id, path, size, extra) values ($1, $2, 5000, 'featurette')`, [film, join(dir, 'Making of-featurette.mkv')]);
   surround = await work('movie', 'Surround Test');
   await add(surround, files.surround);
   show = await work('series', 'Colour Bars');
@@ -62,7 +68,11 @@ test.beforeAll(async () => {
   for (const [n, path] of [[1, files.e1], [2, files.e2]] as const) {
     const { rows: [u] } = await db.query(`insert into unit (work_id, parent_id, kind, title, numbering) values ($1, $2, 'episode', $3, $4) returning id`, [show, season.id, `Part ${n}`, { aired: { season: 1, episode: n } }]);
     await add(show, path, u.id);
+    if (n === 1) showFirst = u.id;
   }
+  // Twenty-one minutes with no chapters, made small enough to encode in a moment.
+  long = await work('movie', 'Long Pattern');
+  await add(long, make('Long.webm', ['-f', 'lavfi', '-i', 'testsrc=size=64x36:rate=1:duration=1260', '-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-g', '10', '-b:v', '20k']));
   marked = await work('series', 'Chapter Marks');
   for (const n of [1, 2]) {
     const { rows: [u] } = await db.query(`insert into unit (work_id, kind, title, numbering) values ($1, 'episode', $2, $3) returning id`, [marked, `Part ${n}`, { aired: { season: 1, episode: n } }]);
@@ -172,6 +182,12 @@ test('leaving part way and coming back resumes there, natively', async ({ page }
   await expect(before).toContainText(/Resumes\s*from 0:1\d/);
   await expect(before).toContainText('Plays as it is');
   await expect(before).toContainText('Audio');
+
+  // Its extra plays in the same player, from the start, and leaves the film's own place alone.
+  await page.getByRole('link', { name: 'Making of' }).click();
+  await expect(page.getByText('Test Pattern: Making of')).toBeVisible();
+  await playing(page);
+  await page.keyboard.press('k');
 
   await page.goto(`/#/play/${film}`);
   await page.reload();
@@ -568,6 +584,52 @@ test('casting: Google’s script loads only when the cast menu is opened, and th
   await expect.poll(() => time(page), { timeout: 15_000 }).toBeGreaterThanOrEqual(13.5);
   await expect.poll(async () => (await device.get(link.pathname)).status()).toBe(404);
   await device.dispose();
+});
+
+test('the chapter list has a picture for each chapter, and a long file with none is offered in equal parts', async ({ page }) => {
+  await open(page, marked);
+  await playing(page);
+  await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+  const menu = page.getByRole('dialog', { name: 'Quality, audio, subtitles and speed' });
+  const chapters = menu.locator('section', { has: page.getByRole('heading', { name: 'Chapters' }) });
+  await expect(chapters.getByRole('button')).toHaveCount(4);
+  // The pictures are made the first time a file is played, so they arrive a little after the list does.
+  await expect(chapters.locator('.pl-place-shot')).toHaveCount(4, { timeout: 30_000 });
+  const shots = await chapters.locator('.pl-place-shot').evaluateAll((all) => all.map((e) => { const c = getComputedStyle(e); return { image: c.backgroundImage, at: c.backgroundPosition, size: c.backgroundSize, width: e.getBoundingClientRect().width }; }));
+  for (const shot of shots) { expect(shot.image).toContain('/trickplay/'); expect(shot.width).toBe(96); expect(shot.size).toMatch(/^960px/); } // ten across, each 96 wide
+  // The sheet they are cut from is really there.
+  expect((await page.request.get(new URL(/url\("?([^")]+)/.exec(shots[0]!.image)![1]!, page.url()).href)).status()).toBe(200);
+  expect(new Set(shots.map((x) => x.at)).size).toBe(3); // a picture is kept every ten seconds, and the first two chapters start inside one
+  await chapters.getByRole('button', { name: /The story/ }).click();
+  await expect.poll(() => time(page)).toBeGreaterThanOrEqual(12);
+
+  await open(page, long);
+  await expect(video(page)).toHaveJSProperty('readyState', 4);
+  await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+  const parts = page.getByRole('dialog', { name: 'Quality, audio, subtitles and speed' }).locator('section', { has: page.getByRole('heading', { name: 'Jump to' }) });
+  await expect(parts.getByRole('button')).toHaveCount(8);
+  await parts.getByRole('button').nth(4).click(); // the fifth of eight: half way
+  await expect.poll(() => time(page)).toBeGreaterThanOrEqual(625);
+  // A short film with no chapters is offered nothing.
+  await open(page, film);
+  await expect(video(page)).toHaveJSProperty('readyState', 4);
+  await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+  await expect(page.getByRole('heading', { name: 'Speed' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Jump to' })).toHaveCount(0);
+});
+
+test('subtitles remembered by one code for a language are found under another', async ({ page }) => {
+  await signIn(page);
+  // Kept as "spa" (as a track inside a file says it); this episode's Spanish is a file beside it named ".es.srt".
+  expect((await page.request.put(`/api/works/${show}/playback-choice`, { data: { subtitleLanguage: 'spa' } })).ok()).toBeTruthy();
+  try {
+    await page.goto(`/#/play/${show}/${showFirst}`);
+    await expect(video(page)).toHaveJSProperty('readyState', 4);
+    await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+    await expect(page.getByRole('radio', { name: /Spanish/ })).toBeChecked();
+  } finally {
+    await page.request.put(`/api/works/${show}/playback-choice`, { data: { subtitleLanguage: null } }); // as it was, for the tests after this
+  }
 });
 
 test('on a phone: the controls fit, a tap shows and hides them, two taps skip, and the menu is a sheet', async ({ page, browser }) => {

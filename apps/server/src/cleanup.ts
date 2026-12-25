@@ -38,7 +38,7 @@ export async function findDuplicates(db: pg.Pool): Promise<DuplicateGroup[]> {
   const [{ rows: files }, { rows: items }] = await Promise.all([
     db.query<{ id: string; path: string; size: number; work_id: string; unit_ids: string[]; title: string; facts: Facts; work_path: string | null }>(
       `select f.id, f.path, f.size::float8 as size, f.work_id, f.unit_ids, coalesce(f.release_title, '') as title, f.facts, w.path as work_path
-       from file f join work w on w.id = f.work_id where w.kind in ('movie', 'series') and (w.kind = 'movie' or cardinality(f.unit_ids) > 0)`),
+       from file f join work w on w.id = f.work_id where w.kind in ('movie', 'series') and f.extra is null and (w.kind = 'movie' or cardinality(f.unit_ids) > 0)`),
     db.query<{ server: string; folders: FolderMapping[] | null; work_id: string; unit_id: string | null; path: string; work_path: string | null }>(
       `select m.name as server, m.settings->'folders' as folders, i.work_id, i.unit_id, p.path, w.path as work_path
        from media_item i join media_server m on m.id = i.server_id join work w on w.id = i.work_id cross join unnest(i.files) as p(path)
