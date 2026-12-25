@@ -764,8 +764,8 @@ test('an admin changes a film’s title and overview on its page, and they stay 
     expect((await entry()).custom).toEqual({ title: 'The long way home', overview: 'Two friends walk back from the coast.' });
     expect((await entry()).title).toBe('The long way home');
   } finally {
-    // Back as it was for anything that runs after this.
-    await page.request.patch(`/api/works/${film}`, { data: { custom: { title: was } } });
+    // Back as it was for anything that runs after this; the catalogue's title comes back at once.
     await page.request.patch(`/api/works/${film}`, { data: { custom: { title: null, overview: null } } });
+    expect((await entry()).title).toBe(was);
   }
 });

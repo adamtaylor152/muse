@@ -1,4 +1,5 @@
 import { constants as fsConstants } from 'node:fs';
+import { moveRefused } from './folder-import.ts';
 import { copyFile, link, lstat, mkdir, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import type { Aggregator } from '@muse/cache';
@@ -358,7 +359,7 @@ export function coreRoutes(
     const canManageIssues = can(req.user, 'manage_issues');
     const uid = req.user?.id ?? null;
     const [files, units, activity, requests, issues, origLang, workMeta, extIds] = await Promise.all([
-      db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt" from file where work_id = $1 order by path`, [id]),
+      db.query(`select id, path, size::float8 as size, release_title as "releaseTitle", facts, unit_ids as "unitIds", imported_at as "importedAt", extra from file where work_id = $1 order by path`, [id]),
       db.query(
         `select u.id, u.parent_id as "parentId", u.muse_id as "museId", u.kind, u.title, u.air_date as "airDate", u.numbering, u.monitored, u.status,
                 u.metadata->>'poster' as poster, u.metadata->>'still' as still, u.metadata->>'overview' as overview, (u.metadata->>'runtime')::int as runtime,
@@ -475,7 +476,7 @@ export function coreRoutes(
       // The admin's own details for a film or show. A value sets and locks that field; null unlocks it, and the next refresh brings the catalogue's back.
       custom: { type: 'object', additionalProperties: false, minProperties: 1, properties: {
         title: { type: ['string', 'null'], minLength: 1, maxLength: 300, pattern: '\\S' }, year: { type: ['integer', 'null'], minimum: 1870, maximum: 2200 },
-        overview: { type: ['string', 'null'], minLength: 1, maxLength: 4000 },
+        overview: { type: ['string', 'null'], minLength: 1, maxLength: 4000, pattern: '\\S' },
         poster_path: { type: ['string', 'null'], pattern: '^/[A-Za-z0-9_.-]+\\.(jpg|png|webp)$' }, backdrop_path: { type: ['string', 'null'], pattern: '^/[A-Za-z0-9_.-]+\\.(jpg|png|webp)$' },
       } },
     } } },
@@ -1172,16 +1173,16 @@ export function coreRoutes(
     } } },
   }, async (req, reply) => {
     if (req.user && !can(req.user, 'admin')) return reply.code(403).send({ error: 'Only admins can move a file to another title' });
-    const { rows: [f] } = await db.query<{ work_id: string; path: string; from: string }>(`select f.work_id, f.path, w.title as "from" from file f join work w on w.id = f.work_id where f.id = $1`, [req.params.id]);
+    const { rows: [f] } = await db.query<{ work_id: string; path: string; extra: string | null; facts: Parameters<typeof moveRefused>[1]['facts'] }>(`select work_id, path, extra, facts from file where id = $1`, [req.params.id]);
     if (!f) return reply.code(404).send({ error: 'File not found' });
+    if (f.extra) return reply.code(400).send({ error: 'A trailer or other extra belongs to the folder it is in. Move it into the other title’s folder and scan the library' });
     const { rows: [to] } = await db.query<{ title: string; kind: string }>(`select title, kind from work where id = $1 and status = 'active' and kind in ('movie', 'series')`, [req.body.workId]);
     if (!to || req.body.workId === f.work_id) return reply.code(400).send({ error: 'Choose another film or show in the library' });
     if (to.kind === 'series' && !req.body.episodes?.length) return reply.code(400).send({ error: 'Say which season and episode this file is' });
-    const item = { path: f.path, workId: req.body.workId, ...(to.kind === 'series' ? { season: req.body.season ?? 1, episodes: req.body.episodes } : {}) };
-    await enqueue(db, 'import-files', { items: [item], mode: 'move' }, { priority: 10 });
-    await db.query(`delete from file where id = $1`, [req.params.id]);
-    await logActivity(db, { kind: 'matched', workId: req.body.workId, message: `Moved a file here from ${f.from}` });
-    publish('library', { workId: f.work_id });
+    const item = { fileId: req.params.id, path: f.path, workId: req.body.workId, ...(to.kind === 'series' ? { season: req.body.season ?? 1, episodes: req.body.episodes } : {}) };
+    const no = await moveRefused(db, { ...item, facts: f.facts });
+    if (no) return reply.code(409).send({ error: no });
+    await enqueue(db, 'import-files', { items: [item], mode: 'move' }, { priority: 10, dedupeKey: `move:${req.params.id}` });
     return reply.code(202).send({ queued: true, title: to.title });
   });
 

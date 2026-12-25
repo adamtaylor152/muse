@@ -27,7 +27,7 @@ type MediaInfoFacts = {
   subtitleLanguages?: string[]; embeddedSubCodecs?: string[]; hasImageSubtitles?: boolean; hasTextSubtitles?: boolean;
   audioBitDepth?: number; audioSampleRateKhz?: number; musicFormat?: string; probedAt?: string;
 };
-type FileRow = { id: string; path: string; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string; mediaInfo?: MediaInfoFacts }; importedAt: string | null };
+type FileRow = { id: string; path: string; extra?: string | null; size: number; unitIds: string[]; facts: { resolution?: string; source?: string; videoCodec?: string; hdr?: string[]; audioCodecs?: string[]; audioChannels?: string; atmos?: boolean; releaseGroup?: string; version?: string; mediaInfo?: MediaInfoFacts }; importedAt: string | null };
 type TrackRow = { id: string; museId?: string | null; title: string | null; disc: number; track: number; lengthMs: number | null; recordingMbid: string | null; monitored: boolean; status: string; hasFile: boolean };
 export type WorkExternalIds = {
   muse?: string | null;
@@ -386,6 +386,9 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
     : data.files.length ? undefined
     : e.monitored ? 'Not downloaded yet. Muse 360 is looking for it.' : 'Not downloaded, and new releases aren’t being downloaded.';
 
+  const moveButton = (f: FileRow, small = false) => <button type="button" className={small ? 'link-btn small' : 'link-btn'} onClick={() => setMoving({ id: f.id, name: f.path.split('/').pop()! })}>Move to another title</button>;
+  const moveModal = moving && <Modal title="Move a file to another title" onClose={() => setMoving(undefined)}><MoveFile fileId={moving.id} name={moving.name} from={workId} onMoved={() => { setMoving(undefined); reload(); }} /></Modal>;
+
   const unmatchedCallout = admin && unmatched.length > 0 && (
     <div className="callout">
       <strong>{unmatched.length} {unmatched.length === 1 ? 'file isn’t' : 'files aren’t'} matched to an episode</strong>
@@ -398,6 +401,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
               <option value="">Pick an episode…</option>
               {data.seasons.map((s) => <optgroup key={s.id} label={s.number === 0 ? 'Specials' : `Season ${s.number}`}>{s.episodes.map((ep) => <option key={ep.id} value={ep.id}>{ep.number}. {ep.title ?? `Episode ${ep.number}`}</option>)}</optgroup>)}
             </select>
+            {moveButton(f)}
           </li>
         ))}
       </ul>
@@ -473,6 +477,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                           {ep.hasFile && leftAt(ep.id) != null && <Link className="link-btn small" to="/play/$id/$unit" params={{ id: workId, unit: ep.id }}>Resume from {playClock(leftAt(ep.id)!)}</Link>}
                           {me && <button className="link-btn small" aria-pressed={mine.has(ep.id)} onClick={() => mark({ watched: !mine.has(ep.id), unitId: ep.id })}>{mine.has(ep.id) ? 'Watched ✓' : 'Mark watched'}</button>}
                           {ep.hasFile && <AddToButton workId={workId} unitId={ep.id} small />}
+                          {admin && fileOf.get(ep.id)?.path && moveButton(fileOf.get(ep.id)!, true)}
                         </div>
                         <span className="ep-watchers" aria-label={who.length ? `Watched by ${who.map((w) => w.name).join(', ')}` : undefined}>
                           {who.slice(0, 3).map((w) => <span key={w.account} title={`${w.name}: ${w.finished ? 'watched' : 'started'}, ${ago(w.lastAt)}`}><Ring name={w.name} avatar={w.avatar} share={w.finished ? 1 : 0.5} size={24} /></span>)}
@@ -497,6 +502,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
           )}
         </div>
         {search && <ReleaseSearch workId={workId} seasons={data.seasons} {...search} onClose={() => setSearch(undefined)} />}
+        {moveModal}
       </div>
     );
   }
@@ -643,7 +649,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                         </dl>
                         <div className="hub-file-foot">
                           <span className="file-name">{f.path?.split('/').pop()}</span>
-                          {admin && (e.kind === 'movie' || e.kind === 'series') && f.path && <button type="button" className="link-btn" onClick={() => setMoving({ id: f.id, name: f.path!.split('/').pop()! })}>Move to another title</button>}
+                          {admin && e.kind === 'movie' && f.path && !f.extra && moveButton(f)}
                           <small className="muted">{[f.facts.version && `${targets?.find((t) => t.id === f.facts.version)?.name ?? 'Extra'} copy`, f.importedAt && `Added ${ago(f.importedAt)}`, f.facts.releaseGroup && `Released by ${f.facts.releaseGroup}`].filter(Boolean).join(' · ')}</small>
                         </div>
                       </li>
@@ -759,8 +765,8 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
       {search && <ReleaseSearch workId={workId} seasons={series ? data.seasons : undefined} {...search} onClose={() => setSearch(undefined)} />}
       {edition && <EditionPicker workId={workId} onClose={() => { setEdition(false); reload(); }} />}
       {rename && <RenamePreview workId={workId} onClose={() => { setRename(false); reload(); }} />}
-      {details && <Modal title={`Details of ${e.title}`} onClose={() => { setDetails(false); reload(); }}><EditDetails key={JSON.stringify([e.title, e.year, e.overview, e.custom])} entry={e} onChanged={reload} /></Modal>}
-      {moving && <Modal title="Move a file to another title" onClose={() => setMoving(undefined)}><MoveFile fileId={moving.id} name={moving.name} from={workId} onMoved={() => { setMoving(undefined); reload(); }} /></Modal>}
+      {details && <Modal title={`Details of ${e.title}`} onClose={() => { setDetails(false); reload(); }}><EditDetails entry={e} onChanged={reload} /></Modal>}
+      {moveModal}
     </>
   );
 }

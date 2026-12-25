@@ -1,6 +1,6 @@
 // Looking after one film or show from its own page: put a wrong match right, change the details Muse shows and keep
 // them through a refresh, pick the poster and backdrop, and send a misfiled file to the title it belongs to.
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { api, useApi } from './api.ts';
 import { tmdbImg } from './data.ts';
 import { reloadLibrary, toast, type CustomDetails, type Entry, type IndexEntry } from './library.ts';
@@ -26,6 +26,10 @@ export function EditDetails({ entry, onChanged }: { entry: Entry; onChanged: () 
   const [title, setTitle] = useState(entry.title);
   const [year, setYear] = useState(entry.year ? String(entry.year) : '');
   const [overview, setOverview] = useState(entry.overview ?? '');
+  // A field that changed on the server (saved, or back to the catalogue's) is shown as it is now; the others keep what is being typed.
+  useEffect(() => setTitle(entry.title), [entry.title]);
+  useEffect(() => setYear(entry.year ? String(entry.year) : ''), [entry.year]);
+  useEffect(() => setOverview(entry.overview ?? ''), [entry.overview]);
   const [busy, setBusy] = useState(false);
   const { data: art } = useApi<{ tmdb: { posters: Art[]; arts: Art[] } }>(`/works/${entry.id}/plex-artwork`);
 
@@ -33,7 +37,6 @@ export function EditDetails({ entry, onChanged }: { entry: Entry; onChanged: () 
     setBusy(true);
     try {
       await api(`/works/${entry.id}`, { method: 'PATCH', json: { custom } });
-      if (Object.values(custom).includes(null)) await api(`/works/${entry.id}/refresh`, { method: 'POST' }).catch(() => undefined); // brings the catalogue's value back now
       toast(done);
       onChanged();
       void reloadLibrary();
@@ -101,6 +104,7 @@ export function EditDetails({ entry, onChanged }: { entry: Entry; onChanged: () 
           <Field label="Overview" locked={'overview' in own} onUnlock={() => void send({ overview: null }, 'The overview is the catalogue’s again.')}>
             <textarea rows={5} maxLength={4000} value={overview} onChange={(ev) => setOverview(ev.target.value)} />
           </Field>
+          <p className="muted">The title and year are also used for the names of folders and files Muse 360 adds or renames from now on. Releases are still searched for by the catalogue’s title.</p>
           <p><button className="pill pill-white" disabled={busy || !Object.keys(changed).length}>Save details</button></p>
         </form>
       </section>
@@ -135,7 +139,7 @@ export function MoveFile({ fileId, name, from, onMoved }: { fileId: string; name
   };
   return (
     <form className="manage" onSubmit={(ev) => { ev.preventDefault(); void move(); }}>
-      <p className="muted">{name} is moved into the other title’s folder and named like its other files. This title stops listing it straight away.</p>
+      <p className="muted">{name} is moved into the other title’s folder and named like its other files. A title that already has a copy keeps it: the move is refused, and nothing is replaced.</p>
       <div className="manage-field">
         <label>Film or show it belongs to
           <input list="move-file-titles" value={text} onChange={(ev) => setText(ev.target.value)} placeholder="Start typing a title in your library" autoFocus />

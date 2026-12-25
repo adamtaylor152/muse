@@ -724,20 +724,25 @@ export type WorkInfo = {
   aliases: { provider: string; value: string }[]; runtime: number | null; original_language: string | null;
   /** Other names the title is released under (TMDB alternative and original titles). */
   alt_titles: string[];
+  /** The catalogue's title and year, where an admin typed their own: releases are named after these. */
+  catalogue?: { title?: string; year?: number | null } | null;
   release: ReleaseInfo | null;
 };
+const releasedAs = (w: WorkInfo) => ({ title: w.catalogue?.title ?? w.title, year: w.catalogue && 'year' in w.catalogue ? w.catalogue.year : w.year });
 export type ReleaseInfo = { status?: string; release_date?: string; release_dates?: { results?: { release_dates: { type: number; release_date: string }[] }[] } };
 
 /** TMDB's alternative and original titles, as SQL over a source_record payload `s`. */
 export const ALT_TITLES_SQL = `array(select t->>'title' from jsonb_array_elements(coalesce(s.payload->'alternative_titles'->'titles', s.payload->'alternative_titles'->'results', '[]')) t)
   || array_remove(array[s.payload->>'original_title', s.payload->>'original_name'], null)`;
+/** Every name a library title `w` goes by in release names, the catalogue's own included when an admin typed another. */
+export const TITLES_SQL = `array_remove(array[w.title, w.metadata->'customWas'->>'title'], null) || ${ALT_TITLES_SQL}`;
 
 export async function workInfo(db: pg.Pool, workId: string): Promise<WorkInfo | undefined> {
   const { rows: [w] } = await db.query<WorkInfo>(
     `select w.id, w.kind, w.title, w.year, w.path, w.root_folder_id, w.metadata->>'artistName' as artist, w.metadata->>'albumTitle' as album,
             coalesce((select json_agg(json_build_object('provider', provider, 'value', value)) from external_id where work_id = w.id and status = 'current'), '[]') as aliases,
             coalesce((s.payload->>'runtime')::int, (s.payload->'episode_run_time'->>0)::int) as runtime, s.payload->>'original_language' as original_language,
-            ${ALT_TITLES_SQL} as alt_titles,
+            ${ALT_TITLES_SQL} as alt_titles, w.metadata->'customWas' as catalogue,
             case when w.kind = 'movie' and s.payload is not null then jsonb_build_object('status', s.payload->'status', 'release_date', s.payload->'release_date', 'release_dates', s.payload->'release_dates') end as release
      from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
@@ -894,8 +899,8 @@ async function searchIndexers(db: pg.Pool, w: WorkInfo, want: Want, mode: Search
         : w.kind === 'track'
         ? { type: 'music' as const, q: `${w.artist ?? ''} ${w.title}`.trim(), artist: w.artist ?? undefined, limit: 100, ...(categories ? { categories } : {}) }
         : w.kind === 'movie'
-        ? { type: 'movie' as const, q: `${w.title}${w.year ? ` ${w.year}` : ''}`, imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined, limit: 100, ...(categories ? { categories } : {}) }
-        : { type: 'tvsearch' as const, q: w.title, tvdbId: Number(alias('tvdb')) || undefined, tmdbId: Number(alias('tmdb')) || undefined, imdbId: alias('imdb'), season: querySeason, episode: queryEpisode, limit: 100, ...(categories ? { categories } : {}) };
+        ? { type: 'movie' as const, q: [releasedAs(w).title, releasedAs(w).year].filter(Boolean).join(' '), imdbId: alias('imdb'), tmdbId: Number(alias('tmdb')) || undefined, limit: 100, ...(categories ? { categories } : {}) }
+        : { type: 'tvsearch' as const, q: releasedAs(w).title, tvdbId: Number(alias('tvdb')) || undefined, tmdbId: Number(alias('tmdb')) || undefined, imdbId: alias('imdb'), season: querySeason, episode: queryEpisode, limit: 100, ...(categories ? { categories } : {}) };
       const found = await idx.search(q);
       for (const r of found) r.indexerId = row.id;
       out.push(...found);
@@ -1031,8 +1036,9 @@ function matches(
 ): boolean {
   // Music releases are "Artist - Album/Song (Year) [Format]": compare title after stripping release decorations.
   if (isMusicKind(w.kind)) return matchesMusicRelease(raw, w.title, w.artist, w.kind as 'album' | 'track');
-  if (![w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
-  if (w.kind === 'movie') return !rel.season && !rel.episodes && (!rel.year || !w.year || Math.abs(rel.year - w.year) <= 1);
+  const { title, year } = releasedAs(w);
+  if (![title, w.title, ...(w.alt_titles ?? [])].some((t) => norm(t) === norm(rel.title))) return false;
+  if (w.kind === 'movie') return !rel.season && !rel.episodes && (!rel.year || !year || Math.abs(rel.year - year) <= 1);
   if (want.season !== undefined) {
     // Translate scene season/episode or absolute numbers to canonical numbering when XEM/manual mappings exist.
     // Once a rule translates an episode, never fall back to raw numbers if the translated pair disagrees with the want.
@@ -3926,7 +3932,7 @@ export async function pushRelease(db: pg.Pool, input: PushReleaseInput, f?: Fetc
   };
 
   const { rows: works } = await db.query<{ id: string; kind: string; title: string; titles: string[]; artist: string | null }>(
-    `select w.id, w.kind, w.title, array[w.title] || ${ALT_TITLES_SQL} as titles, w.metadata->>'artistName' as artist
+    `select w.id, w.kind, w.title, ${TITLES_SQL} as titles, w.metadata->>'artistName' as artist
      from work w
      left join external_id e on e.work_id = w.id and e.provider = 'tmdb' and e.status = 'current'
      left join source_record s on s.provider = 'tmdb' and s.namespace = e.namespace and s.value = e.value
