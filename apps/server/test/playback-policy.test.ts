@@ -9,7 +9,7 @@ import type { FastifyInstance, InjectOptions } from 'fastify';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
-import { applyPolicy, policyOf } from '../src/playback-policy.ts';
+import { applyPolicy, policyOf, UNCOUNTED_MS, uncountedStreamRefusal } from '../src/playback-policy.ts';
 import type { PlaybackDecision } from '../src/playback-decision.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -236,6 +236,48 @@ test('streams at once: a person’s own limit, and an account’s limit across i
   // Rules stored on an account that is later made an admin stop binding its profiles: admins are not limited.
   await call('PATCH', `/api/users/${benId}`, boss, { roles: ['admin'] });
   assert.equal((await call('GET', '/api/me', kid)).json().playback.play, true);
+});
+
+test('a person with a limit on streams cannot keep reading a file with no session playing it', { skip }, async () => {
+  const caraId = await person('cara');
+  const dan = await person('dan');
+  const chief = await login('boss');
+  await call('PATCH', `/api/users/${caraId}`, chief, { playback: { maxStreams: 1 } });
+  const cara = await login('cara');
+  const bytes = async (h: Headers) => { const r = await call('GET', `/api/video/files/${fileId}/stream`, { ...h, range: 'bytes=0-9' }); return [r.statusCode, r.statusCode === 409 ? r.json().code : null]; };
+  const longAgo = Date.now() - UNCOUNTED_MS - 1000;
+  const limited = { id: caraId, roles: ['request'], playback: { maxStreams: 1 } };
+  const film = { id: fileId, workId };
+
+  assert.deepEqual(await bytes(cara), [206, null], 'a player fills its buffer before a session starts');
+  // The same reading, as if it had begun more than the allowed time ago.
+  assert.equal(await uncountedStreamRefusal(db, { ...limited, id: dan }, film, longAgo), undefined);
+  assert.equal(await uncountedStreamRefusal(db, { id: dan, roles: ['request'] }, film), undefined, 'no limit, no need for a session');
+  assert.equal(await uncountedStreamRefusal(db, { ...limited, roles: ['admin'] }, film), undefined, 'admins have no limit');
+  await db.query(`delete from playback_session where user_id = $1`, [caraId]);
+  assert.equal((await uncountedStreamRefusal(db, limited, film, Date.now() + UNCOUNTED_MS + 1000))?.code, 'no-session');
+
+  // The time is the household's and the title's: another profile, or another copy of the film, does not start it again.
+  const copy = { id: (await db.query(`insert into file (work_id, path, size, duration_ms) values ($1, $2, 1000, 10000) returning id`, [workId, join(dir, 'Unmeasured.mp4')])).rows[0].id as string, workId };
+  assert.equal((await uncountedStreamRefusal(db, limited, copy, Date.now() + UNCOUNTED_MS + 2000))?.code, 'no-session');
+  assert.equal((await uncountedStreamRefusal(db, { ...limited, id: dan, parentId: caraId }, film, Date.now() + UNCOUNTED_MS + 3000))?.code, 'no-session');
+  await db.query(`delete from file where id = $1`, [copy.id]);
+
+  // Through the routes: a reading that began long ago, by cookie and by signed address.
+  const eve = await person('eve');
+  await call('PATCH', `/api/users/${eve}`, chief, { playback: { maxStreams: 1 } });
+  const eveCookie = await login('eve');
+  const signed = (await call('POST', `/api/video/files/${fileId}/stream-url`, eveCookie)).json().url as string;
+  await uncountedStreamRefusal(db, { ...limited, id: eve }, film, longAgo);
+  assert.deepEqual(await bytes(eveCookie), [409, 'no-session']);
+  assert.equal((await call('GET', signed, { range: 'bytes=0-9' })).statusCode, 409);
+  assert.equal((await call('HEAD', `/api/video/files/${fileId}/stream`, eveCookie)).statusCode, 200, 'asking about the file sends none of it');
+  const s = await start(eveCookie, 'tv');
+  assert.equal(s.statusCode, 201);
+  assert.deepEqual(await bytes(eveCookie), [206, null], 'with a session playing the file, the bytes flow');
+  assert.equal((await call('GET', signed, { range: 'bytes=0-9' })).statusCode, 206);
+  await call('POST', `/api/playback/sessions/${s.json().id}/stop`, eveCookie);
+  assert.deepEqual(await bytes(eveCookie), [409, 'no-session'], 'and stop when it ends');
 });
 
 test('an invitation carries libraries and playback rules to the account it makes, once', { skip }, async () => {
