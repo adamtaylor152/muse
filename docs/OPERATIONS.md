@@ -133,7 +133,7 @@ Other things that change with 1.0:
   keeps that. Limits do not apply to admins.
 - **Check who can see what.** Everyone already here starts with every library, including people an earlier version
   brought in from Plex, Jellyfin, Emby or a request manager, whatever they were limited to there. Set each person's
-  libraries and tags under Settings, People. Someone given only some libraries can no longer use Requests, Watchlist, Calendar,
+  libraries and tags under Settings, People, or let Move from another app set the libraries from the old server. Someone given only some libraries can no longer use Requests, Watchlist, Calendar,
   Lists, Movie night, History, Stats or Downloads, and has music only with every music library.
 - **What new accounts start with** is under Settings, Sign-in, for people who sign in uninvited or are imported. Someone you
   add by hand, or invite without choosing libraries, starts with every library.

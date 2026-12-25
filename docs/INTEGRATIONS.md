@@ -161,6 +161,8 @@ Settings → Move from another app checks a connected server first and shows wha
 | Ratings and favourites | Plex star ratings of films and shows; Jellyfin and Emby favourites (each counts as 9 out of 10, as in the sync) | That person's rating in MUSE, where they have not rated or cleared the title there |
 | Playlists | Video playlists per person | That person's own MUSE playlist. Once brought in it is left as it is. |
 
+A person new to MUSE also comes with their Jellyfin or Emby blocked and allowed tags. The tag limits of people already in MUSE do not change.
+
 Plex shows a person's playlists and ratings only to that person, so those come in for people who have signed in to MUSE with Plex, and the report gives the number of their playlists, not the names. A Plex rating with a decimal is a score a tool wrote and is left out. A tool that writes whole numbers cannot be told from a person, so look at the numbers in the dry run. This is a one-off the admin asks for: each person's own "bring in my ratings" switch, which is for the lasting sync, does not hold it back.
 
 A smart playlist comes in as what it holds at that moment.
