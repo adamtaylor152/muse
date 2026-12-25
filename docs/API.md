@@ -22,6 +22,14 @@ The machine-readable version is generated from the routes' own validation schema
 
 Until the first account exists MUSE runs open (setup mode); after that every call needs a session or key, except the public paths: `/api/auth/*`, `/api/health`, `/api/webhooks/media` (which checks its own secret).
 
+Three refusals can come from any route, each 403 with a `code`:
+
+| `code` | When | What to do |
+|---|---|---|
+| `needs-https` | A password, PIN, refresh token or pairing code was sent over plain HTTP from the internet: `POST /api/auth/setup`, `/api/auth/login`, `/api/auth/mobile/login`, `/api/auth/mobile/refresh`, `/api/auth/mobile/pair/redeem`, `/api/auth/invite/:token`, `/api/auth/jellyfin`, `/api/auth/jellyfin/quick-connect/check`, `/api/me/password`, `/api/me/jellyfin`, `/api/me/plex-home/:id`, `/api/profiles/:id/switch`, and every change to `/api/users`, `/api/users/:id`, `/api/users/:id/jellyfin-provision`, `/api/profiles`, `/api/profiles/:id`. Not applied from a private address or over Tailscale. | Use the `https://` address. `MUSE_PLAIN_HTTP_SIGN_IN=allow` turns the rule off. |
+| `setup-host` | Setup mode, and the request's `Host` is not a name the home network would use (an address, `localhost`, a name with no dot, a home suffix such as `.local` or `.lan`, `.ts.net`, or the host of `MUSE_PUBLIC_URL` / `MUSE_LAN_URL`). `X-Forwarded-Host`, when a proxy sends it, must be such a name too. `/api/health` is exempt. | Set up from the server's address, or set `MUSE_PUBLIC_URL`. |
+| `cross-site` | A request that is not a `GET`, sent by a browser page on another site (`Sec-Fetch-Site: cross-site` or `same-site`; browsers send it to `https://` addresses and `localhost`), with no `Authorization: Bearer` token or `X-Api-Key`. | Send the API key or token in a header. Apps and scripts, which send no `Sec-Fetch-Site`, are not affected. |
+
 ### Who may call what
 
 - **Reads (`GET`)**: any signed-in user. Some routes return less, or refuse, for non-admins.
