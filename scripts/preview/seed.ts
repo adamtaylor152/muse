@@ -304,7 +304,7 @@ await db.query(`insert into activity (at, kind, work_id, message) values
   (now() - interval '3 days', 'failed', $1, 'Big.Buck.Bunny.2008.1080p.WEBRip.x265-PIXELFOX failed (the files were incomplete). Trying another release.'),
   (now() - interval '1 day', 'failed', $1, 'Big.Buck.Bunny.2008.2160p.BluRay.x265.10bit.HDR10-KESTREL failed (stalled with no peers). Trying another release.')`, [bunny]);
 await raise(db, { kind: 'import-failed', workId: laundromat, title: 'Couldn’t import Cosmos Laundromat', detail: 'The download finished, but the only video file in it is 48 MB: it looks like a sample, not the film.', actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: 'preview:import' });
-await raise(db, { kind: 'disk-space', tone: 'info', title: 'Your Movies folder is getting full', detail: '212 GB free of 4 TB. MUSE keeps downloading until 20 GB is left.', actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: 'preview:disk' });
+await raise(db, { kind: 'disk-space', tone: 'info', title: 'Your Movies folder is getting full', detail: '212 GB free of 4 TB. Muse 360 keeps downloading until 20 GB is left.', actions: [{ label: 'Dismiss', action: 'dismiss' }], dedupeKey: 'preview:disk' });
 
 // ---------- Watching: a year of plays, people with faces, a few things part-watched ----------
 // ponytail: made-up viewing, written as the moments live recording keeps (a start and a stop per sitting).

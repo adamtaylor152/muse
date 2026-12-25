@@ -631,10 +631,9 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                 data.files.length > 0 ? (
                   <ul className="hub-files">
                     {data.upgradeStatus && (
-                      <li className="hub-file" style={{ padding: '0.6rem 0.85rem', background: 'var(--surface-2)', borderRadius: 'var(--radius)' }}>
-                        <span className={data.upgradeStatus.wanted ? 's-wanted' : 's-available'}>
-                          {data.upgradeStatus.wanted ? `Upgrade watching: ${data.upgradeStatus.summary}` : `Quality goal reached — ${data.upgradeStatus.summary}`}
-                        </span>
+                      <li className="hub-file hub-goal">
+                        <span className={`status-pill ${data.upgradeStatus.wanted ? 's-wanted' : 's-available'}`}>{data.upgradeStatus.wanted ? 'Looking for a better copy' : 'Quality goal reached'}</span>
+                        <span className="muted">{data.upgradeStatus.summary}</span>
                       </li>
                     )}
                     {data.files.map((f) => (

@@ -14,11 +14,11 @@
 .col-tabs a[aria-current='page'] { color: var(--text); box-shadow: inset 0 -2px 0 var(--text); }
 
 /* A collection's artwork is its own titles: four posters in a strip, in order. */
-.col-rows .row { padding: 10px 18px 10px 10px; }
+.col-rows .row { padding: 10px 0; }
 .col-thumbs { display: grid; grid-template-columns: repeat(4, 38px); gap: 2px; flex-shrink: 0; height: 57px; border-radius: 6px; overflow: hidden; background: var(--surface-2); }
 .col-thumbs img { width: 38px; height: 57px; object-fit: cover; }
 .col-thumbs-none { grid-column: 1 / -1; display: grid; place-items: center; font-size: 20px; font-weight: 700; color: var(--muted); }
-.col-rows .row-title { font-size: 16px; }
+.col-rows .row-title { font-size: 15px; }
 
 .col-new { max-width: 640px; }
 .col-edit { display: grid; gap: 24px; max-width: 1000px; }
