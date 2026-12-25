@@ -74,7 +74,7 @@ These may change what you are used to:
   `MUSE_PLAIN_HTTP_SIGN_IN=allow` turns the check off.
 - Until the first account exists, the server answers only to local names and addresses.
 - Someone with a limit on streams at once can no longer get round it with an app that does not report what it plays.
-- Playback rules also apply to starting a speaker from a Jam or a room preset.
+- Playback rules also apply to radio stations passed on by Muse 360, and to starting music from a Jam or a room preset.
 - A change to the server sent from another website's page is refused.
 - Only an admin sets the address behind the server's local HTTPS name. On a new server, others use plain HTTP at home until
   an admin has opened Muse 360 once at its home address.
