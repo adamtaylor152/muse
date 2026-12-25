@@ -11,7 +11,7 @@ import { canDo, useMe } from './auth.tsx';
 import { currentQueue, placeOf, playLink, queueLabel, QueueSection, setQueue, useQueue, useQueueEndsWithPlayer } from './play-queue.tsx';
 import { airplay, castTo, chromecastOffered, loadCastSender, RECEIVER_PROFILE, type CastLink, type Remote } from './player-cast.ts';
 import { browserProfile } from './player-profile.ts';
-import { playHls, type StreamError } from './player-stream.ts';
+import { playHls, type StreamError, playsHlsItself } from './player-stream.ts';
 
 type Target = {
   workId: string; kind: 'movie' | 'series'; title: string; year: number | null;
@@ -421,6 +421,8 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
     // The reason is drawn on the page: come out of picture-in-picture and full screen, where it would not be seen.
     if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => {});
     if (fullElement()) void (document.exitFullscreen ? document.exitFullscreen().catch(() => {}) : (document as OldDocument).webkitExitFullscreen?.());
+    const v = video.current as OldVideo | null;
+    if (v?.webkitDisplayingFullscreen) v.webkitExitFullscreen?.(); // an iPhone's own full screen
   }, []);
   const begin = useCallback(() => {
     const v = video.current;
@@ -1039,7 +1041,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
           const cannot = () => setFailed({ heading: 'This browser could not play this file', line: error?.message || 'The browser reported a playback error.', note: 'The file looked playable but the browser gave up on it. It may be damaged, or use a variant of its format this browser does not handle.', again: true });
           // A file that was playing and then could not be fetched is the connection's doing, not the file's. (A browser
           // reports a fetch that fails at the start as a file it cannot play, so after the first load that counts too.)
-          if (error?.code === MediaError.MEDIA_ERR_NETWORK || (error?.code !== MediaError.MEDIA_ERR_DECODE && (loads.current > 0 || retries.current > 0))) recover(lost('The connection to Muse was lost.'));
+          if (error?.code === MediaError.MEDIA_ERR_NETWORK || (error?.code !== MediaError.MEDIA_ERR_DECODE && (loads.current > 0 || retries.current > 0 || !direct))) recover(lost('The connection to Muse was lost.'));
           else cannot();
         }}
       >
@@ -1155,10 +1157,11 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
               <i>{quality === null && I.check}</i><span>{limited ? 'Best your account allows' : 'Original'}</span>
               <small>{[decision.videoHeight && `${decision.videoHeight}p`, decision.bitrateKbps && mbps(decision.bitrateKbps)].filter(Boolean).join(' · ')}</small>
             </button>
-            <button type="button" role="radio" aria-checked={quality === 'auto'} onClick={() => setQuality('auto')}>
+            {/* Safari plays the stream itself and does not say how fast it arrives, so there is nothing to choose by. */}
+            {(quality === 'auto' || !playsHlsItself()) && <button type="button" role="radio" aria-checked={quality === 'auto'} onClick={() => setQuality('auto')}>
               <i>{quality === 'auto' && I.check}</i><span>Automatic</span>
               <small>{quality === 'auto' ? (autoKbps ? `Now ${mbps(autoKbps)}` : direct ? 'Playing the file as it is' : 'Now the best there is') : 'Lowers a converted stream on a slow connection'}</small>
-            </button>
+            </button>}
             {steps.map(([kbps, height]) => (
               <button key={kbps} type="button" role="radio" aria-checked={quality === kbps} onClick={() => setQuality(kbps)}>
                 <i>{quality === kbps && I.check}</i><span>{mbps(kbps)}</span><small>{heightOf(height)}</small>

@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { hashPassword } from '../apps/server/src/auth.ts';
+import { hashPassword, hashToken } from '../apps/server/src/auth.ts';
 import { resolveBin } from '../apps/server/src/bins.ts';
 import { pgsTrack } from '../scripts/preview/pgs.ts';
 
@@ -15,7 +15,7 @@ test.describe.configure({ mode: 'serial' });
 
 let username = 'e2e_viewer'; // one for each browser the file is run in: they share the database
 const password = `e2e-player-${crypto.randomUUID()}`; // throwaway account in a throwaway database
-let session: Awaited<ReturnType<BrowserContext['cookies']>> | undefined;
+let session: Parameters<BrowserContext['addCookies']>[0];
 let dir: string;
 let film: string;
 let show: string;
@@ -27,7 +27,6 @@ let showFirst: string;
 
 test.beforeAll(async ({ browserName }) => {
   if (browserName !== 'chromium') username = `e2e_viewer_${browserName}`;
-  session = undefined;
   dir = await mkdtemp(join(tmpdir(), 'muse-e2e-player-'));
   const ffmpeg = resolveBin('ffmpeg');
   const pattern = ['-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=12:duration=30'];
@@ -60,7 +59,11 @@ test.beforeAll(async ({ browserName }) => {
   const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
   await db.connect();
   // Already onboarded: the other specs leave a Plex server behind, and the welcome dialog for it would sit over the player.
-  await db.query(`insert into app_user (username, password_hash, roles, onboarded_at) values ($1, $2, '{request}', now())`, [username, await hashPassword(password)]);
+  const { rows: [me] } = await db.query(`insert into app_user (username, password_hash, roles, onboarded_at) values ($1, $2, '{request}', now()) returning id`, [username, await hashPassword(password)]);
+  // Signed in by a row in the database, not the sign-in page: sign-ins are limited per address, and the other specs use them up.
+  const token = crypto.randomUUID();
+  await db.query(`insert into session (token, user_id, expires_at) values ($1, $2, now() + interval '1 day')`, [hashToken(token), me.id]);
+  session = [{ name: 'muse_session', value: token, url: 'http://127.0.0.1:4100' }];
   const work = async (kind: string, title: string) => (await db.query(`insert into work (kind, title, year, added_at) values ($1, $2, 2024, now()) returning id`, [kind, title])).rows[0].id as string;
   const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
   film = await work('movie', 'Test Pattern');
@@ -87,13 +90,9 @@ test.beforeAll(async ({ browserName }) => {
 });
 test.afterAll(async () => rm(dir, { recursive: true, force: true }));
 
-// One sign-in for the whole file: sign-ins are limited per address, and the other specs need theirs.
-async function signIn(page: Page) {
-  if (session) return page.context().addCookies(session);
-  const res = await page.request.post('/api/auth/login', { data: { username, password } });
-  expect(res.ok(), `login failed with ${res.status()}`).toBeTruthy();
-  session = await page.context().cookies();
-}
+const signIn = (page: Page) => page.context().addCookies(session);
+/** Safari's own ways: it has AirPlay, plays HLS itself and is never sent hls.js. (WebKit has them on a Mac; its Linux build may not.) */
+const safari = (page: Page) => page.evaluate(() => 'WebKitPlaybackTargetAvailabilityEvent' in window);
 async function open(page: Page, path: string) {
   await signIn(page);
   await page.goto(`/#/play/${path}`);
@@ -264,6 +263,8 @@ test('subtitle tracks switch and can be moved in time, and the choice carries to
   await menu.getByRole('group', { name: 'Subtitle timing' }).getByRole('button', { name: 'Reset' }).click();
   await expect(timing).toContainText('In time');
   await expect(page.locator('.pl-cues')).toBeEmpty(); // 4.5 is between the first line and the second
+  await video(page).evaluate((v: HTMLVideoElement) => { v.currentTime = 3; });
+  await expect(page.locator('.pl-cues')).toContainText('Línea en español 1'); // back where the file has it
   await video(page).evaluate((v: HTMLVideoElement) => { v.currentTime = 3; void v.play(); });
   await menu.getByRole('radio', { name: /English.*In the video/ }).click();
   await expect(page.locator('.pl-cues')).toContainText('English line');
@@ -296,13 +297,15 @@ test('subtitle tracks switch and can be moved in time, and the choice carries to
 });
 
 test('a file the browser cannot play says why instead of failing', async ({ page, browserName }) => {
+  // As on a plain http address, where Chromium does not give its brand list: it must still not be taken for Safari.
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'userAgentData', { value: undefined, configurable: true }));
   await open(page, surround);
   if (await converts(page)) {
     // Dolby Digital sound, which the browser cannot play: Muse converts it as it plays, and seeking and the place hold.
     await playing(page);
     // Through hls.js, except in WebKit, which is handed the stream itself (as Safari is) and never fetches hls.js.
-    expect(await video(page).evaluate((v: HTMLVideoElement) => v.currentSrc)).toMatch(browserName === 'webkit' ? /index\.m3u8/ : /^blob:/);
-    expect(await page.evaluate(() => performance.getEntriesByType('resource').some((r) => /hls/i.test(r.name) && r.name.endsWith('.js')))).toBe(browserName !== 'webkit');
+    expect(await video(page).evaluate((v: HTMLVideoElement) => v.currentSrc)).toMatch((await safari(page)) ? /index\.m3u8/ : /^blob:/);
+    expect(await page.evaluate(() => performance.getEntriesByType('resource').some((r) => /hls/i.test(r.name) && r.name.endsWith('.js')))).toBe(!(await safari(page)));
     await page.keyboard.press('5');
     await expect.poll(() => time(page)).toBeGreaterThan(14.5);
     await playing(page);
@@ -556,7 +559,7 @@ const fakeCastSender = `
   window.__onGCastApiAvailable(true);
 `;
 
-test('casting: Google’s script loads only when the cast menu is opened, and the device is handed a link that plays with no sign-in', async ({ page, playwright, browserName }) => {
+test('casting: Google’s script loads only when the cast menu is opened, and the device is handed a link that plays with no sign-in', async ({ page, playwright }) => {
   let asked = 0;
   await page.route('https://www.gstatic.com/**', (route) => { asked++; return route.fulfill({ contentType: 'text/javascript', body: fakeCastSender }); });
   await page.addInitScript(() => { (window as unknown as { chrome?: object }).chrome ??= {}; });
@@ -567,7 +570,7 @@ test('casting: Google’s script loads only when the cast menu is opened, and th
   expect(asked).toBe(0);
   await page.getByRole('button', { name: 'Play on another screen' }).click();
   const menu = page.getByRole('dialog', { name: 'Play on another screen' });
-  if (browserName === 'webkit') {
+  if (await safari(page)) {
     // As Safari: AirPlay is the browser's own, so it is what is offered, and Google's script is never fetched.
     await expect(menu.getByRole('button', { name: 'AirPlay' })).toBeEnabled();
     await expect(menu.getByRole('button', { name: 'Chromecast' })).toHaveCount(0);
@@ -747,9 +750,10 @@ test.describe('when the stream breaks off', () => {
   });
 
   test('a converted stream that dies part way is started again where it stopped', async ({ page }) => {
-    test.setTimeout(180_000); // it plays what it has, waits for the stream to give up on the next piece, and starts another
+    test.setTimeout(240_000); // it plays what it has, waits for the stream to give up on the next piece, and starts another
     await signIn(page);
     await page.goto('/');
+    if (await safari(page)) expect(await converts(page)).toBe(true); // never skipped where Safari's own way is what is tested
     test.skip(!(await converts(page)), 'this browser plays nothing Muse converts to');
     // The first two pieces arrive and every later one fails, as when the converter dies under the stream.
     let dead = true; // (the first two: Safari wants a second piece in hand before it starts, and a browser may ask for one twice)
@@ -762,7 +766,7 @@ test.describe('when the stream breaks off', () => {
     page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') seen.push(`console ${m.text().slice(0, 200)}`); });
     await page.goto(`/#/play/${surround}`);
     await playing(page);
-    await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 90_000 }).catch(async (e: Error) => {
+    await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 120_000 }).catch(async (e: Error) => {
       // What the page was doing instead, for the log of a run that cannot be watched.
       const v = await video(page).evaluate((el: HTMLVideoElement) => `t=${el.currentTime} ready=${el.readyState} paused=${el.paused} ended=${el.ended} dur=${el.duration} buffered=${el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0}`).catch((x: Error) => x.message);
       throw new Error(`${e.message.split('\n')[0]} | the page said: ${(await page.locator('body').innerText()).replace(/\s+/g, ' ').slice(0, 400)} | video ${v} | starts ${starts.join(',')} | ${seen.join(' ; ')}`);

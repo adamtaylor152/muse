@@ -1,14 +1,16 @@
 // Playing a stream Muse converts while it plays (HLS, from /api/video/transcodes). hls.js is loaded only here, so a
 // file that direct plays never downloads it.
 
-/** Whether this browser plays an HLS stream given to a <video> as its source, and is not Chromium. */
-export function playsHlsItself(video: HTMLVideoElement): boolean {
-  const chromium = Boolean((navigator as { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.some((b) => b.brand === 'Chromium'));
-  return !chromium && video.canPlayType('application/vnd.apple.mpegurl') !== '';
-}
+import { airplay } from './player-cast.ts';
 
-/** How long a stream the browser plays itself may go with nothing arriving. A piece not made yet is made on request, so this is not short. */
-const STALLED_MS = 40_000;
+/**
+ * Whether this is Safari, which plays an HLS stream given to a <video> as its source. Known by AirPlay, which only
+ * Safari has: Chromium has begun to say it plays HLS too, and cannot be told from its brand list on a plain http address.
+ */
+export const playsHlsItself = () => airplay.offered() && document.createElement('video').canPlayType('application/vnd.apple.mpegurl') !== '';
+
+/** How long a stream the browser plays itself may go with nothing arriving. The server holds a request for a piece not made yet for up to 60 seconds, so this is longer. */
+const STALLED_MS = 70_000;
 
 export type StreamError = { status?: number; message: string };
 
@@ -20,7 +22,6 @@ export type StreamError = { status?: number; message: string };
  */
 export async function playHls(video: HTMLVideoElement, url: string, startSec: number, wanted: () => boolean, onError: (e: StreamError) => void, onSpeed?: (kbps: number) => void): Promise<() => void> {
   // Safari plays HLS itself, on a Mac as on an iPhone, and reports its own errors: hls.js is not fetched there at all.
-  // (Chromium has begun to answer yes to this too; it keeps hls.js, which is what is tested there.)
   const itself = () => {
     const seek = () => { if (startSec > 0 && Math.abs(video.currentTime - startSec) > 1) video.currentTime = startSec; };
     video.addEventListener('loadedmetadata', seek, { once: true });
@@ -38,7 +39,7 @@ export async function playHls(video: HTMLVideoElement, url: string, startSec: nu
     }, 1000);
     return () => { clearInterval(watch); video.removeEventListener('loadedmetadata', seek); video.removeAttribute('src'); video.load(); };
   };
-  if (playsHlsItself(video)) return itself();
+  if (playsHlsItself()) return itself();
   const { default: Hls } = await import('hls.js');
   if (!wanted()) return () => {};
   if (!Hls.isSupported()) return itself();
