@@ -97,10 +97,11 @@ async function libraries(ctx: Ctx): Promise<Line[]> {
 async function people({ db, fetch: f, row, apply, jf, withAccess }: Ctx): Promise<Line[]> {
   // Someone new starts with no library when theirs are set next, so a failure in between leaves them with too few, never
   // too many. Where an admin chose what new accounts start with, that choice stands.
-  const match = withAccess && ((await getSetting<{ libraryIds?: unknown }>(db, SIGN_IN_DEFAULTS))?.libraryIds ?? null) === null;
+  const free = ((await getSetting<{ libraryIds?: unknown }>(db, SIGN_IN_DEFAULTS))?.libraryIds ?? null) === null;
+  const match = withAccess && free;
   const done = row.kind === 'plex' ? await importPlexPeople(db, f ?? fetch, !apply, match) : await importJellyfinPeople(db, f ?? fetch, { dryRun: !apply, serverId: row.id, client: jf });
   if (!done) return [{ action: 'skip', text: 'Sign in to Plex under Plex and Jellyfin first: Muse 360 reads who the server is shared with from the owner’s Plex account.' }];
-  if (apply && match) await markAccess(db, Object.fromEntries(done.people.filter((p) => p.id && (row.kind === 'plex' || p.limited)).map((p) => [p.id!, WAITING])));
+  if (apply && free) await markAccess(db, Object.fromEntries(done.people.filter((p) => p.id && (row.kind === 'plex' ? match : p.limited)).map((p) => [p.id!, WAITING])));
   const on = KIND_NAME[row.kind];
   return done.people.map((p): Line => p.action === 'add' ? { action: 'add', text: `${p.name}: a new person in Muse 360, linked to their ${on} account. ${p.limited
     ? `${on} limited which libraries they saw, so they start with none here${match ? ' until library access, below, sets the same ones' : ': choose theirs under People'}.`
@@ -150,15 +151,20 @@ async function access(ctx: Ctx): Promise<Line[]> {
     libs = listed.map((l) => l.lib);
     for (const u of await jf.users()) {
       const may = new Set((u.enabledFolders ?? []).map(same));
+      const open = listed.filter((l) => l.ids.some((x) => may.has(x))).map((l) => l.lib);
       shares.set(u.id, u.excludesFolders ? { unknown: `${on} keeps some folders inside its libraries from them, which Muse 360 cannot copy` }
-        : u.isAdmin || u.enableAllFolders !== false ? 'all' : new Set(listed.filter((l) => l.ids.some((x) => may.has(x))).map((l) => l.lib)));
+        : u.isAdmin || u.enableAllFolders !== false ? 'all'
+          : may.size && !open.length ? { unknown: `${on} limits them to libraries it does not list` } : new Set(open));
     }
   }
+  // While it starts up a server can answer with no libraries at all, and then nothing it says about them means anything.
+  if (!libs.length) return [{ action: 'skip', text: `${row.name} lists no libraries right now, so nobody’s access is changed.` }];
   const { rows: libraries } = await db.query<{ id: string; name: string; kind: string; paths: string[] }>(
     `select l.id, l.name, l.kind, array_agg(r.path) as paths from library l join root_folder r on r.library_id = l.id group by l.id order by l.name`);
   const column = row.kind === 'plex' ? 'plex_id' : 'jellyfin_id';
-  const { rows: people } = await db.query<{ id: string; username: string; account: string; mode: string }>(
-    `select id, username, ${column} as account, library_access as mode from app_user where ${column} is not null and not 'admin' = any (roles) order by username`);
+  const { rows: people } = await db.query<{ id: string; username: string; account: string; mode: string; n: number }>(
+    `select id, username, ${column} as account, library_access as mode, (select count(*) from user_library l where l.user_id = app_user.id)::int as n
+       from app_user where ${column} is not null and not 'admin' = any (roles) order by username`);
   const lines: Line[] = [];
   if (!apply) lines.push({ action: 'note', text: 'People and libraries this run adds are not counted here yet.' });
   if (row.kind === 'plex' && people.length) lines.push({ action: 'note', text: 'If a Plex share is also narrowed by label, that does not come over: set it by tag under People.' });
@@ -169,7 +175,7 @@ async function access(ctx: Ctx): Promise<Line[]> {
     const now = u.mode === 'all' ? 'They see every library here' : waiting ? 'They see none here yet: choose theirs under People' : 'They see the libraries chosen for them here';
     const share = shares.get(u.account);
     if (mark && !waiting) { lines.push({ action: 'keep', text: `${u.username}: set by moving in before. It is left as it is.` }); continue; }
-    if (u.mode !== 'all' && !waiting) { lines.push({ action: 'keep', text: `${u.username}: what they see was chosen in Muse 360. It is left as it is.` }); continue; }
+    if (u.mode !== 'all' && !waiting) { lines.push({ action: 'keep', text: u.n ? `${u.username}: what they see was chosen in Muse 360. It is left as it is.` : `${u.username}: sees no library in Muse 360, and that is left as it is, as it may have been chosen. Set theirs under People.` }); continue; }
     if (!share) { lines.push({ action: 'skip', text: `${u.username}: ${row.name} lists nothing shared with them, so nothing is changed. ${now}.` }); continue; }
     if (typeof share === 'object' && 'unknown' in share) { lines.push({ action: 'skip', text: `${u.username}: ${share.unknown}. ${now}.` }); continue; }
     if (share === 'all' && u.mode === 'all') { lines.push({ action: 'keep', text: `${u.username}: sees every library, as on ${row.name}.` }); continue; }
@@ -178,11 +184,15 @@ async function access(ctx: Ctx): Promise<Line[]> {
     const may = libraries.filter((l) => l.paths.every((p) => theirs.some((x) => x.kind === l.kind && x.folders.includes(p)) && !others.some((x) => x.folders.includes(p))));
     const part = libraries.filter((l) => !may.includes(l) && l.paths.some((p) => theirs.some((x) => x.folders.includes(p))));
     const names = theirs.map((l) => l.name).join(', ');
+    const missing = theirs.filter((x) => !x.folders.some((p) => may.some((l) => l.paths.includes(p))));
     const left = part.length ? ` ${part.map((l) => l.name).join(', ')} ${part.length === 1 ? 'is' : 'are'} left out, as ${part.length === 1 ? 'it also holds' : 'they also hold'} what is not shared with them.` : '';
     // Nothing of theirs is here, most likely for want of a folder mapping: that can be put right, so it is not settled now.
-    if (share !== 'all' && theirs.length && !may.length) { lines.push({ action: 'skip', text: `${u.username}: ${row.name} shares ${names} with them, but no library here matches.${left} ${now}.` }); continue; }
-    lines.push({ action: 'update', text: share === 'all' ? `${u.username}: sees every library, as on ${row.name}.`
-      : theirs.length ? `${u.username}: ${row.name} shares ${names} with them. Here they see only ${may.map((l) => l.name).join(', ')}${waiting ? '' : ', instead of every library'}.${left}`
+    if (theirs.length && !may.length) { lines.push({ action: 'skip', text: `${u.username}: ${row.name} shares ${names} with them, but no library here matches.${left} ${now}${apply ? '' : ', until this run adds one that does: then they see only that'}.` }); continue; }
+    // Every library there is every library here only when Muse has none from anywhere else.
+    const every = share === 'all' && may.length === libraries.length;
+    lines.push({ action: 'update', text: every ? `${u.username}: sees every library, as on ${row.name}.`
+      : theirs.length ? `${u.username}: ${row.name} shares ${names} with them. Here they see only ${may.map((l) => l.name).join(', ')}${waiting ? '' : ', instead of every library'}.${left}${
+        missing.length ? ` Nothing here matches ${missing.map((l) => l.name).join(', ')}: add ${missing.length === 1 ? 'it' : 'them'} for this person under People.` : ''}`
         : `${u.username}: ${row.name} shares no library with them, so they see none here${waiting ? '' : ', instead of every one'}.` });
     if (!apply) continue;
     const c = await db.connect();
@@ -191,7 +201,7 @@ async function access(ctx: Ctx): Promise<Line[]> {
       // An admin may have changed it while the server was being read.
       const { rows: [still] } = await c.query<{ mode: string; n: number }>(`select library_access as mode, (select count(*) from user_library l where l.user_id = u.id)::int as n from app_user u where id = $1 for update`, [u.id]);
       if (still?.mode !== u.mode || (waiting && still.n)) throw new Error('it was just changed in Muse 360');
-      const saved = await setLibraryAccess(c, u.id, share === 'all' ? 'all' : 'selected', may.map((l) => l.id));
+      const saved = await setLibraryAccess(c, u.id, every ? 'all' : 'selected', may.map((l) => l.id));
       if (saved !== 'ok') throw new Error(saved);
       await markAccess(c, { [u.id]: row.id });
       await c.query('commit');

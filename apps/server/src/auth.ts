@@ -519,6 +519,8 @@ export async function setLibraryAccess(c: Q, userId: string, mode: 'all' | 'sele
   if (access === 'selected' && (rolesAfter ?? u.roles).includes('admin')) return 'Admins always see every library';
   await c.query(`update app_user set library_access = $2 where id = $1`, [userId, access]);
   await c.query(`delete from user_library where user_id = $1`, [userId]);
+  // Someone moving in had still to set (migration.ts) is settled by this: a later run leaves what was chosen here.
+  await c.query(`update setting set value = value - $1::text where key = 'migration.access' and value->>$1 = 'waiting'`, [userId]);
   if (access === 'selected' && libraryIds!.length) {
     const r = await c.query(`insert into user_library (user_id, library_id) select $1, id from library where id = any ($2::uuid[])`, [userId, libraryIds]);
     if (r.rowCount !== libraryIds!.length) return 'One of those libraries does not exist';
