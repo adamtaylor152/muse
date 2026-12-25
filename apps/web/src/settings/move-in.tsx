@@ -1,5 +1,5 @@
 // Settings → Move from another app: bringing a connected Plex, Jellyfin or Emby server's libraries, people, watched
-// state, collections and playlists into Muse. It always checks first and shows what would change; nothing is written
+// state, ratings, collections and playlists into Muse. It always checks first and shows what would change; nothing is written
 // until "Bring it in", and the other server is only ever read (apps/server/src/migration.ts).
 import { useEffect, useState } from 'react';
 import { api, useApi } from '../api.ts';
@@ -53,7 +53,7 @@ export function MoveFromServer() {
   if (!sources) return error ? <Panel title={title}><LoadError what="your media servers" error={error} retry={reload} /></Panel> : null;
   const chosen = report?.parts.filter((p) => !off.has(p.key)) ?? [];
   return (
-    <Panel title={title} lede="Brings a connected server’s libraries, people, what they watched, collections and playlists into Muse 360. Muse 360 only reads the other server: nothing on it is added, changed or removed, and it keeps working as before.">
+    <Panel title={title} lede="Brings a connected server’s libraries, people and what each may see, what they watched and rated, collections and playlists into Muse 360. Muse 360 only reads the other server: nothing on it is added, changed or removed, and it keeps working as before.">
       {!source ? <Empty action={<a className="pill pill-glass pill-sm" href="#/settings?s=servers">Plex and Jellyfin</a>}>Connect the server you are moving from first.</Empty> : (
         <div className="move-in">
           <div className="move-in-start">

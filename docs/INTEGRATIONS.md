@@ -149,17 +149,21 @@ The API hides indexer and client secrets; reading the database or a backup fills
 
 ### From a connected Plex, Jellyfin or Emby server (`apps/server/src/migration.ts`)
 
-Settings → Move from another app checks a connected server first and shows what would change, then brings in the parts the admin ticks. It uses only the reads the media server clients already had: nothing is added, changed or removed on the other server. (A Jellyfin or Emby server connected with a username and password is signed in to once per pass, as for every sync; with an API key every request is a GET.)
+Settings → Move from another app checks a connected server first and shows what would change, then brings in the parts the admin ticks. It only reads: nothing is added, changed or removed on the other server. (A Jellyfin or Emby server connected with a username and password is signed in to once per pass, as for every sync; with an API key every request is a GET.)
 
 | Part | Reads | Becomes in MUSE |
 |---|---|---|
 | Libraries and folders | Plex library sections and their locations; Jellyfin and Emby virtual folders | A library of the same name and kind with the folders MUSE can read. A folder the server sees under another path needs a folder mapping first. |
 | People | Plex: the people the owner's account shares with and Home users. Jellyfin and Emby: the server's users | A MUSE person linked to that account, or a link on the person who is already there (same email for Plex, same username for Jellyfin and Emby) |
+| Library access | Plex shares; the libraries each Jellyfin or Emby user may open | The libraries that person may see in MUSE, set once, for people who are new or still see every library. A MUSE library counts only when every folder in it is shared with them and is in no library that is not. What an admin chose in MUSE, and admins, are left alone. Someone who was given every library on purpose cannot be told from someone who has the default, so the dry run names everyone it would limit, or would once it has added the libraries they share. Someone new whom Jellyfin or Emby does not limit starts with every MUSE library. Someone who may see everything there is given every MUSE library, later ones too, only when all of them come from that server; otherwise just the ones that match. Plex label filters and folders Emby leaves out of a library do not come over. |
 | Watched and resume points | Play history; Jellyfin and Emby played and resume state | Plays in MUSE's history, watched marks and resume points for linked people |
 | Collections | Plex collections per section; Jellyfin and Emby box sets | A MUSE collection holding the titles MUSE has matched. Once brought in it is left as it is. |
-| Playlists | Jellyfin and Emby playlists per person | That person's own MUSE playlist. Plex playlists are not read. |
+| Ratings and favourites | Plex star ratings of films and shows; Jellyfin and Emby favourites (each counts as 9 out of 10, as in the sync) | That person's rating in MUSE, where they have not rated or cleared the title there |
+| Playlists | Video playlists per person | That person's own MUSE playlist. Once brought in it is left as it is. |
 
-Not brought in: which libraries each person may see on the other server, ratings and favourites, and Plex playlists.
+Plex shows a person's playlists and ratings only to that person, so those come in for people who have signed in to MUSE with Plex, and the report gives the number of their playlists, not the names. A Plex rating with a decimal is a score a tool wrote and is left out. A tool that writes whole numbers cannot be told from a person, so look at the numbers in the dry run. This is a one-off the admin asks for: each person's own "bring in my ratings" switch, which is for the lasting sync, does not hold it back.
+
+A smart playlist comes in as what it holds at that moment.
 
 ## Sign-in providers
 
