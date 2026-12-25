@@ -6,10 +6,11 @@ import type pg from 'pg';
 import { can, PRINTABLE } from './auth.ts';
 import { withinAllowed } from './library.ts';
 import { enqueue, logActivity } from './jobs.ts';
+import { everyServerHeard, syncServerStreamThrottle } from './acquire.ts';
 import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, lookAgain, refreshPlaysSoon, type PlaybackPolicy } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
-import { HOURS_OVER, hasStreamLimit, onServers, streamLimitRefusal, streamsOnServers, withinHours } from './playback-policy.ts';
+import { HOURS_OVER, hasStreamLimit, isRemote, onServers, streamLimitRefusal, streamsOnServers, withinHours } from './playback-policy.ts';
 import type { Transcoder } from './transcode.ts';
 import { tellClients, type ClientEvent, type SessionEndReason } from './client-events.ts';
 
@@ -43,6 +44,28 @@ export const endPlaybackOnDevice = (db: pg.Pool, userId: string, deviceId: strin
 export const STALE_AFTER_SEC = 180;
 /** While nothing changes, a session still writes a play_event this often, so Now Playing and watch time stay current. */
 const EVENT_EVERY_SEC = 30;
+
+/**
+ * Has the worker look at once at what is playing, rather than at its next minute, so downloads slow down as a stream
+ * starts. No dedupe key: a job already running has read the sessions, and would swallow a change that comes after.
+ */
+const streamsChanged = (db: pg.Pool | pg.PoolClient) => enqueue(db as pg.Pool, 'reap-playback', {}, { priority: 10 });
+
+let throttling: Promise<unknown> = Promise.resolve();
+/**
+ * What Muse plays itself, counted with the Plex and Jellyfin streams for "slow down downloads while someone is streaming".
+ * One at a time, so an older reading never lands after a newer one. A failure is only logged: ending stale sessions, in
+ * the same job, must not wait for a download client.
+ */
+export function throttleForStreams(db: pg.Pool, f?: typeof fetch): Promise<unknown> {
+  return (throttling = throttling.then(async () => {
+    const { rows } = await db.query<{ state: string; local: boolean }>(
+      `select state, coalesce(player->'local' <> 'false', true) as local from playback_session where stopped_at is null`);
+    // Just started: a server not heard from yet may have someone watching, so nothing is lifted on Muse's word alone.
+    if (process.uptime() < 120 && !rows.length && !(await everyServerHeard(db))) return;
+    await syncServerStreamThrottle(db, 'muse', rows, f);
+  }).catch((e: Error) => console.error(`could not set the download speed for streaming: ${e.message}`)));
+}
 
 /** Most sessions one person may have open at once (several devices, not a runaway client). */
 export const MAX_OPEN_SESSIONS = 10;
@@ -122,6 +145,7 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
   if (session.state === 'stopped') {
     tellClients({ type: 'session.ended', userId: session.userId, sessionId: session.id, reason: session.endMessage ? 'ended-by-admin' : 'stopped', message: session.endMessage });
     await refreshPlaysSoon(db);
+    await streamsChanged(db);
   }
   return session;
 }
@@ -144,7 +168,7 @@ async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unk
     const e: ClientEvent = { type: 'session.ended', userId: s.userId, sessionId: s.id, reason: code, message: reason ?? null };
     if (held) held.push(e); else tellClients(e);
   }
-  if (rowCount) await refreshPlaysSoon(db as pg.Pool); // only queries; inside a transaction it is queued with it
+  if (rowCount) { await refreshPlaysSoon(db as pg.Pool); await streamsChanged(db); } // only queries; inside a transaction they are queued with it
   return rowCount ?? 0;
 }
 
@@ -264,7 +288,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     const d = b.device ?? (req.mobileDeviceId ? (await db.query<NonNullable<StartBody['device']>>(
       `select id::text, device_name as name, platform, app_version as version from mobile_device where id = $1`, [req.mobileDeviceId])).rows[0] : undefined) ?? {};
     const deviceId = d.id || undefined; // an empty id is no id
-    const player = { id: deviceId, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip };
+    const player = { id: deviceId, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip, local: !isRemote(req) };
     // Counting, replacing the player's earlier session and adding the new one happen under one lock per household,
     // so two starts in the same instant cannot both slip under a limit on streams at once.
     const policy = await getPlaybackPolicy(db);
@@ -302,6 +326,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
         [req.user.id, b.fileId, file.workId, file.unitId, b.state ?? 'playing', b.positionMs ?? 0, duration, stream ? recorded(stream).decision : b.decision ?? 'direct play',
           b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player), stream ? stream.reasons : []],
       ));
+      await streamsChanged(c);
       await c.query('commit');
       ended.forEach(tellClients);
       if (s) tellClients({ type: 'session.started', userId: s.userId, sessionId: s.id });

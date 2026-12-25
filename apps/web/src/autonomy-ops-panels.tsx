@@ -169,7 +169,7 @@ export function BacklogHunterPanel() {
               />
               <SettingSwitch
                 label="Wait during remote streams"
-                hint="Holds off while someone is watching on Plex or Jellyfin from outside your network."
+                hint="Holds off while someone away from home is watching, on Muse 360 or on a connected server."
                 checked={activeCfg.pauseOnRemoteStreams}
                 onChange={(on) => setCfg({ ...activeCfg, pauseOnRemoteStreams: on })}
               />

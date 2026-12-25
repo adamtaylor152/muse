@@ -79,7 +79,7 @@ export function Home() {
   const { data: cont } = useApi<Continue[]>(me ? '/me/continue' : null, ['activity']);
   const { data: calendar } = useApi<CalRow[]>(`/calendar?from=${today}`, ['activity']);
   const { data: queue } = useApi<QueueRow[]>('/queue', ['queue']);
-  const { data: recent, error: recentError } = useApi<Entry[]>('/library/search?limit=20', ['activity']);
+  const { data: recent, error: recentError } = useApi<Entry[]>('/library/search?shown=home&limit=20', ['activity']);
   // Home from the library (Settings → Libraries): the featured titles and every row come from titles in the library,
   // and Home asks nothing of the catalogue of what is trending elsewhere.
   const { data: home, error: homeError } = useApi<{ libraryOnly: boolean }>('/settings/home');
@@ -91,9 +91,11 @@ export function Home() {
   const ready = known && (saved !== undefined || Boolean(savedError)); // a layout that cannot be read is the usual one
   const { data: collections } = useApi<{ id: string; name: string; count: number; posters: string[] }[]>(ready && layout.isOn('collections') ? '/collections' : null);
   // The Films and Shows rows take twenty titles; with those rows off, one title is enough to learn the genres.
-  const { data: movieGenres } = useApi<LibPage>(ready ? `/library/page?type=movie&limit=${own || layout.isOn('films') ? 20 : 1}` : null);
-  const { data: tvGenres } = useApi<LibPage>(ready ? `/library/page?type=tv&limit=${own || layout.isOn('shows') ? 20 : 1}` : null);
-  const { data: musicGenres } = useApi<LibPage>('/library/page?type=music&limit=1');
+  const { data: movieGenres } = useApi<LibPage>(ready ? `/library/page?type=movie&shown=home&limit=${own || layout.isOn('films') ? 20 : 1}` : null);
+  const { data: tvGenres } = useApi<LibPage>(ready ? `/library/page?type=tv&shown=home&limit=${own || layout.isOn('shows') ? 20 : 1}` : null);
+  const { data: musicGenres } = useApi<LibPage>('/library/page?type=music&shown=home&limit=1');
+  // Nothing to show may only mean that every library is kept off Home.
+  const { data: anything } = useApi<Entry[]>(own && recent?.length === 0 ? '/library/search?limit=1' : null, ['activity']);
   useEffect(() => { if (recent) remember(recent); }, [recent]);
   if (!ready || (own && !recent && !recentError)) return <div className="hero hero-loading" aria-busy="true" />;
 
@@ -101,7 +103,7 @@ export function Home() {
   // Featured from the library: films and shows there is a file for and a backdrop to show, newest first.
   const featured = [...new Map([...(recent ?? []), ...(movieGenres?.items ?? []), ...(tvGenres?.items ?? [])].map((e) => [e.id, e])).values()]
     .filter((e) => e.type !== 'music' && e.status === 'available' && e.backdropPath).slice(0, 5).map(entryToItem);
-  const nothingYet = own && recent?.length === 0;
+  const nothingYet = anything?.length === 0;
   // One card per show: its next episode, and how many more are coming after it.
   const upNext = [...Map.groupBy((calendar ?? []).filter((r) => !r.hasFile), (r) => r.workId).values()].slice(0, 10);
   const downloading = (queue ?? []).filter((q) => ['grabbed', 'downloading', 'importing'].includes(q.status));

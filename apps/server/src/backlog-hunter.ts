@@ -60,15 +60,15 @@ export async function getHunterConfig(db: pg.Pool): Promise<HunterConfig> {
   };
 }
 
-async function activeRemoteStreamCount(db: pg.Pool): Promise<number> {
+export async function activeRemoteStreamCount(db: pg.Pool): Promise<number> {
   const { rows: [r] } = await db.query<{ n: number }>(
     `select count(*)::int as n from (
-       select distinct on (server_id, session) state, stream
+       select distinct on (server_id, session) server_id, state, stream, player
        from play_event
        where source = 'live' and at > now() - interval '2 minutes'
        order by server_id, session, at desc, id desc
      ) s
-     where s.state <> 'stopped' and coalesce(s.stream->>'location', '') = 'wan'`,
+     where s.state <> 'stopped' and (s.stream->>'location' = 'wan' or (s.server_id is null and s.player->'local' = 'false'))`,
   );
   return r?.n ?? 0;
 }

@@ -1,12 +1,13 @@
 // Libraries group root folders of one kind; existing installs get one per kind without user action.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
+import { coreHandlers } from '../src/worker.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -149,4 +150,60 @@ test('members can list libraries but see no options or disk paths and cannot cha
   assert.equal((await app.inject({ method: 'POST', url: '/api/libraries', headers, payload: { name: 'Mine', kind: 'movie' } })).statusCode, 403);
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/libraries/${libs[0]!.id}`, headers })).statusCode, 403);
   assert.equal((await app.inject({ url: '/api/libraries' })).statusCode, 401);
+});
+
+test('two libraries of one kind behave as each is set: on Home, in search, and when they are scanned', { skip }, async () => {
+  await db.query(`delete from app_user`); // as before the first account: every route is open
+  const app = buildApp({ db });
+  let rearmed = 0;
+  (app as unknown as { watchRoots: () => void }).watchRoots = () => { rearmed++; };
+  const dir = await mkdtemp(join(tmpdir(), 'muse-lib-'));
+  const make = async (name: string, title: string, options: object) => {
+    const lib = (await app.inject({ method: 'POST', url: '/api/libraries', payload: { name, kind: 'movie' } })).json() as Lib;
+    await mkdir(join(dir, name));
+    const { rows: [root] } = await db.query(`insert into root_folder (path, kind, library_id) values ($1, 'movie', $2) returning id`, [join(dir, name), lib.id]);
+    // With a file, as the client API lists only what can be played.
+    await db.query(`with w as (insert into work (kind, title, year, added_at, root_folder_id) values ('movie', $1, 2010, now(), $2) returning id) insert into file (work_id, path, size) select id, $3, 1 from w`, [title, root.id, `/elsewhere/${title}.mkv`]);
+    assert.equal((await app.inject({ method: 'PATCH', url: `/api/libraries/${lib.id}`, payload: { options } })).statusCode, 200);
+    return lib;
+  };
+  const open = await make('Opt open', 'Optlib Lantern', {});
+  await make('Opt quiet', 'Optlib Harbour', { showOnHome: false, showInSearch: false, scan: 'manual' });
+  await make('Opt unsearched', 'Optlib Meadow', { showInSearch: false, scan: 'periodic' });
+  assert.equal(rearmed, 3, 'the folder watcher follows a change of options');
+  const titles = async (q: string) => { const r = (await app.inject({ url: q })).json(); return (r.items ?? r).map((e: { title: string }) => e.title).filter((t: string) => t.startsWith('Optlib')).sort(); };
+
+  for (const [url, want] of [
+    ['/api/library/search?q=optlib', ['Optlib Harbour', 'Optlib Lantern', 'Optlib Meadow']], ['/api/library/search?q=optlib&shown=search', ['Optlib Lantern']],
+    ['/api/library/search?limit=50&shown=home', ['Optlib Lantern', 'Optlib Meadow']], ['/api/library/page?type=movie&q=optlib', ['Optlib Harbour', 'Optlib Lantern', 'Optlib Meadow']],
+    ['/api/library/page?type=movie&q=optlib&shown=home', ['Optlib Lantern', 'Optlib Meadow']], ['/api/v1/playback/search?q=optlib', ['Optlib Lantern']],
+  ] as const) assert.deepEqual(await titles(url), want, url);
+  assert.equal((await app.inject({ method: 'PATCH', url: `/api/libraries/${open.id}`, payload: { options: { scan: 'sometimes' } } })).statusCode, 400);
+  assert.equal((await app.inject({ method: 'PATCH', url: `/api/libraries/${open.id}`, payload: { options: { showOnHome: null } } })).statusCode, 400, 'null is not "off"');
+  const home = (await app.inject({ url: '/api/v1/playback/home?limit=50' })).json().rows.find((r: { id: string }) => r.id === 'recent-movies').items.map((c: { title: string }) => c.title);
+  assert.deepEqual([home.includes('Optlib Meadow'), home.includes('Optlib Harbour')], [true, false]);
+
+  // An album usually has no folder of its own: it goes by its artist's library.
+  const music = (await app.inject({ method: 'POST', url: '/api/libraries', payload: { name: 'Opt music', kind: 'music', options: { showInSearch: false } } })).json() as Lib;
+  await mkdir(join(dir, 'Opt music'));
+  const { rows: [shelf] } = await db.query(`insert into root_folder (path, kind, library_id) values ($2, 'music', $1) returning id`, [music.id, join(dir, 'Opt music')]);
+  await db.query(`with a as (insert into work (kind, title, added_at, root_folder_id) values ('artist', 'Optlib Quartet', now(), $1) returning id)
+    insert into work (kind, title, added_at, metadata) select 'album', 'Optlib Sessions', now(), jsonb_build_object('parentWorkId', id) from a`, [shelf.id]);
+  assert.deepEqual(await titles('/api/library/page?type=music&kind=album&q=optlib'), ['Optlib Sessions']);
+  assert.deepEqual(await titles('/api/library/page?type=music&kind=album&q=optlib&shown=search'), []);
+
+  // The regular scan leaves the library set to be scanned by hand alone.
+  for (const [lib, film] of [['Opt open', 'Wing It (2023)'], ['Opt quiet', 'Caminandes (2013)']] as const) {
+    await mkdir(join(dir, lib, film));
+    await writeFile(join(dir, lib, film, `${film}.mkv`), 'x');
+  }
+  await db.query(`delete from root_folder where path not like $1 and not exists (select 1 from work w where w.root_folder_id = root_folder.id)`, [`${dir}%`]);
+  await coreHandlers(db, undefined)['scan-all']!({}, {} as never);
+  const { rows } = await db.query(`select path from file where path like $1`, [`${dir}%`]);
+  assert.deepEqual(rows.map((r) => r.path), [join(dir, 'Opt open', 'Wing It (2023)', 'Wing It (2023).mkv')]);
+  // Asked for by hand, it reads every folder.
+  await coreHandlers(db, undefined)['scan-all']!({ manual: true }, {} as never);
+  assert.equal((await db.query(`select 1 from file where path like $1`, [`${dir}%`])).rowCount, 2);
+  await rm(dir, { recursive: true, force: true });
+  await app.close();
 });
