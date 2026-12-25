@@ -13,6 +13,8 @@ import { resolveBin } from '../src/bins.ts';
 import { capBitrate, capToQuality, decidePlayback, hdrPlayable, playsAsItIs, type CapabilityProfile } from '../src/playback-decision.ts';
 import type { FileStream } from '../src/streams.ts';
 import { signedStreamUrl, SIGNED_URL_TTL_SEC } from '../src/video.ts';
+import { extraKind, extraName } from '../src/extras.ts';
+import { recordProgress } from '../src/watch-state.ts';
 import { skip as noDb, testDb, url } from './db.ts';
 
 // The stream and decision tests read a real clip made here.
@@ -325,6 +327,33 @@ test('what to play: the film, or the episode this person is on, with where they 
   assert.equal(await play(show.id, 'ana', crypto.randomUUID()), 404);
   await seen(ep['2x1']!, true, 0);
   assert.deepEqual((await at()).slice(0, 1), ['S0E1'], 'everything seen but the special');
+});
+
+test('extras: found by folder or name ending, played by file id, and never the film itself', { skip }, async () => {
+  const d = '/media/Films/Colour Bars (2024)';
+  const kinds = (paths: string[]) => paths.map((p) => extraKind(d, join(d, p)));
+  assert.deepEqual(kinds(['Colour Bars (2024).mkv', 'Trailers/Teaser.mkv', 'Behind The Scenes/On set.mkv', 'Deleted Scenes/Alt ending.mkv', 'Extras/Gallery.mkv', 'Featurettes/sub/Deep.mkv']),
+    [null, 'trailer', 'behind-the-scenes', 'deleted-scene', 'other', 'featurette']);
+  assert.deepEqual(kinds(['Colour Bars (2024)-trailer.mkv', 'Making of-featurette.mp4', 'Chat-interview.mkv', 'trailer.mkv', 'The Trailer Park.mkv', 'The Big Short.mkv']),
+    ['trailer', 'featurette', 'interview', 'trailer', null, null], 'the ending has to be set off from the name');
+  assert.deepEqual(['Making of-featurette.mp4', 'Trailers/Teaser.one.mkv', '-trailer.mkv'].map((p) => extraName(join(d, p))), ['Making of', 'Teaser one', '-trailer']);
+
+  // A film with one small file and a larger making-of: the film plays, the extra is asked for by its own id.
+  const { rows: [w] } = await db.query(`insert into work (kind, title, year, added_at) values ('movie', 'Grey Card', 2024, now()) returning id`);
+  const add = async (name: string, size: number, extra: string | null) =>
+    (await db.query(`insert into file (work_id, path, size, extra, duration_ms) values ($1, $2, $3, $4, 60000) returning id`, [w.id, join(dir, name), size, extra])).rows[0].id as string;
+  const main = await add('Grey Card (2024).mkv', 10, null);
+  const making = await add('Making of-featurette.mkv', 500, 'featurette');
+  const play = async (unit?: string) => (await get(`/api/video/play/${w.id}${unit ? `?unit=${unit}` : ''}`, 'ana')).json();
+  assert.equal((await play()).file.id, main, 'the larger extra does not win');
+  assert.deepEqual(await play(making), { workId: w.id, kind: 'movie', title: 'Grey Card: Making of', year: 2024, unit: null, file: { id: making, durationMs: 60000 }, positionMs: 0, watched: false, next: null, extra: true });
+  const listed = (await get(`/api/works/${w.id}/streams`, 'ana')).json() as { fileId: string; extra: string | null; name: string | null; path?: string }[];
+  assert.deepEqual(listed.map((f) => [f.fileId, f.extra, f.name, 'path' in f]).sort(), [[main, null, null, false], [making, 'featurette', 'Making of', false]].sort());
+
+  // Watching the extra to its end leaves the film unwatched and without a resume point.
+  assert.equal(await recordProgress(db, { userId: users.ana!.id, workId: w.id, unitId: null, fileId: making, positionMs: 59000, durationMs: 60000 }), false);
+  assert.equal((await db.query(`select 1 from watch_state where user_id = $1 and work_id = $2`, [users.ana!.id, w.id])).rowCount, 0);
+  assert.equal(await recordProgress(db, { userId: users.ana!.id, workId: w.id, unitId: null, fileId: main, positionMs: 59000, durationMs: 60000 }), true);
 });
 
 test('play links: Muse’s own player when Muse has the file, in the order this person prefers', { skip }, async () => {

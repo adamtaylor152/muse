@@ -176,6 +176,8 @@ const web = resolve(
 if (existsSync(join(web, 'index.html'))) app.register(async (scope) => serveWeb(scope, web));
 
 await app.listen({ port, host });
+// More connections than this are refused rather than left to use up the process's files. MUSE_MAX_CONNECTIONS changes it.
+app.server.maxConnections = Number(process.env.MUSE_MAX_CONNECTIONS) > 0 ? Number(process.env.MUSE_MAX_CONNECTIONS) : 2000;
 // TLS on the same port: the local HTTPS name for browsers, and the server's own certificate for apps that pinned it at pairing.
 acceptTlsOnSamePort(app.server, () => lanTls?.secureContext(), ownCert, () => lanTls?.status().host);
 console.log(`MUSE server on http://localhost:${port}${tmdb ? '' : ' (no TMDB_API_KEY and the metadata cache is off: discovery and adding are disabled)'}`);

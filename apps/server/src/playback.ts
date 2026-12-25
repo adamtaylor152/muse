@@ -71,7 +71,8 @@ const eventInsert = (from: string, where: string, at: string) => `
     s.work_id, s.unit_id, s.state, s.position_ms, s.duration_ms, s.decision, s.player, 'live', ${at}
   from ${from} s join app_user au on au.id = s.user_id
     left join work w on w.id = s.work_id left join unit u on u.id = s.unit_id
-  where ${where}`;
+  -- A trailer or a making-of is not a play of the film: nothing is written to the history for an extra.
+  where ${where} and not exists (select 1 from file x where x.id = s.file_id and x.extra is not null)`;
 
 /**
  * Applies one client report. A play_event is written when the state changes or every EVENT_EVERY_SEC, not per report,
