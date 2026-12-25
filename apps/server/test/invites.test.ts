@@ -21,7 +21,7 @@ let nextPin = 1;
 const plexFetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
   const u = new URL(String(input));
   const token = new Headers(init.headers).get('x-plex-token') ?? '';
-  if (u.host === 'jf.test' && u.pathname === '/Users') return Response.json([{ Id: 'jf-1', Name: 'Erin' }, { Id: 'jf-2', Name: 'gramps', Policy: { IsAdministrator: true } }, { Id: 'jf-3', Name: 'Kiddo', Policy: { EnableAllFolders: false, EnabledFolders: ['kids'] } }]);
+  if (u.host === 'jf.test' && u.pathname === '/Users') return Response.json([{ Id: 'jf-1', Name: 'Erin' }, { Id: 'jf-2', Name: 'gramps', Policy: { IsAdministrator: true } }, { Id: 'jf-3', Name: 'Kiddo', Policy: { EnableAllFolders: false, EnabledFolders: ['kids'], BlockedTags: ['Scary '], AllowedTags: [], BlockUnratedItems: ['Movie'] } }]);
   if (u.pathname === '/api/v2/pins') return Response.json({ id: nextPin, code: 'c' });
   const pin = /^\/api\/v2\/pins\/(\d+)$/.exec(u.pathname)?.[1];
   if (pin) return Response.json({ authToken: `tok-${pin}` });
@@ -169,7 +169,9 @@ test('people page: link accounts by hand, set a picture, add everyone from Jelly
   // "erin" exists from the Plex import (no Jellyfin link yet). A name is not proof of who someone is (an invited
   // person could have picked it), so she is left alone for an admin to link. gramps is new, and gets no admin from Emby.
   const imp = await app.inject({ method: 'POST', url: '/api/users/import-jellyfin', headers: admin });
-  assert.deepEqual(imp.json(), { added: 2, linked: 0, kind: 'emby', notLinked: ['Erin'], limited: ['Kiddo'] });
+  assert.deepEqual(imp.json(), { added: 2, linked: 0, kind: 'emby', notLinked: ['Erin'], limited: ['Kiddo'], limitsCarried: ['Kiddo'] });
+  // Emby's blocked tags come with a new person, in the lower case Muse compares tags in.
+  assert.deepEqual((await db.query(`select parental from app_user where username = 'Kiddo'`)).rows[0].parental, { blockedTags: ['scary'] });
   let people = await list();
   const erin = people.find((p) => p.username === 'erin')!;
   assert.equal(erin.jellyfinId, null);
@@ -178,7 +180,7 @@ test('people page: link accounts by hand, set a picture, add everyone from Jelly
   assert.deepEqual((await db.query(`select library_access as access, (select count(*)::int from user_library l where l.user_id = u.id) as n from app_user u where username = 'Kiddo'`)).rows[0], { access: 'selected', n: 0 });
   assert.equal((await db.query(`select library_access from app_user where username = 'gramps'`)).rows[0].library_access, 'all');
   assert.deepEqual(people.find((p) => p.username === 'gramps')!.roles, ['request', 'create_issues']);
-  assert.deepEqual((await app.inject({ method: 'POST', url: '/api/users/import-jellyfin', headers: admin })).json(), { added: 0, linked: 0, kind: 'emby', notLinked: [], limited: [] });
+  assert.deepEqual((await app.inject({ method: 'POST', url: '/api/users/import-jellyfin', headers: admin })).json(), { added: 0, linked: 0, kind: 'emby', notLinked: [], limited: [], limitsCarried: [] });
 
   // By hand: an account linked elsewhere is refused; unlinking and a picture work.
   const gramps = people.find((p) => p.username === 'gramps')!;
