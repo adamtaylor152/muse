@@ -43,6 +43,12 @@ exactly as an id that does not exist.
   hours. Changing a password, signing out of a browser, removing a device, signing out everywhere, switching profile
   and removing the person all end the addresses already made. The person is looked up on every use.
 - Playback sessions belong to their owner. Stream limits are counted under a database lock.
+- A person with a limit on streams at once gets a title's bytes (the file, or a converted stream of it) for five
+  minutes without a playback session, since a player fills its buffer before the viewer presses play. After that
+  they flow only while a session of theirs is playing the file: a new request is refused, and a response already
+  being sent is cut within a minute. The five minutes are counted for the household and the title, so another
+  profile, another version of the film, or one converted stream after another does not start them again; they start
+  again after half an hour in which nothing of the title was read.
 - Requests are not logged, and a file is sent with `Referrer-Policy: no-referrer`, so stream addresses do not end up
   in Muse's logs or other sites' referrers. The in-memory log an admin can read redacts secrets.
 
@@ -189,8 +195,11 @@ exactly as an id that does not exist.
   routes are exempt from stream limits on purpose; a converted copy still takes a converting slot.
 - **The client event stream reports title changes that Muse writes to its activity log** (added, imported, upgraded,
   removed). A change that logs nothing, such as a metadata refresh, sends no event.
-- **Stream limits bind clients that report playback.** A client that plays a file's address without starting a
-  session is not counted. "No downloads" does not stop a player that can direct play from saving what it plays.
+- **"No downloads" does not stop saving.** A player that can direct play can save what it plays.
+- **Five minutes of a title without a session,** then again after half an hour without reading it, for a household
+  with a stream limit. The time is kept in memory and starts again with the server.
+- **One session covers every device reading the same file.** Two devices of one person playing the same file count
+  as one stream when only one of them reports. A session that has gone quiet still counts for up to four minutes.
 - **A hidden reverse proxy looks like home.** Behind a proxy that is not named in `MUSE_TRUSTED_PROXIES`, every viewer
   appears to be at the proxy's address: remote rules do not apply and everyone shares one sign-in limit.
 - **Music** is all or nothing per person; it is not filtered by tag or rating.

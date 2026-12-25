@@ -9,7 +9,7 @@ import type pg from 'pg';
 import { getSetting } from './jobs.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
 import { capToQuality, decidePlayback, type CapabilityProfile } from './playback-decision.ts';
-import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
+import { applyPolicy, fileKbps, hasStreamLimit, isRemote, playbackRefusal, policyOf, UNCOUNTED_CHECK_MS, uncountedStreamRefusal } from './playback-policy.ts';
 import { DEVICE, pickAudio, pickSubtitle, titleChoice, withTitleChoice, preferencesFor } from './playback-preferences.ts';
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
@@ -276,6 +276,20 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     return why ? reply.code(403).send({ error: why, code: 'playback-policy' }) : undefined;
   };
 
+  /**
+   * Answers 409 when this person has a limit on streams at once and has read this title too long with no session
+   * playing it. A response that goes out is looked at again every minute, since one request can carry a whole film.
+   */
+  const uncounted = async (req: FastifyRequest, reply: FastifyReply, user: Parameters<typeof uncountedStreamRefusal>[1], file: PlayableFile) => {
+    if (req.method === 'HEAD' || !hasStreamLimit(user)) return undefined; // a HEAD sends none of the film
+    const why = await uncountedStreamRefusal(db, user, file);
+    if (why) return reply.code(409).send(why);
+    const again = setInterval(() => void uncountedStreamRefusal(db, user, file).then((no) => { if (no) reply.raw.destroy(); }, () => undefined), UNCOUNTED_CHECK_MS);
+    again.unref();
+    reply.raw.once('close', () => clearInterval(again));
+    return undefined;
+  };
+
   /** What to play for a title: the file, where this person left off, and the episode after it. */
   app.get<{ Params: { id: string }; Querystring: { unit?: string } }>('/api/video/play/:id', {
     schema: { params: idParam, querystring: { type: 'object', additionalProperties: false, properties: { unit: uuid } } },
@@ -285,7 +299,7 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
   app.get<{ Params: { id: string } }>('/api/video/files/:id/stream', { schema: { params: idParam } }, async (req, reply) => {
     const file = await playableFile(db, req.user, req.params.id);
     if (!file) return reply.code(404).send({ error: 'File not found' });
-    return policyRefused(req, reply, req.user, file) ?? send(req, reply, file);
+    return policyRefused(req, reply, req.user, file) ?? await uncounted(req, reply, req.user, file) ?? send(req, reply, file);
   });
 
   /** A signed URL for the same stream, for a player that cannot send a cookie or key with its media requests. */
@@ -309,7 +323,7 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     if (given.length !== expected.length || !timingSafeEqual(given, expected) || e < Date.now() / 1000) return refused();
     const file = await playableFile(db, user.viewer, req.params.id); // their access as it is now, not as it was when the link was made
     if (!file) return refused();
-    return policyRefused(req, reply, user.viewer, file) ?? send(req, reply, file); // and their playback rules as they are now
+    return policyRefused(req, reply, user.viewer, file) ?? await uncounted(req, reply, user.viewer, file) ?? send(req, reply, file); // and their playback rules as they are now
   });
 
   /**

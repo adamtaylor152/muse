@@ -18,7 +18,7 @@ import { createHardware, HARDWARE, testEncode, type HardwareChoice, type Hardwar
 import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
 import { AUDIO_KBPS, capToQuality, conversionKind, decidePlayback, type CapabilityProfile, type Conversion, type PlaybackDecision } from './playback-decision.ts';
-import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
+import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf, uncountedStreamRefusal } from './playback-policy.ts';
 import { isImageSubtitle } from './mediainfo.ts';
 import { keyframesOf, type FileStream } from './streams.ts';
 import { castHeaders, castViewer, playableFile, profileSchema, streamsFor, type PlayableFile } from './video.ts';
@@ -626,7 +626,7 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
   /** The playlist (index.m3u8), the init segment (init.mp4) and the segments (0.m4s, 1.m4s, …) of a transcode. */
   app.get<{ Params: { id: string; name: string } }>('/api/video/transcodes/:id/:name', {
     schema: { params: { type: 'object', properties: { id: uuid, name: { type: 'string', pattern: '^(index\\.m3u8|init\\.mp4|\\d{1,7}\\.m4s)$' } } } },
-  }, async (req, reply) => serve(req, reply, await own(req, req.params.id), req.params.name, Boolean(req.user)));
+  }, async (req, reply) => serve(req, reply, await own(req, req.params.id), req.params.name, Boolean(req.user), req.user));
 
   /** The same, for a cast device: by the ticket in its link, and only the stream of the file the ticket is for. */
   app.get<{ Params: { ticket: string; id: string; name: string } }>('/api/video/cast/:ticket/:id/:name', {
@@ -642,7 +642,7 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     return serve(req, reply, t?.file.id === cast.file.id ? t : undefined, req.params.name, true);
   });
 
-  const serve = async (req: FastifyRequest, reply: FastifyReply, t: Awaited<ReturnType<typeof own>>, name: string, signedIn: boolean) => {
+  const serve = async (req: FastifyRequest, reply: FastifyReply, t: Awaited<ReturnType<typeof own>>, name: string, signedIn: boolean, viewer?: User) => {
     if (!t) return reply.code(404).send({ error: 'This stream has ended. Start it again.', code: 'transcode-gone' });
     reply.header('x-content-type-options', 'nosniff');
     if (name === 'index.m3u8') return reply.header('cache-control', 'private, no-store').type('application/vnd.apple.mpegurl').send(playlist(t.segments));
@@ -651,6 +651,12 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     // The limit on streams at once is counted in playback sessions, so a stream cannot go far without one.
     if (i != null && signedIn && !t.sessionId && !t.served.has(i) && t.served.size >= FREE_SEGMENTS) {
       return reply.code(409).send({ error: 'Start a playback session for this stream to keep playing it.', code: 'no-session' });
+    }
+    // For a person with a limit on streams at once, the time without a session is counted for the title, not for
+    // each stream of it: one stream after another, a few parts each, would otherwise never need a session.
+    if (i != null && viewer && !t.sessionId && !t.served.has(i)) {
+      const why = await uncountedStreamRefusal(db, viewer, t.file);
+      if (why) return reply.code(409).send(why);
     }
     let open = true;
     reply.raw.once('close', () => { open = false; });
