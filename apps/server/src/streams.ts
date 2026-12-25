@@ -1,5 +1,6 @@
 // Per-stream media facts (file_stream) and a keyframe index (file_keyframes), filled from ffprobe at scan time and by a
 // background sweep, so playback can choose tracks and cut segments without probing at play time.
+import { analyseAdded } from './analysis.ts';
 import { extraName } from './extras.ts';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -155,6 +156,7 @@ export async function saveFileStreams(db: pg.Pool, fileId: string, raw: FfprobeO
   } finally {
     c.release();
   }
+  if (hasVideo) await analyseAdded(db, fileId).catch(() => undefined); // the task finds it later all the same
   return streams;
 }
 

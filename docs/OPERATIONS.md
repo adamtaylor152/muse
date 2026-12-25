@@ -120,7 +120,7 @@ play history). The work that follows them in the background is what you will not
 | 0067 | Muse's own collections and playlists. | Collections kept in Plex or Jellyfin are untouched. |
 | 0069 | Where a collection or playlist was brought in from. | Moving in from Plex or Jellyfin a second time finds what it brought before. |
 | 0070 | Why a file was converted, kept with the play. | |
-| 0071 | Intro and credits markers. | Found in the background, a season at a time, by listening to the first ten and last seven minutes of each episode: steady processor and disk work until the library is done (`MUSE_MARKERS=off` turns it off). |
+| 0071 | Intro and credits markers. | Found in the background, a season at a time, by listening to the first ten and last seven minutes of each episode: steady processor and disk work until the library is done (`MUSE_MARKERS=off` turns it off; the `analyze-video` task has its own hours, and each library its own choice). |
 | 0072 | Sound and subtitle choices remembered for each show. | |
 | 0073 | Which app signed a device in. | A device signed in from another app from now on ends when that app is signed out. Devices from before are not tied to anything. |
 | 0074 | Extras kept with a title. | Trailers and featurettes beside your films appear on their pages after the next scan. |

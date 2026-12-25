@@ -4034,6 +4034,10 @@ export type StreamThrottleState = {
 
 /** Per-server active sessions so multi-server setups never flap throttle state. */
 const sessionsByServer = new Map<string, { state?: string; local?: boolean }[]>();
+const heardAt = new Map<string, number>();
+/** Whether someone is watching on a connected server. One not heard from for three minutes (it is asked every half minute) is off or out of reach, and counts for nothing. */
+export const streamingElsewhere = (now = Date.now()) =>
+  [...sessionsByServer].some(([id, sessions]) => id !== 'muse' && now - (heardAt.get(id) ?? 0) < 3 * 60_000 && sessions.some((s) => s.state !== 'paused'));
 
 /** Applies or releases speed throttling across every enabled download client that supports it. */
 export async function applyDownloadThrottle(
@@ -4152,6 +4156,7 @@ export async function syncServerStreamThrottle(
   f?: Fetch,
 ): Promise<StreamThrottleState | null> {
   sessionsByServer.set(serverId, sessions);
+  heardAt.set(serverId, Date.now());
   const all = [...sessionsByServer.values()].flat();
   return syncStreamThrottle(db, all, f);
 }

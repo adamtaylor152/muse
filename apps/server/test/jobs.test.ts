@@ -22,6 +22,27 @@ test('queue runs jobs once, dedupes, retries failures with backoff', { skip }, a
   assert.deepEqual(b, { status: 'queued', attempts: 1, error: 'nope', later: true });
 });
 
+test('one pass over the videos at a time: the next waits in the queue, not on a worker', { skip }, async () => {
+  await db.query(`delete from job`);
+  await enqueue(db, 'analyze-video', { n: 1 });
+  await enqueue(db, 'analyze-video', { n: 2 });
+  await enqueue(db, 'other');
+  const ran: string[] = [];
+  let nested = false, under = 0;
+  const handlers = {
+    other: async () => void ran.push('other'),
+    'analyze-video': async () => {
+      assert.equal(under++, 0, 'no pass starts while another is under way');
+      ran.push('pass');
+      if (!nested) { nested = true; while (await runOne(db, handlers)); } // what the other workers find meanwhile
+      under--;
+    },
+  };
+  while (await runOne(db, handlers));
+  assert.deepEqual([...ran].sort(), ['other', 'pass', 'pass']);
+  assert.equal(ran.at(-1), 'pass', 'the second pass ran only once the first was done');
+});
+
 test('attention detail says which service failed, without the URL or response body', () => {
   assert.equal(
     plainDetail('HTTP 401 for https://discover.provider.plex.tv/library/sections/watchlist/all?includeGuids=1: {"Error":{"error":"Unauthorized","message":"Invalid token","statusCode":401}}. Signing in with Plex again usually fixes this.'),
