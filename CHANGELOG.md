@@ -42,7 +42,7 @@ what everyone has watched, and no longer needs Plex or Jellyfin beside it, thoug
   admin can end someone's playback with a message.
 - An admin chooses which libraries and rules an account starts with when it is made by signing in (Settings, Sign-in).
 - Menus leave out the pages a person's limits close.
-- People brought over from Jellyfin or Emby keep their tag limits. An import from a request manager makes nobody an admin.
+- People newly brought over from Jellyfin or Emby keep their tag limits; those already here do not get them. An import from a request manager makes nobody an admin.
 
 ### Away from home
 
@@ -53,7 +53,8 @@ what everyone has watched, and no longer needs Plex or Jellyfin beside it, thoug
 
 - The Muse Playback API: browse, search, plan a play, report progress, markers and scrub previews, with a contract
   that is tested ([docs/API.md](docs/API.md)).
-- Downloads to a device, as the original file or a converted copy, for as long as the person's rules allow.
+- Downloads to a device, as the original file or a converted copy. They last 30 days unless the app renews them, and stop
+  being served when the person's rules change. Muse 360 cannot delete a copy a device already has: that is up to the app.
 - A stream of events for library changes, progress, sessions and downloads that ended.
 
 ### Running it
@@ -70,12 +71,17 @@ These may change what you are used to:
 
 - Changing a password, or signing out everywhere, also ends that person's API keys, calendar links and music app
   passwords. An app that signed in another device takes that device with it when it is signed out.
-- Passwords, PINs and pairing codes are refused over plain HTTP from the internet. Use HTTPS.
+- Passwords, PINs and pairing codes are refused over plain HTTP from the internet. Use HTTPS. Music app passwords
+  (OpenSubsonic) are the exception.
   `MUSE_PLAIN_HTTP_SIGN_IN=allow` turns the check off.
-- Until the first account exists, the server answers only to local names and addresses.
-- Someone with a limit on streams at once can no longer get round it with an app that does not report what it plays.
+- Until the first account exists, the server refuses internet names it was not told about. Anyone who can reach it by its
+  address can still set it up, so make the first account before opening it to the internet.
+- For someone with a limit on streams at once, a video app that does not report what it plays is cut off after about five
+  minutes. Music is not counted.
 - Playback rules also apply to radio stations passed on by Muse 360, and to starting music from a Jam or a room preset.
-- A change to the server sent from another website's page is refused.
-- Only an admin sets the address behind the server's local HTTPS name. On a new server, others use plain HTTP at home until
-  an admin has opened Muse 360 once at its home address.
+  A preset's webhook address belongs to nobody and is not covered, so share it with care.
+- A change to the server sent from another website's page is refused when the server is opened over HTTPS or as `localhost`. On a
+  plain `http://` home address the browser's cookie rule is the only protection.
+- Only an admin sets the address behind the server's local HTTPS name. On a new server, or after its home address
+  changes, others use plain HTTP at home until an admin has opened Muse 360 once at that address.
 - The image cache is limited to 5 GB (`MUSE_IMAGE_CACHE_MAX_MB`).
