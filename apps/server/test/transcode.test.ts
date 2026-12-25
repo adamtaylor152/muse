@@ -684,14 +684,26 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
     // Two private folders from earlier starts, each with what a crashed server left: both are cleared, not only the one used.
     const earlier = [await mkdtemp(join(tmpdir(), 'muse-transcode-')), await mkdtemp(join(tmpdir(), 'muse-transcode-'))];
     for (const e of earlier) await run('mkdir', ['-p', join(e, '999999999.0', 'left-behind'), join(e, 'not-ours')]);
+    // Two more that cannot be read (as good as one that goes while it is being cleared): the server starts all the same.
+    const shut = [await mkdtemp(join(tmpdir(), 'muse-transcode-')), await mkdtemp(join(tmpdir(), 'muse-transcode-'))];
+    for (const d of shut) await run('chmod', ['000', d]);
     const wary = createTranscoder({ root: join(other, 'trap') });
     assert.deepEqual((await readdir(other)).sort(), ['not-ours', 'trap'], 'nothing was written through the link');
     await wary.close();
+    for (const d of shut) { await run('chmod', ['700', d]); await rm(d, { recursive: true, force: true }); }
     for (const e of earlier) {
       assert.deepEqual([existsSync(join(e, '999999999.0')), existsSync(join(e, 'not-ours'))], [false, true]);
       await rm(e, { recursive: true, force: true });
     }
+    // Something that is no folder in its place, and a leftover that cannot be removed: the server starts, and clears the rest.
+    for (const [cmd, ...args] of [['touch', join(other, 'plain')], ['ln', '-s', join(other, 'nowhere'), join(other, 'dangling')]] as const) await run(cmd, args);
+    for (const at of ['plain', 'dangling']) await createTranscoder({ root: join(other, at) }).close();
+    assert.equal(existsSync(join(other, 'nowhere')), false);
+    await run('mkdir', ['-p', join(other, '999999997.0', 'stuck', 'file'), join(other, '999999998.0')]);
+    await run('chmod', ['500', join(other, '999999997.0', 'stuck')]);
     await (createTranscoder({ root: other })).close();
+    assert.deepEqual([existsSync(join(other, '999999997.0')), existsSync(join(other, '999999998.0'))], [true, false]);
+    await run('chmod', ['700', join(other, '999999997.0', 'stuck')]);
     assert.ok(existsSync(join(other, 'not-ours')));
     await rm(other, { recursive: true, force: true });
   }

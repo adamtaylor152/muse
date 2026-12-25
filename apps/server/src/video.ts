@@ -9,7 +9,7 @@ import type pg from 'pg';
 import { getSetting } from './jobs.ts';
 import { sendAudioFileWithRange } from './music-audio.ts';
 import { capToQuality, decidePlayback, type CapabilityProfile } from './playback-decision.ts';
-import { applyPolicy, fileKbps, hasStreamLimit, isRemote, playbackRefusal, policyOf, UNCOUNTED_CHECK_MS, uncountedStreamRefusal } from './playback-policy.ts';
+import { applyPolicy, fileKbps, isRemote, playbackRefusal, policyOf, streamsAreCounted, UNCOUNTED_CHECK_MS, uncountedStreamRefusal } from './playback-policy.ts';
 import { DEVICE, pickAudio, pickSubtitle, titleChoice, withTitleChoice, preferencesFor } from './playback-preferences.ts';
 import { scopeFor, withinScope, type Viewer } from './access.ts';
 import { USER_COLS, type User } from './auth.ts';
@@ -318,7 +318,7 @@ export function videoRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
    * playing it. A response that goes out is looked at again every minute, since one request can carry a whole film.
    */
   const uncounted = async (req: FastifyRequest, reply: FastifyReply, user: Parameters<typeof uncountedStreamRefusal>[1], file: PlayableFile) => {
-    if (req.method === 'HEAD' || !hasStreamLimit(user)) return undefined; // a HEAD sends none of the film
+    if (req.method === 'HEAD' || !(await streamsAreCounted(db, user))) return undefined; // a HEAD sends none of the film
     const why = await uncountedStreamRefusal(db, user, file);
     if (why) return reply.code(409).send(why);
     const again = setInterval(() => void uncountedStreamRefusal(db, user, file).then((no) => { if (no) reply.raw.destroy(); }, () => undefined), UNCOUNTED_CHECK_MS);

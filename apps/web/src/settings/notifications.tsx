@@ -85,8 +85,8 @@ export function PlaybackPolicies() {
             ],
           },
           { name: 'transcode4kMessage', label: 'Message shown on Plex when a 4K transcode is stopped' },
-          { group: 'Streams at once', name: 'concurrentLimit', label: 'Most streams one person can run at once', type: 'number', unit: 'streams', zero: 'Off' },
-          { name: 'enforceConcurrent', label: 'Stop streams over that limit', type: 'checkbox' },
+          { group: 'Streams at once', name: 'concurrentLimit', label: 'Most streams one person can run at once', type: 'number', unit: 'streams', zero: 'Off', hint: 'Muse 360 and your media servers are counted together.' },
+          { name: 'enforceConcurrent', label: 'Stop streams over that limit', type: 'checkbox', hint: 'In Muse 360 the extra stream does not start, and the player says why.' },
         ]}
         onSubmit={async (v) => {
           await api('/settings/playback', {
