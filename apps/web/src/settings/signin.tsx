@@ -1,5 +1,6 @@
 import { api, useApi } from '../api.ts';
 import { toast } from '../library.ts';
+import { DefaultAccess } from './access.tsx';
 import { CopyBox, Form, LoadError, Panel, SettingRow, StatusPill } from '../settings-primitives.tsx';
 
 // ---------- Sign-in ----------
@@ -8,6 +9,7 @@ export function SignInSettings() {
   const lede = 'Single sign-on with OpenID Connect, alongside local accounts and Plex, which always work.';
   if (!data) return error ? <Panel title="Sign-in" bare lede={lede}><LoadError what="sign-in settings" error={error} retry={reload} /></Panel> : null;
   return (
+    <>
     <Panel
       title="Sign-in" bare
       lede={lede}
@@ -31,5 +33,7 @@ export function SignInSettings() {
         </div>
       )}
     </Panel>
+    <DefaultAccess />
+    </>
   );
 }

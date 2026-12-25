@@ -307,6 +307,30 @@ const UNSCOPED_ROUTES: Record<string, readonly string[]> = {
 /** False for a route that takes no account of a person's limits: nobody with a limit may call it. */
 export const limitedMayCall = (method: string, route: string): boolean => !UNSCOPED_ROUTES[method === 'HEAD' ? 'GET' : method]?.includes(route);
 
+/**
+ * Whether a person's limits close this route to them (`route` is the Fastify template). The guard refuses by it, and
+ * the menus leave out by it, so the two cannot disagree.
+ */
+export async function closedByLimits(db: Db, user: Viewer | undefined | null, method: string, route: string): Promise<boolean> {
+  if (isLibraryRestricted(user)) {
+    const verdict = restrictedMayCall(method, route);
+    if (verdict === 'deny' || (verdict === 'music' && !(await canUseMusic(db, user)))) return true;
+  }
+  // Anyone with any limit (a rating limit alone included) is kept off the routes that apply none.
+  return !!scopeFor(user) && !limitedMayCall(method, route);
+}
+
+/** The web app's pages that a limit can close, each with the route it cannot do without. */
+export const PAGE_ROUTES: Record<string, string> = {
+  '/music': '/api/music/lists', '/watchlist': '/api/watchlist', '/movie-night': '/api/movie-night/sessions', '/lists': '/api/lists', '/requests': '/api/requests',
+  '/calendar': '/api/calendar', '/stats': '/api/stats', '/history': '/api/history', '/downloads': '/api/downloads/overview',
+};
+export async function closedPages(db: Db, user: Viewer | undefined | null): Promise<string[]> {
+  const closed: string[] = [];
+  if (user) for (const [page, route] of Object.entries(PAGE_ROUTES)) if (await closedByLimits(db, user, 'GET', route)) closed.push(page);
+  return closed;
+}
+
 /** Routes the guard checks by id before the handler runs, whoever wrote the handler. */
 export const idCheckFor = (route: string): 'work' | 'file' | null =>
   /^\/api\/works\/:id(\/|$)/.test(route) ? 'work' : /^\/api\/files\/:id(\/|$)/.test(route) ? 'file' : null;

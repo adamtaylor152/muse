@@ -612,7 +612,7 @@ img.avatar { object-fit: cover; flex: none; background: var(--surface-2); }
 
   .mobile-bar {
     position: fixed; inset: auto 0 0; z-index: 50;
-    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: center;
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); align-items: center;
     padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
     background: rgb(12 12 20 / 0.86);
     border-top: 1px solid var(--hairline);

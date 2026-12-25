@@ -12,7 +12,7 @@ import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
 import { cleanPolicy, clientAddress, plainFromOutside, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
-import { canAccessFile, canAccessWork, canUseMusic, capLabel, cleanParental, idCheckFor, isLibraryRestricted, limitedMayCall, isRatingLimit, overCap, restrictedMayCall, scopeFor, type Parental } from './access.ts';
+import { canAccessFile, canAccessWork, canUseMusic, capLabel, cleanParental, closedByLimits, closedPages, idCheckFor, isLibraryRestricted, isRatingLimit, overCap, scopeFor, type Parental } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
 /** The rows of Home a person can reorder or turn off. What each one shows is the web app's business. */
@@ -584,16 +584,8 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
         || (req.method === 'DELETE' && req.routeOptions.url === '/api/library/:id' && can(req.user, 'delete')); // the handler checks they may see the title
       if (!memberOk) return reply.code(403).send({ error: 'Only an admin can change this' });
     }
-    // Someone limited to chosen libraries reaches only the routes access.ts lists.
-    if (isLibraryRestricted(req.user)) {
-      const route = req.routeOptions.url ?? path;
-      const verdict = restrictedMayCall(req.method, route);
-      if (verdict === 'deny' || (verdict === 'music' && !(await canUseMusic(db, req.user)))) {
-        return reply.code(403).send({ error: 'Your account does not have access to this' });
-      }
-    }
-    // Anyone with any limit (a rating limit alone included) is kept off the routes that apply none.
-    if (scopeFor(req.user) && !limitedMayCall(req.method, req.routeOptions.url ?? path)) {
+    // Someone limited to chosen libraries reaches only the routes access.ts lists; anyone with a limit, only those that apply it.
+    if (await closedByLimits(db, req.user, req.method, req.routeOptions.url ?? path)) {
       return reply.code(403).send({ error: 'Your account does not have access to this' });
     }
     // Playback rules (playback-policy.ts): every route that plays or downloads is held to them here.
@@ -765,6 +757,7 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
     return {
       setup: n === 0,
       user: req.user ?? null,
+      closedPages: await closedPages(db, req.user), // menu entries the guard would refuse this person
       methods: { local: true, plex: true, jellyfin: Boolean(jellyfin), oidc: Boolean(oidc?.issuer) },
       imageCdn: { enabled: directEnabled, aggregatorUrl: directEnabled ? (aggregatorUrl ?? null) : null },
     };

@@ -55,7 +55,7 @@ Three refusals can come from any route, each 403 with a `code`:
 ### Accounts and sign-in (`auth.ts`)
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/auth/status` | Whether setup is needed and which sign-in methods are on. |
+| GET | `/api/auth/status` | Whether setup is needed, which sign-in methods are on, and who is signed in. `closedPages` lists the web app's pages that this person's limits close (such as `/calendar`), so a client can leave them out of its menus; the server refuses their routes with 403 either way. |
 | POST | `/api/auth/setup` | `{ username, password }`: creates the first admin. Only works before any account exists. |
 | POST | `/api/auth/login` | `{ username, password }`: starts a session. |
 | POST | `/api/auth/logout` | Ends the session, and the signed stream addresses made for that person. Called with an app's token, it signs that device out, with every device paired from it; 401 when that token is no longer good (get a new one and ask again). |

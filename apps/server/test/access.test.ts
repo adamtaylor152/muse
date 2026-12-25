@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import type pg from 'pg';
-import { canAccessFile, canAccessWork, canUseMusic, restrictedMayCall } from '../src/access.ts';
+import { canAccessFile, canAccessWork, canUseMusic, PAGE_ROUTES, restrictedMayCall } from '../src/access.ts';
 import { buildApp } from '../src/app.ts';
 import { hashPassword, type User } from '../src/auth.ts';
 import { skip, testDb, url } from './db.ts';
@@ -184,6 +184,15 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   assert.deepEqual(leaks, []);
   assert.ok(refused > 200, 'routes that are not on the list are refused outright');
   assert.equal((await get('/api/calendar', guest)).statusCode, 403);
+  // The menus leave out exactly the pages whose route is refused, for everyone.
+  for (const [who, headers] of Object.entries({ guest, none, mum, admin })) {
+    const { closedPages } = (await get('/api/auth/status', headers)).json() as { closedPages: string[] };
+    for (const [page, route] of Object.entries(PAGE_ROUTES)) {
+      const { statusCode } = await get(route, headers);
+      assert.notEqual(statusCode, 404, `${route} is a route`);
+      assert.equal(closedPages.includes(page), statusCode === 403, `${who} ${page}`);
+    }
+  }
   assert.equal((await get('/api/stats', guest)).statusCode, 403);
   assert.equal((await get('/api/users', guest)).statusCode, 403);
   // Their own devices are theirs to see and sign out; the sign-in log and signing others out are not.

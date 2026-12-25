@@ -1,7 +1,7 @@
 import { Link, Outlet, useLocation, useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState, type JSX } from 'react';
 import { api, useApi } from './api.ts';
-import { canDo, useMe } from './auth.tsx';
+import { canDo, useMe, usePageOpen } from './auth.tsx';
 import { allItems, fromTmdb, img, STATUS_LABEL, tmdb, useCatalog, type Item } from './data.ts';
 import { Face } from './history.tsx';
 import { ImportCelebrationHost, ImportQueueBanner, useImportQueue } from './import-queue.tsx';
@@ -129,8 +129,9 @@ export function Credits() {
 export function Shell() {
   const me = useMe();
   const admin = canDo(me, 'admin');
+  const isOpen = usePageOpen();
   const { data: attentionSummary } = useApi<{ total: number; problems: number }>(admin ? '/attention/summary' : null, ['attention']);
-  const { data: downloadsOverview } = useApi<{ summary: { activeCount: number; processingCount: number; readyCount: number; blockedCount: number; failedCount: number } }>('/downloads/overview', ['downloads', 'queue']);
+  const { data: downloadsOverview } = useApi<{ summary: { activeCount: number; processingCount: number; readyCount: number; blockedCount: number; failedCount: number } }>(isOpen('/downloads') ? '/downloads/overview' : null, ['downloads', 'queue']);
   const problems = attentionSummary?.problems ?? 0;
   const activeDownloads = (downloadsOverview?.summary.activeCount ?? 0) + (downloadsOverview?.summary.processingCount ?? 0);
   const downloadIssues = (downloadsOverview?.summary.blockedCount ?? 0) + (downloadsOverview?.summary.failedCount ?? 0);
@@ -219,7 +220,7 @@ export function Shell() {
               {SIDE_GROUPS.map((group) => (
                 <div key={group.label ?? 'main'} role="group" aria-label={group.label}>
                   {group.label && <p className="side-label">{group.label}</p>}
-                  {group.items.map((item) => {
+                  {group.items.filter((item) => isOpen(item.path)).map((item) => {
                     const Glyph = item.icon;
                     return (
                       <Link key={item.path} to={item.path} className="side-item" aria-current={isPrimaryMobile(item.path) ? 'page' : undefined}>
@@ -230,11 +231,11 @@ export function Shell() {
                   })}
                 </div>
               ))}
-              <Link to="/downloads" className={`side-item${inActivity && !path.startsWith('/attention') ? ' is-active' : ''}`} aria-current={path === '/downloads' ? 'page' : undefined}>
+              {isOpen('/downloads') && <Link to="/downloads" className={`side-item${inActivity && !path.startsWith('/attention') ? ' is-active' : ''}`} aria-current={path === '/downloads' ? 'page' : undefined}>
                 <Icon.downloads />
                 <span className="side-text">Downloads</span>
                 {activeDownloads > 0 && <span className="side-count" aria-label={`${activeDownloads} active ${activeDownloads === 1 ? 'download' : 'downloads'}`}>{activeDownloads}</span>}
-              </Link>
+              </Link>}
               {admin && (
                 <Link to="/attention" className="side-item" aria-current={path.startsWith('/attention') ? 'page' : undefined}>
                   <Icon.bell />
@@ -268,7 +269,7 @@ export function Shell() {
         <header className={scrolled ? 'nav nav-solid' : 'nav'}>
           <Link to="/" className="wordmark" aria-label="Muse 360 home"><Logo height={26} /></Link>
           <nav aria-label="Main" className="tabs">
-            {TABS.map((t) => (
+            {TABS.filter((t) => isOpen(t.path)).map((t) => (
               <Link key={t.path} to={t.path} activeOptions={{ exact: t.path === '/' }} activeProps={{ 'aria-current': 'page' }}>
                 {t.label}
               </Link>
@@ -276,14 +277,14 @@ export function Shell() {
             <details className="more" ref={more}>
               <summary className={MORE.some((m) => path.startsWith(m.path)) ? 'on' : undefined}>More</summary>
               <div className="more-menu" onClick={closeMore}>
-                {MORE.map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
+                {MORE.filter((t) => isOpen(t.path)).map((t) => <Link key={t.path} to={t.path} activeProps={{ 'aria-current': 'page' }}>{t.label}</Link>)}
               </div>
             </details>
-            <Link to="/downloads" className={`nav-downloads-link${inActivity && !path.startsWith('/attention') ? ' is-active' : ''}`} aria-current={path === '/downloads' ? 'page' : undefined}>
+            {isOpen('/downloads') && <Link to="/downloads" className={`nav-downloads-link${inActivity && !path.startsWith('/attention') ? ' is-active' : ''}`} aria-current={path === '/downloads' ? 'page' : undefined}>
               Downloads
               {activeDownloads > 0 && <span className="nav-dl-count tabular">{activeDownloads}</span>}
               {admin && downloadIssues > 0 && <span className="nav-dl-warn-dot" aria-label={`${downloadIssues} download issues`} />}
-            </Link>
+            </Link>}
           </nav>
           <div className="nav-right">
             <button className="nav-search" onClick={() => setOpen(true)} aria-label="Search (⌘K)">
@@ -328,7 +329,7 @@ export function Shell() {
               <span>Search titles, #tags, settings…</span>
             </button>
             <div className="mobile-sheet-grid" onClick={() => setSheetOpen(false)}>
-              {MOBILE_MORE_ITEMS.map((item) => {
+              {MOBILE_MORE_ITEMS.filter((item) => isOpen(item.path)).map((item) => {
                 const Glyph = item.icon;
                 return (
                   <Link key={item.path} to={item.path} className="mobile-sheet-item" activeProps={{ 'aria-current': 'page' }}>
@@ -337,7 +338,7 @@ export function Shell() {
                   </Link>
                 );
               })}
-              <Link
+              {isOpen('/downloads') && <Link
                 to="/downloads"
                 className={`mobile-sheet-item${inActivity && !path.startsWith('/attention') ? ' is-active' : ''}`}
                 aria-current={path === '/downloads' ? 'page' : undefined}
@@ -347,7 +348,7 @@ export function Shell() {
                   {activeDownloads > 0 && <span className="mobile-badge" aria-hidden="true">{activeDownloads}</span>}
                 </span>
                 <span>Downloads</span>
-              </Link>
+              </Link>}
               {admin && (
                 <Link
                   to="/attention"
@@ -370,7 +371,7 @@ export function Shell() {
         </>
       )}
       <nav aria-label="Mobile navigation" className="mobile-bar">
-        {MOBILE_TABS.map((t) => {
+        {MOBILE_TABS.filter((t) => isOpen(t.path)).map((t) => {
           const Glyph = t.icon;
           const active = isPrimaryMobile(t.path);
           return (
@@ -431,6 +432,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   const catalog = useCatalog(open); // asked for when the palette is first opened, not on every page load
   const lib = useLibrary();
   const admin = canDo(useMe(), 'admin');
+  const isOpen = usePageOpen();
   const playingTrack = useMusicPreview();
   const navigateTrack = useTrackNavigator();
   const navigate = useNavigate();
@@ -735,7 +737,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
   ] : [];
 
   const allPages: PaletteEntry[] = [
-    ...[...TABS, ...MORE, ...(admin ? ACTIVITY : ACTIVITY.slice(0, 1)), { path: '/settings', label: 'Settings' }].map((p): PaletteEntry => ({
+    ...[...TABS, ...MORE, ...(admin ? ACTIVITY : ACTIVITY.slice(0, 1)), { path: '/settings', label: 'Settings' }].filter((p) => isOpen(p.path)).map((p): PaletteEntry => ({
       kind: 'page', id: `p-${p.path}`, label: p.label, sub: 'Page', path: p.path,
     })),
     ...settingsDeepLinks,
@@ -750,7 +752,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
     })
     : [];
 
-  const quickPages: PaletteEntry[] = [
+  const quickPages = ([
     ...(playerActions.length > 0 ? playerActions.slice(0, 2) : []),
     { kind: 'page', id: 'q-movies', label: 'Movies and franchises', sub: 'Page', path: '/movies' },
     { kind: 'page', id: 'q-tv', label: 'TV', sub: 'Page', path: '/tv' },
@@ -760,7 +762,7 @@ function Spotlight({ open, onClose }: { open: boolean; onClose: () => void }) {
       { kind: 'page', id: 'q-health', label: 'Health, disk space and tasks', sub: 'Settings', path: '/settings', hash: '#/settings?s=health' } as PaletteEntry,
       adminActions[0]!,
     ] : []),
-  ];
+  ] as PaletteEntry[]).filter((p) => p.kind !== 'page' || isOpen(p.path));
 
   const rows: (Item | PaletteEntry)[] = needle
     ? [...matchedPages, ...matchedActions, ...matchedTags, ...local, ...discover, ...discoverMusic]
