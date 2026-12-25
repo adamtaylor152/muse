@@ -8,6 +8,7 @@ import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
+import { analysed, mayAnalyseNow } from './analysis.ts';
 import { resolveBin } from './bins.ts';
 import { cacheDir } from './paths.ts';
 import { playbackRefusal } from './playback-policy.ts';
@@ -104,16 +105,17 @@ export function makeTrickplay(db: pg.Pool, file: Source): Promise<Trickplay | nu
 /**
  * The background pass: previews for every video file that has none (one that could not be read is tried again a day
  * later), newest first, until `budgetMs` is used up; and what is left of files that no longer exist, or of a server
- * that stopped part way, removed. Answers whether files are still waiting.
+ * that stopped part way, removed. Answers whether files are still waiting. `added`: only what has just come in, where
+ * the library asks for that. `go` is asked before each file: no ends the pass early.
  * ponytail: lists every video file each run and looks for its folder; a column on `file` if a library gets big enough
  * to notice. A file changed in place is only noticed when it is next played. Two Muse servers with different
  * databases must not share a cache folder: each would clear the other's previews.
  */
-export async function sweepTrickplay(db: pg.Pool, budgetMs = 5 * 60_000): Promise<{ made: number; remaining: boolean }> {
+export async function sweepTrickplay(db: pg.Pool, { budgetMs = 5 * 60_000, added = false, go = async () => true }: { budgetMs?: number; added?: boolean; go?: () => Promise<boolean> } = {}): Promise<{ made: number; remaining: boolean }> {
   const deadline = Date.now() + budgetMs;
   const { rows } = await db.query<Omit<Source, 'path'> & { path: string | null }>(
     `select f.id, f.size::float8 as size, f.duration_ms::float8 as "durationMs",
-            case when f.streams_probed_at is not null and exists (select 1 from file_stream s where s.file_id = f.id and s.kind = 'video') then f.path end as path
+            case when f.streams_probed_at is not null and exists (select 1 from file_stream s where s.file_id = f.id and s.kind = 'video') and ${analysed('previews', added)} then f.path end as path
        from file f order by f.imported_at desc`);
   const ids = new Set(rows.map((r) => r.id));
   const have = new Set<string>();
@@ -129,7 +131,7 @@ export async function sweepTrickplay(db: pg.Pool, budgetMs = 5 * 60_000): Promis
   let made = 0;
   for (const f of rows) {
     if (!f.path || have.has(f.id)) continue;
-    if (Date.now() >= deadline) return { made, remaining: true };
+    if (Date.now() >= deadline || !(await go())) return { made, remaining: true };
     if (await makeTrickplay(db, { ...f, path: f.path })) made++;
   }
   return { made, remaining: false };
@@ -153,7 +155,7 @@ export function trickplayRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     const have = await trickplayOf(file);
     // `v` changes when the pictures are made again (the file changed), so a sheet a client kept is not shown for the new ones.
     if (have) return { ready: true, ...have, sheetUrl: `/api/video/files/${file.id}/trickplay/{n}.jpg?v=${file.size ?? 0}` };
-    const pending = streams.some((s) => s.kind === 'video') && await trickplayComing(file.id);
+    const pending = streams.some((s) => s.kind === 'video') && await trickplayComing(file.id) && await mayAnalyseNow(db, 'previews', file.id);
     if (pending) void makeTrickplay(db, file);
     return { ready: false, pending };
   });

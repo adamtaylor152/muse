@@ -6,6 +6,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { setPriority } from 'node:os';
 import { promisify } from 'node:util';
 import type pg from 'pg';
+import { analysed } from './analysis.ts';
 import { resolveBin } from './bins.ts';
 import { ffprobeAvailable } from './mediainfo.ts';
 
@@ -203,9 +204,17 @@ export async function detectSeason(db: pg.Pool, files: Episode[]): Promise<numbe
  * The background pass: every season with an episode file that detection has not looked at (new, or changed on disk),
  * newest first, one season at a time, until `budgetMs` is used up. The whole season is gone over again, so the new
  * episode's neighbours can find in it what they could not find before; what was heard of them is not read again.
- * Answers whether seasons are still waiting.
+ * Answers whether seasons are still waiting. `added`: only what has just come in, where the library asks for that.
+ * `go` is asked before each season: no ends the pass early. Passes (the task's, one for new files, one started by hand)
+ * take turns, so a season is not listened to twice.
  */
-export async function sweepMarkers(db: pg.Pool, budgetMs = 5 * 60_000): Promise<{ seasons: number; found: number; remaining: boolean }> {
+let lastSweep: Promise<unknown> = Promise.resolve();
+export function sweepMarkers(...args: Parameters<typeof sweep>): ReturnType<typeof sweep> {
+  const next = lastSweep.then(() => sweep(...args));
+  lastSweep = next.catch(() => undefined);
+  return next;
+}
+async function sweep(db: pg.Pool, { budgetMs = 5 * 60_000, added = false, go = async () => true }: { budgetMs?: number; added?: boolean; go?: () => Promise<boolean> } = {}): Promise<{ seasons: number; found: number; remaining: boolean }> {
   const deadline = Date.now() + budgetMs;
   const episodes = `file f join unit u on u.id = f.unit_ids[1] and u.kind = 'episode' and u.numbering->'aired'->>'season' is not null
     where f.streams_probed_at is not null and f.chapters_read_at is not null and f.duration_ms > 60000
@@ -213,10 +222,10 @@ export async function sweepMarkers(db: pg.Pool, budgetMs = 5 * 60_000): Promise<
   let seasons = 0, found = 0;
   for (;;) {
     const { rows: [next] } = await db.query<{ workId: string; season: number }>(
-      `select f.work_id as "workId", (u.numbering->'aired'->>'season')::int as season from ${episodes} and f.markers_detected_at is null
+      `select f.work_id as "workId", (u.numbering->'aired'->>'season')::int as season from ${episodes} and f.markers_detected_at is null and ${analysed('markers', added)}
         group by 1, 2 order by max(f.imported_at) desc limit 1`);
     if (!next) return { seasons, found, remaining: false };
-    if (Date.now() >= deadline) return { seasons, found, remaining: true };
+    if (Date.now() >= deadline || !(await go())) return { seasons, found, remaining: true };
     const { rows } = await db.query<Episode>(
       `select f.id, f.path, f.duration_ms::float8 as "durationMs", (u.numbering->'aired'->>'episode')::int as episode, f.markers_fixed as fixed, f.size::text || ':' || coalesce(f.mtime::text, '') as version
          from ${episodes} and f.work_id = $1 and (u.numbering->'aired'->>'season')::int = $2 order by 4, f.path`, [next.workId, next.season]);
