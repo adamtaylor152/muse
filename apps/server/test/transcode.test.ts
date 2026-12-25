@@ -679,9 +679,13 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
     // Two private folders from earlier starts, each with what a crashed server left: both are cleared, not only the one used.
     const earlier = [await mkdtemp(join(tmpdir(), 'muse-transcode-')), await mkdtemp(join(tmpdir(), 'muse-transcode-'))];
     for (const e of earlier) await run('mkdir', ['-p', join(e, '999999999.0', 'left-behind'), join(e, 'not-ours')]);
+    // Two more that cannot be read (as good as one that goes while it is being cleared): the server starts all the same.
+    const shut = [await mkdtemp(join(tmpdir(), 'muse-transcode-')), await mkdtemp(join(tmpdir(), 'muse-transcode-'))];
+    for (const d of shut) await run('chmod', ['000', d]);
     const wary = createTranscoder({ root: join(other, 'trap') });
     assert.deepEqual((await readdir(other)).sort(), ['not-ours', 'trap'], 'nothing was written through the link');
     await wary.close();
+    for (const d of shut) { await run('chmod', ['700', d]); await rm(d, { recursive: true, force: true }); }
     for (const e of earlier) {
       assert.deepEqual([existsSync(join(e, '999999999.0')), existsSync(join(e, 'not-ours'))], [false, true]);
       await rm(e, { recursive: true, force: true });

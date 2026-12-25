@@ -308,8 +308,8 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     } catch {
       const was = root;
       // One made at an earlier start is used again, rather than a new one at every start.
-      root = others.find((p) => p !== join(tmpdir(), 'muse-transcode')) ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
-      if (process.platform !== 'win32') chmodSync(root, 0o700);
+      const usable = (p: string) => { try { chmodSync(p, 0o700); return true; } catch { return false; } }; // it may be gone by now
+      root = others.find((p) => p !== join(tmpdir(), 'muse-transcode') && usable(p)) ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
       if (opts.root === undefined) inPlaceOfDefault = root; // the settings page and the health check look where the video is
       recordLog('warn', 'transcode', `The converting folder ${was} is a link, belongs to someone else or cannot be made private. Using ${root} instead; set MUSE_TRANSCODE_DIR to a folder of Muse's own.`);
     }
@@ -318,11 +318,13 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   for (const dir of new Set([root, ...others])) {
     if (swept.has(dir)) continue;
     endOrphans(dir);
-    for (const name of readdirSync(dir)) {
-      if (!/^\d+(\.\d+)?$/.test(name)) continue;
-      const pid = Number(name.split('.')[0]);
-      if (pid === process.pid || gone(pid)) rmSync(join(dir, name), { recursive: true, force: true });
-    }
+    try {
+      for (const name of readdirSync(dir)) {
+        if (!/^\d+(\.\d+)?$/.test(name)) continue;
+        const pid = Number(name.split('.')[0]);
+        if (pid === process.pid || gone(pid)) rmSync(join(dir, name), { recursive: true, force: true });
+      }
+    } catch { /* gone since it was listed, or not readable: clearing up is never a reason not to start */ }
     swept.add(dir);
   }
   const mine = join(root, `${process.pid}.${instances++}`);
