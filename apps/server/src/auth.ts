@@ -14,10 +14,10 @@ import { cleanPolicy, clientAddress, playbackRefusal, policyKindOf, policyOf, po
 import { canAccessFile, canAccessWork, canUseMusic, capLabel, cleanParental, idCheckFor, isLibraryRestricted, limitedMayCall, isRatingLimit, overCap, restrictedMayCall, scopeFor, type Parental } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
-/** How invites are emailed (tests swap it). */
 /** The rows of Home a person can reorder or turn off. What each one shows is the web app's business. */
-export const HOME_SECTIONS = ['continue', 'upnext', 'foryou', 'downloading', 'watchlist', 'recommended', 'collections', 'recent', 'films', 'shows', 'discover'] as const;
+export const HOME_SECTIONS = ['continue', 'upnext', 'foryou', 'downloading', 'watchlist', 'recommended', 'collections', 'discover', 'recent', 'films', 'shows', 'top', 'genres', 'coming'] as const;
 
+/** How invites are emailed (tests swap it). */
 export const mail = { send: (o: MailOptions) => sendMail(o) };
 
 const scrypt = promisify(scryptCb) as (pw: string, salt: Buffer, len: number) => Promise<Buffer>;
@@ -1566,9 +1566,10 @@ export function authRoutes(app: FastifyInstance, { db, fetch: fx, aggregatorUrl 
 
   /** This person's Home: the rows in their order, and the ones they turned off. Null until they change something, so Home is the usual one. */
   app.get('/api/me/home', async (req) => (await getSetting(db, `home:${req.user?.id ?? 'setup'}`)) ?? null);
-  app.put<{ Body: { order: string[]; hidden: string[] } }>('/api/me/home', { schema: { body: { type: 'object', required: ['order', 'hidden'], additionalProperties: false, properties: {
+  app.put<{ Body: { order: string[]; hidden: string[]; shown: string[] } }>('/api/me/home', { schema: { body: { type: 'object', required: ['order', 'hidden', 'shown'], additionalProperties: false, properties: {
     order: { type: 'array', maxItems: HOME_SECTIONS.length, uniqueItems: true, items: { enum: [...HOME_SECTIONS] } },
     hidden: { type: 'array', maxItems: HOME_SECTIONS.length, uniqueItems: true, items: { enum: [...HOME_SECTIONS] } },
+    shown: { type: 'array', maxItems: HOME_SECTIONS.length, uniqueItems: true, items: { enum: [...HOME_SECTIONS] } },
   } } } }, async (req) => {
     await setSetting(db, `home:${req.user?.id ?? 'setup'}`, req.body);
     return req.body;

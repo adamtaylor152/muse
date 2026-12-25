@@ -92,11 +92,11 @@ test('someone limited to chosen libraries cannot list, fetch or stream a title o
   // Each person's Home layout is their own, a limited person may keep one too, and only rows Muse knows are stored.
   const home = (headers: { cookie: string }, method: 'PUT' | 'DELETE', payload?: object) => app.inject({ method, url: '/api/me/home', headers, ...(payload ? { payload } : {}) });
   assert.equal((await get('/api/me/home', guest)).json(), null, 'nothing saved: the usual Home');
-  const mine = { order: ['recent', 'continue'], hidden: ['discover'] };
+  const mine = { order: ['recent', 'continue'], hidden: ['discover'], shown: ['collections'] };
   assert.equal((await home(guest, 'PUT', mine)).statusCode, 200);
   assert.deepEqual([(await get('/api/me/home', guest)).json(), (await get('/api/me/home', mum)).json()], [mine, null]);
-  assert.equal((await home(guest, 'PUT', { order: ['recent', 'recent'], hidden: [] })).statusCode, 400, 'a row twice');
-  assert.equal((await home(guest, 'PUT', { order: ['somewhere'], hidden: [] })).statusCode, 400, 'a row Muse does not have');
+  assert.equal((await home(guest, 'PUT', { order: ['recent', 'recent'], hidden: [], shown: [] })).statusCode, 400, 'a row twice');
+  assert.equal((await home(guest, 'PUT', { order: ['somewhere'], hidden: [], shown: [] })).statusCode, 400, 'a row Muse does not have');
   assert.equal((await home(guest, 'DELETE')).statusCode, 200);
   assert.equal((await get('/api/me/home', guest)).json(), null, 'back to the usual Home');
   assert.equal((await get(`/api/libraries/${vault}`, guest)).statusCode, 404);

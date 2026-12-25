@@ -54,15 +54,21 @@ const when = (iso: string) => {
   return days <= 0 ? 'today' : days === 1 ? 'tomorrow' : days < 7 ? d.toLocaleDateString(undefined, { weekday: 'long' }) : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 };
 
-export const HOME_SECTIONS = ['continue', 'upnext', 'foryou', 'downloading', 'watchlist', 'recommended', 'collections', 'recent', 'films', 'shows', 'discover'] as const;
+export const HOME_SECTIONS = ['continue', 'upnext', 'foryou', 'downloading', 'watchlist', 'recommended', 'collections', 'discover', 'recent', 'films', 'shows', 'top', 'genres', 'coming'] as const;
 export type HomeSection = (typeof HOME_SECTIONS)[number];
-export type HomeLayout = { order: HomeSection[]; hidden: HomeSection[] };
-/** The layout Home is drawn with: the person's own, or the usual one. A row added to Muse since they saved goes last. */
-export function homeLayout(saved: HomeLayout | null | undefined, libraryOnly: boolean): HomeLayout {
-  // The usual Home has no Films and Shows rows when it also shows what is trending elsewhere.
-  if (!saved) return { order: [...HOME_SECTIONS], hidden: libraryOnly ? [] : ['films', 'shows'] };
-  const order = saved.order.filter((id) => HOME_SECTIONS.includes(id));
-  return { order: [...order, ...HOME_SECTIONS.filter((id) => !order.includes(id))], hidden: saved.hidden };
+/** `hidden` and `shown` hold only what the person switched; every other row is as it usually is. */
+export type HomeLayout = { order: HomeSection[]; hidden: HomeSection[]; shown: HomeSection[] };
+/** The rows that come from outside the library. Never drawn when an admin has Home built from the library alone. */
+export const FROM_OUTSIDE: HomeSection[] = ['discover', 'top', 'coming'];
+/** The rows to draw, in order: the person's own choices over the usual Home. A row added to Muse since they saved goes last. */
+export function homeLayout(saved: HomeLayout | null | undefined, libraryOnly: boolean): { order: HomeSection[]; isOn: (id: HomeSection) => boolean } {
+  const order = (saved?.order ?? []).filter((id) => HOME_SECTIONS.includes(id));
+  // Usually off: Collections, and Films and Shows when Home also has the rows from outside the library.
+  const usuallyOff: HomeSection[] = libraryOnly ? ['collections'] : ['collections', 'films', 'shows'];
+  return {
+    order: [...order, ...HOME_SECTIONS.filter((id) => !order.includes(id))],
+    isOn: (id) => !(libraryOnly && FROM_OUTSIDE.includes(id)) && !saved?.hidden.includes(id) && (Boolean(saved?.shown.includes(id)) || !usuallyOff.includes(id)),
+  };
 }
 
 export function Home() {
@@ -80,14 +86,13 @@ export function Home() {
   const known = Boolean(home || homeError); // if the setting cannot be read, Home is the usual one
   const own = home?.libraryOnly === true;
   // Asked for once the setting is known, so the Films and Shows rows never draw from the one-title page the genre links need.
-  const { data: saved, error: savedError } = useApi<HomeLayout | null>(me ? '/me/home' : null);
+  const { data: saved, error: savedError } = useApi<HomeLayout | null>('/me/home');
   const layout = homeLayout(saved, own);
-  const ready = known && (!me || saved !== undefined || Boolean(savedError)); // a layout that cannot be read is the usual one
-  const row = (id: HomeSection) => !layout.hidden.includes(id);
-  const { data: collections } = useApi<{ id: string; name: string; count: number; posters: string[] }[]>(ready && row('collections') ? '/collections' : null);
+  const ready = known && (saved !== undefined || Boolean(savedError)); // a layout that cannot be read is the usual one
+  const { data: collections } = useApi<{ id: string; name: string; count: number; posters: string[] }[]>(ready && layout.isOn('collections') ? '/collections' : null);
   // The Films and Shows rows take twenty titles; with those rows off, one title is enough to learn the genres.
-  const { data: movieGenres } = useApi<LibPage>(ready ? `/library/page?type=movie&limit=${own || row('films') ? 20 : 1}` : null);
-  const { data: tvGenres } = useApi<LibPage>(ready ? `/library/page?type=tv&limit=${own || row('shows') ? 20 : 1}` : null);
+  const { data: movieGenres } = useApi<LibPage>(ready ? `/library/page?type=movie&limit=${own || layout.isOn('films') ? 20 : 1}` : null);
+  const { data: tvGenres } = useApi<LibPage>(ready ? `/library/page?type=tv&limit=${own || layout.isOn('shows') ? 20 : 1}` : null);
   const { data: musicGenres } = useApi<LibPage>('/library/page?type=music&limit=1');
   useEffect(() => { if (recent) remember(recent); }, [recent]);
   if (!ready || (own && !recent && !recentError)) return <div className="hero hero-loading" aria-busy="true" />;
@@ -146,7 +151,10 @@ export function Home() {
     recent: library.length > 0 && <Shelf title="Recently added" more={{ to: '/movies', label: 'Library' }}>{library.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>,
     films: (movieGenres?.items.length ?? 0) > 0 && <Shelf title="Films" more={{ to: '/movies', label: 'All films' }}>{movieGenres!.items.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</Shelf>,
     shows: (tvGenres?.items.length ?? 0) > 0 && <Shelf title="Shows" more={{ to: '/tv', label: 'All shows' }}>{tvGenres!.items.map((e) => <PosterCard key={e.id} item={entryToItem(e)} />)}</Shelf>,
-    discover: !own && <CatalogShelves />,
+    discover: <TrendingShelves />,
+    top: <TopShelf />,
+    genres: <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} music={musicGenres?.genres ?? []} />,
+    coming: <ComingShelves />,
   };
 
   return (
@@ -158,9 +166,12 @@ export function Home() {
         {nothingYet && (admin
           ? <p className="muted home-empty">Nothing is in the library yet. <Link to="/settings" search={{ s: 'folders' }}>Add a folder</Link> of films, shows or music and Muse scans it, matches each title and plays the files.</p>
           : <p className="muted home-empty">Nothing is in the library yet. Films and shows appear here as they are added.</p>)}
-        {admin && <AttentionBanner />}
-        {layout.order.filter((id) => !layout.hidden.includes(id)).map((id) => <Fragment key={id}>{rows[id]}</Fragment>)}
-        <GenreChips movie={movieGenres?.genres ?? []} tv={tvGenres?.genres ?? []} music={musicGenres?.genres ?? []} />
+        {layout.order.map((id) => (
+          <Fragment key={id}>
+            {layout.isOn(id) && rows[id]}
+            {id === 'downloading' && admin && <AttentionBanner />}
+          </Fragment>
+        ))}
       </div>
     </>
   );
@@ -173,11 +184,13 @@ function CatalogHero() {
   return <Hero items={c.trending.filter((i) => i.backdrop || !c.live).slice(0, 5)} />;
 }
 
-/** The rows that come from outside the library: followed lists, what is trending, popular and coming soon. */
-function CatalogShelves() {
+const listIn = (lists: ReturnType<typeof useFeaturedLists>, id: string) => lists?.find((l) => l.id === id && l.items?.length);
+
+/** From outside the library: followed lists, and what is trending and popular. */
+function TrendingShelves() {
   const c = useCatalog();
   const lists = useFeaturedLists();
-  const list = (id: string) => lists?.find((l) => l.id === id && l.items?.length);
+  const list = (id: string) => listIn(lists, id);
   if (!c) return null;
   return (
     <>
@@ -187,8 +200,23 @@ function CatalogShelves() {
       {list('muse-trending-movie') ? <><ListShelf list={list('muse-trending-movie')!} />{list('muse-trending-tv') && <ListShelf list={list('muse-trending-tv')!} />}</>
         : <Shelf title="Trending this week">{c.trending.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
       {c.popular.length > 0 && <Shelf title="Popular on Muse 360 this week">{c.popular.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
-      {list('muse-top-movie') && <ListShelf list={list('muse-top-movie')!} />}
-      {list('muse-coming-movie') ? <ListShelf list={list('muse-coming-movie')!} title="Coming soon" />
+    </>
+  );
+}
+
+function TopShelf() {
+  const list = listIn(useFeaturedLists(), 'muse-top-movie');
+  return list ? <ListShelf list={list} /> : null;
+}
+
+function ComingShelves() {
+  const c = useCatalog();
+  const lists = useFeaturedLists();
+  const coming = listIn(lists, 'muse-coming-movie');
+  if (!c) return null;
+  return (
+    <>
+      {coming ? <ListShelf list={coming} title="Coming soon" />
         : <Shelf title="Coming soon">{c.upcoming.map((i) => <PosterCard key={i.id} item={i} />)}</Shelf>}
       <ListCardsShelf title="Lists to explore" lists={(lists ?? []).filter((l) => !ON_HOME.includes(l.id))} />
     </>

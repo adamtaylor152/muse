@@ -154,21 +154,18 @@ test('Home is built from library titles once an admin turns that on', async ({ p
 
     // Each person arranges their own Home (Settings → Home): a row turned off is gone, a row moved up is drawn earlier,
     // and the usual rows come back with one button.
-    const rowsOnHome = async () => { await page.goto('/#/'); await page.reload(); await expect(page.getByRole('heading', { name: 'Films', exact: true })).toBeVisible(); return page.locator('section.shelf h2').allTextContents(); };
-    const before = await rowsOnHome();
-    expect(before.indexOf('Films')).toBeLessThan(before.indexOf('Shows'));
+    const rowsOnHome = async () => { await page.goto('/#/'); await page.reload(); for (const name of ['Films', 'Shows']) await expect(page.getByRole('heading', { name, exact: true })).toBeVisible(); return (await page.locator('section.shelf h2').allTextContents()).filter((h) => ['Recently added', 'Films', 'Shows'].includes(h)); };
+    expect(await rowsOnHome()).toEqual(['Recently added', 'Films', 'Shows']);
     await page.goto('/#/settings?s=home');
     await page.getByRole('switch', { name: 'Show Recently added on Home' }).click();
     await expect(page.getByRole('switch', { name: 'Show Recently added on Home' })).not.toBeChecked();
     await page.getByRole('button', { name: 'Move Shows up' }).click();
     await expect(page.getByRole('button', { name: 'Move Shows up' })).toBeFocused();
-    const mine = await rowsOnHome();
-    expect(mine).not.toContain('Recently added');
-    expect(mine.indexOf('Shows')).toBeLessThan(mine.indexOf('Films'));
+    expect(await rowsOnHome()).toEqual(['Shows', 'Films']);
     await page.goto('/#/settings?s=home');
     await page.getByRole('button', { name: 'Use the usual rows' }).click();
     await expect(page.getByRole('switch', { name: 'Show Recently added on Home' })).toBeChecked();
-    expect(await rowsOnHome()).toEqual(before);
+    expect(await rowsOnHome()).toEqual(['Recently added', 'Films', 'Shows']);
   } finally {
     await page.request.delete('/api/me/home');
     // Off again, for the specs that follow and for a second run of this one.
