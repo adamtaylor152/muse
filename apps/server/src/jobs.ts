@@ -163,6 +163,7 @@ export async function runOne(db: pg.Pool, handlers: Record<string, Handler>): Pr
            and not (kind = any ($1::text[]))
            and not (kind = any ($2::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($2::text[])))
            and not (kind = any ($3::text[]) and exists (select 1 from job r where r.status = 'running' and r.kind = any ($3::text[])))
+           and not (kind = 'analyze-video' and exists (select 1 from job r where r.status = 'running' and r.kind = 'analyze-video')) -- one at a time: a pass waiting for another would hold a worker
            and not (kind = 'refresh-metadata' and exists (select 1 from job r where r.kind = 'backfill-metadata' and (r.status = 'running' or (r.status = 'queued' and r.run_after <= now() + interval '10 seconds'))))
          order by priority desc, run_after, id for update skip locked limit 1
        )

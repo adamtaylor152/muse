@@ -132,6 +132,8 @@ export async function sweepTrickplay(db: pg.Pool, { budgetMs = 5 * 60_000, added
   for (const f of rows) {
     if (!f.path || have.has(f.id)) continue;
     if (Date.now() >= deadline || !(await go())) return { made, remaining: true };
+    // A disk that is away: passed over without starting ffmpeg, so the pass gets to the files that are there.
+    if (!(await stat(f.path).catch(() => null))) continue;
     if (await makeTrickplay(db, { ...f, path: f.path })) made++;
   }
   return { made, remaining: false };
