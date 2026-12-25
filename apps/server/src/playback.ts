@@ -6,10 +6,11 @@ import type pg from 'pg';
 import { can, PRINTABLE } from './auth.ts';
 import { withinAllowed } from './library.ts';
 import { enqueue, logActivity } from './jobs.ts';
+import { syncServerStreamThrottle } from './acquire.ts';
 import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, refreshPlaysSoon } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
-import { HOURS_OVER, streamLimitRefusal, withinHours } from './playback-policy.ts';
+import { HOURS_OVER, isRemote, streamLimitRefusal, withinHours } from './playback-policy.ts';
 import type { Transcoder } from './transcode.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
@@ -38,6 +39,16 @@ export const endPlaybackOf = (db: pg.Pool, accountId: string) =>
 export const STALE_AFTER_SEC = 180;
 /** While nothing changes, a session still writes a play_event this often, so Now Playing and watch time stay current. */
 const EVENT_EVERY_SEC = 30;
+
+/** Has the worker look at once at what is playing, rather than at its next minute, so downloads slow down as a stream starts. */
+const streamsChanged = (db: pg.Pool) => enqueue(db, 'reap-playback', {}, { dedupeKey: 'streams-changed', priority: 10 });
+
+/** What Muse plays itself, counted with the Plex and Jellyfin streams for "slow down downloads while someone is streaming". */
+export async function throttleForStreams(db: pg.Pool, f?: typeof fetch) {
+  const { rows } = await db.query<{ state: string; local?: boolean }>(
+    `select state, coalesce(player->'local' <> 'false', true) as local from playback_session where stopped_at is null`);
+  await syncServerStreamThrottle(db, 'muse', rows, f);
+}
 
 /** Most sessions one person may have open at once (several devices, not a runaway client). */
 export const MAX_OPEN_SESSIONS = 10;
@@ -114,7 +125,7 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
       await enqueue(db, 'push-watched', { userId: uid, workId, unitId, since: Date.now() }, { dedupeKey: `push-watched:${uid}:${unitId ?? workId}` });
     }
   }
-  if (session.state === 'stopped') await refreshPlaysSoon(db);
+  if (session.state === 'stopped') { await refreshPlaysSoon(db); await streamsChanged(db); }
   return session;
 }
 
@@ -128,7 +139,7 @@ async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unk
      select 1 from upd`,
     [...args, reason ?? null],
   );
-  if (rowCount) await refreshPlaysSoon(db as pg.Pool); // only queries; inside a transaction it is queued with it
+  if (rowCount) { await refreshPlaysSoon(db as pg.Pool); await streamsChanged(db as pg.Pool); } // only queries; inside a transaction they are queued with it
   return rowCount ?? 0;
 }
 
@@ -233,7 +244,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     const d = b.device ?? (req.mobileDeviceId ? (await db.query<NonNullable<StartBody['device']>>(
       `select id::text, device_name as name, platform, app_version as version from mobile_device where id = $1`, [req.mobileDeviceId])).rows[0] : undefined) ?? {};
     const deviceId = d.id || undefined; // an empty id is no id
-    const player = { id: deviceId, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip };
+    const player = { id: deviceId, title: d.name, product: d.app, platform: d.platform, version: d.version, address: req.ip, local: !isRemote(req) };
     // Counting, replacing the player's earlier session and adding the new one happen under one lock per household,
     // so two starts in the same instant cannot both slip under a limit on streams at once.
     const c = await db.connect();
@@ -263,6 +274,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
           b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player), stream ? stream.reasons : []],
       ));
       await c.query('commit');
+      await streamsChanged(db);
       if (stream && s) await transcoder!.attach(stream, s.id);
     } catch (e) {
       await c.query('rollback').catch(() => undefined);

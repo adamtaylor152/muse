@@ -5,8 +5,9 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
-import { setSetting } from '../src/jobs.ts';
-import { enforcePlaybackPolicy, MAX_OPEN_SESSIONS, reapStalePlayback, STALE_AFTER_SEC } from '../src/playback.ts';
+import { activeRemoteStreamCount } from '../src/backlog-hunter.ts';
+import { getSetting, setSetting } from '../src/jobs.ts';
+import { enforcePlaybackPolicy, MAX_OPEN_SESSIONS, reapStalePlayback, STALE_AFTER_SEC, throttleForStreams } from '../src/playback.ts';
 import { refreshPlays } from '../src/plays.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -239,4 +240,28 @@ test('reaching the credits counts as watched, where Muse knows where they start'
   assert.equal(await watched(), false, 'not there yet');
   await play(710_000);
   assert.equal(await watched(), true);
+});
+
+test('a stream Muse plays slows downloads down, and holds back background searches when it is away from home', { skip }, async () => {
+  await db.query(`update playback_session set stopped_at = now(), state = 'stopped' where stopped_at is null`);
+  await db.query(`delete from play_event`);
+  await db.query(`insert into download_client (name, implementation, settings, enabled) values ('SAB', 'sabnzbd', '{"url":"http://sab.local","apiKey":"k"}', true)`);
+  const fake = (async () => Response.json({ status: true })) as unknown as typeof fetch;
+  const limited = async () => { await throttleForStreams(db, fake); return (await getSetting<{ limited: boolean }>(db, 'downloads.throttleState'))?.limited ?? false; };
+  await setSetting(db, 'config.downloads', { throttleWhileStreaming: true, throttleRemoteOnly: false, throttleLimitKbps: 500 });
+
+  const home = (await post('', 'ana', { fileId: movieFile, device: { id: 'home' } })).json();
+  assert.equal((await db.query(`select 1 from job where dedupe_key = 'streams-changed' and status = 'queued'`)).rowCount, 1, 'the worker is told at once');
+  assert.equal(await limited(), true);
+  assert.equal(await activeRemoteStreamCount(db), 0);
+  await setSetting(db, 'config.downloads', { throttleWhileStreaming: true, throttleRemoteOnly: true, throttleLimitKbps: 500 });
+  assert.equal(await limited(), false, 'a stream at home leaves downloads alone when only remote ones count');
+  await post(`/${home.id}/stop`, 'ana');
+
+  const away = (await app.inject({ method: 'POST', url: '/api/playback/sessions', headers: users.ana!.headers, remoteAddress: '203.0.113.9', payload: { fileId: movieFile, device: { id: 'away' } } })).json();
+  assert.equal(await limited(), true);
+  assert.equal(await activeRemoteStreamCount(db), 1);
+  await post(`/${away.id}/stop`, 'ana');
+  assert.equal(await limited(), false);
+  assert.equal(await activeRemoteStreamCount(db), 0);
 });

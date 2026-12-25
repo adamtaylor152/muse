@@ -17,6 +17,21 @@ const PRESETS: [string, string][] = [['ultrafast', 'Fastest, roughest picture'],
 const KEEP: [number, string][] = [[60, '1 minute'], [300, '5 minutes'], [900, '15 minutes']];
 const size = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`);
 
+/** Every server converting on this network now, as they may share one machine. */
+function ConvertingNow({ allowed }: { allowed: number }) {
+  const { data } = useApi<{ serverKind: string; serverName: string; decision: string | null }[]>('/now-playing', ['activity']);
+  const by = Map.groupBy((data ?? []).filter((s) => s.decision === 'transcode'), (s) => (s.serverKind === 'muse' ? 'Muse' : s.serverName));
+  const here = by.get('Muse')?.length ?? 0;
+  by.delete('Muse');
+  const others = [...by].map(([name, s]) => `${s.length} on ${name}`).join(', ');
+  return (
+    <SettingRow
+      name="converting" label="Converting now"
+      hint="Plex, Jellyfin and Emby convert their own streams and are not held to the limit below. If they run on this machine, leave room for them."
+      control={(ids) => <output {...ids}>{!data ? '' : `${here} of ${allowed} here${others ? `, ${others}` : ''}`}</output>} />
+  );
+}
+
 export function TranscoderSettings() {
   const { data, error, reload } = useApi<Settings>('/settings/transcoder');
   const [busy, setBusy] = useState<'detect' | 'test' | null>(null);
@@ -71,6 +86,7 @@ export function TranscoderSettings() {
           control={(ids) => <button {...ids} type="button" aria-label="Run a test" className="pill pill-glass" disabled={busy !== null} onClick={() => void run('test')}>{busy === 'test' ? 'Testing…' : 'Run a test'}</button>} />
       </Panel>
       <Panel title="Converting">
+        <ConvertingNow allowed={data.maxConcurrent} />
         <SettingRow
           name="maxConcurrent" label="Streams converted at once"
           hint="When this many are being converted, the next person is asked to try again in a moment. Files that play as they are do not count."
