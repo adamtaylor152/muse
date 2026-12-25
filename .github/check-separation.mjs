@@ -20,7 +20,7 @@ const RULES = [
   ['is a video player', /<video\b|\bMediaSource\b|['"](?:hls\.js|shaka-player|video\.js|plyr|dashjs|mpegts\.js|flv\.js|vidstack|@vidstack\/[\w-]+)['"]/, {}],
   ['makes a video element', /createElement\(\s*['"]video['"]/, { 'apps/web/src/music-pip.tsx': 1 }], // the small music window: a drawn picture
   ['is a route or page that plays films', /['"`]\/?api\/(?:v1\/)?(?:video|playback)\/|path:\s*['"]\/?play\//, {}],
-  ['is a route outside /api and /rest, where the server test does not look', /\bapp\.(?:get|post|put|patch|delete|all|route)(?:<[^(]*>)?\(\s*['"`]\/(?!api\/|rest\/)/, { [src('web.ts')]: 1 }],
+  ['is a route outside /api and /rest', /\bapp\.(?:get|post|put|patch|delete|all|route)(?:<[^(]*>)?\(\s*['"`]\/(?!api\/|rest\/)/, { [src('web.ts')]: 1 }],
 ];
 
 // What a comment says is not what the code does. A comment starts a line or follows a space, so that an address
