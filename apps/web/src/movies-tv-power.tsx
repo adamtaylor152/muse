@@ -20,7 +20,6 @@ type HouseholdItem = {
   at: string;
 };
 
-/** Unified household activity feed (ratings, watchlist adds, requests) mounted in Requests/Household views. */
 /** What someone did, as the rest of a sentence that starts with their name. The server's `detail` carries the figures. */
 function did(item: HouseholdItem) {
   if (item.kind === 'rated') return `rated it ${item.detail.replace(/^Rated\s*/, '').replace('★', ' out of 5')}`;
@@ -30,6 +29,7 @@ function did(item: HouseholdItem) {
   return `requested it${what?.includes('4K') ? ' in 4K' : ''}${status ? ` (${status})` : ''}`;
 }
 
+/** Unified household activity feed (ratings, watchlist adds, requests) mounted in Requests/Household views. */
 export function HouseholdActivityPanel() {
   const { data } = useApi<{ items: HouseholdItem[] }>('/household/activity?limit=20', ['activity', 'request']);
   const items = data?.items ?? [];

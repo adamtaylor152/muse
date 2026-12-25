@@ -95,7 +95,7 @@ export function WatchlistPage() {
         </div>
         <div className="chips" role="tablist" aria-label="Saved media">
           <button role="tab" aria-selected={tab === 'all'} onClick={() => setTab('all')}>All ({videoCount + musicCount})</button>
-          <button role="tab" aria-selected={tab === 'video'} onClick={() => setTab('video')}>Movies and TV ({videoCount})</button>
+          <button role="tab" aria-selected={tab === 'video'} onClick={() => setTab('video')}>Films and shows ({videoCount})</button>
           <button role="tab" aria-selected={tab === 'music'} onClick={() => setTab('music')}>Music ({musicCount})</button>
         </div>
       </div>
@@ -114,7 +114,7 @@ export function WatchlistPage() {
         : (
           <div style={{ display: 'grid', gap: '2rem' }}>
             {showVideo && videoCount > 0 && (
-              <section aria-label="Movies and TV watchlist">
+              <section aria-label="Films and shows on your watchlist">
                 {tab === 'all' && musicCount > 0 && <h2 className="section-title">Films and shows</h2>}
                 <div className="grid">{(list ?? []).map((w) => <PosterCard key={`${w.type}-${w.tmdbId}`} item={toItem(w)} sub={w.year ? String(w.year) : undefined} />)}</div>
               </section>

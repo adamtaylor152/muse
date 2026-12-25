@@ -603,14 +603,14 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
       </div>
 
       {statusErr && (
-        <div className="panel" style={{ padding: '1rem', marginBottom: '1rem' }}>
+        <div className="panel" style={{ padding: '1rem 0', marginBottom: '1rem' }}>
           <span className="s-problem">{statusErr}</span>
         </div>
       )}
 
       {/* MODE 1: SPOTIFY OAUTH PKCE */}
       {mode === 'oauth' && (
-        <div className="panel" style={{ padding: '1.15rem', marginBottom: '1.15rem' }}>
+        <div className="panel" style={{ padding: '1.15rem 0', marginBottom: '1.15rem' }}>
           <div className="toolbar" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
             <div>
               <h2 style={{ margin: 0, fontSize: 16 }}>Spotify Account Connection</h2>
@@ -841,7 +841,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
 
       {/* MODE 2: ZERO-API FILE IMPORT */}
       {mode === 'file' && (
-        <div className="panel" style={{ padding: '1.15rem', marginBottom: '1.15rem' }}>
+        <div className="panel" style={{ padding: '1.15rem 0', marginBottom: '1.15rem' }}>
           <h2 style={{ margin: '0 0 4px', fontSize: 16 }}>Upload Spotify Data Export or Exportify CSV</h2>
           <p className="muted" style={{ margin: '0 0 0.9rem', fontSize: 12.5 }}>
             Works for any Spotify account (Free or Premium, no Developer app needed). Drop your <code>my_spotify_data.zip</code>, individual <code>YourLibrary.json</code> / <code>Playlist1.json</code> / <code>StreamingHistory_music_*.json</code> files, or one or more Exportify / Soundiiz <code>.csv</code> playlist files.
@@ -930,7 +930,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
       )}
 
       {/* SHARED IMPORT OPTIONS & POLICY */}
-      <div className="panel" style={{ padding: '1.15rem', marginBottom: '1.15rem' }}>
+      <div className="panel" style={{ padding: '1.15rem 0', marginBottom: '1.15rem' }}>
         <h2 style={{ margin: '0 0 0.75rem', fontSize: 16 }}>Import Options</h2>
 
         <div className="spotify-checks-row" style={{ marginBottom: '0.9rem' }}>
@@ -1020,7 +1020,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
 
       {/* LIVE PROGRESS & RECENT RUNS */}
       {jobDetail && (
-        <div className="panel" style={{ padding: '1.15rem', marginBottom: '1.15rem' }}>
+        <div className="panel" style={{ padding: '1.15rem 0', marginBottom: '1.15rem' }}>
           <div className="toolbar" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <div>
               <strong>Import {jobDetail.status === 'done' ? 'Complete' : jobDetail.status === 'error' ? 'Failed' : 'In Progress'}</strong>
@@ -1122,7 +1122,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
       )}
 
       {status && status.recentImports.length > 1 && (
-        <div className="panel" style={{ padding: '1rem' }}>
+        <div className="panel" style={{ padding: '1rem 0' }}>
           <h3 style={{ margin: '0 0 0.6rem', fontSize: 14 }}>Recent Spotify Imports</h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {status.recentImports.map((run) => (
