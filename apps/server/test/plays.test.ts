@@ -4,7 +4,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { setSetting } from '../src/jobs.ts';
 import { streamsAreCounted, streamsOnServers } from '../src/playback-policy.ts';
-import { importPlexHistory, ServerActivity, refreshPlays } from '../src/plays.ts';
+import { importPlexHistory, ServerActivity, startActivity, refreshPlays } from '../src/plays.ts';
 import { syncEpisodes } from '../src/library.ts';
 import { Tmdb } from '@muse/metadata';
 import { skip, testDb, url } from './db.ts';
@@ -236,6 +236,11 @@ test('one person’s streams are counted together, in Muse and on every connecte
   sessions = [...sessions, { key: '32', rk: '201', user: '21', name: 'alice', state: 'playing', pos: 0, type: 'episode' }];
   await w.poll();
   assert.deepEqual(ended, ['s32']);
+  // Stopped, it counts for nothing; an app that ignores the stop and plays on counts again after a minute.
+  assert.equal(streamsOnServers(['21']), 1);
+  for (const l of w.active.values()) if (l.endedAt) l.endedAt -= 61_000;
+  await w.poll();
+  assert.equal(streamsOnServers(['21']), 2);
   // Music is not a stream to limit, and a Muse session gone quiet (the app crashed, and she went on in Plex) does not count.
   sessions = [sessions[0]!, { key: '34', rk: '10', user: '21', name: 'alice', state: 'playing', pos: 0, type: 'track' }];
   await w.poll();
@@ -258,5 +263,21 @@ test('one person’s streams are counted together, in Muse and on every connecte
   assert.deepEqual([streamsOnServers(['21']), streamsOnServers(['21'], undefined, Date.now() + 4 * 60_000)], [1, 0], 'a server that stopped answering counts for nothing');
   w.stop();
   assert.equal((await start('phone')).status, 201);
+  // Music in Muse is left out as well.
+  await db.query(`update playback_session set stopped_at = now() where stopped_at is null`);
+  await policy({ concurrentLimit: 1, enforceConcurrent: true, dryRun: false });
+  const track = (await db.query(`with w as (insert into work (kind, title, added_at) values ('album', 'Field recordings', now()) returning id) insert into file (work_id, path, size) select id, '/music/a.flac', 10 from w returning id`)).rows[0].id;
+  const song = () => app.inject({ method: 'POST', url: '/api/playback/sessions', headers: alice, payload: { fileId: track, device: { id: 'speaker' } } });
+  assert.equal((await song()).statusCode, 201);
+  assert.equal((await start('tv')).status, 201);
+  assert.equal((await song()).statusCode, 201);
+  await db.query(`update playback_session set stopped_at = now() where stopped_at is null`);
+  // Stopped on Plex a moment ago, and Muse has not heard yet: it looks again before it says no.
+  sessions = [{ key: '40', rk: '10', user: '21', name: 'alice', state: 'playing', pos: 0 }];
+  const stop = startActivity(db, plex);
+  for (let i = 0; i < 100 && !streamsOnServers(['21']); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await start('tv')).status, 429);
   sessions = [];
+  assert.equal((await start('tv')).status, 201);
+  stop();
 });

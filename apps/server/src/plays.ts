@@ -19,7 +19,7 @@ type StopOutcome = 'stopped' | 'preview' | 'unsupported' | 'failed';
 type Live = {
   session: string; ratingKey: string; state: string; pos: number; recordedAt: number; seenAt: number;
   pausedSince?: number; credits?: number; alertedTranscode?: boolean;
-  /** Ended by a rule: it may be listed a moment longer, but no longer counts. */ ended?: boolean;
+  /** When a rule ended it. It may be listed a moment longer without counting; an app that ignores the stop counts again after a minute. */ endedAt?: number;
   policyStopped?: boolean; policyPreviewed?: boolean; policyAttempts?: number;
   last: PlexSession;
 };
@@ -408,7 +408,7 @@ export class ServerActivity {
       }
       Object.assign(live, { state, pos, seenAt: now, pausedSince, last: s });
     }
-    if (!this.#stopped) serverStreams.set(this.row.id, { at: Date.now(), accounts: [...this.active.values()].filter((l) => !l.ended && l.last.type !== 'track').map((l) => accountOf(l.last.user?.id, owner)) });
+    if (!this.#stopped) serverStreams.set(this.row.id, { at: Date.now(), accounts: [...this.active.values()].filter((l) => !justEnded(l) && l.last.type !== 'track').map((l) => accountOf(l.last.user?.id, owner)) });
     if (stopped) await refreshPlaysSoon(this.db);
     await syncServerStreamThrottle(
       this.db,
@@ -472,7 +472,7 @@ export class ServerActivity {
         data: { serverId: this.row.id, trigger, sessionId },
       });
       const live = this.active.get(s.sessionKey);
-      if (live) live.ended = true;
+      if (live) live.endedAt = Date.now();
       return 'stopped';
     } catch (e) {
       await logActivity(this.db, {
@@ -511,10 +511,10 @@ export class ServerActivity {
     if (limit > 0 && s.type !== 'track') {
       // One person's films and episodes, wherever they are: here, on the other servers, and in Muse itself (a session
       // there reports every ten seconds: one silent for a minute has most likely moved here).
-      const here = [...this.active.values()].filter((x) => !x.ended && x.last.type !== 'track' && accountOf(x.last.user?.id, owner) === acct).length;
+      const here = [...this.active.values()].filter((x) => !justEnded(x) && x.last.type !== 'track' && accountOf(x.last.user?.id, owner) === acct).length;
       const { rows: [person] } = await this.db.query<{ accounts: string[]; muse: number }>(
         `select array_remove(array[plex_id, jellyfin_id], null) as accounts,
-                (select count(*) from playback_session p where p.user_id = u.id and p.stopped_at is null and p.updated_at > now() - interval '1 minute')::int as muse
+                (select count(*) from playback_session p where p.user_id = u.id and p.stopped_at is null and p.updated_at > now() - interval '1 minute' and not ${MUSIC('p')})::int as muse
            from app_user u where $1 in (plex_id, jellyfin_id) limit 1`, [acct]);
       const count = here + streamsOnServers(person?.accounts ?? [acct], this.row.id) + (person?.muse ?? 0);
       if (count > limit) {
@@ -643,6 +643,10 @@ export class ServerActivity {
     return r?.work_id ?? undefined;
   }
 }
+
+const justEnded = (l: { endedAt?: number }) => Date.now() - (l.endedAt ?? -Infinity) < 60_000;
+/** SQL: a Muse session playing music, which the limit on streams at once leaves alone. */
+export const MUSIC = (session: string) => `exists (select 1 from work w where w.id = ${session}.work_id and w.kind = 'album')`;
 
 const watchers = new Map<string, ServerActivity>();
 

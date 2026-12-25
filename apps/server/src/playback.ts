@@ -7,7 +7,7 @@ import { can, PRINTABLE } from './auth.ts';
 import { withinAllowed } from './library.ts';
 import { enqueue, logActivity } from './jobs.ts';
 import { everyServerHeard, syncServerStreamThrottle } from './acquire.ts';
-import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, lookAgain, refreshPlaysSoon, type PlaybackPolicy } from './plays.ts';
+import { DEFAULT_PLAYBACK_POLICY, getPlaybackPolicy, lookAgain, MUSIC, refreshPlaysSoon, type PlaybackPolicy } from './plays.ts';
 import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
 import { HOURS_OVER, hasStreamLimit, isRemote, onServers, streamLimitRefusal, streamsOnServers, withinHours } from './playback-policy.ts';
@@ -224,7 +224,7 @@ async function overStreamPolicy(c: pg.PoolClient, policy: PlaybackPolicy, user: 
   if (!policy.enforceConcurrent || policy.concurrentLimit <= 0 || policy.exemptUserIds.includes(user.id)) return undefined;
   const { rows: [u] } = await c.query<{ accounts: string[]; open: number }>(
     `select array_remove(array[plex_id, jellyfin_id], null) as accounts,
-            (select count(*) from playback_session s where s.user_id = u.id and s.stopped_at is null and ($2::text is null or s.player->>'id' is distinct from $2))::int as open
+            (select count(*) from playback_session s where s.user_id = u.id and s.stopped_at is null and ($2::text is null or s.player->>'id' is distinct from $2) and not ${MUSIC('s')})::int as open
        from app_user u where id = $1`, [user.id, deviceId ?? null]);
   const elsewhere = streamsOnServers(u?.accounts ?? []);
   const count = (u?.open ?? 0) + elsewhere;
@@ -274,8 +274,8 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     const stream = streamOf(req, b.transcodeId, b.fileId);
     if (stream === false) return reply.code(404).send(GONE);
     // The file must be one this person may see; a multi-episode file plays as its first episode unless told otherwise.
-    const { rows: [file] } = await db.query<{ workId: string; unitId: string | null; durationMs: number | null }>(
-      `select f.work_id as "workId", f.duration_ms::float8 as "durationMs",
+    const { rows: [file] } = await db.query<{ workId: string; kind: string; unitId: string | null; durationMs: number | null }>(
+      `select f.work_id as "workId", w.kind, f.duration_ms::float8 as "durationMs",
               case when $2::uuid is null then f.unit_ids[1] when $2 = any (f.unit_ids) then $2 end as "unitId"
          from file f join work w on w.id = f.work_id
         where f.id = $1 and ${withinAllowed('$3')}`,
@@ -305,7 +305,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
       await c.query(`select pg_advisory_xact_lock(hashtext('streams:' || $1))`, [req.user.parentId ?? req.user.id]);
       await reapStalePlayback(c, ended);
       // The person's limit (playback-policy.ts), checked before anything is ended: a refused start changes nothing.
-      over = await overStreamPolicy(c, policy, req.user, deviceId);
+      over = file.kind === 'album' ? undefined : await overStreamPolicy(c, policy, req.user, deviceId);
       const limit = (await streamLimitRefusal(c, req.user, deviceId)) ?? (policy.dryRun ? undefined : over);
       // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
       if (!limit && deviceId) await endSessions(c, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, deviceId], 'now()', undefined, 'replaced', ended);
