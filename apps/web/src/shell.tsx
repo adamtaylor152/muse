@@ -217,7 +217,7 @@ export function Shell() {
           <aside className="side">
             <Link to="/" className="wordmark" aria-label="Muse 360 home"><Logo height={20} /></Link>
             <nav aria-label="Main" className="side-nav">
-              {SIDE_GROUPS.map((group) => (
+              {SIDE_GROUPS.filter((group) => group.items.some((item) => isOpen(item.path))).map((group) => (
                 <div key={group.label ?? 'main'} role="group" aria-label={group.label}>
                   {group.label && <p className="side-label">{group.label}</p>}
                   {group.items.filter((item) => isOpen(item.path)).map((item) => {

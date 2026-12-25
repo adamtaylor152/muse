@@ -240,9 +240,11 @@ export function DefaultAccess() {
   const { data, error, reload } = useApi<Defaults>('/settings/sign-in-defaults');
   const [now, setNow] = useState<Defaults>();
   // The server takes the whole choice each time, so changes build on each other here and are sent one after another.
+  // `stored` is what it last said it has: shown again when the last change of a run could not be saved.
   const latest = useRef<Defaults>(undefined);
+  const stored = useRef<Defaults>(undefined);
   const sending = useRef(Promise.resolve());
-  useEffect(() => { if (data) { latest.current = data; setNow(data); } }, [data]);
+  useEffect(() => { if (data) { latest.current = stored.current = data; setNow(data); } }, [data]);
   const patch = (body: { libraryIds?: string[]; libraryAccess?: 'all'; playback?: object }) => {
     const was = latest.current!;
     const playback = Object.fromEntries(Object.entries({ ...was.playback, ...body.playback }).filter(([, v]) => v !== null)) as Playback;
@@ -250,7 +252,10 @@ export function DefaultAccess() {
     latest.current = next;
     setNow(next);
     return (sending.current = sending.current.then(async () => {
-      try { await api('/settings/sign-in-defaults', { method: 'PUT', json: next }); } catch (e) { toast((e as Error).message); reload(); }
+      try { stored.current = await api<Defaults>('/settings/sign-in-defaults', { method: 'PUT', json: next }); } catch (e) {
+        toast((e as Error).message);
+        if (latest.current === next) { latest.current = stored.current; setNow(stored.current); } // a later change is on its way with this one in it
+      }
     }));
   };
   return (
