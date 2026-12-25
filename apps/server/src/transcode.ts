@@ -147,7 +147,9 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
       ...filters, ...(hw ? [] : ['-pix_fmt', 'yuv420p', '-sc_threshold', '0']),
       // What the picture now is, said outright: not every ffmpeg passes the filters' answer on to the encoder.
       ...(mapped ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] : []),
-      '-force_key_frames', `expr:gte(t,n_forced*${SEGMENT_SEC})`]; // t counts from where this run starts
+      // t counts from where this run starts. None after the last segment's: a last sliver belongs to that one, and
+      // a cut there would put it in a file the playlist does not have.
+      '-force_key_frames', `expr:gte(t,n_forced*${SEGMENT_SEC})*lt(n_forced,${segments.starts.length - from})`];
   // AAC from a transport stream carries its header on every packet; MP4 wants it once.
   // AAC begins with a packet or two of run-up before zero. A fragment's time cannot be negative: written anyway it
   // becomes an enormous one, and Safari gives up on the whole stream. They are left out: run-up, or at most the first hundredths of a second.
@@ -158,7 +160,9 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
     // AV1 is read in software on a Mac, and still encoded by its hardware: asked to use the hardware, ffmpeg takes an AV1
     // decoder that can do nothing without it, and the Macs before the M3 have none.
     '-nostdin', '-v', 'error', ...(hardware === 'videotoolbox' && plan.videoCodec === 'av1' ? [] : hw?.input() ?? []),
-    ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-protocol_whitelist', 'file', '-i', t.path,
+    ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []),
+    // Never past the length the playlist was made for (a recording still growing when it was scanned): it would all land in the last segment.
+    ...(copy ? [] : ['-t', (segments.durationSec - at).toFixed(3)]), '-copyts', '-start_at_zero', '-protocol_whitelist', 'file', '-i', t.path,
     // Subtitles drawn in are read from the file a second time, from a little earlier: one that came on screen before
     // this run's first frame is then still there, as it would be in a run from the start.
     ...(burn != null ? [...(at > 0 ? ['-ss', Math.max(0, at - BURN_LEAD_SEC).toFixed(3)] : []), '-copyts', '-start_at_zero', '-protocol_whitelist', 'file', '-i', t.path] : []),
