@@ -8,14 +8,16 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { hashPassword } from '../apps/server/src/auth.ts';
+import { hashPassword, hashToken } from '../apps/server/src/auth.ts';
 import { resolveBin } from '../apps/server/src/bins.ts';
 import { pgsTrack } from '../scripts/preview/pgs.ts';
 
 test.describe.configure({ mode: 'serial' });
 
-const username = 'e2e_viewer';
+let username = 'e2e_viewer'; // one for each browser the file is run in: they share the database
+const APP = `http://127.0.0.1:${process.env.E2E_PORT}`;
 const password = `e2e-player-${crypto.randomUUID()}`; // throwaway account in a throwaway database
+let session: Parameters<BrowserContext['addCookies']>[0];
 let dir: string;
 let film: string;
 let show: string;
@@ -25,20 +27,26 @@ let markedNext: string;
 let long: string;
 let showFirst: string;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ browserName }) => {
+  if (browserName !== 'chromium') username = `e2e_viewer_${browserName}`;
   dir = await mkdtemp(join(tmpdir(), 'muse-e2e-player-'));
   const ffmpeg = resolveBin('ffmpeg');
   const pattern = ['-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=12:duration=30'];
   const tone = (hz: number) => ['-f', 'lavfi', '-i', `sine=frequency=${hz}:duration=30`];
-  const vp9 = ['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-g', '12', '-b:v', '150k'];
+  // What the browser under test plays as it is: VP9 and Opus in WebM or Matroska, or for WebKit (as Safari) H.264 and
+  // AAC in MP4. Playwright's WebKit says it plays VP9 in WebM and then stalls on it.
+  const apple = browserName === 'webkit';
+  const vp9 = apple ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '12'] : ['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-g', '12', '-b:v', '150k'];
+  const sound = apple ? 'aac' : 'libopus';
+  const [box, boxed] = apple ? ['mp4', 'mp4'] : ['webm', 'mkv'];
   const make = (name: string, args: string[]) => { execFileSync(ffmpeg, ['-v', 'error', '-y', ...args, join(dir, name)]); return join(dir, name); };
   const srt = (say: string) => Array.from({ length: 7 }, (_, i) => `${i + 1}\n00:00:${String(i * 4 + 1).padStart(2, '0')},000 --> 00:00:${String(i * 4 + 4).padStart(2, '0')},000\n${say} ${i + 1}\n`).join('\n');
   await writeFile(join(dir, 'in.srt'), srt('English line'));
   await writeFile(join(dir, 'box.sup'), pgsTrack(30, 320, 180));
-  const episode = (n: number) => make(`Show S01E0${n}.mkv`, [...pattern, ...tone(440), ...tone(880), '-i', join(dir, 'in.srt'), '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s',
-    ...vp9, '-c:a', 'libopus', '-c:s', 'srt', '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=fra', '-metadata:s:s:0', 'language=eng']);
+  const episode = (n: number) => make(`Show S01E0${n}.${boxed}`, [...pattern, ...tone(440), ...tone(880), '-i', join(dir, 'in.srt'), '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s',
+    ...vp9, '-c:a', sound, '-c:s', apple ? 'mov_text' : 'srt', '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=fra', '-metadata:s:s:0', 'language=eng']);
   const files = {
-    film: make('Film.webm', [...pattern, ...tone(440), ...vp9, '-c:a', 'libopus']),
+    film: make(`Film.${box}`, [...pattern, ...tone(440), ...vp9, '-c:a', sound]),
     e1: episode(1), e2: episode(2),
     // Dolby Digital sound, and subtitles that are pictures (as on a disc).
     surround: make('Surround.mkv', [...pattern, ...tone(440), '-i', join(dir, 'box.sup'), '-map', '0:v', '-map', '1:a', '-map', '2:s', ...vp9, '-c:a', 'ac3', '-c:s', 'copy', '-metadata:s:s:0', 'language=eng']),
@@ -47,13 +55,18 @@ test.beforeAll(async () => {
   // The same episode again with chapters, two of them named for what they are.
   const chapter = (start: number, end: number, title: string) => `[CHAPTER]\nTIMEBASE=1/1\nSTART=${start}\nEND=${end}\ntitle=${title}\n`;
   await writeFile(join(dir, 'chapters.txt'), `;FFMETADATA1\n${chapter(0, 4, 'Cold open')}${chapter(4, 12, 'Intro')}${chapter(12, 24, 'The story')}${chapter(24, 30, 'End Credits')}`);
-  const chaptered = (n: number) => make(`Marked S01E0${n}.mkv`, ['-i', files.e1, '-i', join(dir, 'chapters.txt'), '-map', '0:v', '-map', '0:a:0', '-map_metadata', '1', '-c', 'copy']);
+  const chaptered = (n: number) => make(`Marked S01E0${n}.${boxed}`, ['-i', files.e1, '-i', join(dir, 'chapters.txt'), '-map', '0:v', '-map', '0:a:0', '-map_metadata', '1', '-c', 'copy']);
 
   const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
   const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
   await db.connect();
   // Already onboarded: the other specs leave a Plex server behind, and the welcome dialog for it would sit over the player.
-  await db.query(`insert into app_user (username, password_hash, roles, onboarded_at) values ($1, $2, '{request}', now())`, [username, await hashPassword(password)]);
+  const { rows: [me] } = await db.query(`insert into app_user (username, password_hash, roles, onboarded_at) values ($1, $2, '{request}', now()) returning id`, [username, await hashPassword(password)]);
+  // Signed in by a row in the database, not the sign-in page: sign-ins are limited per address, and the other specs use them up.
+  const token = crypto.randomUUID();
+  await db.query(`insert into session (token, user_id, expires_at) values ($1, $2, now() + interval '1 day')`, [hashToken(token), me.id]);
+  await db.query(`insert into auth_event (user_id, kind, device) values ($1, 'sign-in', 'Browser test')`, [me.id]);
+  session = [{ name: 'muse_session', value: token, url: APP }];
   const work = async (kind: string, title: string) => (await db.query(`insert into work (kind, title, year, added_at) values ($1, $2, 2024, now()) returning id`, [kind, title])).rows[0].id as string;
   const add = (workId: string, path: string, unit?: string) => db.query(`insert into file (work_id, path, size, unit_ids) values ($1, $2, 1000, $3)`, [workId, path, unit ? [unit] : []]);
   film = await work('movie', 'Test Pattern');
@@ -72,7 +85,7 @@ test.beforeAll(async () => {
   }
   // Twenty-one minutes with no chapters, made small enough to encode in a moment.
   long = await work('movie', 'Long Pattern');
-  await add(long, make('Long.webm', ['-f', 'lavfi', '-i', 'testsrc=size=64x36:rate=1:duration=1260', '-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-g', '10', '-b:v', '20k']));
+  await add(long, make(`Long.${box}`, ['-f', 'lavfi', '-i', 'testsrc=size=64x36:rate=1:duration=1260', ...(apple ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '10'] : ['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-g', '10', '-b:v', '20k'])]));
   marked = await work('series', 'Chapter Marks');
   for (const n of [1, 2]) {
     const { rows: [u] } = await db.query(`insert into unit (work_id, kind, title, numbering) values ($1, 'episode', $2, $3) returning id`, [marked, `Part ${n}`, { aired: { season: 1, episode: n } }]);
@@ -83,14 +96,9 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => rm(dir, { recursive: true, force: true }));
 
-// One sign-in for the whole file: sign-ins are limited per address, and the other specs need theirs.
-let session: Awaited<ReturnType<BrowserContext['cookies']>> | undefined;
-async function signIn(page: Page) {
-  if (session) return page.context().addCookies(session);
-  const res = await page.request.post('/api/auth/login', { data: { username, password } });
-  expect(res.ok(), `login failed with ${res.status()}`).toBeTruthy();
-  session = await page.context().cookies();
-}
+const signIn = (page: Page) => page.context().addCookies(session);
+/** Safari's own ways: it has AirPlay, plays HLS itself and is never sent hls.js. (WebKit has them on a Mac; its Linux build may not.) */
+const safari = (page: Page) => page.evaluate(() => 'WebKitPlaybackTargetAvailabilityEvent' in window);
 async function open(page: Page, path: string) {
   await signIn(page);
   await page.goto(`/#/play/${path}`);
@@ -134,7 +142,7 @@ test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ p
 
   await page.keyboard.press(' ');
   await expect(video(page)).toHaveJSProperty('paused', true);
-  await expect(page.getByRole('button', { name: 'Play' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible();
   // (Paused first, so the film does not end while the pictures are waited for.) With the pointer on the bar, a small picture of that moment shows over it, once Muse has made them (it starts when
   // the film is first opened). Four fifths of the way through thirty seconds is the third picture on the sheet.
   const preview = page.locator('.pl-seek-preview');
@@ -147,6 +155,27 @@ test('a film plays, seeks from the keyboard and the bar, and pauses', async ({ p
   const sheet = (await preview.evaluate((el) => getComputedStyle(el).backgroundImage)).match(/url\("(.+\/trickplay\/0\.jpg\?v=\d+)"\)/)?.[1];
   const got = await page.request.get(sheet!);
   expect([got.status(), got.headers()['content-type']]).toEqual([200, 'image/jpeg']);
+});
+
+test('full screen and picture-in-picture: the buttons do it and say so', async ({ page, browserName }) => {
+  await open(page, film);
+  await playing(page);
+  await page.keyboard.press(' ');
+  await page.getByRole('button', { name: 'Full screen', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Leave full screen' })).toBeVisible();
+  expect(await page.evaluate(() => (document.fullscreenElement ?? (document as unknown as { webkitFullscreenElement?: Element }).webkitFullscreenElement)?.className)).toBe('pl'); // the whole player, controls and all, not the bare video
+  await page.getByRole('button', { name: 'Leave full screen' }).click();
+  await expect(page.getByRole('button', { name: 'Full screen', exact: true })).toBeVisible();
+  // Picture-in-picture is offered only where the browser has it.
+  const has = await page.evaluate(() => document.pictureInPictureEnabled);
+  await expect(page.getByRole('button', { name: 'Picture-in-picture' })).toHaveCount(has ? 1 : 0);
+  // (Playwright's WebKit has no window to put the small picture in, so there the button is only seen to be offered.)
+  if (has && browserName !== 'webkit') {
+    await page.getByRole('button', { name: 'Picture-in-picture' }).click();
+    await expect(page.getByText('Playing in picture-in-picture')).toBeVisible();
+    await page.keyboard.press('p');
+    await expect(page.getByText('Playing in picture-in-picture')).toHaveCount(0);
+  }
 });
 
 test('Back while it plays stops the session and keeps the place', async ({ page }) => {
@@ -213,7 +242,7 @@ test('subtitle tracks switch and can be moved in time, and the choice carries to
   const menu = page.getByRole('dialog', { name: 'Quality, audio, subtitles and speed' });
   // Two audio tracks. A browser that can neither switch between them nor play a converted stream says so instead of
   // offering a dead button.
-  await expect(menu.getByRole('radio', { name: /English.*Opus/ })).toHaveAttribute('aria-checked', 'true');
+  await expect(menu.getByRole('radio', { name: /English.*(Opus|AAC)/ })).toHaveAttribute('aria-checked', 'true');
   if (!(await video(page).evaluate((v) => 'audioTracks' in v)) && !(await converts(page))) {
     await expect(menu.getByRole('radio', { name: /French/ })).toBeDisabled();
     await expect(menu.getByText('This browser plays only what a file holds as it is')).toBeVisible();
@@ -236,14 +265,18 @@ test('subtitle tracks switch and can be moved in time, and the choice carries to
   // line still moves once.
   for (let i = 0; i < 12; i++) await timing.getByRole('button', { name: 'Later' }).click();
   await expect(timing).toContainText('5 s later');
+  // The move stays as the track changes: the English track's second line (5 to 8 seconds) is on at 11, five late.
   await menu.getByRole('radio', { name: /English.*In the video/ }).click();
-  const starts = () => video(page).evaluate((v: HTMLVideoElement) => [...([...v.textTracks].find((t) => t.mode === 'hidden')?.cues ?? [])].map((c) => Math.round(c.startTime))); // whole seconds: ffmpeg builds differ by milliseconds on where an embedded track starts
-  await expect.poll(starts).toEqual([6, 10, 14, 18, 22, 26, 30]);
+  await video(page).evaluate((v: HTMLVideoElement) => { v.currentTime = 11; });
+  await expect(page.locator('.pl-cues')).toContainText('English line 2');
+  await video(page).evaluate((v: HTMLVideoElement) => { v.currentTime = 4.5; });
+  await expect(page.locator('.pl-cues')).toBeEmpty(); // the first line is not due until 6
   await menu.getByRole('radio', { name: /Spanish/ }).click();
   await menu.getByRole('group', { name: 'Subtitle timing' }).getByRole('button', { name: 'Reset' }).click();
   await expect(timing).toContainText('In time');
-  await expect.poll(starts).toEqual([1, 5, 9, 13, 17, 21, 25]);
   await expect(page.locator('.pl-cues')).toBeEmpty(); // 4.5 is between the first line and the second
+  await video(page).evaluate((v: HTMLVideoElement) => { v.currentTime = 3; });
+  await expect(page.locator('.pl-cues')).toContainText('Línea en español 1'); // back where the file has it
   await video(page).evaluate((v: HTMLVideoElement) => { v.currentTime = 3; void v.play(); });
   await menu.getByRole('radio', { name: /English.*In the video/ }).click();
   await expect(page.locator('.pl-cues')).toContainText('English line');
@@ -275,19 +308,24 @@ test('subtitle tracks switch and can be moved in time, and the choice carries to
   expect(state.units.find((u: { episode: number }) => u.episode === 1)?.watched).toBe(true);
 });
 
-test('a file the browser cannot play says why instead of failing', async ({ page }) => {
+test('a file the browser cannot play says why instead of failing', async ({ page, browserName }) => {
+  // As on a plain http address, where Chromium does not give its brand list: it must still not be taken for Safari.
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'userAgentData', { value: undefined, configurable: true }));
   await open(page, surround);
   if (await converts(page)) {
     // Dolby Digital sound, which the browser cannot play: Muse converts it as it plays, and seeking and the place hold.
     await playing(page);
-    expect(await video(page).evaluate((v: HTMLVideoElement) => v.currentSrc)).toMatch(/^blob:/);
+    // Through hls.js, except in WebKit, which is handed the stream itself (as Safari is) and never fetches hls.js.
+    expect(await video(page).evaluate((v: HTMLVideoElement) => v.currentSrc)).toMatch((await safari(page)) ? /index\.m3u8/ : /^blob:/);
+    expect(await page.evaluate(() => performance.getEntriesByType('resource').some((r) => /hls/i.test(r.name) && r.name.endsWith('.js')))).toBe(!(await safari(page)));
     await page.keyboard.press('5');
     await expect.poll(() => time(page)).toBeGreaterThan(14.5);
     await playing(page);
     await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
-    await expect(page.getByText(/converted/).first()).toBeVisible();
+    // (WebKit plays Dolby Digital, as Safari does; what it cannot open is the Matroska file around it.)
+    await expect(page.getByText(browserName === 'webkit' ? /repackaged/i : /The sound is converted|The picture is converted/).first()).toBeVisible();
     const sessions = (await (await page.request.get('/api/playback/sessions')).json()) as { decision: string; decisionReasons: string[] }[];
-    expect(sessions.some((s) => s.decision === 'transcode' && s.decisionReasons.includes('audio-codec'))).toBeTruthy();
+    expect(sessions.some((s) => s.decision !== 'direct play' && s.decisionReasons.includes(browserName === 'webkit' ? 'container' : 'audio-codec'))).toBeTruthy();
     // Its subtitles are pictures: choosing them has Muse draw them into the video, and turning them off undoes it.
     const drawn = page.getByText('with the subtitles drawn into it');
     await expect(drawn).toHaveCount(0);
@@ -544,6 +582,13 @@ test('casting: Google’s script loads only when the cast menu is opened, and th
   expect(asked).toBe(0);
   await page.getByRole('button', { name: 'Play on another screen' }).click();
   const menu = page.getByRole('dialog', { name: 'Play on another screen' });
+  if (await safari(page)) {
+    // As Safari: AirPlay is the browser's own, so it is what is offered, and Google's script is never fetched.
+    await expect(menu.getByRole('button', { name: 'AirPlay' })).toBeEnabled();
+    await expect(menu.getByRole('button', { name: 'Chromecast' })).toHaveCount(0);
+    expect(asked).toBe(0);
+    return;
+  }
   await expect(menu).toContainText('loaded from gstatic.com when this list is opened');
   await expect(menu.getByRole('button', { name: 'Chromecast' })).toBeEnabled();
   expect(asked).toBe(1);
@@ -565,7 +610,7 @@ test('casting: Google’s script loads only when the cast menu is opened, and th
   expect(loaded.media.hlsSegmentFormat).toBe('fmp4');
   const link = new URL(loaded.media.contentId);
   expect(link.origin).toBe('http://192.168.1.50:4100');
-  const device = await playwright.request.newContext({ baseURL: 'http://127.0.0.1:4100' }); // no cookie, like the device
+  const device = await playwright.request.newContext({ baseURL: APP }); // no cookie, like the device
   const playlist = await device.get(link.pathname);
   expect(playlist.status()).toBe(200);
   expect(await playlist.text()).toContain('#EXTM3U');
@@ -638,7 +683,7 @@ test('on a phone: the controls fit, a tap shows and hides them, two taps skip, a
   const p = await phone.newPage();
   await p.goto(`/#/play/${film}`);
   await expect(video(p)).toHaveJSProperty('readyState', 4);
-  if (await video(p).evaluate((v: HTMLVideoElement) => v.paused)) await p.getByRole('button', { name: 'Play' }).first().tap();
+  if (await video(p).evaluate((v: HTMLVideoElement) => v.paused)) await p.getByRole('button', { name: 'Play', exact: true }).first().tap();
   await expect(video(p)).toHaveJSProperty('paused', false);
 
   // Every button is on the screen and big enough for a finger; the sound is left to the phone's own buttons.
@@ -717,21 +762,23 @@ test.describe('when the stream breaks off', () => {
   });
 
   test('a converted stream that dies part way is started again where it stopped', async ({ page }) => {
-    test.setTimeout(120_000); // it plays a piece, waits for the stream to give up on the next, and starts another
+    test.setTimeout(240_000); // it plays what it has, waits for the stream to give up on the next piece, and starts another
     await signIn(page);
     await page.goto('/');
+    if (await safari(page)) expect(await converts(page)).toBe(true); // never skipped where Safari's own way is what is tested
     test.skip(!(await converts(page)), 'this browser plays nothing Muse converts to');
-    // The first piece arrives and every later one fails, as when the converter dies under the stream.
-    let dead = true, first = 1;
+    // The first two pieces arrive and every later one fails, as when the converter dies under the stream.
+    let dead = true; // (the first two: Safari wants a second piece in hand before it starts, and a browser may ask for one twice)
+    const served = new Set<string>();
     const starts: number[] = [];
     page.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/api/video/transcodes')) starts.push((r.postDataJSON() as { startMs: number }).startMs); });
-    await page.route(/\/api\/video\/transcodes\/[\w-]+\/\d+\.m4s/, (r) => (dead && first-- <= 0 ? r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Muse could not convert this part of the file."}' }) : r.continue()));
+    await page.route(/\/api\/video\/transcodes\/[\w-]+\/\d+\.m4s/, (r) => (dead && !served.has(r.request().url()) && (served.size >= 2 || !served.add(r.request().url())) ? r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"Muse could not convert this part of the file."}' }) : r.continue()));
     const seen: string[] = [];
     page.on('response', (r) => { if (r.url().includes('/api/video/transcodes')) seen.push(`${r.request().method()} ${r.url().split('/api/video/transcodes')[1]} ${r.status()}`); });
     page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') seen.push(`console ${m.text().slice(0, 200)}`); });
     await page.goto(`/#/play/${surround}`);
     await playing(page);
-    await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 60_000 }).catch(async (e: Error) => {
+    await expect(page.getByRole('status').filter({ hasText: 'Trying again from the same place' })).toBeVisible({ timeout: 120_000 }).catch(async (e: Error) => {
       // What the page was doing instead, for the log of a run that cannot be watched.
       const v = await video(page).evaluate((el: HTMLVideoElement) => `t=${el.currentTime} ready=${el.readyState} paused=${el.paused} ended=${el.ended} dur=${el.duration} buffered=${el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0}`).catch((x: Error) => x.message);
       throw new Error(`${e.message.split('\n')[0]} | the page said: ${(await page.locator('body').innerText()).replace(/\s+/g, ' ').slice(0, 400)} | video ${v} | starts ${starts.join(',')} | ${seen.join(' ; ')}`);

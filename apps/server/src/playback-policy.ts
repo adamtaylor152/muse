@@ -218,8 +218,10 @@ export function clientAddress(req: Pick<FastifyRequest, 'ip' | 'headers'>): stri
 const PLAY_ROUTES = new Set([
   'GET /api/video/files/:id/stream', 'POST /api/video/files/:id/stream-url', 'GET /api/video/files/:id/subtitles', 'GET /api/video/files/:id/subtitles/:track',
   'POST /api/playback/decision', 'POST /api/playback/plan', 'POST /api/playback/sessions', 'GET /api/music/stream/:fileId',
+  'GET /api/music/radio/proxy/:id', 'GET /api/music/radio/relay', // a radio station, passed on by Muse
   'POST /api/video/transcodes', 'GET /api/video/transcodes/:id/:name',
-  'POST /api/music/players/:id/announce', // a speaker or other hardware player; its command route checks in the handler, so stop and pause always work
+  'POST /api/music/players/:id/announce', // a speaker or other hardware player; its command route and a Jam's check in the handler, so stop and pause always work
+  'POST /api/smart-home/presets/:id/run', // starts music in a room
 ]);
 const DOWNLOAD_ROUTES = new Set([
   'POST /api/music/offline/manifest/batch', 'GET /api/music/offline/manifest',

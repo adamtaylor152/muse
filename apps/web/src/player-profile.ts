@@ -42,7 +42,8 @@ export function browserProfile(): CapabilityProfile {
   if (can('video/mp4')) containers.push('mp4', 'mov');
   if (can('video/webm')) containers.push('webm');
   // Chromium opens Matroska files but answers "no" when asked, so it is the one thing taken from the browser's name.
-  const chromium = Boolean((navigator as { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.some((b) => b.brand === 'Chromium'));
+  // (From the old name string: the newer brand list is missing on a plain http address, which is how many reach Muse at home.)
+  const chromium = /\bChrom(e|ium)\//.test(navigator.userAgent);
   if (can('video/x-matroska') || chromium) containers.push('mkv');
 
   cached = { containers, video, audio, audioTrackSwitching: 'audioTracks' in v };

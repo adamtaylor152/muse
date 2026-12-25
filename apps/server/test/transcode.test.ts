@@ -52,13 +52,17 @@ test('segments: equal steps for a re-encoded picture, whole groups of pictures f
   assert.match(copy, /-ss 7\.502 -copyts -start_at_zero -protocol_whitelist file -i \/m\/film\.mkv -map 0:0 -map 0:2 /, 'the seek lands on the keyframe or before it');
   assert.match(copy, /-c:v copy -tag:v hvc1 -bsf:v noise=drop='lt\(pts\*tb,7\.498\)' -c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts\*tb,7\.498\)'/, 'and what comes before it is dropped');
   assert.match(copy, /-hls_time 0\.001 .*-hls_fmp4_init_filename init\.4\.mp4 .*-start_number 3 \/t\/run\.4\.m3u8$/, 'files are numbered by group of pictures');
+  assert.match(ffmpegArgs({ path: '/m/film.mkv', plan, segments: s, dir: '/t' }, 0, 1).join(' '), /-c:a copy -bsf:a aac_adtstoasc,noise=drop='lt\(pts,0\)'/, 'from the start, the sound’s run-up before zero is left out');
   const encode = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1).join(' ');
-  assert.doesNotMatch(encode, /-ss |noise=/);
+  assert.doesNotMatch(encode, /-ss |noise=drop='lt\(pts\*tb/);
   assert.match(encode, /-c:v libx264 .*-maxrate 3808k .*scale=-2:720 .*-force_key_frames expr:gte\(t,n_forced\*6\) -c:a aac -ac 2 .*-hls_time 6 /);
   // A hardware encoder: its own arguments before the input and in place of libx264, the same cuts; never for a copy.
   const hard = (id: 'videotoolbox' | 'nvenc' | 'qsv' | 'vaapi', video: 'h264' | 'copy' = 'h264') =>
     ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, video, audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, id).join(' ');
   assert.match(hard('videotoolbox'), /^-nostdin -v error -hwaccel videotoolbox .*-c:v h264_videotoolbox .*-b:v 3046k -maxrate 3808k -bufsize 7616k -g 600 -vf scale=-2:720,format=yuv420p -force_key_frames expr:gte\(t,n_forced\*6\) /);
+  // Many Macs have no AV1 decoder: it is read in software there, and still encoded in hardware.
+  const av1 = ffmpegArgs({ path: '/m/film.mkv', plan: { ...plan, videoCodec: 'av1', video: 'h264', audio: 'aac', height: 720, videoKbps: 3808 }, segments: evenSegments(60), dir: '/t' }, 0, 1, 'videotoolbox').join(' ');
+  assert.match(av1, /^-nostdin -v error -copyts .*-c:v h264_videotoolbox /);
   assert.match(hard('nvenc'), /-c:v h264_nvenc .*-forced-idr 1 .*-vf scale=-2:720,format=yuv420p /);
   assert.match(hard('qsv'), /-c:v h264_qsv .*-forced_idr 1 .*-vf scale=-2:720,format=nv12 /);
   assert.match(hard('vaapi'), /-vaapi_device \S+ .*-c:v h264_vaapi .*-vf scale=-2:720,format=nv12,hwupload /);
@@ -159,6 +163,8 @@ async function startsOf(id: string, i: number, who = 'ana') {
   const [init, seg] = await Promise.all([call('GET', `/api/video/transcodes/${id}/init.mp4`, who), call('GET', `/api/video/transcodes/${id}/${i}.m4s`, who)]);
   assert.deepEqual([init.statusCode, seg.statusCode, seg.headers['content-type']], [200, 200, 'video/mp4'], seg.body.slice(0, 200));
   assert.equal(Number(seg.headers['content-length']), seg.rawPayload.length);
+  // Every fragment says when it starts, and none before zero: that would be an enormous time, which Safari will not play.
+  for (let at = seg.rawPayload.indexOf('tfdt'); at > 0; at = seg.rawPayload.indexOf('tfdt', at + 4)) assert.ok(seg.rawPayload.readBigUInt64BE(at + 8) < 2n ** 40n, 'a fragment starts before zero');
   const path = join(dir, `probe-${id}-${i}.mp4`);
   await writeFile(path, Buffer.concat([init.rawPayload, seg.rawPayload]));
   const { stdout } = await run(resolveBin('ffprobe'), ['-v', 'error', '-show_entries', 'packet=stream_index,pts_time:stream=index,codec_name,height', '-of', 'json', path]);
@@ -689,14 +695,26 @@ test('housekeeping: ffmpeg stops when nobody is watching, the stream goes later,
     // Two private folders from earlier starts, each with what a crashed server left: both are cleared, not only the one used.
     const earlier = [await mkdtemp(join(tmpdir(), 'muse-transcode-')), await mkdtemp(join(tmpdir(), 'muse-transcode-'))];
     for (const e of earlier) await run('mkdir', ['-p', join(e, '999999999.0', 'left-behind'), join(e, 'not-ours')]);
+    // Two more that cannot be read (as good as one that goes while it is being cleared): the server starts all the same.
+    const shut = [await mkdtemp(join(tmpdir(), 'muse-transcode-')), await mkdtemp(join(tmpdir(), 'muse-transcode-'))];
+    for (const d of shut) await run('chmod', ['000', d]);
     const wary = createTranscoder({ root: join(other, 'trap') });
     assert.deepEqual((await readdir(other)).sort(), ['not-ours', 'trap'], 'nothing was written through the link');
     await wary.close();
+    for (const d of shut) { await run('chmod', ['700', d]); await rm(d, { recursive: true, force: true }); }
     for (const e of earlier) {
       assert.deepEqual([existsSync(join(e, '999999999.0')), existsSync(join(e, 'not-ours'))], [false, true]);
       await rm(e, { recursive: true, force: true });
     }
+    // Something that is no folder in its place, and a leftover that cannot be removed: the server starts, and clears the rest.
+    for (const [cmd, ...args] of [['touch', join(other, 'plain')], ['ln', '-s', join(other, 'nowhere'), join(other, 'dangling')]] as const) await run(cmd, args);
+    for (const at of ['plain', 'dangling']) await createTranscoder({ root: join(other, at) }).close();
+    assert.equal(existsSync(join(other, 'nowhere')), false);
+    await run('mkdir', ['-p', join(other, '999999997.0', 'stuck', 'file'), join(other, '999999998.0')]);
+    await run('chmod', ['500', join(other, '999999997.0', 'stuck')]);
     await (createTranscoder({ root: other })).close();
+    assert.deepEqual([existsSync(join(other, '999999997.0')), existsSync(join(other, '999999998.0'))], [true, false]);
+    await run('chmod', ['700', join(other, '999999997.0', 'stuck')]);
     assert.ok(existsSync(join(other, 'not-ours')));
     await rm(other, { recursive: true, force: true });
   }

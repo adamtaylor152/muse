@@ -140,11 +140,15 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
       ...(mapped ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] : []),
       '-force_key_frames', `expr:gte(t,n_forced*${SEGMENT_SEC})`]; // t counts from where this run starts
   // AAC from a transport stream carries its header on every packet; MP4 wants it once.
-  const audioFilters = [...(plan.audioCodec === 'aac' ? ['aac_adtstoasc'] : []), ...(drop ? [drop] : [])];
-  const audio = plan.audio === 'copy' ? ['-c:a', 'copy', ...(audioFilters.length ? ['-bsf:a', audioFilters.join(',')] : [])]
-    : plan.audio === 'aac' ? ['-c:a', 'aac', '-ac', '2', '-b:a', `${AUDIO_KBPS}k`] : [];
+  // AAC begins with a packet or two of run-up before zero. A fragment's time cannot be negative: written anyway it
+  // becomes an enormous one, and Safari gives up on the whole stream. They hold no sound, so they are left out.
+  const audioFilters = [...(plan.audio === 'copy' && plan.audioCodec === 'aac' ? ['aac_adtstoasc'] : []), plan.audio === 'copy' && drop ? drop : "noise=drop='lt(pts,0)'"];
+  const audio = [...(plan.audio === 'copy' ? ['-c:a', 'copy'] : plan.audio === 'aac' ? ['-c:a', 'aac', '-ac', '2', '-b:a', `${AUDIO_KBPS}k`] : []),
+    ...(plan.audio ? ['-bsf:a', audioFilters.join(',')] : [])];
   return [
-    '-nostdin', '-v', 'error', ...(hw?.input() ?? []),
+    // AV1 is read in software on a Mac, and still encoded by its hardware: asked to use the hardware, ffmpeg takes an AV1
+    // decoder that can do nothing without it, and the Macs before the M3 have none.
+    '-nostdin', '-v', 'error', ...(hardware === 'videotoolbox' && plan.videoCodec === 'av1' ? [] : hw?.input() ?? []),
     ...(from > 0 ? ['-ss', (at + (copy ? 0.002 : 0)).toFixed(3)] : []), '-copyts', '-start_at_zero', '-protocol_whitelist', 'file', '-i', t.path,
     // Subtitles drawn in are read from the file a second time, from a little earlier: one that came on screen before
     // this run's first frame is then still there, as it would be in a run from the start.
@@ -294,10 +298,12 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   // The default sits in the shared temporary folder, where anyone can leave something under that name first, so it
   // must be a real folder of ours alone (0700); when it is not, a fresh private one is used instead and the server
   // carries on.
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const named = opts.root === undefined && !!process.env.MUSE_TRANSCODE_DIR?.trim();
+  // Something else in the place of the default (a file, a dangling link) is found below; a folder the admin named must work.
+  try { mkdirSync(root, { recursive: true, mode: 0o700 }); } catch (e) { if (named) throw e; }
   // Folders a crashed server may have been using besides this one: none when the admin named the folder.
   let others: string[] = [];
-  if (opts.root === undefined && process.env.MUSE_TRANSCODE_DIR?.trim()) {
+  if (named) {
     try { chmodSync(root, 0o700); } catch { /* a share that keeps its own permissions */ }
   } else {
     // The private folders made at earlier starts, and the default: whichever of them are real folders of ours alone.
@@ -308,8 +314,8 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
     } catch {
       const was = root;
       // One made at an earlier start is used again, rather than a new one at every start.
-      root = others.find((p) => p !== join(tmpdir(), 'muse-transcode')) ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
-      if (process.platform !== 'win32') chmodSync(root, 0o700);
+      const usable = (p: string) => { try { chmodSync(p, 0o700); return true; } catch { return false; } }; // it may be gone by now
+      root = others.find((p) => p !== join(tmpdir(), 'muse-transcode') && usable(p)) ?? mkdtempSync(join(tmpdir(), 'muse-transcode-'));
       if (opts.root === undefined) inPlaceOfDefault = root; // the settings page and the health check look where the video is
       recordLog('warn', 'transcode', `The converting folder ${was} is a link, belongs to someone else or cannot be made private. Using ${root} instead; set MUSE_TRANSCODE_DIR to a folder of Muse's own.`);
     }
@@ -318,11 +324,19 @@ export function createTranscoder(opts: TranscoderOptions = {}) {
   for (const dir of new Set([root, ...others])) {
     if (swept.has(dir)) continue;
     endOrphans(dir);
-    for (const name of readdirSync(dir)) {
-      if (!/^\d+(\.\d+)?$/.test(name)) continue;
-      const pid = Number(name.split('.')[0]);
-      if (pid === process.pid || gone(pid)) rmSync(join(dir, name), { recursive: true, force: true });
-    }
+    // Gone since it was listed, not readable, or not removable: clearing up is never a reason not to start.
+    const clear = (path: string, what: () => void) => {
+      try { what(); } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') recordLog('warn', 'transcode', `Could not clear ${path}, left by an earlier start: ${(e as Error).message}`);
+      }
+    };
+    clear(dir, () => {
+      for (const name of readdirSync(dir)) {
+        if (!/^\d+(\.\d+)?$/.test(name)) continue;
+        const pid = Number(name.split('.')[0]);
+        if (pid === process.pid || gone(pid)) clear(join(dir, name), () => rmSync(join(dir, name), { recursive: true, force: true }));
+      }
+    });
     swept.add(dir);
   }
   const mine = join(root, `${process.pid}.${instances++}`);
