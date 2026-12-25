@@ -12,7 +12,7 @@ import type { Fetch } from '@muse/mediaserver';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can } from './auth.ts';
-import { resolveBin, type ManagedTool } from './bins.ts';
+import { assertPlainMedia, resolveBin, type ManagedTool } from './bins.ts';
 import { getSetting, logActivity, setSetting } from './jobs.ts';
 import { entryById } from './library.ts';
 import type { MetadataKeys } from './routes-acquire.ts';
@@ -783,7 +783,7 @@ export function subtitleRoutes(
     if (streamIdx === undefined) {
       let probed: { streams?: { codec_name?: string; tags?: { language?: string } }[] };
       try {
-        const { stdout } = await runner('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 's', file.path], 15_000);
+        const { stdout } = await runner('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-select_streams', 's', '-protocol_whitelist', 'file', file.path], 15_000);
         probed = JSON.parse(stdout || '{}') as { streams?: { codec_name?: string; tags?: { language?: string } }[] };
       } catch (err) {
         return reply.code(502).send({ error: `Could not inspect embedded subtitle tracks with ffprobe: ${(err as Error).message}` });
@@ -799,7 +799,7 @@ export function subtitleRoutes(
     const outPath = subtitlePathFor(file.path, lang, 'srt');
     const tmpPath = join(dirname(outPath), `.sub-ext-${randomUUID()}.srt`);
     try {
-      await runner('ffmpeg', ['-y', '-v', 'error', '-i', file.path, '-map', `0:s:${streamIdx}`, '-c:s', 'srt', tmpPath], 60_000);
+      await runner('ffmpeg', ['-y', '-v', 'error', '-protocol_whitelist', 'file', '-i', file.path, '-map', `0:s:${streamIdx}`, '-c:s', 'srt', tmpPath], 60_000);
       await rename(tmpPath, outPath);
       await refreshMediaServers(db, [dirname(outPath)], f).catch(() => {});
       await logActivity(db, { kind: 'subtitle', workId: req.params.id, message: `Extracted embedded ${lang.toUpperCase()} SRT (track #${streamIdx}) from ${basename(file.path)}` });
@@ -826,6 +826,9 @@ export function subtitleRoutes(
     const target = await assertSidecarOwnedByWork(db, req.params.id, req.body.path);
     const { rows: [file] } = await db.query<{ path: string }>(`select path from file where id = $1 and work_id = $2`, [req.body.targetFileId, req.params.id]);
     if (!file) return reply.code(404).send({ error: 'Video file not found for this title' });
+
+    // ffsubsync and alass open the film with an ffmpeg of their own.
+    if (!(await assertPlainMedia(file.path).then(() => true, () => false))) return reply.code(422).send({ error: 'This video file could not be read' });
 
     const tmpPath = join(dirname(target), `.sub-sync-${randomUUID()}${extname(target)}`);
     const tools: [string, string[]][] = [
