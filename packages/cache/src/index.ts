@@ -1,6 +1,6 @@
 // Ask each provider once: TMDB responses are kept in Postgres, images on disk.
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -270,7 +270,11 @@ export async function cachedImage(dir: string, url: string, fetchImpl: typeof fe
       const hit = await readFile(file).catch(() => null);
       if (hit) {
         // Valid artwork is kept forever; a 0-byte 404 marker is re-checked after 24 hours so newly uploaded covers appear.
-        if (hit.length > 0) return serve(hit);
+        if (hit.length > 0) {
+          // Marks it as used, for the size limit (pruneImageCache): many disks do not keep the time a file was last read.
+          void utimes(file, new Date(), new Date()).catch(() => undefined);
+          return serve(hit);
+        }
         const st = await stat(file).catch(() => null);
         if (st && Date.now() - st.mtimeMs < DAY) return serve(hit);
       }
@@ -310,6 +314,33 @@ export async function cachedImage(dir: string, url: string, fetchImpl: typeof fe
     if (img.status !== 404) hadTransientError = true;
   }
   return hadTransientError ? { status: 502 } : { status: 404 };
+}
+
+/**
+ * Keeps the image cache under `maxBytes` (run daily): when it is over, the images not read for longest go until it is
+ * a tenth under. An image removed is downloaded again the next time it is shown. Returns what was removed.
+ */
+export async function pruneImageCache(dir: string, maxBytes: number): Promise<{ files: number; bytes: number }> {
+  const all: { path: string; size: number; used: number }[] = [];
+  // Walked by hand: a link is neither followed nor removed, so nothing outside the folder can be reached through one.
+  const walk = async (folder: string): Promise<void> => {
+    for (const e of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+      const path = join(folder, e.name);
+      if (e.isDirectory()) { await walk(path); continue; }
+      // A hit marks the file (above); a `.part` still being written is left alone.
+      const st = e.isFile() && !e.name.endsWith('.part') ? await stat(path).catch(() => null) : null;
+      if (st) all.push({ path, size: st.size, used: Math.max(st.atimeMs, st.mtimeMs) });
+    }
+  };
+  await walk(dir);
+  let total = all.reduce((n, f) => n + f.size, 0);
+  const gone = { files: 0, bytes: 0 };
+  if (total <= maxBytes) return gone;
+  for (const f of all.sort((a, b) => a.used - b.used)) {
+    if (total <= maxBytes * 0.9) break;
+    if (await unlink(f.path).then(() => true, () => false)) { total -= f.size; gone.files++; gone.bytes += f.size; }
+  }
+  return gone;
 }
 
 export type Omdb = { Response?: string; imdbRating?: string; imdbVotes?: string; Metascore?: string; Ratings?: { Source: string; Value: string }[] };

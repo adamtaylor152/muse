@@ -43,6 +43,12 @@ exactly as an id that does not exist.
   hours. Changing a password, signing out of a browser, removing a device, signing out everywhere, switching profile
   and removing the person all end the addresses already made. The person is looked up on every use.
 - Playback sessions belong to their owner. Stream limits are counted under a database lock.
+- A person with a limit on streams at once gets a title's bytes (the file, or a converted stream of it) for five
+  minutes without a playback session, since a player fills its buffer before the viewer presses play. After that
+  they flow only while a session of theirs is playing the file: a new request is refused, and a response already
+  being sent is cut within a minute. The five minutes are counted for the household and the title, so another
+  profile, another version of the film, or one converted stream after another does not start them again; they start
+  again after half an hour in which nothing of the title was read.
 - Requests are not logged, and a file is sent with `Referrer-Policy: no-referrer`, so stream addresses do not end up
   in Muse's logs or other sites' referrers. The in-memory log an admin can read redacts secrets.
 
@@ -106,6 +112,17 @@ exactly as an id that does not exist.
   in `MUSE_TRUSTED_PROXIES`, when the address that proxy reports for them is private. The carrier range
   (100.64.0.0/10, which Tailscale uses) and Tailscale's IPv6 range count as away.
 - No route allows other sites to call the API from a browser (no CORS), except one that only answers "ok".
+- A request that changes something and that the browser says came from a page on another site (`Sec-Fetch-Site` of
+  `cross-site` or `same-site`) is refused, unless it carries its own API key or token: a cookie alone is not enough.
+- A password, PIN, refresh token or pairing code is not accepted over plain HTTP from the internet (sign-in,
+  first-run setup, accepting an invitation, changing a password, an admin adding or changing a person, adding or
+  changing a profile, switching to a profile, an app refreshing its token or redeeming a pairing code): 403
+  `needs-https`. A private network such as Tailscale is not the internet for this rule. `MUSE_PLAIN_HTTP_SIGN_IN=allow`
+  turns the rule off for a server whose proxy ends TLS without saying so.
+- Until the first account exists the API is open, so it answers only to a name the home network would use for the
+  server: an address, `localhost`, a name with no dot, a name ending `.local`, `.lan`, `.home`, `.internal`,
+  `.home.arpa`, `.localhost`, `.test` or `.ts.net`, or the host of `MUSE_PUBLIC_URL` or `MUSE_LAN_URL`. Any other
+  name gets 403 `setup-host`, which stops a web page from aiming a name of its own at the server (DNS rebinding).
 
 ## Limits on load
 
@@ -116,6 +133,10 @@ exactly as an id that does not exist.
 - Sign-in, TV codes, pairing, sign-in starts with other services, and wrong passwords on `/rest` are rate limited, and
   the sign-in limiter itself holds a bounded number of keys. Limits are kept in memory and start again with the server.
 - Request bodies are limited to 1 MiB unless a route says otherwise. Each person may hold 20 live event streams.
+- A request must arrive in full within an hour (`MUSE_REQUEST_TIMEOUT_MINUTES`), and the server holds at most 2000 connections
+  (`MUSE_MAX_CONNECTIONS`). A slow reader of a response is not timed out, since a film can take hours to send.
+- The image cache is cut back to its limit once a day, least recently used first (`MUSE_IMAGE_CACHE_MAX_MB`,
+  5000 by default, 0 for no limit).
 
 ## Knowingly left open
 
@@ -138,21 +159,33 @@ exactly as an id that does not exist.
   `MUSE_TRANSCODE_DIR`.
 - **Signing out ends the person's stream addresses on all their devices**, not only the one signed out. Players ask
   for a new plan.
-- **Plain HTTP.** The server answers plain HTTP on its port, including from outside when the port is mapped. Sign-in
-  over plain HTTP from outside sends the password in the clear. Use the HTTPS address for remote use.
-- **Stream limits bind clients that report playback.** A client that plays a file's address without starting a
-  session is not counted. "No downloads" does not stop a player that can direct play from saving what it plays.
+- **"No downloads" does not stop saving.** A player that can direct play can save what it plays.
+- **Five minutes of a title without a session,** then again after half an hour without reading it, for a household
+  with a stream limit. The time is kept in memory and starts again with the server.
+- **One session covers every device reading the same file.** Two devices of one person playing the same file count
+  as one stream when only one of them reports. A session that has gone quiet still counts for up to four minutes.
 - **A hidden reverse proxy looks like home.** Behind a proxy that is not named in `MUSE_TRUSTED_PROXIES`, every viewer
   appears to be at the proxy's address: remote rules do not apply and everyone shares one sign-in limit.
 - **Music** is all or nothing per person; it is not filtered by tag or rating.
 - **A collection's name** is shown when at least one of its titles is visible to the person.
 - **Playback hours** use the server's time zone.
-- **Requests from a browser** rely on `SameSite=Lax` cookies; there is no separate anti-forgery token.
-- **No Host check.** A page using DNS rebinding can reach the public routes, and the whole API before the first
-  account exists.
-- **Growth without a cap:** the image cache and the cache of metadata lookups. Music transcodes are bounded by a
-  500 MB cache.
-- **No overall request timeout or connection cap**; put a reverse proxy in front for a server exposed to the internet.
+- **Growth without a cap:** the cache of metadata lookups, which is kept on purpose (the catalogue's data is stored
+  for good; copies of lists are pruned). Music transcodes are bounded by a 500 MB cache and pictures by the image
+  cache limit.
+- **Plain HTTP at home, and behind a proxy that does not say.** A password is refused over plain HTTP only when the
+  connection comes from a public address, or a proxy named in `MUSE_TRUSTED_PROXIES` says the viewer reached it over
+  `http`. On the home network, and behind a proxy that sends no `X-Forwarded-Proto`, plain HTTP is accepted. Session
+  cookies, API keys and stream addresses still travel over plain HTTP from outside when someone uses it: only the
+  password and PIN routes are refused.
+- **Cross-site requests over plain HTTP.** The cross-site rule reads the `Sec-Fetch-Site` header, which browsers send
+  only to `https://` addresses and to `localhost`. On a plain `http://` address, the usual one at home, changes sent
+  by another site's page are held back by `SameSite=Lax` cookies alone.
+- **OpenSubsonic over plain HTTP.** `/rest` accepts its app password (or a token made from it) over plain HTTP from
+  anywhere, as music apps expect. The app password is not the account password and opens only music.
+- **A home computer on a public IPv6 address** looks like the internet to the plain-HTTP rule, so its password
+  sign-in over `http://` is refused; use `https://`.
+- **Rebinding after setup.** The Host check applies until the first account exists. After that a page using DNS
+  rebinding reaches only the public routes, without the person's cookie.
 - **Shared temporary folder on a multi-user machine:** set `MUSE_TRANSCODE_DIR` and the backup folder to folders of
   the server's own.
 - **Imports** do not bring Plex's per-friend library shares (the dry run says so) or Jellyfin's blocked tags and
