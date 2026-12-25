@@ -62,6 +62,7 @@ export const GROUPS = [
     { id: 'backup', label: 'Backup', description: 'Everything Muse 360 knows (library, history, settings and people) in one file. Your media files are not included.' },
   ]],
   ['You', [
+    { id: 'home', label: 'Home', description: 'Which rows your Home shows, and in what order. The choice is yours alone and follows you to every device you sign in on.', member: true },
     { id: 'profiles', label: 'Profiles', description: 'The people who share your account. Each has their own watch history, watchlist and limits.', member: true },
     { id: 'account', label: 'Your account', description: 'Your own preferences, connected services and how you sign in.', memberDescription: 'Your own preferences, connected services and how you sign in.', panels: ['Connected services', 'Sign-in and security'], member: true },
   ]],
