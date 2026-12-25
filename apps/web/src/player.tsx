@@ -141,10 +141,13 @@ export function Player() {
 
 type Loaded = { target?: Target; decision?: Decision; subs: Sub[]; links: PlayLink[]; error?: string };
 
+/** What the viewer had chosen when a file is opened again another way, so the change is not theirs to notice. */
+type Chosen = { quality: Quality; audioIdx: number | null; audioConvert: boolean; subId: string | null };
+
 function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   const [load, setLoad] = useState<Loaded>({ subs: [], links: [] });
   // Asked for again after it stopped: opened afresh, at the place it had reached.
-  const [again, setAgain] = useState<{ n: number; at?: number }>({ n: 0 });
+  const [again, setAgain] = useState<{ n: number; at?: number; refused?: 'file' | 'streams'; chosen?: Chosen }>({ n: 0 });
   // The app underneath is out of reach of Tab and screen readers while the player covers it.
   useEffect(() => {
     const app = document.getElementById('root');
@@ -168,7 +171,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
         if (again.at) target.positionMs = Math.round(again.at * 1000);
         if (!target.file) { if (live) setLoad({ target, subs: [], links }); return; }
         // One after the other: the decision reads a file Muse has not looked inside yet, and its subtitle tracks come from that.
-        const decision = await api<Decision>('/playback/decision', { json: { fileId: target.file.id, profile: browserProfile(), deviceId: deviceId() } });
+        const decision = await api<Decision>('/playback/decision', { json: { fileId: target.file.id, profile: { ...await browserProfile(), refused: again.refused }, deviceId: deviceId() } });
         const subs = await api<Sub[]>(`/video/files/${target.file.id}/subtitles`).catch(() => []);
         if (live) setLoad({ target, decision, subs, links });
       } catch (e) {
@@ -186,7 +189,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
   }, []);
 
   const { target, decision, subs, links, error } = load;
-  if (error) return <Blocked heading="This could not be opened" lines={[error]} links={[]} onClose={close} at={{ workId, unitId }} />;
+  if (error) return <Blocked heading="This could not be opened" lines={[error]} links={[]} onClose={close} at={{ workId, unitId }} onAgain={() => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ ...a, n: a.n + 1 })); }} />;
   if (!target) return <div className="pl" aria-busy="true"><p className="pl-loading">Opening…</p></div>;
   const name = target.unit ? `${target.title} — ${episodeLabel(target.unit)}` : target.title;
   if (!target.file || !decision) {
@@ -208,7 +211,7 @@ function PlayerView({ workId, unitId }: { workId: string; unitId?: string }) {
     );
   }
   return <Stage target={target as Target & { file: NonNullable<Target['file']> }} decision={decision} subs={subs} links={links} onClose={close}
-    onAgain={(at) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at })); }} />;
+    refused={again.refused} chosen={again.chosen} onAgain={(at, refused, chosen) => { setLoad({ subs: [], links: [] }); setAgain((a) => ({ n: a.n + 1, at, refused, chosen })); }} />;
 }
 
 /** Why there is nothing to watch, and where else it can be watched. From a queue, the next one in it is a button away. */
@@ -311,7 +314,7 @@ function Seek({ previews, time, duration, buffered, chapters, onSeek }: { previe
 // ---------- The player itself ----------
 type AudioTrackList = { length: number; [i: number]: { enabled: boolean } };
 
-function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void; onAgain: (atSec: number) => void }) {
+function Stage({ target, decision, subs, links, refused, chosen, onClose, onAgain }: { refused?: 'file' | 'streams'; chosen?: Chosen; target: Target & { file: NonNullable<Target['file']> }; decision: Decision; subs: Sub[]; links: PlayLink[]; onClose: () => void; onAgain: (atSec: number, refused?: 'file' | 'streams', chosen?: Chosen) => void }) {
   const navigate = useNavigate();
   const root = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -343,11 +346,12 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
     api<Markers>(`/video/files/${target.file.id}/markers`).then((m) => { if (live) setMarkers(m); }, () => undefined); // none: it plays without them
     return () => { live = false; };
   }, [target.file.id]);
-  const [audioIdx, setAudioIdx] = useState(decision.audioStreamIndex);
+  const [audioIdx, setAudioIdx] = useState(chosen ? chosen.audioIdx : decision.audioStreamIndex);
   const textSubs = subs.filter((t) => t.isText && t.url);
   // What this person picked for this title before (in any player) comes first, so it carries to the next episode;
   // otherwise it is the track their choices in Settings pick in this file.
   const [subId, setSubId] = useState<string | null>(() => {
+    if (chosen) return chosen.subId;
     const here = decision.remembered.subtitleLanguage;
     if (here === 'off') return null;
     // (Subtitles in a file beside the video are only known here; the server's pick below covers those inside it.)
@@ -365,7 +369,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
   // The file plays as it is when nothing but the person's chosen quality stands in the way and they pick the original.
   const directOk = decision.reasons.every((r) => r.code === 'quality');
   // It starts at the quality this person chose for where they are, when the file is above it.
-  const [quality, setQuality] = useState<Quality>(decision.reasons.some((r) => r.code === 'quality') ? decision.quality.maxKbps : null);
+  const [quality, setQuality] = useState<Quality>(chosen ? chosen.quality : decision.reasons.some((r) => r.code === 'quality') ? decision.quality.maxKbps : null);
   // A limit on their account for watching away from home: the best they can have is below the file's own quality.
   const limited = decision.reasons.some((r) => r.code === 'bitrate-limit');
   // Converted streams are on offer: this browser plays them, and this person's rules allow converting.
@@ -373,7 +377,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
   const [autoKbps, setAutoKbps] = useState<number | null>(null);
   const cap = quality === 'auto' ? autoKbps : quality;
   // An audio track the browser cannot switch to inside the file: Muse sends a stream with that track instead.
-  const [audioConvert, setAudioConvert] = useState(false);
+  const [audioConvert, setAudioConvert] = useState(chosen?.audioConvert ?? false);
   // Subtitles that are pictures (from a disc) cannot be laid over the video by the browser: Muse draws the chosen
   // track into the picture, which means converting it.
   const canBurn = converts && decision.canEncode;
@@ -415,6 +419,8 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
   const session = useRef<Promise<string | undefined> | undefined>(undefined);
   // Muse ended or refused the stream (a playback rule, an admin): playback pauses and says why. Playing again asks anew.
   const [halted, setHalted] = useState<string>();
+  const haltedNow = useRef(false);
+  haltedNow.current = Boolean(halted);
   const halt = useCallback((why: string) => {
     session.current = undefined;
     setHalted(why);
@@ -481,6 +487,8 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
   // ----- The source: set here, not in the markup, so a change of quality or audio keeps the place -----
   // ponytail: a change of quality or audio track waits until it plays here again; a cast device gets what was chosen when it started.
   const source = casting ? `cast/${casting.via}/${casting.link.url}` : direct ? 'direct' : `${cap ?? ''}/${audioIdx ?? ''}/${burn ?? ''}`;
+  const sourceNow = useRef<string | undefined>(source);
+  useEffect(() => { sourceNow.current = source; return () => { sourceNow.current = undefined; }; }, [source]);
   const speed = useRef((_kbps: number) => {});
   const measured = useRef<number | undefined>(undefined);
   speed.current = (kbps) => {
@@ -524,7 +532,7 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
           await dropping.current;
           if (!live) return;
           const made = await api<Converted>('/video/transcodes', { json: {
-            fileId: target.file.id, profile: browserProfile(), startMs: Math.round(resumeAt.current * 1000),
+            fileId: target.file.id, profile: { ...await browserProfile(), refused }, startMs: Math.round(resumeAt.current * 1000),
             ...(audioIdx !== null ? { audioStreamIndex: audioIdx } : {}), ...(cap !== null ? { maxKbps: cap } : {}),
             ...(burn !== null ? { burnSubtitleStreamIndex: burn } : {}),
           } });
@@ -585,7 +593,26 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
     window.addEventListener('online', back);
     return () => { window.removeEventListener('online', back); clearTimeout(retryTimer.current); };
   }, []);
-  const streamFailed = (e: StreamError) => recover(lost(e.message));
+  // It arrived and the browser could not play it: ask Muse to repackage it, and if that does not play either, to
+  // convert it. (Not where this person may not have titles converted: they are told what the browser said.)
+  const cannotDecode = (line: string) => {
+    if (haltedNow.current) return;
+    if (casting || refused === 'streams' || !converts) return setFailed({ heading: 'This browser could not play this file', line, note: 'The file looked playable but the browser gave up on it. It may be damaged, or use a variant of its format this browser does not handle.', again: true });
+    // (A stream can announce itself at 0:00 and then turn out not to play: the place is still where it was to start.)
+    onAgain(loads.current > 0 && at.current.time > 0 ? at.current.time : resumeAt.current, direct && !refused ? 'file' : 'streams', { quality, audioIdx, audioConvert, subId });
+  };
+  /**
+   * The file could not be opened. A browser says the same of a file it cannot play and of one it could not fetch, so
+   * it is tried once more, and then Muse is asked for its first byte: only a file that arrives is one it cannot play.
+   */
+  const cannotOpen = async (line: string) => {
+    const playing = source, gone = lost('The connection to Muse was lost.');
+    if (loadedFor.current.replace(/#\d+$/, '') === playing || retries.current === 0) return recover(gone);
+    const there = await fetch(`api/video/files/${target.file.id}/stream`, { headers: { range: 'bytes=0-0' } }).then((r) => r.ok, () => false);
+    if (sourceNow.current !== playing) return; // closed, or something else chosen, meanwhile
+    if (there) cannotDecode(line); else recover(gone);
+  };
+  const streamFailed = (e: StreamError) => (e.media ? cannotDecode(e.message) : recover(lost(e.message)));
   const cannotStart = (e: Error) => {
     const was = good.current;
     // A change the server would not make (a quality, another audio track, subtitles drawn in): say why and carry on as before.
@@ -1042,11 +1069,11 @@ function Stage({ target, decision, subs, links, onClose, onAgain }: { target: Ta
         onEnded={() => { sync(); report('stop'); if (next && autoNext) setCountdown(UP_NEXT_SEC); }}
         onError={() => {
           const error = video.current?.error;
-          const cannot = () => setFailed({ heading: 'This browser could not play this file', line: error?.message || 'The browser reported a playback error.', note: 'The file looked playable but the browser gave up on it. It may be damaged, or use a variant of its format this browser does not handle.', again: true });
-          // A file that was playing and then could not be fetched is the connection's doing, not the file's. (A browser
-          // reports a fetch that fails at the start as a file it cannot play, so after the first load that counts too.)
-          if (error?.code === MediaError.MEDIA_ERR_NETWORK || (error?.code !== MediaError.MEDIA_ERR_DECODE && (loads.current > 0 || retries.current > 0 || !direct))) recover(lost('The connection to Muse was lost.'));
-          else cannot();
+          const line = error?.message || 'The browser reported a playback error.';
+          if (error?.code === MediaError.MEDIA_ERR_DECODE) cannotDecode(line);
+          else if (error?.code === MediaError.MEDIA_ERR_NETWORK) recover(lost('The connection to Muse was lost.'));
+          else if (direct) void cannotOpen(line);
+          else recover(loads.current === 0 ? () => cannotDecode(line) : lost('The connection to Muse was lost.'));
         }}
       >
         {textSubs.map((t) => <track key={t.id} data-id={t.id} kind="subtitles" src={rel(t.url!)} srcLang={t.language ?? 'und'} label={languageName(t.language)} />)}

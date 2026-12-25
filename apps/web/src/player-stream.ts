@@ -12,7 +12,8 @@ export const playsHlsItself = () => airplay.offered() && document.createElement(
 /** How long a stream the browser plays itself may go with nothing arriving. The server holds a request for a piece not made yet for up to 60 seconds, so this is longer. */
 const STALLED_MS = 70_000;
 
-export type StreamError = { status?: number; message: string };
+/** `media`: it arrived, and the browser could not play it. */
+export type StreamError = { status?: number; media?: boolean; message: string };
 
 /**
  * Plays `url` in `video`, starting at `startSec`. `onError` is told of errors playback cannot get past; `onSpeed` of
@@ -28,14 +29,18 @@ export async function playHls(video: HTMLVideoElement, url: string, startSec: nu
     video.src = startSec > 0 ? `${url}#t=${startSec}` : url; // so it asks for the piece it starts at, not the first one
     // Safari asks again for a piece that fails for as long as it likes and reports nothing. A stream that is meant to
     // be playing, has nothing to play and has had nothing arrive for this long is reported as hls.js would report it.
-    let mark = '', since = Date.now();
+    let mark = '', since = Date.now(), had = false;
     const watch = setInterval(() => {
       const b = video.buffered;
+      had ||= b.length > 0;
       const now = `${video.currentTime} ${b.length ? b.end(b.length - 1) : 0}`;
       if (now !== mark || video.paused || video.ended || video.readyState >= 3) { mark = now; since = Date.now(); return; }
       if (Date.now() - since < STALLED_MS) return;
       since = Date.now();
-      onError({ message: 'The stream stopped arriving.' });
+      // Nothing ever loaded, yet Muse has the beginning of it to give (which it has once a piece is made): Safari was
+      // sent it and cannot play it.
+      const there = had ? Promise.resolve(false) : fetch(new URL('init.mp4', url)).then((r) => r.ok, () => false);
+      void there.then((media) => onError(media ? { media, message: 'The browser could not play the stream.' } : { message: 'The stream stopped arriving.' }));
     }, 1000);
     return () => { clearInterval(watch); video.removeEventListener('loadedmetadata', seek); video.removeAttribute('src'); video.load(); };
   };
@@ -57,7 +62,7 @@ export async function playHls(video: HTMLVideoElement, url: string, startSec: nu
       if (playing) void video.play().catch(() => undefined);
       return;
     }
-    onError({ status: data.response?.code, message: data.error?.message || data.details });
+    onError({ status: data.response?.code, media: data.type === Hls.ErrorTypes.MEDIA_ERROR, message: data.error?.message || data.details });
   });
   // The first pieces include the wait for the converter to start, so the speed is believed from the third on.
   let pieces = 0;

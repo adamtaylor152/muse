@@ -92,7 +92,7 @@ export function PlayInfo({ workId, unitId }: { workId: string; unitId?: string }
     // ponytail: read, never made here; a browser that has not played anything yet has none, and no choices either.
     let deviceId: string | null = null;
     try { deviceId = localStorage.getItem('muse.player.device'); } catch { /* private mode */ }
-    api<Decision>('/playback/decision', { json: { fileId, profile: browserProfile(), ...(deviceId ? { deviceId } : {}) } })
+    browserProfile().then((profile) => api<Decision>('/playback/decision', { json: { fileId, profile, ...(deviceId ? { deviceId } : {}) } }))
       .then((d) => { if (live) setDecision(d); }, (e: Error) => { if (live) setBlocked(e.message); });
     return () => { live = false; };
   }, [fileId]);

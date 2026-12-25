@@ -44,6 +44,7 @@ const WHY: Record<string, string> = {
   'audio-codec': 'The device cannot play this sound format', 'audio-channels': 'The sound has more channels than the device plays', 'audio-track': 'A sound track other than the first was chosen',
   client: 'The device asked for a converted stream', 'bitrate-limit': 'A bitrate limit applies', quality: 'A lower quality was chosen',
   'subtitle-burn': 'Subtitles are drawn into the picture', 'dolby-vision': 'The device cannot show Dolby Vision',
+  refused: 'The device tried the file as it is and could not play it',
 };
 const why = (codes: string[]) => codes.filter((c) => c !== 'video-copy' && c !== 'audio-copy').map((c) => WHY[c] ?? c);
 const SIGN_IN: Record<SignIn['kind'], string> = { 'sign-in': 'Signed in', 'sign-in-failed': 'Sign-in failed', 'sign-out': 'Signed out', 'signed-out': 'Signed out by an admin' };

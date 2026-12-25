@@ -35,6 +35,17 @@ const chrome: CapabilityProfile = {
   audio: [{ codec: 'aac', maxChannels: 6 }, { codec: 'opus' }, { codec: 'mp3', maxChannels: 2 }, { codec: 'flac' }],
 };
 
+test('a client that could not play what it was told would play gets it repackaged, then converted', () => {
+  const ask = (refused: 'file' | 'streams' | undefined, streams = [h264, aac]) => {
+    const d = decidePlayback({ path: '/m/Film.mp4' }, streams, { ...chrome, refused });
+    return [d.decision, d.needs, d.convert && [d.convert.video, d.convert.audio]];
+  };
+  assert.deepEqual(ask(undefined), ['direct play', null, ['copy', 'copy']]);
+  assert.deepEqual(ask('file'), ['remux', 'remux', ['copy', 'copy']]);
+  assert.deepEqual(ask('streams'), ['transcode', 'video', ['h264', 'aac']]);
+  assert.deepEqual(ask('streams', [h264]), ['transcode', 'video', ['h264', null]], 'a silent file');
+});
+
 test('the decision: direct play, or what stands in the way and what would fix it', () => {
   const verdict = (path: string, streams: FileStream[], profile = chrome, audioStreamIndex?: number) => {
     const d = decidePlayback({ path }, streams, profile, { audioStreamIndex });

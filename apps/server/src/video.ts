@@ -229,6 +229,7 @@ export const profileSchema = {
     } } },
     audio: { type: 'array', maxItems: 64, items: { type: 'object', required: ['codec'], additionalProperties: false, properties: { codec: short, maxChannels: { type: 'integer', minimum: 1, maximum: 64 } } } },
     audioTrackSwitching: { type: 'boolean' },
+    refused: { enum: ['file', 'streams'] },
   },
 } as const;
 

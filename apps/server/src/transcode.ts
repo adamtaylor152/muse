@@ -141,7 +141,7 @@ export function ffmpegArgs(t: { path: string; plan: TranscodePlan; segments: Seg
       '-force_key_frames', `expr:gte(t,n_forced*${SEGMENT_SEC})`]; // t counts from where this run starts
   // AAC from a transport stream carries its header on every packet; MP4 wants it once.
   // AAC begins with a packet or two of run-up before zero. A fragment's time cannot be negative: written anyway it
-  // becomes an enormous one, and Safari gives up on the whole stream. They hold no sound, so they are left out.
+  // becomes an enormous one, and Safari gives up on the whole stream. They are left out: run-up, or at most the first hundredths of a second.
   const audioFilters = [...(plan.audio === 'copy' && plan.audioCodec === 'aac' ? ['aac_adtstoasc'] : []), plan.audio === 'copy' && drop ? drop : "noise=drop='lt(pts,0)'"];
   const audio = [...(plan.audio === 'copy' ? ['-c:a', 'copy'] : plan.audio === 'aac' ? ['-c:a', 'aac', '-ac', '2', '-b:a', `${AUDIO_KBPS}k`] : []),
     ...(plan.audio ? ['-bsf:a', audioFilters.join(',')] : [])];

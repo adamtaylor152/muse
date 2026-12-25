@@ -13,6 +13,11 @@ export type CapabilityProfile = {
   audio: { codec: string; maxChannels?: number }[];
   /** True when the client can switch between a file's audio tracks itself. Without it only the first track plays. */
   audioTrackSwitching?: boolean;
+  /**
+   * For a client that was told a file would play and then could not play it. `file`: not as it stands, so it needs a new
+   * container. `streams`: not in a new container either, so its picture and sound are re-encoded.
+   */
+  refused?: 'file' | 'streams';
 };
 
 /**
@@ -20,7 +25,7 @@ export type CapabilityProfile = {
  * `remux` (new container, streams copied), `audio` (re-encode sound only) or `video` (re-encode the picture).
  */
 export type DecisionReason = {
-  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'video-copy' | 'audio-copy' | 'client' | 'bitrate-limit' | 'quality' | 'subtitle-burn' | 'dolby-vision';
+  code: 'unreadable' | 'container' | 'video-codec' | 'video-resolution' | 'video-bit-depth' | 'hdr' | 'audio-codec' | 'audio-channels' | 'audio-track' | 'video-copy' | 'audio-copy' | 'client' | 'bitrate-limit' | 'quality' | 'subtitle-burn' | 'dolby-vision' | 'refused';
   needs: 'remux' | 'audio' | 'video';
   streamIndex?: number;
   message: string;
@@ -170,6 +175,11 @@ export function decidePlayback(file: { path: string }, streams: FileStream[], pr
   } else {
     if (!profile.containers.includes(container)) {
       reasons.push({ code: 'container', needs: 'remux', message: `This browser cannot open ${name(container)} files.` });
+    }
+    if (profile.refused === 'file') reasons.push({ code: 'refused', needs: 'remux', message: 'This browser could not play the file as it is, so Muse repackages it.' });
+    if (profile.refused === 'streams') {
+      const message = 'This browser could not play what is inside the file, so Muse converts it.';
+      for (const [s, needs] of [[audio, 'audio'], [video, 'video']] as const) if (s) reasons.push({ code: 'refused', needs, streamIndex: s.idx, message });
     }
     if (video) {
       const can = profile.video.filter((v) => v.codec === video.codec);
