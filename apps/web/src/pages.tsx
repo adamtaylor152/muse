@@ -1020,7 +1020,11 @@ export function Title() {
   const [type, tmdbId] = id.split('-') as ['movie' | 'tv', string];
   // Titles found through search may not be in the catalog: build them from the details call.
   const entry = entryOf(id, lib) ?? undefined;
-  const item = (c && allItems(c).find((i) => i.id === id)) ?? (details ? fromTmdb(details, type) : entry && entryToItem(entry));
+  const shown = (c && allItems(c).find((i) => i.id === id)) ?? (details ? fromTmdb(details, type) : entry && entryToItem(entry));
+  // What an admin typed for this title (Edit details) is shown in place of the catalogue's.
+  const own = entry?.custom;
+  const item = shown && own ? { ...shown, ...(own.title ? { title: own.title } : {}), ...(own.year ? { year: own.year } : {}), ...(own.overview ? { overview: own.overview } : {}),
+    ...(own.poster_path ? { poster: tmdbImg('w500', own.poster_path) } : {}), ...(own.backdrop_path ? { backdrop: tmdbImg('w1280', own.backdrop_path) } : {}) } : shown;
   const validTmdb = /^\d+$/.test(tmdbId ?? '');
 
   useEffect(() => {
