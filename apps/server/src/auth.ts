@@ -1,4 +1,5 @@
 import { createHash, createPublicKey, randomBytes, scrypt as scryptCb, timingSafeEqual, verify as verifySig, type JsonWebKey } from 'node:crypto';
+import { isIP } from 'node:net';
 import { EventEmitter } from 'node:events';
 import { promisify } from 'node:util';
 import { checkPin, createPin, HttpError, JellyfinServer, plexFriends, plexHomeSwitch, plexHomeUsers, plexUser, type PlexHomeUser } from '@muse/mediaserver';
@@ -10,7 +11,7 @@ import { accountToken, plexClientId as installClientId, saveJellyfinToken, saveP
 import { connect } from './routes-mediaserver.ts';
 import { disableJellyfinUser, removeJellyfinUser, setPlexLibraries, SharingError, unsharePlex } from './plex-sharing.ts';
 import { sealFields } from './secrets.ts';
-import { cleanPolicy, clientAddress, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
+import { cleanPolicy, clientAddress, plainFromOutside, playbackRefusal, policyKindOf, policyOf, policySchema, type StoredPolicy } from './playback-policy.ts';
 import { canAccessFile, canAccessWork, canUseMusic, capLabel, cleanParental, idCheckFor, isLibraryRestricted, limitedMayCall, isRatingLimit, overCap, restrictedMayCall, scopeFor, type Parental } from './access.ts';
 
 type MailConfig = Omit<MailOptions, 'subject' | 'text' | 'to'>;
@@ -514,8 +515,31 @@ const PUBLIC = [/^\/api\/auth\//, /^\/api\/health$/, /^\/api\/webhooks\/media/, 
 /** Paths a non-admin may write to (requests, issues, their own profile, watchlist, list subscriptions, what they’ve watched and their ratings). The rest of the write API is admin-only. */
 const MEMBER_WRITES = [/^\/api\/video\/transcodes(\/[\w-]+)?$/, /^\/api\/video\/cast$/, /^\/api\/playlists(\/|$)/, /^\/api\/profiles(\/|$)/, /^\/api\/devices\/[^/]+$/, /^\/api\/devices\/sign-in\/(check|approve|refuse)$/, /^\/api\/requests/, /^\/api\/smart-home\/presets\/[^/]+\/run$/, /^\/api\/franchises\/\d+\/request-missing$/, /^\/api\/calendar\/subscribe-key$/, /^\/api\/works\/[\w-]+\/(watched|rating|playback-choice)$/, /^\/api\/watchlist/, /^\/api\/music\/watchlist/, /^\/api\/music\/likes(\/|$)/, /^\/api\/music\/spotify\/(auth\/(start|poll)|account|import\/(oauth|files)|playlists\/[^/]+\/sync)$/, /^\/api\/music\/listening$/, /^\/api\/music\/scrobble-play(\/batch)?$/, /^\/api\/music\/scrobble\//, /^\/api\/music\/lyrics\/offset\//, /^\/api\/music\/daily-mixes\//, /^\/api\/music\/connect(\/|$)/, /^\/api\/music\/players\/discover$/, /^\/api\/music\/players\/[^/]+\/(command|announce)$/, /^\/api\/music\/jam(\/|$)/, /^\/api\/music\/radio(\/|$)/, /^\/api\/music\/mobile\/(pair|devices)(\/|$)/, /^\/api\/music\/offline\/manifest\/batch$/, /^\/api\/lists\/subscriptions/, /^\/api\/music\/lists\/subscriptions/, /^\/api\/issues/, /^\/api\/me(\/|$)/, /^\/api\/push\//, /^\/api\/movie-night\//, /^\/api\/playback\/sessions(\/|$)/, /^\/api\/playback\/(decision|plan)$/, /^\/api\/video\/files\/[\w-]+\/stream-url$/];
 
+/** Routes whose body is a password or PIN: not accepted over plain HTTP from the internet, where anyone on the way reads it. */
+const SECRET_IN_BODY = new Set(['/api/auth/setup', '/api/auth/login', '/api/auth/mobile/login', '/api/auth/mobile/refresh', '/api/auth/mobile/pair/redeem',
+  '/api/auth/invite/:token', '/api/auth/jellyfin', '/api/auth/jellyfin/quick-connect/check', '/api/me/password', '/api/me/jellyfin', '/api/me/plex-home/:id',
+  '/api/users', '/api/users/:id', '/api/users/:id/jellyfin-provision', '/api/profiles', '/api/profiles/:id', '/api/profiles/:id/switch']);
+
+/**
+ * Is `host` (a Host header) a name only this network would use for the server: an address, `localhost`, a bare
+ * machine name, a name under a home-network suffix, or the one the owner configured? During first-run setup the API
+ * is open, and a web page on any site can aim a name of its own at the server's address (DNS rebinding) and talk to it
+ * from the visitor's browser; such a name is never one of these.
+ */
+export function isLocalHostName(host: string | undefined): boolean {
+  const name = (host ?? '').trim().toLowerCase().replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+  if (!name) return false;
+  if (isIP(name) || name === 'localhost' || !name.includes('.')) return true;
+  if (/\.(localhost|local|lan|home|internal|home\.arpa|test|ts\.net)$/.test(name)) return true;
+  return [process.env.MUSE_PUBLIC_URL, process.env.MUSE_LAN_URL].some((u) => {
+    try { return !!u && new URL(u).hostname.toLowerCase() === name; } catch { return false; }
+  });
+}
+
 /** Until the first account exists MUSE runs open (setup mode); after that every API call needs a session or API key. */
 export function authGuard(app: FastifyInstance, db: pg.Pool) {
+  // Asked each time: a restore can put back a database with no account in it while the server runs.
+  const inSetup = async () => (await userCount(db)) === 0;
   app.addHook('onRequest', async (req, reply) => {
     // The router percent-decodes the path before matching, so decide on the decoded path and the matched route:
     // a raw-prefix test would let /%61pi/users through unauthenticated.
@@ -523,13 +547,30 @@ export function authGuard(app: FastifyInstance, db: pg.Pool) {
     let path = raw;
     try { path = decodeURI(raw); } catch { /* the router answers a malformed path itself */ }
     if (!path.startsWith('/api/') && !req.routeOptions.url?.startsWith('/api/')) return;
-    req.user = await userFor(db, req);
-    if (PUBLIC.some((p) => p.test(path))) return;
-    if (!req.user) {
-      const n = await userCount(db);
-      if (n === 0) return;
-      return reply.code(401).send({ error: 'Sign in to continue' });
+    const changes = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+    // A browser says where a request came from. One that changes something and was sent by a page on another site
+    // (or a sibling of this one) is not the person's own doing, whatever cookie came with it. Apps and scripts send
+    // no such header, and a request that carries its own key or token is not riding on a cookie.
+    const site = req.headers['sec-fetch-site'];
+    const ownCredential = /^bearer\s+\S/i.test(req.headers.authorization ?? '') || !!String(req.headers['x-api-key'] ?? '').trim();
+    if (changes && (site === 'cross-site' || site === 'same-site') && !ownCredential) {
+      return reply.code(403).send({ error: 'This request came from another site and was not accepted.', code: 'cross-site' });
     }
+    if (changes && SECRET_IN_BODY.has(req.routeOptions.url ?? '') && process.env.MUSE_PLAIN_HTTP_SIGN_IN !== 'allow' && plainFromOutside(req)) {
+      return reply.code(403).send({ error: 'This connection is not encrypted, so a password sent over it could be read on the way. Open Muse with https:// instead of http:// and try again.', code: 'needs-https' });
+    }
+    req.user = await userFor(db, req);
+    // First-run setup: the API is open, so it answers only to a name this network would use for the server.
+    if (!req.user && path !== '/api/health' && await inSetup()) {
+      // A proxy in front may put its own name in Host; the name the browser used is then in X-Forwarded-Host.
+      const forwarded = String(req.headers['x-forwarded-host'] ?? '').split(',')[0]!.trim();
+      if (!isLocalHostName(req.headers.host) || (forwarded && !isLocalHostName(forwarded))) {
+        return reply.code(403).send({ error: 'Set Muse up from its address on your network (for example http://192.168.1.20:4000), or set MUSE_PUBLIC_URL to the address you are using.', code: 'setup-host' });
+      }
+      if (!PUBLIC.some((p) => p.test(path))) return;
+    }
+    if (PUBLIC.some((p) => p.test(path))) return;
+    if (!req.user) return reply.code(401).send({ error: 'Sign in to continue' });
     if (req.method !== 'GET' && req.method !== 'HEAD' && !req.user.roles.includes('admin')) {
       const memberOk = MEMBER_WRITES.some((p) => p.test(path))
         || (req.method === 'PUT' && /^\/api\/music\/lists\/exclusions\/[^/]+\/[^/]+$/.test(path))
