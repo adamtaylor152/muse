@@ -1,5 +1,5 @@
 // Settings → Move from another app: bringing a connected Plex, Jellyfin or Emby server's libraries, people, watched
-// state, collections and playlists into Muse. It always checks first and shows what would change; nothing is written
+// state, ratings, collections and playlists into Muse. It always checks first and shows what would change; nothing is written
 // until "Bring it in", and the other server is only ever read (apps/server/src/migration.ts).
 import { useEffect, useState } from 'react';
 import { api, useApi } from '../api.ts';

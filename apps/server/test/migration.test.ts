@@ -50,7 +50,7 @@ const servers = (films: string) => (async (input: string | URL | Request, init: 
     const token = new Headers(init.headers).get('x-plex-token') ?? u.searchParams.get('X-Plex-Token');
     if (u.pathname === '/playlists') return mc({ Metadata: token === 'sam-here' ? [{ ratingKey: '70', title: 'Rainy days', smart: true }] : [{ ratingKey: '71', title: 'The owner’s' }] });
     if (u.pathname === '/playlists/70/items') return mc({ Metadata: [{ ratingKey: 'p-cedar' }, { ratingKey: 'p-alder' }] });
-    if (u.pathname === '/library/sections/1/all') return mc({ totalSize: 3, Metadata: [{ ratingKey: 'p-alder', type: 'movie', title: 'Alder', userRating: 4 }, { ratingKey: 'p-cedar', type: 'movie', title: 'Cedar', ...(token === 'sam-here' && { userRating: 7 }) }, { ratingKey: 'p-x', type: 'movie', title: 'X' }] });
+    if (u.pathname === '/library/sections/1/all') return mc({ totalSize: 3, Metadata: [{ ratingKey: 'p-alder', type: 'movie', title: 'Alder', userRating: 4 }, { ratingKey: 'p-cedar', type: 'movie', title: 'Cedar', ...(token === 'sam-here' && { userRating: 7 }) }, { ratingKey: 'p-x', type: 'movie', title: 'X', ...(token === 'sam-here' && { userRating: 7.3 }) }] });
     if (u.pathname === '/library/sections/1/collections') return mc({ Metadata: [{ ratingKey: '900', title: 'Tree films', subtype: 'movie', childCount: 2 }] });
     if (u.pathname === '/library/collections/900/children') return mc({ Metadata: [{ ratingKey: 'p-alder' }, { ratingKey: 'p-cedar' }] });
   }
@@ -149,7 +149,7 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   assert.deepEqual(await colItems(), [birch, alder]);
   assert.deepEqual(texts(ran, 'playlists', 'add'), ['sam: Road trip, a new playlist with 3 of its 3 items.']);
   assert.match(texts(ran, 'playlists', 'skip')[0]!, /^sam: Songs has no film, show or episode/);
-  assert.deepEqual(texts(ran, 'ratings', 'add'), ['sam: 1 favourite, each as a rating of 9 out of 10. 1 title they already rated in Muse 360 stays as it is; 1 title not in Muse 360’s library is left out.']);
+  assert.deepEqual(texts(ran, 'ratings', 'add'), ['sam: 1 favourite, each as a rating of 9 out of 10. 1 title they rated or cleared in Muse 360 stays as it is; 1 title not in Muse 360’s library is left out.']);
   const stars = async () => Object.fromEntries((await db.query<{ title: string; rating: number | null }>(`select w.title, r.rating from user_rating r join work w on w.id = r.work_id where r.user_id = $1`, [samId])).rows.map((r) => [r.title, r.rating]));
   assert.deepEqual(await stars(), { Alder: 9, Birch: null });
   const samNow = await as('sam');
@@ -213,13 +213,26 @@ test('moving in from Jellyfin and Plex: a dry run first, safe to run twice, and 
   await db.query(`update app_user set plex_id = 'plex-guest' where username = 'guest'`);
   await db.query(`insert into identity (user_id, provider, external_id, token) values ($1, 'plex', 'plex-sam', $2) on conflict (user_id, provider) do update set token = excluded.token`, [samId, seal('sam-plex-tv')]);
   const own = { parts: ['ratings', 'playlists'] };
+  const beforeOwn = await counts();
+  const look = (await call('GET', `/api/migration/${plex}/plan`, admin)).json() as Report;
+  assert.deepEqual(texts(look, 'playlists', 'add'), ['sam: 1 new playlist.']);
+  assert.equal(texts(look, 'ratings', 'add').length, 1);
+  assert.deepEqual(await counts(), beforeOwn, 'the dry run writes nothing');
   const mine = (await call('POST', `/api/migration/${plex}/run`, admin, own)).json() as Report;
-  assert.deepEqual(texts(mine, 'playlists', 'add'), ['sam: Rainy days, a new playlist with 2 of its 2 items.']);
+  assert.doesNotMatch(JSON.stringify([look, mine]), /Rainy days|"The owner/, 'an admin is not told what someone’s Plex playlists are called');
+  assert.deepEqual(texts(mine, 'playlists', 'add'), ['sam: 1 new playlist.']);
+  const rainy = (await call('GET', '/api/playlists', samNow)).json().find((p: { name: string }) => p.name === 'Rainy days');
+  assert.deepEqual((await call('GET', `/api/playlists/${rainy.id}`, samNow)).json().items.map((i: { id: string }) => i.id), [cedar, alder], 'in their order');
+  assert.match(texts(mine, 'ratings', 'skip').join('\n'), /sam: 1 score with a decimal is left out/);
   assert.match(texts(mine, 'playlists', 'skip')[0]!, /^guest: Plex shows playlists only to the person themselves/);
-  assert.match(texts(mine, 'ratings', 'add')[0]!, /^sam: 1 rating\. 1 title they already rated in Muse 360 stays as it is\.$/);
+  assert.match(texts(mine, 'ratings', 'add')[0]!, /^sam: 1 rating\. 1 title they rated or cleared in Muse 360 stays as it is\.$/);
   assert.deepEqual(await stars(), { Alder: 9, Birch: null, Cedar: 7 });
+  // One person's sign-in that cannot be read leaves the others theirs.
+  await db.query(`insert into identity (user_id, provider, external_id, token) select id, 'plex', 'plex-guest', 'v1:bm90IGEgc2VhbGVkIHZhbHVlIGF0IGFsbCwgbm90IGV2ZW4gY2xvc2U=' from app_user where username = 'guest' on conflict (user_id, provider) do update set token = excluded.token`);
   const twice = (await call('POST', `/api/migration/${plex}/run`, admin, own)).json() as Report;
   assert.deepEqual(twice.parts.map((p) => p.changes), [0, 0]);
+  assert.match(texts(twice, 'playlists', 'skip')[0]!, /^guest: their Plex sign-in could not be used/);
+  assert.deepEqual(texts(twice, 'playlists', 'keep'), ['sam: 1 playlist brought in before. It is left as it is.']);
 
   // ----- neither server was ever written to -----
   assert.ok(sent.length > 20);

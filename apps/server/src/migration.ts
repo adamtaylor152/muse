@@ -5,10 +5,10 @@
 //   - It is a dry run first. `plan` and `run` are the same code; `run` is the only one that writes.
 //   - It is safe to run twice. Each thing is found again by what it is (a folder's path, a person's account on the
 //     server, the server's own id for a collection or playlist), and a second run only adds what is still missing.
-//   - It only reads the other server. Every call below is one Muse's integrations already made: nothing is created,
+//   - It only reads the other server. Every call below is a read: nothing is created,
 //     changed or removed there. (A Jellyfin or Emby server connected with a username and password is signed in to
 //     once per pass, as it is for every sync.)
-import type { JellyfinServer, PlexServer } from '@muse/mediaserver';
+import { HttpError, type JellyfinServer, type PlexServer } from '@muse/mediaserver';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type pg from 'pg';
 import { can, importJellyfinPeople, importPlexPeople } from './auth.ts';
@@ -18,7 +18,7 @@ import { getRetentionConfig } from './retention.ts';
 import { connect, fromServerPath, withPlex, type ServerRow } from './routes-mediaserver.ts';
 import { userPlexToken } from './identity.ts';
 import { probeLocalDirectory } from './storage-audit.ts';
-import { serverToken } from './watched.ts';
+import { invalidateServerToken, serverToken } from './watched.ts';
 
 type Fetch = typeof fetch;
 type Deps = { db: pg.Pool; fetch?: Fetch; watchRoots?: () => void };
@@ -207,7 +207,7 @@ type Person = {
   /** Their video playlists on the server, and what one holds. */
   playlists: () => Promise<{ id: string; name: string }[]>;
   playlistKeys: (id: string) => Promise<string[]>;
-  /** The films and shows they rated, 1 to 10. Jellyfin and Emby have favourites instead, which count as 9, as in every sync. */
+  /** The films and shows they rated, as the server has it. Jellyfin and Emby have favourites instead, which count as 9, as in every sync. */
   rated: () => Promise<Map<string, number>>;
 };
 
@@ -232,7 +232,7 @@ async function linked(ctx: Ctx, what: string): Promise<{ people: Person[]; lines
           const page = await jf.items({ userId: u.jellyfinId, includeItemTypes: ['Movie', 'Series'], isFavorite: true, startIndex: start, limit: 500 });
           for (const i of page.items) if (i.isFavorite !== false) out.set(i.id, 9);
           start += page.items.length;
-          if (!page.items.length || start >= page.total) return out;
+          if (!page.items.length || (page.total > 0 && start >= page.total)) return out;
         }
       },
     })) };
@@ -240,12 +240,29 @@ async function linked(ctx: Ctx, what: string): Promise<{ people: Person[]; lines
   const { rows } = await db.query<{ id: string; username: string }>(`select id, username from app_user where plex_id is not null order by username`);
   const people: Person[] = [];
   const later: string[] = [];
+  if (rows.length && !row.settings.machineId) return { people, lines: [...lines, { action: 'skip', text: `${row.name} was added by its address, so Plex cannot say who it is shared with. Connect it by signing in to Plex to bring in ${what}.` }] };
+  // One read as the owner first: a server that moved is found again once, not once for each person.
+  if (rows.length) await plex(ctx, (p) => p.sections());
   for (const u of rows) {
-    const own = await userPlexToken(db, u.id);
-    if (!own) { later.push(u.username); continue; }
-    const token = await serverToken(own, row.settings.machineId, f).catch(() => undefined);
+    // One person's sign-in failing leaves the others theirs.
+    let own: string | undefined; let token: string | undefined;
+    try {
+      own = await userPlexToken(db, u.id);
+      if (!own) { later.push(u.username); continue; }
+      token = await serverToken(own, row.settings.machineId, f);
+    } catch (e) {
+      lines.push({ action: 'skip', text: `${u.username}: their Plex sign-in could not be used (${message(e)}). If it goes on, ask them to sign in to Muse 360 with Plex again.` });
+      continue;
+    }
     if (!token) { lines.push({ action: 'skip', text: `${u.username}: Plex does not say that ${row.name} is shared with them, so their ${what} are not read.` }); continue; }
-    const theirs = <T>(fn: (p: PlexServer) => Promise<T>) => plex({ ...ctx, row: { ...row, settings: { ...row.settings, token } } }, fn);
+    const theirs = async <T>(fn: (p: PlexServer) => Promise<T>) => {
+      try {
+        return await plex({ ...ctx, row: { ...row, settings: { ...row.settings, token } } }, fn);
+      } catch (e) {
+        if (e instanceof HttpError && e.status === 401) invalidateServerToken(own!, f); // checking again asks for a new one
+        throw e;
+      }
+    };
     people.push({
       ...u,
       playlists: () => theirs(async (p) => (await p.videoPlaylists()).map((x) => ({ id: x.ratingKey, name: x.title }))),
@@ -253,7 +270,7 @@ async function linked(ctx: Ctx, what: string): Promise<{ people: Person[]; lines
       rated: () => theirs(async (p) => {
         const out = new Map<string, number>();
         for (const sec of (await p.sections()).filter((x) => x.type === 'movie' || x.type === 'show')) {
-          for await (const it of p.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'show' })) if (it.userRating) out.set(it.ratingKey, Math.min(10, Math.max(1, Math.round(it.userRating))));
+          for await (const it of p.allItems(sec.key, { type: sec.type === 'movie' ? 'movie' : 'show', size: 1000 })) if (it.userRating) out.set(it.ratingKey, it.userRating);
         }
         return out;
       }),
@@ -261,8 +278,12 @@ async function linked(ctx: Ctx, what: string): Promise<{ people: Person[]; lines
   }
   if (later.length) lines.push({ action: 'skip', text: `${later.join(', ')}: ${on} shows ${what} only to the person themselves. Ask them to sign in to Muse 360 with Plex once, then run this again.` });
   if (!rows.length) lines.push({ action: 'note', text: `Nobody in Muse 360 is linked to a ${on} account yet.` });
+  else if (row.kind === 'plex') lines.push({ action: 'note', text: `Only people whose Muse 360 account is linked to Plex are here. If you own ${row.name} and are not, link Plex to your own account first.` });
   return { people, lines };
 }
+
+/** Jellyfin and Emby accounts look alike whichever server they are on; a Plex share was checked before anything was read. */
+const elsewhere = (row: ServerRow) => (row.kind === 'plex' ? '' : ' They may be linked to an account on another server.');
 
 /** What each person rated or marked as a favourite, for the films and shows they have not rated in Muse. */
 async function ratings(ctx: Ctx): Promise<Line[]> {
@@ -271,17 +292,23 @@ async function ratings(ctx: Ctx): Promise<Line[]> {
   const { people, lines } = await linked(ctx, what);
   for (const u of people) {
     try {
-      const rated = await u.rated();
+      const all = await u.rated();
+      // Stars are whole numbers. A decimal is a score a tool wrote into Plex, not what this person thinks (see applyPlexRatings).
+      const rated = new Map([...all].filter(([, r]) => Number.isInteger(r) && r >= 1 && r <= 10));
+      const scores = all.size - rated.size;
+      if (scores) lines.push({ action: 'skip', text: `${u.username}: ${plural(scores, 'score')} with a decimal ${scores === 1 ? 'is' : 'are'} left out. A tool wrote ${scores === 1 ? 'it' : 'them'}, as stars only give whole numbers.` });
       if (!rated.size) { lines.push({ action: 'note', text: `${u.username}: no ${what} on ${row.name}.` }); continue; }
       // A rating given or cleared in Muse is a row already, and stays as it is. A title the server holds twice keeps its higher one.
-      const { rows: works } = await db.query<{ id: string; rating: number; here: boolean }>(
-        `select m.work_id as id, max(k.rating)::int as rating, bool_or(r.user_id is not null) as here
+      const { rows: works } = await db.query<{ id: string; keys: number; rating: number; here: boolean }>(
+        `select m.work_id as id, count(*)::int as keys, max(k.rating)::int as rating, bool_or(r.user_id is not null) as here
            from unnest($2::text[], $3::int[]) as k (key, rating)
            join media_item m on m.server_id = $1 and m.key = k.key and m.work_id is not null and m.type in ('movie', 'show')
            left join user_rating r on r.user_id = $4 and r.work_id = m.work_id group by m.work_id`, [row.id, [...rated.keys()], [...rated.values()], u.id]);
       const add = works.filter((w) => !w.here);
-      const rest = [works.length - add.length ? `${plural(works.length - add.length, 'title')} they already rated in Muse 360 ${works.length - add.length === 1 ? 'stays' : 'stay'} as ${works.length - add.length === 1 ? 'it is' : 'they are'}` : '',
-        rated.size > works.length ? `${plural(rated.size - works.length, 'title')} not in Muse 360’s library ${rated.size - works.length === 1 ? 'is' : 'are'} left out` : ''].filter(Boolean).join('; ');
+      const kept = works.length - add.length;
+      const absent = rated.size - works.reduce((n, w) => n + w.keys, 0); // counted per copy: one title can be there twice
+      const rest = [kept ? `${plural(kept, 'title')} they rated or cleared in Muse 360 ${kept === 1 ? 'stays as it is' : 'stay as they are'}` : '',
+        absent ? `${plural(absent, 'title')} not in Muse 360’s library ${absent === 1 ? 'is' : 'are'} left out` : ''].filter(Boolean).join('; ');
       const count = plural(add.length, what.slice(0, -1));
       lines.push(add.length
         ? { action: 'add', text: `${u.username}: ${count}${row.kind === 'plex' ? '' : `, each as a rating of 9 out of 10`}.${rest ? ` ${rest[0]!.toUpperCase()}${rest.slice(1)}.` : ''}` }
@@ -291,7 +318,7 @@ async function ratings(ctx: Ctx): Promise<Line[]> {
           [u.id, add.map((w) => w.id), add.map((w) => w.rating)]);
       }
     } catch (e) {
-      lines.push({ action: 'skip', text: `${u.username}: ${row.name} would not list their ${what} (${message(e)}). They may be linked to an account on another server.` });
+      lines.push({ action: 'skip', text: `${u.username}: ${row.name} would not list their ${what} (${message(e)}).${elsewhere(row)}` });
     }
   }
   return lines;
@@ -303,8 +330,12 @@ async function playlists(ctx: Ctx): Promise<Line[]> {
   const { people, lines } = await linked(ctx, 'playlists');
   for (const u of people) {
     // A person linked to another server of the same kind is not on this one: the server refuses, and they are left out.
-    const theirs = await u.playlists().catch(() => undefined);
-    if (!theirs) { lines.push({ action: 'skip', text: `${u.username}: ${row.name} would not list their playlists. They may be linked to an account on another server.` }); continue; }
+    const theirs = await u.playlists().catch((e: unknown) => message(e));
+    if (typeof theirs === 'string') { lines.push({ action: 'skip', text: `${u.username}: ${row.name} would not list their playlists (${theirs}).${elsewhere(row)}` }); continue; }
+    // Plex keeps a person's playlists from the server's owner, so the report gives an admin their number, not their names.
+    const hidden = row.kind === 'plex';
+    const n = { add: 0, keep: 0, skip: 0 };
+    const say = (action: keyof typeof n, text: string) => { n[action]++; if (!hidden) lines.push({ action, text }); };
     for (const pl of theirs) {
       const name = pl.name.trim().slice(0, 120);
       if (!name) continue;
@@ -314,16 +345,16 @@ async function playlists(ctx: Ctx): Promise<Line[]> {
         const { rows: [have] } = await db.query<{ id: string; n: number }>(
           `select p.id, (select count(*) from video_playlist_item i where i.playlist_id = p.id)::int as n from video_playlist p where p.owner_id = $1 and p.source = $2`, [u.id, source]);
         // One that is here already is left as it is: what its owner changed in Muse since stays.
-        if (have) { lines.push({ action: 'keep', text: `${u.username}: ${name} is already in Muse 360 (${plural(have.n, 'item')}). It is left as it is.` }); continue; }
+        if (have) { say('keep', `${u.username}: ${name} is already in Muse 360 (${plural(have.n, 'item')}). It is left as it is.`); continue; }
         const keys = await u.playlistKeys(pl.id);
         // Films, shows and episodes Muse has matched, in the playlist's order (a title twice stays twice); music is left out.
         const { rows: items } = await db.query<{ workId: string; unitId: string | null }>(
           `select m.work_id as "workId", m.unit_id as "unitId" from unnest($2::text[]) with ordinality as k (key, n)
              join media_item m on m.server_id = $1 and m.key = k.key and m.work_id is not null and m.type in ('movie', 'show', 'episode')
             where m.type <> 'episode' or m.unit_id is not null order by k.n limit ${MAX_ITEMS}`, [row.id, keys]);
-        if (!items.length) { if (keys.length) lines.push({ action: 'skip', text: `${u.username}: ${name} has no film, show or episode that is in Muse 360’s library.` }); continue; }
-        lines.push({ action: 'add', text: `${u.username}: ${name}, a new playlist with ${items.length} of its ${plural(keys.length, 'item')}.` });
-        if (!apply) continue;
+        if (!items.length) { if (keys.length) say('skip', `${u.username}: ${name} has no film, show or episode that is in Muse 360’s library.`); continue; }
+        const added = `${u.username}: ${name}, a new playlist with ${items.length} of its ${plural(keys.length, 'item')}.`;
+        if (!apply) { say('add', added); continue; }
         const c = await db.connect();
         try {
           await c.query('begin');
@@ -340,10 +371,15 @@ async function playlists(ctx: Ctx): Promise<Line[]> {
         } finally {
           c.release();
         }
+        say('add', added);
       } catch (e) {
-        lines.push({ action: 'skip', text: `${u.username}: ${name} could not be brought in (${message(e)}).` });
+        say('skip', `${u.username}: ${name} could not be brought in (${message(e)}).`);
       }
     }
+    if (!hidden) continue;
+    if (n.add) lines.push({ action: 'add', text: `${u.username}: ${plural(n.add, 'new playlist')}.` });
+    if (n.keep) lines.push({ action: 'keep', text: `${u.username}: ${plural(n.keep, 'playlist')} brought in before. ${n.keep === 1 ? 'It is left as it is' : 'They are left as they are'}.` });
+    if (n.skip) lines.push({ action: 'skip', text: `${u.username}: ${plural(n.skip, 'playlist')} left out, as nothing in ${n.skip === 1 ? 'it' : 'them'} is in Muse 360’s library or ${n.skip === 1 ? 'it' : 'they'} could not be read.` });
   }
   return lines;
 }
