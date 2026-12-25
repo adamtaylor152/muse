@@ -1,4 +1,5 @@
 // Unified System Health, Task Runner, Disk Space, Hardlink Verifier, and Recycle Bin Browser.
+import { saveScheduleRule, scheduleRules, type ScheduleRule } from './schedules.ts';
 import { constants as fsConstants } from 'node:fs';
 import { copyFile, link, lstat, mkdir, readdir, realpath, rmdir, stat, statfs, unlink } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
@@ -234,38 +235,44 @@ function normalizeWizardState(raw: unknown): WizardState | null {
   return { status, path, step, media, ...(openInteractiveImport !== undefined ? { openInteractiveImport } : {}), revision, updatedAt };
 }
 
-export const SYSTEM_TASKS = [
+/**
+ * `shortest` is the fewest hours an admin may set between runs, and is there only on tasks whose schedule can change: no more
+ * often than usual for the ones that ask other services. `longest`: it looks back only so far, so a longer gap would miss
+ * things. A `long` task carries on while there is work, so a time of day needs an end too. A `needed` task cannot be turned off.
+ */
+export const SYSTEM_TASKS: { kind: string; label: string; description: string; interval: string; shortest?: number; longest?: number; long?: true; needed?: true }[] = [
   { kind: 'rss-sync', label: 'Check indexers for new releases', description: 'Asks your indexers what has been posted since the last check.', interval: 'Every 15 minutes' },
   { kind: 'check-queue', label: 'Check downloads', description: 'Updates download progress and imports the ones that have finished.', interval: 'Every 30 seconds' },
   { kind: 'check-pending', label: 'Grab held releases', description: 'Grabs releases that were held back to wait for a better one, once the wait is over.', interval: 'Every minute' },
   { kind: 'enforce-seeding', label: 'Remove torrents that have finished seeding', description: 'Removes finished torrents once they reach the seeding ratio or time set for their indexer.', interval: 'Every 30 minutes' },
-  { kind: 'search-missing', label: 'Search for missing titles and upgrades', description: 'Searches your indexers for monitored movies, shows and albums you do not have yet, and for better copies.', interval: 'Every 6 hours' },
+  { kind: 'search-missing', label: 'Search for missing titles and upgrades', description: 'Searches your indexers for monitored movies, shows and albums you do not have yet, and for better copies.', interval: 'Every 6 hours', shortest: 6 },
   { kind: 'backlog-hunter', label: 'Search the backlog a little at a time', description: 'Works through missing titles and upgrades a few at a time, within your search limits, and waits while anyone is watching remotely.', interval: 'As often as you set' },
-  { kind: 'sync-companion-4k', label: 'Keep 1080p copies of 4K titles', description: 'Adds a 1080p copy of 4K titles that keep being converted during playback, and removes copies nobody uses.', interval: 'Every 6 hours' },
-  { kind: 'sync-prowlarr', label: 'Sync indexers from Prowlarr', description: 'Keeps your indexers, their API keys and whether each is on matched to Prowlarr.', interval: 'Every 6 hours' },
-  { kind: 'sync-jackett', label: 'Sync indexers from Jackett', description: 'Keeps your indexers matched to Jackett.', interval: 'Every 6 hours' },
-  { kind: 'check-integrations', label: 'Check connections and folders', description: 'Checks download client settings, that Muse can see the download folders, and that indexers respond.', interval: 'Every 30 minutes' },
+  { kind: 'sync-companion-4k', label: 'Keep 1080p copies of 4K titles', description: 'Adds a 1080p copy of 4K titles that keep being converted during playback, and removes copies nobody uses.', interval: 'Every 6 hours', shortest: 6 },
+  { kind: 'sync-prowlarr', label: 'Sync indexers from Prowlarr', description: 'Keeps your indexers, their API keys and whether each is on matched to Prowlarr.', interval: 'Every 6 hours', shortest: 6 },
+  { kind: 'sync-jackett', label: 'Sync indexers from Jackett', description: 'Keeps your indexers matched to Jackett.', interval: 'Every 6 hours', shortest: 6 },
+  { kind: 'check-integrations', label: 'Check connections and folders', description: 'Checks download client settings, that Muse can see the download folders, and that indexers respond.', interval: 'Every 30 minutes', shortest: 1, needed: true },
   { kind: 'media-digest', label: 'Send the weekly digest', description: 'Sends the household a weekly summary of new arrivals and titles that are leaving soon.', interval: 'Weekly' },
-  { kind: 'scan-all', label: 'Scan library folders', description: 'Looks through the library folders for new, changed and removed files. On its schedule it leaves out libraries set to be scanned only by hand.', interval: 'Every 12 hours' },
+  { kind: 'scan-all', label: 'Scan library folders', description: 'Looks through the library folders for new, changed and removed files. On its schedule it leaves out libraries set to be scanned only by hand.', interval: 'Every 12 hours', shortest: 1 },
   { kind: 'reap-playback', label: 'End stale playback sessions', description: 'Ends playback sessions whose player has stopped reporting.', interval: 'Every minute' },
-  { kind: 'index-streams', label: 'Read media tracks', description: 'Reads the video, audio and subtitle tracks and keyframes of files that have not been read yet.', interval: 'Every 30 minutes' },
-  { kind: 'backfill-metadata', label: 'Fill in missing artwork and ratings', description: 'Fetches missing artwork, ratings, age ratings and genres for movies and shows.', interval: 'Every 30 minutes' },
-  { kind: 'media-sync', label: 'Sync with media servers', description: 'Brings library contents and availability in line with Plex, Jellyfin and Emby.', interval: 'Every 6 hours' },
-  { kind: 'sync-overlays', label: 'Update poster badges', description: 'Puts your chosen 4K, HDR, Atmos, rating and leaving-soon badges on Plex posters.', interval: 'Daily' },
-  { kind: 'fetch-subtitles', label: 'Download missing subtitles', description: 'Downloads missing subtitles from OpenSubtitles.', interval: 'Every 6 hours' },
-  { kind: 'sync-smart-collections', label: 'Refresh smart collections', description: 'Refreshes rule-based and seasonal collections and what is pinned to Home.', interval: 'Every 6 hours' },
-  { kind: 'sync-franchises', label: 'Check franchises for new movies', description: 'Checks the movie franchises you monitor for newly announced sequels.', interval: 'Daily' },
-  { kind: 'release-radar', label: 'Check for newly released movies and shows', description: 'Checks for digital and physical releases that came out recently.', interval: 'Daily' },
-  { kind: 'sync-watchlists', label: 'Sync watchlists', description: 'Brings in people’s Plex and Trakt watchlists.', interval: 'Every 30 minutes' },
-  { kind: 'sync-lists', label: 'Refresh subscribed lists', description: 'Refreshes the Trakt, TMDB and Muse chart lists you subscribe to.', interval: 'Every 3 hours' },
-  { kind: 'sync-artists', label: 'Check artists for new albums', description: 'Checks MusicBrainz for new albums by artists you follow.', interval: 'Daily' },
-  { kind: 'music-radar', label: 'Check for new music releases', description: 'Checks for new releases by artists you follow and tells you about them.', interval: 'Daily' },
-  { kind: 'listenbrainz-scrobble', label: 'Send plays to ListenBrainz', description: 'Sends finished Plexamp and Jellyfin track plays to ListenBrainz.', interval: 'Every 15 minutes' },
-  { kind: 'retention', label: 'Clean up storage', description: 'Applies your storage clean-up and leaving-soon rules.', interval: 'Daily' },
-  { kind: 'empty-recycle-bin', label: 'Clear old files from the recycle bin', description: 'Deletes recycled files that are older than the time you chose to keep them.', interval: 'Daily' },
-  { kind: 'backup', label: 'Back up settings', description: 'Saves a copy of your Muse settings and rules.', interval: 'Daily' },
+  { kind: 'index-streams', label: 'Read media tracks', description: 'Reads the video, audio and subtitle tracks and keyframes of files that have not been read yet.', interval: 'Every 30 minutes', shortest: 1, long: true, needed: true },
+  { kind: 'analyze-audio', label: 'Analyse music', description: 'Works out loudness, tempo and key for music that has not been analysed yet.', interval: 'Every 30 minutes', shortest: 1, long: true },
+  { kind: 'backfill-metadata', label: 'Fill in missing artwork and ratings', description: 'Fetches missing artwork, ratings, age ratings and genres for movies and shows.', interval: 'Every 30 minutes', shortest: 1, long: true },
+  { kind: 'media-sync', label: 'Sync with media servers', description: 'Brings library contents and availability in line with Plex, Jellyfin and Emby.', interval: 'Every 6 hours', shortest: 6 },
+  { kind: 'sync-overlays', label: 'Update poster badges', description: 'Puts your chosen 4K, HDR, Atmos, rating and leaving-soon badges on Plex posters.', interval: 'Daily', shortest: 24 },
+  { kind: 'fetch-subtitles', label: 'Download missing subtitles', description: 'Downloads missing subtitles from OpenSubtitles.', interval: 'Every 6 hours', shortest: 6 },
+  { kind: 'sync-smart-collections', label: 'Refresh smart collections', description: 'Refreshes rule-based and seasonal collections and what is pinned to Home.', interval: 'Every 6 hours', shortest: 6 },
+  { kind: 'sync-franchises', label: 'Check franchises for new movies', description: 'Checks the movie franchises you monitor for newly announced sequels.', interval: 'Daily', shortest: 24 },
+  { kind: 'release-radar', label: 'Check for newly released movies and shows', description: 'Checks for digital and physical releases that came out recently.', interval: 'Daily', shortest: 24, longest: 48 },
+  { kind: 'sync-watchlists', label: 'Sync watchlists', description: 'Brings in people’s Plex and Trakt watchlists.', interval: 'Every 30 minutes', shortest: 1 },
+  { kind: 'sync-lists', label: 'Refresh subscribed lists', description: 'Refreshes the Trakt, TMDB and Muse chart lists you subscribe to.', interval: 'Every 3 hours', shortest: 3 },
+  { kind: 'sync-artists', label: 'Check artists for new albums', description: 'Checks MusicBrainz for new albums by artists you follow.', interval: 'Daily', shortest: 24 },
+  { kind: 'music-radar', label: 'Check for new music releases', description: 'Checks for new releases by artists you follow and tells you about them.', interval: 'Daily', shortest: 24 },
+  { kind: 'listenbrainz-scrobble', label: 'Send plays to ListenBrainz', description: 'Sends finished Plexamp and Jellyfin track plays to ListenBrainz.', interval: 'Every 15 minutes', shortest: 1 },
+  { kind: 'retention', label: 'Clean up storage', description: 'Applies your storage clean-up and leaving-soon rules.', interval: 'Daily', shortest: 24 },
+  { kind: 'empty-recycle-bin', label: 'Clear old files from the recycle bin', description: 'Deletes recycled files that are older than the time you chose to keep them.', interval: 'Daily', shortest: 24 },
+  { kind: 'backup', label: 'Back up settings', description: 'Saves a copy of your Muse settings and rules.', interval: 'Daily', shortest: 24 },
   { kind: 'prune-jobs', label: 'Clear old task logs', description: 'Deletes logs of finished background tasks that are more than 7 days old.', interval: 'Daily' },
-] as const;
+];
 
 const ALLOWED_TASKS = new Set<string>(SYSTEM_TASKS.map((t) => t.kind));
 
@@ -408,8 +415,9 @@ export function systemRoutes(
   /** Admin: unified System Health, Disk Space, Indexer/Client Health, and Scheduled Tasks status. */
   app.get('/api/system/status', async (req, reply) => {
     if (!requireAdmin(req, reply)) return;
-    const [media, rootsRes, idxRes, cliRes, jobsRes, pendingRes, ffprobe] = await Promise.all([
+    const [media, rules, rootsRes, idxRes, cliRes, jobsRes, pendingRes, ffprobe] = await Promise.all([
       getConfig(db, 'media'),
+      scheduleRules(db),
       db.query<{ id: string; path: string; kind: string; works: number }>(
         `select r.id, r.path, r.kind, (select count(*) from work w where w.root_folder_id = r.id)::int as works from root_folder r order by r.path`,
       ),
@@ -471,6 +479,7 @@ export function systemRoutes(
       const j = byKind.get(t.kind);
       return {
         ...t,
+        schedule: rules.get(t.kind) ?? null,
         lastStatus: j?.status ?? null,
         lastFinishedAt: j?.finished_at ?? null,
         lastError: j?.error ?? null,
@@ -488,6 +497,7 @@ export function systemRoutes(
         memoryRssBytes: process.memoryUsage().rss,
         ffprobeAvailable: ffprobe,
         workerEnabled: process.env.MUSE_WORKER !== 'off',
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         pendingReleases: pendingRes.rows[0]?.n ?? 0,
       },
       disks,
@@ -502,8 +512,36 @@ export function systemRoutes(
     if (!requireAdmin(req, reply)) return;
     const { kind } = req.params;
     if (!ALLOWED_TASKS.has(kind)) return reply.code(400).send({ error: `Unknown task: ${kind}` });
-    await enqueue(db, kind, kind === 'rss-sync' || kind === 'scan-all' ? { manual: true } : {}, { dedupeKey: `manual:${kind}`, priority: 10 });
+    await enqueue(db, kind, kind === 'rss-sync' || kind === 'scan-all' || SYSTEM_TASKS.some((t) => t.kind === kind && t.long) ? { manual: true } : {}, { dedupeKey: `manual:${kind}`, priority: 10 });
     return reply.code(202).send({ queued: true, kind });
+  });
+
+  /** Admin: give a task its own schedule, or (DELETE) go back to the usual one. The worker reads it within a minute. */
+  const adjustable = (kind: string) => SYSTEM_TASKS.find((t) => t.kind === kind && t.shortest);
+  app.put<{ Params: { kind: string }; Body: { every?: number; at?: string; until?: string; off?: true } }>('/api/system/tasks/:kind/schedule', {
+    schema: { body: { type: 'object', additionalProperties: false, properties: {
+      every: { type: 'integer', minimum: 1, maximum: 168 }, at: { type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' }, until: { type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' }, off: { const: true },
+    } } },
+  }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const task = adjustable(req.params.kind);
+    if (!task) return reply.code(400).send({ error: 'This task’s schedule cannot be changed' });
+    const { every, at, until, off } = req.body;
+    if ([every, at, off].filter((x) => x !== undefined).length !== 1 || (until !== undefined && at === undefined)) return reply.code(400).send({ error: 'Choose one way for this task to run' });
+    if (off && task.needed) return reply.code(400).send({ error: `“${task.label}” cannot be turned off, but you can choose when it runs` });
+    if (every !== undefined && every < task.shortest!) return reply.code(400).send({ error: `“${task.label}” can run every ${task.shortest === 1 ? 'hour' : `${task.shortest} hours`} at most` });
+    if (every !== undefined && task.longest && every > task.longest) return reply.code(400).send({ error: `“${task.label}” has to run every ${task.longest} hours at least, or it misses things` });
+    if (at !== undefined && Boolean(task.long) !== (until !== undefined)) return reply.code(400).send({ error: task.long ? `“${task.label}” can take hours: say when it should stop as well` : `“${task.label}” needs only a time to start` });
+    if (at !== undefined && at === until) return reply.code(400).send({ error: 'Choose a different time to stop' });
+    const rule: ScheduleRule = off ? { off } : at !== undefined ? { at, ...(until ? { until } : {}) } : { every: every! };
+    await saveScheduleRule(db, task.kind, rule);
+    return { kind: task.kind, schedule: rule };
+  });
+  app.delete<{ Params: { kind: string } }>('/api/system/tasks/:kind/schedule', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    if (!adjustable(req.params.kind)) return reply.code(400).send({ error: 'This task’s schedule cannot be changed' });
+    await saveScheduleRule(db, req.params.kind, null);
+    return reply.code(204).send();
   });
 
   /** Admin: check whether download paths and library root folders share a filesystem for instant hardlinks & atomic moves. */

@@ -44,7 +44,7 @@ export function SubtitlesPanel() {
   return (
     <Panel
       title="Automatic subtitles" bare
-      lede="Muse 360 downloads SRT subtitles after each import and checks the library for missing ones every 6 hours."
+      lede="Muse 360 downloads SRT subtitles after each import, and checks the library for missing ones through the day."
       badge={<StatusPill tone={data.configured ? (data.enabled ? 'ok' : 'muted') : 'warn'}>{data.source === 'aggregator' || data.configured ? (data.enabled ? 'On' : 'Off') : 'Key needed'}</StatusPill>}
       actions={
         <button type="button" className="pill pill-glass" disabled={syncing || !data.configured} onClick={() => void runNow()}>
@@ -62,7 +62,7 @@ export function SubtitlesPanel() {
         <SettingSwitch
           name="enabled"
           label="Automatically fetch missing SRT subtitles"
-          hint="Runs right after each import and checks the library every 6 hours."
+          hint="Runs right after each import. How often the whole library is checked is set under Health and tasks."
           checked={data.enabled}
           disabled={busy}
           onChange={(on) => void save({ enabled: on })}
