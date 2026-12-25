@@ -244,7 +244,7 @@ const userCount = async (db: Q) => (await db.query<{ n: number }>(`select count(
 
 type Q = Pick<pg.PoolClient, 'query'>;
 /** Setting: `{ libraryIds?: uuid[], playback?: {...} }`, what an account made by signing in starts with. No `libraryIds` = every library. */
-const SIGN_IN_DEFAULTS = 'sign-in-defaults';
+export const SIGN_IN_DEFAULTS = 'sign-in-defaults';
 const INVITE_GONE = 'This invite link has expired or was already used. Ask for a new one.';
 
 /** Creates an account. Plex usernames may clash with local ones, so those get a number added instead of taking over the other account. */
@@ -680,20 +680,21 @@ const plexPeopleOf = async (ownerToken: string, f: Fetch) => {
 // `clash`: a Muse account has the name and is not linked; nothing is changed. `limited`: the old server limited
 // which libraries they saw, so they start with none here until an admin chooses. `limits`: the old server's blocked
 // or allowed tags, or its hiding of unrated titles under a rating limit, came with them.
-export type PersonImport = { name: string; action: 'add' | 'link' | 'keep' | 'clash'; limited?: boolean; limits?: boolean };
+export type PersonImport = { name: string; action: 'add' | 'link' | 'keep' | 'clash'; limited?: boolean; limits?: boolean; /** The new account, once it is made. */ id?: string };
 
 /**
  * Adds everyone the owner shares Plex with. Matching emails link to existing accounts. With `dryRun` nothing is
- * written and `people` says what would happen. Undefined when Plex is not connected.
+ * written and `people` says what would happen. `noLibraries`: a new person starts with none, as the caller goes on to
+ * set theirs from what Plex shares. Undefined when Plex is not connected.
  */
-export async function importPlexPeople(db: pg.Pool, f: Fetch, dryRun = false): Promise<{ added: number; linked: number; people: PersonImport[] } | undefined> {
+export async function importPlexPeople(db: pg.Pool, f: Fetch, dryRun = false, noLibraries = false): Promise<{ added: number; linked: number; people: PersonImport[] } | undefined> {
   const ownerToken = await accountToken(db);
   if (!ownerToken) return undefined;
   const owner = await plexUser(ownerToken, { fetch: f });
   const people: PersonImport[] = [];
   for (const p of await plexPeopleOf(ownerToken, f)) {
     if (p.id === owner.id) continue;
-    const act = (action: PersonImport['action']) => people.push({ name: p.username, action });
+    const act = (action: PersonImport['action'], id?: string) => people.push({ name: p.username, action, ...(id ? { id } : {}) });
     if ((await db.query(`select 1 from app_user where plex_id = $1`, [String(p.id)])).rowCount) { act('keep'); continue; }
     if (dryRun) {
       const byEmail = p.email ? (await db.query(`select 1 from app_user where lower(email) = lower($1) and plex_id is null limit 1`, [p.email])).rowCount : 0;
@@ -701,8 +702,7 @@ export async function importPlexPeople(db: pg.Pool, f: Fetch, dryRun = false): P
       continue;
     }
     if (await linkByEmail(db, p)) { act('link'); continue; }
-    await addUser(db, { username: p.username, email: p.email ?? null, plexId: String(p.id), avatar: p.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: plexRatingCap(p), uninvited: true });
-    act('add');
+    act('add', await addUser(db, { username: p.username, email: p.email ?? null, plexId: String(p.id), avatar: p.thumb ?? null, roles: ['request', 'create_issues'], ratingCap: plexRatingCap(p), uninvited: true, noLibraries }));
   }
   return { added: people.filter((x) => x.action === 'add').length, linked: people.filter((x) => x.action === 'link').length, people };
 }
@@ -731,7 +731,7 @@ export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: 
     // Only for a new person: one already in Muse keeps the limits an admin gave them here.
     const parental = jellyfinParental(ju);
     const limits = !!parental || (!!ju.blockUnrated && !!cap);
-    const act = (action: PersonImport['action']) => people.push({ name: ju.name, action, ...(action === 'add' && limited ? { limited } : {}), ...(action === 'add' && limits ? { limits } : {}) });
+    const act = (action: PersonImport['action'], id?: string) => people.push({ name: ju.name, action, ...(id ? { id } : {}), ...(action === 'add' && limited ? { limited } : {}), ...(action === 'add' && limits ? { limits } : {}) });
     if ((await db.query(`select 1 from app_user where jellyfin_id = $1`, [ju.id])).rowCount) { act('keep'); continue; }
     const { rows: [same] } = await db.query<{ id: string; admin: boolean }>(`select id, 'admin' = any (roles) as admin from app_user where lower(username) = lower($1) and jellyfin_id is null and parent_id is null limit 1`, [ju.name]);
     if (same && !(same.admin && ju.isAdmin)) { act('clash'); continue; }
@@ -744,8 +744,7 @@ export async function importJellyfinPeople(db: pg.Pool, f: Fetch, o: { dryRun?: 
       [same?.id ?? null, ju.id, cap ?? null, avatarData],
     );
     if (r.rowCount) { await clampProfiles(db, r.rows[0].id, r.rows[0].cap); act('link'); continue; }
-    await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true, noLibraries: limited, parental });
-    act('add');
+    act('add', await addUser(db, { username: ju.name, email: null, jellyfinId: ju.id, avatar: avatarData, roles: ['request', 'create_issues'], ratingCap: cap, uninvited: true, noLibraries: limited, parental }));
   }
   return { added: people.filter((x) => x.action === 'add').length, linked: people.filter((x) => x.action === 'link').length, kind: srv.kind, people };
 }

@@ -49,6 +49,8 @@ export interface JellyfinItem {
 
 export interface JellyfinLibrary {
   id: string;
+  /** Emby names a library by this, not by `id`, in the list of what a user may open. */
+  guid?: string;
   name: string;
   collectionType?: string;
   locations: string[];
@@ -72,6 +74,8 @@ export interface JellyfinUser {
   isDisabled?: boolean;
   enableAllFolders?: boolean;
   enabledFolders?: string[];
+  /** Folders inside those libraries are kept from this person (Emby). */
+  excludesFolders?: boolean;
   maxParentalRating?: number;
   /** The policy's tag lists as the server wrote them, and whether it hides films or shows that have no rating. */
   blockedTags?: string[];
@@ -410,7 +414,7 @@ export class JellyfinServer {
 
   async libraries(): Promise<JellyfinLibrary[]> {
     const list = await this.#req<Record<string, any>[]>('/Library/VirtualFolders');
-    return list.map((l) => ({ id: l.ItemId, name: l.Name, collectionType: l.CollectionType, locations: l.Locations ?? [] }));
+    return list.map((l) => ({ id: l.ItemId, ...(l.Guid ? { guid: String(l.Guid) } : {}), name: l.Name, collectionType: l.CollectionType, locations: l.Locations ?? [] }));
   }
 
   /** One page of items. Pass `userId` to get that user's played/favorite state; pass `isPlayed`/`isFavorite` to filter server-side. */
@@ -1052,6 +1056,7 @@ const toUser = (u: Record<string, any>): JellyfinUser => {
     ...(pol.IsDisabled !== undefined ? { isDisabled: Boolean(pol.IsDisabled) } : {}),
     ...(pol.EnableAllFolders !== undefined ? { enableAllFolders: Boolean(pol.EnableAllFolders) } : {}),
     ...(Array.isArray(pol.EnabledFolders) ? { enabledFolders: pol.EnabledFolders.map(String) } : {}),
+    ...(Array.isArray(pol.ExcludedSubFolders) && pol.ExcludedSubFolders.length ? { excludesFolders: true } : {}),
     ...(typeof maxRating === 'number' && Number.isFinite(maxRating) ? { maxParentalRating: maxRating } : {}),
     ...(blocked.length ? { blockedTags: blocked } : {}),
     ...(only.length ? { allowedTags: only } : {}),
