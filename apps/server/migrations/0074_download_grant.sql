@@ -15,3 +15,7 @@ create table download_grant (
   unique (device_id, file_id)
 );
 create index download_grant_user on download_grant (user_id);
+-- So removing a file, a title or an episode does not read every grant to find the ones that go with it.
+create index download_grant_file on download_grant (file_id);
+create index download_grant_work on download_grant (work_id);
+create index download_grant_unit on download_grant (unit_id) where unit_id is not null;

@@ -11,7 +11,7 @@ import { recordProgress } from './watch-state.ts';
 import { scopeFor } from './access.ts';
 import { HOURS_OVER, streamLimitRefusal, withinHours } from './playback-policy.ts';
 import type { Transcoder } from './transcode.ts';
-import { tellClients, type SessionEndReason } from './client-events.ts';
+import { tellClients, type ClientEvent, type SessionEndReason } from './client-events.ts';
 
 export type PlaybackState = 'playing' | 'paused' | 'buffering' | 'stopped';
 export type PlaybackSession = {
@@ -129,7 +129,8 @@ export async function reportPlayback(db: pg.Pool, sessionId: string, userId: str
  * Ends the open sessions matching `where` (over `s`), each with its stopped event as of `at`. `reason`: why, in words
  * for the viewer, when Muse chose to; `code`: the same for the person's apps (client-events.ts).
  */
-async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unknown[], at: 'now()' | 's.updated_at', reason: string | undefined, code: SessionEndReason): Promise<number> {
+// `held`: inside a transaction, the events for the person's apps are put there and told once it commits (never if it rolls back).
+async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unknown[], at: 'now()' | 's.updated_at', reason: string | undefined, code: SessionEndReason, held?: ClientEvent[]): Promise<number> {
   const { rowCount, rows } = await db.query<{ id: string; userId: string }>(
     `with upd as (
        update playback_session s set state = 'stopped', stopped_at = ${at}, event_at = now(), end_message = $${args.length + 1}
@@ -138,7 +139,10 @@ async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unk
      select id, user_id as "userId" from upd`,
     [...args, reason ?? null],
   );
-  for (const s of rows) tellClients({ type: 'session.ended', userId: s.userId, sessionId: s.id, reason: code, message: reason ?? null });
+  for (const s of rows) {
+    const e: ClientEvent = { type: 'session.ended', userId: s.userId, sessionId: s.id, reason: code, message: reason ?? null };
+    if (held) held.push(e); else tellClients(e);
+  }
   if (rowCount) await refreshPlaysSoon(db as pg.Pool); // only queries; inside a transaction it is queued with it
   return rowCount ?? 0;
 }
@@ -147,9 +151,9 @@ async function endSessions(db: pg.Pool | pg.PoolClient, where: string, args: unk
  * Ends sessions whose player went quiet, as of its last report, so they do not sit in Now Playing or count as watching.
  * Also drops sessions that ended over 30 days ago: their plays live on in play_event.
  */
-export async function reapStalePlayback(db: pg.Pool | pg.PoolClient): Promise<number> {
+export async function reapStalePlayback(db: pg.Pool | pg.PoolClient, held?: ClientEvent[]): Promise<number> {
   await db.query(`delete from playback_session where stopped_at < now() - interval '30 days'`);
-  return endSessions(db, `s.updated_at < now() - make_interval(secs => $1)`, [STALE_AFTER_SEC], 's.updated_at', undefined, 'timed-out');
+  return endSessions(db, `s.updated_at < now() - make_interval(secs => $1)`, [STALE_AFTER_SEC], 's.updated_at', undefined, 'timed-out', held);
 }
 
 /**
@@ -249,18 +253,20 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     // so two starts in the same instant cannot both slip under a limit on streams at once.
     const c = await db.connect();
     let s: PlaybackSession | undefined;
+    const ended: ClientEvent[] = []; // sessions ended in the transaction below: told once it has committed
     try {
       await c.query('begin');
       await c.query(`select pg_advisory_xact_lock(hashtext('streams:' || $1))`, [req.user.parentId ?? req.user.id]);
-      await reapStalePlayback(c);
+      await reapStalePlayback(c, ended);
       // The person's limit (playback-policy.ts), checked before anything is ended: a refused start changes nothing.
       const limit = await streamLimitRefusal(c, req.user, deviceId);
       // A player that starts again (a crash, a reload) replaces its own session, not piles up next to it.
-      if (!limit && deviceId) await endSessions(c, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, deviceId], 'now()', undefined, 'replaced');
+      if (!limit && deviceId) await endSessions(c, `s.user_id = $1 and s.player->>'id' = $2`, [req.user.id, deviceId], 'now()', undefined, 'replaced', ended);
       const { rows: [open] } = await c.query<{ n: number }>(`select count(*)::int as n from playback_session where user_id = $1 and stopped_at is null`, [req.user.id]);
       const refusal = limit ? { error: limit, code: 'stream-limit' } : open!.n >= MAX_OPEN_SESSIONS ? { error: 'Too many playback sessions are open. Stop one first.' } : undefined;
       if (refusal) {
         await c.query('commit'); // keeps the reaping
+        ended.forEach(tellClients);
         return reply.code(429).send(refusal);
       }
       ({ rows: [s] } = await c.query<PlaybackSession>(
@@ -274,6 +280,7 @@ export function playbackRoutes(app: FastifyInstance, { db, transcoder }: { db: p
           b.audioStreamIndex ?? null, b.subtitleStreamIndex ?? null, JSON.stringify(player), stream ? stream.reasons : []],
       ));
       await c.query('commit');
+      ended.forEach(tellClients);
       if (s) tellClients({ type: 'session.started', userId: s.userId, sessionId: s.id });
       if (stream && s) await transcoder!.attach(stream, s.id);
     } catch (e) {

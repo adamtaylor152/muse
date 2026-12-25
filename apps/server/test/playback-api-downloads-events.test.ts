@@ -15,7 +15,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword, hashToken } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
-import { tellClients } from '../src/client-events.ts';
+import { tellClients, tellProgress } from '../src/client-events.ts';
 import { logActivity } from '../src/jobs.ts';
 import { skip, testDb, url } from './db.ts';
 
@@ -269,14 +269,17 @@ test('a download is refused where the person\'s playback rules do not allow it, 
   await set({ transcode: true });
 
   // ----- downloads turned off: refused, and the ones held are over -----
-  assert.equal(events.got.filter((e) => e.type === 'download.ended').length, 0, 'none of the above ended the download');
+  assert.equal((await db.query(`select count(*)::int as n from download_grant where id = $1`, [d.id])).rows[0].n, 1, 'none of the above ended the download');
+  await events.until(() => events.ended(), 'a change to someone\'s playback rules ends their open streams, so apps connect again under the new ones');
   await set({ download: false });
+  const after = await listen(tv.headers);
   const off = await json(await call('POST', '/playback/downloads', tv.headers, { titleId: film }), 403);
   assert.deepEqual([off.code, off.error], ['playback-policy', 'Downloads are turned off for your account.']);
   assert.equal((await call('GET', `/playback/downloads/${d.id}/file`, tv.headers)).statusCode, 403, 'not another byte');
   assert.deepEqual(await json(await call('GET', '/playback/downloads', tv.headers)), { downloads: [] }, 'the app is told they are gone, and deletes them');
-  assert.deepEqual((await events.next('download.ended')).data, { downloadId: d.id, reason: 'not-allowed' });
+  assert.deepEqual((await after.next('download.ended')).data, { downloadId: d.id, reason: 'not-allowed' });
   assert.equal((await call('GET', `/playback/downloads/${d.id}`, tv.headers)).statusCode, 404);
+  await after.close();
   await set({ download: true });
   assert.deepEqual(await json(await call('GET', '/playback/downloads', tv.headers)), { downloads: [] }, 'turning the rule back on does not bring them back');
   // ----- a managed profile is held to its account's rule as well as its own -----
@@ -362,6 +365,7 @@ test('a download belongs to one person on one device, and ends with the device, 
   await events.until(() => events.ended(), 'the removed device\'s stream did not end');
   assert.deepEqual((await laptop.next('session.ended')).data, { sessionId: session.id, reason: 'device-removed', message: 'This device was signed out.' });
   await laptop.close();
+  assert.equal((await db.query(`select count(*)::int as n from download_grant where device_id = $1`, [mine.deviceId])).rows[0].n, 0, 'its grants go with its sign-in');
   // Signed in again, the same device is a new sign-in with nothing kept: what it still holds on disk, it deletes.
   const back = await deviceOf('viewer');
   assert.deepEqual(await json(await call('GET', '/playback/downloads', back.headers)), { downloads: [] });
@@ -373,13 +377,18 @@ test('a download belongs to one person on one device, and ends with the device, 
   assert.equal(kept.downloads.length, 1);
   assert.equal((await call('POST', `/users/${id.viewer}/sign-out`, { cookie: cookie.root! })).statusCode, 200);
   assert.equal((await call('GET', kept.downloads[0].fileUrl.replace('/api/v1', ''), back.headers)).statusCode, 401);
+  assert.equal((await db.query(`select count(*)::int as n from download_grant where device_id = $1`, [back.deviceId])).rows[0].n, 0);
   cookie.viewer = String((await call('POST', '/auth/login', {}, { username: 'viewer', password: 'a password' })).headers['set-cookie']).split(';')[0]!;
 
   // ----- a device moved to another profile: the downloads made on the first are over (they were that person's to watch) -----
   const shared = await deviceOf('viewer');
   const parents = await json(await call('POST', '/playback/downloads', shared.headers, { titleId: grownUp }), 201);
   await db.query(`update mobile_device set user_id = $2 where id = $1`, [shared.deviceId, id.child]);
+  const asChild = await listen(shared.headers);
   assert.equal((await call('GET', `/playback/downloads/${parents.id}/file`, shared.headers)).statusCode, 404);
+  await asChild.settle();
+  assert.deepEqual(asChild.got.filter((e) => e.type !== 'ready'), [], 'the profile now on the device hears nothing of the other one\'s downloads');
+  await asChild.close();
   assert.deepEqual(await json(await call('GET', '/playback/downloads', shared.headers)), { downloads: [] });
   await db.query(`update mobile_device set user_id = $2 where id = $1`, [shared.deviceId, id.viewer]);
   assert.deepEqual(await json(await call('GET', '/playback/downloads', shared.headers)), { downloads: [] }, 'and moving back does not bring them back');
@@ -448,6 +457,39 @@ test('the event stream: sessions, progress and titles by id, to the right person
 
   await Promise.all([me, kid, other].map((s) => s.settle()));
   assert.deepEqual([me.got, kid.got, other.got], [[], [], []], 'nobody heard of anyone else\'s sessions, progress or downloads');
+
+  // ----- a managed profile and its account holder are two people: neither hears the other's sessions or progress -----
+  const childTv = await deviceOf('child');
+  const child = await listen(childTv.headers);
+  await child.next('ready');
+  const parents = await json(await call('POST', '/playback/sessions', mine.headers, { fileId: filmFile }), 201);
+  await json(await call('POST', `/playback/sessions/${parents.id}/stop`, mine.headers, { positionMs: 120_000 }));
+  await me.next('session.ended');
+  const childs = await json(await call('POST', '/playback/sessions', childTv.headers, { fileId: filmFile }), 201);
+  assert.deepEqual((await child.next('session.started')).data, { sessionId: childs.id });
+  await json(await call('POST', `/playback/sessions/${childs.id}/stop`, childTv.headers, { positionMs: 90_000 }));
+  assert.deepEqual((await child.next('session.ended')).data.sessionId, childs.id);
+  await Promise.all([me, child].map((s) => s.settle()));
+  assert.ok(!JSON.stringify(child.got).includes(parents.id) && child.got.every((e) => e.type === 'progress.changed'), 'the child heard only of its own');
+  assert.ok(!JSON.stringify(me.got).includes(childs.id) && me.got.filter((e) => e.type.startsWith('session.')).every((e) => e.data.sessionId === parents.id), 'the account holder only of their own');
+  me.drain();
+  child.drain();
+  // ----- a person's own progress in a title since hidden from them is not sent to them -----
+  tellProgress({ userId: id.child!, workId: grownUp, unitId: null }, true);
+  tellProgress({ userId: id.child!, workId: show, unitId: e1 }, true);
+  assert.deepEqual((await child.next('progress.changed')).data, { titleId: show, episodeId: e1 });
+  await child.settle();
+  assert.deepEqual(child.got, [], 'nothing about the R film, though the progress is the child\'s own');
+  await child.close();
+
+  // ----- far too much at once is also one "look again", and the stream holds no more than that -----
+  for (let n = 0; n < 2000; n++) tellClients({ type: 'progress.changed', userId: id.viewer!, workId: grownUp, unitId: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}` });
+  for (let n = 0; n < 2000; n++) tellClients({ type: 'title.changed', workId: grownUp }); // the same title over and over is one event
+  assert.deepEqual((await me.next('library.changed')).data, {});
+  assert.deepEqual((await other.next('title.changed')).data, { titleId: grownUp });
+  await Promise.all([me, kid, other].map((s) => s.settle()));
+  assert.deepEqual([me.got, kid.got], [[], []]);
+  other.drain();
 
   // ----- many titles at once is one "look again" -----
   const extra = await Promise.all(Array.from({ length: 60 }, (_, n) => one(`insert into work (kind, title, added_at, root_folder_id) select 'movie', $1, now(), root_folder_id from work where id = $2 returning id`, [`Batch ${n}`, grownUp])));
@@ -521,9 +563,65 @@ test('a converted copy is the converted stream, fetched part by part under the d
   const second = await json(await call('POST', '/playback/downloads', tv.headers, { titleId: film }), 201);
   assert.equal((await call('GET', `/playback/downloads/${second.id}/conversion/${c.id}/index.m3u8`, tv.headers)).statusCode, 404, 'a stream is not reached through another download');
 
+  assert.equal((await call('GET', `/video/transcodes/${c.id}/index.m3u8`, tv.headers)).statusCode, 200, 'still converting');
+  for (const headers of [{ 'x-api-key': (await json(await call('POST', '/me/api-key', { cookie: cookie.other! }))).apiKey as string }, { cookie: cookie.root! }] as Headers[]) {
+    assert.equal((await json(await call('POST', `/playback/downloads/${d.id}/conversion`, headers, { profile }), 403)).code, 'device-required');
+    assert.equal((await json(await call('GET', at('0.m4s'), headers), 403)).code, 'device-required');
+  }
+
+  // ----- the parts are held to the person's rules on every request (set here without an admin's change, which would end the conversion) -----
+  const rule = (playback: object) => db.query(`update app_user set playback = $2 where id = $1`, [id.other, JSON.stringify(playback)]);
+  await rule({ play: false });
+  assert.match((await json(await call('GET', at('1.m4s'), tv.headers), 403)).error, /turned off/);
+  await rule({ schedule: [{ days: [(new Date().getDay() + 3) % 7], from: '03:00', to: '03:01' }] });
+  assert.match((await json(await call('GET', at('1.m4s'), tv.headers), 403)).error, /time of day/);
+  await rule({ remote: false });
+  assert.equal((await json(await call('GET', at('1.m4s'), tv.headers, undefined, AWAY), 403)).code, 'playback-policy');
+  assert.equal((await call('GET', at('1.m4s'), tv.headers)).statusCode, 200, 'at home it carries on');
+  // A bitrate limit away from home below what the copy was made at: it does not follow them out, and is ended.
+  await rule({ maxRemoteBitrateKbps: 250 });
+  assert.equal((await json(await call('GET', at('1.m4s'), tv.headers, undefined, AWAY), 404)).code, 'transcode-gone');
+  assert.equal((await call('GET', `/video/transcodes/${c.id}/index.m3u8`, tv.headers)).statusCode, 404);
+  await rule({});
+
+  // ----- two requests at once start one conversion; one household converts one download at a time -----
+  const both = await Promise.all([1, 2].map(() => call('POST', `/playback/downloads/${d.id}/conversion`, tv.headers, { profile })));
+  assert.deepEqual(both.map((r) => r.statusCode).sort(), [201, 429]);
+  const refusedOne = both.find((r) => r.statusCode === 429)!;
+  assert.deepEqual([refusedOne.json().code, Number(refusedOne.headers['retry-after']) > 0], ['download-busy', true]);
+  const running = both.find((r) => r.statusCode === 201)!.json() as J;
+  await db.query(`update work set metadata = '{"certification": "PG"}' where id = $1`, [work]);
+  const [parentTv, childTv] = [await deviceOf('viewer'), await deviceOf('child')];
+  const [pd, cd] = [await json(await call('POST', '/playback/downloads', parentTv.headers, { titleId: work, maxKbps: 400 }), 201), await json(await call('POST', '/playback/downloads', childTv.headers, { titleId: work, maxKbps: 400 }), 201)];
+  await json(await call('PUT', '/settings/transcoder', { cookie: cookie.root! }, { maxConcurrent: 2 }));
+  const noSlot = await call('POST', `/playback/downloads/${pd.id}/conversion`, parentTv.headers, { profile });
+  assert.deepEqual([noSlot.statusCode, noSlot.json().code, Number(noSlot.headers['retry-after']) > 0], [503, 'transcode-busy', true], 'a download never takes the last free slot');
+  await json(await call('PUT', '/settings/transcoder', { cookie: cookie.root! }, { maxConcurrent: 4 }));
+  const pc = await json(await call('POST', `/playback/downloads/${pd.id}/conversion`, parentTv.headers, { profile }), 201);
+  const held = await call('POST', `/playback/downloads/${cd.id}/conversion`, childTv.headers, { profile });
+  assert.deepEqual([held.statusCode, held.json().code, Number(held.headers['retry-after']) > 0], [429, 'download-busy', true], 'the account\'s profiles share one');
+  assert.equal((await call('DELETE', `/video/transcodes/${pc.id}`, parentTv.headers)).statusCode, 204);
+  const cc = await json(await call('POST', `/playback/downloads/${cd.id}/conversion`, childTv.headers, { profile }), 201);
+  // ----- a download that ends takes its conversion with it: run out (the sweep), and its device removed -----
+  await db.query(`update download_grant set expires_at = now() - interval '1 second' where id = $1`, [cd.id]);
+  assert.deepEqual(await json(await call('GET', '/playback/downloads', childTv.headers)), { downloads: [] });
+  assert.equal((await call('GET', `/video/transcodes/${cc.id}/index.m3u8`, childTv.headers)).statusCode, 404, 'nothing left converting for a download that ran out');
+  const pc2 = await json(await call('POST', `/playback/downloads/${pd.id}/conversion`, parentTv.headers, { profile }), 201);
+  const spare = await deviceOf('viewer');
+  assert.equal((await call('DELETE', `/devices/${parentTv.deviceId}`, { cookie: cookie.viewer! })).statusCode, 200);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal((await db.query(`select count(*)::int as n from download_grant where id = $1`, [pd.id])).rows[0].n, 0);
+  // (Asked as the same person from another device: the old route would still find a stream of theirs, were it there.)
+  assert.equal((await call('GET', `/video/transcodes/${pc2.id}/index.m3u8`, spare.headers)).statusCode, 404, 'nor for a removed device');
+  await json(await call('PUT', '/settings/transcoder', { cookie: cookie.root! }, { maxConcurrent: 3 }));
+  assert.equal((await call('GET', `/video/transcodes/${running.id}/index.m3u8`, tv.headers)).statusCode, 200, 'and somebody else\'s is untouched');
+  const again = async () => json(await call('POST', `/playback/downloads/${d.id}/conversion`, tv.headers, { profile }), 201);
+  const at2 = (cid: string, name: string) => `/playback/downloads/${d.id}/conversion/${cid}/${name}`;
+
   // ----- converting turned off while it downloads: it stops, and the stream is ended -----
+  const live = await again();
   await json(await call('PATCH', `/users/${id.other}`, { cookie: cookie.root! }, { playback: { transcode: false } }));
-  assert.equal((await json(await call('GET', at('0.m4s'), tv.headers), 404)).code, 'transcode-gone');
+  assert.equal((await json(await call('GET', at2(live.id, '0.m4s'), tv.headers), 404)).code, 'transcode-gone');
   assert.equal((await json(await call('POST', `/playback/downloads/${d.id}/conversion`, tv.headers, { profile }), 403)).code, 'playback-policy');
   await json(await call('PATCH', `/users/${id.other}`, { cookie: cookie.root! }, { playback: { transcode: true } }));
   // ----- asking again starts a fresh one and ends the one before; removing the download ends its converting -----
@@ -532,4 +630,37 @@ test('a converted copy is the converted stream, fetched part by part under the d
   assert.equal((await call('GET', `/playback/downloads/${d.id}/conversion/${c2.id}/index.m3u8`, tv.headers)).statusCode, 404);
   assert.equal((await call('DELETE', `/playback/downloads/${d.id}`, tv.headers)).statusCode, 204);
   assert.equal((await call('GET', `/video/transcodes/${c3.id}/index.m3u8`, tv.headers)).statusCode, 404, 'nothing left converting');
+});
+
+test('a file being sent is cut off the moment its device is signed out', { skip }, async () => {
+  // Big enough that it cannot all be on its way before the device is removed.
+  const big = Buffer.alloc(96 * 1024 * 1024, 3);
+  await writeFile(join(dir, 'long-film.mkv'), big);
+  const work = await one(`insert into work (kind, title, added_at) values ('movie', 'Long Film', now()) returning id`);
+  await db.query(`insert into file (work_id, path, size, duration_ms) values ($1, $2, $3, 6000000)`, [work, join(dir, 'long-film.mkv'), big.length]);
+  const tv = await deviceOf('viewer');
+  const d = await json(await call('POST', '/playback/downloads', tv.headers, { titleId: work }), 201);
+  const res = await fetch(`${base}${d.fileUrl}`, { headers: tv.headers });
+  assert.equal(res.status, 200);
+  const reader = res.body!.getReader();
+  let got = (await reader.read()).value!.length;
+  assert.equal((await call('DELETE', `/devices/${tv.deviceId}`, { cookie: cookie.viewer! })).statusCode, 200);
+  let cut = false;
+  try {
+    for (;;) { const { done, value } = await reader.read(); if (done) break; got += value.length; }
+  } catch { cut = true; }
+  assert.ok(cut && got < big.length, `the rest was not sent (${got} of ${big.length} bytes arrived)`);
+
+  // The same when the download itself ends while it is being fetched (removed from another request of the device).
+  const tv2 = await deviceOf('viewer');
+  const d2 = await json(await call('POST', '/playback/downloads', tv2.headers, { titleId: work }), 201);
+  const res2 = await fetch(`${base}${d2.fileUrl}`, { headers: tv2.headers });
+  const reader2 = res2.body!.getReader();
+  let got2 = (await reader2.read()).value!.length;
+  assert.equal((await call('DELETE', `/playback/downloads/${d2.id}`, tv2.headers)).statusCode, 204);
+  let cut2 = false;
+  try {
+    for (;;) { const { done, value } = await reader2.read(); if (done) break; got2 += value.length; }
+  } catch { cut2 = true; }
+  assert.ok(cut2 && got2 < big.length);
 });

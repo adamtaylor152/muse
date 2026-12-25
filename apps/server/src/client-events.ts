@@ -36,6 +36,8 @@ const bus = new EventEmitter();
 bus.setMaxListeners(0);
 /** Tells the open client streams. Never throws, and never waits: the change it reports has already happened. */
 export const tellClients = (e: ClientEvent) => { bus.emit('event', e); };
+/** For the server's own parts that act on these (downloads.ts stops what an ended download had running). Returns how to stop listening. */
+export const onClientEvent = (fn: (e: ClientEvent) => void) => { bus.on('event', fn); return () => { bus.off('event', fn); }; };
 
 // A player reports where it is every few seconds; other devices hear of it at most this often per title or episode.
 const PROGRESS_EVERY_MS = 10_000;
@@ -58,6 +60,10 @@ export const KEEP_ALIVE_SECONDS = 25;
 const GATHER_MS = 250;
 /** More titles than this changing at once is sent as one `library.changed`. */
 const MANY_TITLES = 50;
+/** Events one stream holds while it gathers or sends. Past this they are dropped for one `library.changed`: look at everything again. */
+const MAX_WAITING = 500;
+/** Bytes written that a client has not taken. Past this the client is not reading, and the stream is closed. */
+const MAX_UNREAD_BYTES = 1024 * 1024;
 
 type Credential = { kind: 'device' | 'session' | 'key'; hash: string };
 
@@ -109,11 +115,17 @@ export function clientEventRoutes(app: FastifyInstance, { db, onKeepAlive, keepA
     count.set(userId, (count.get(userId) ?? 0) + 1);
 
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-    const write = (type: string, data: object) => { if (!reply.raw.writableEnded) reply.raw.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
+    const write = (type: string, data: object) => {
+      if (reply.raw.writableEnded) return;
+      // A client that has stopped reading is let go: what is written for it would otherwise pile up in memory.
+      if (reply.raw.writableLength > MAX_UNREAD_BYTES) return close();
+      reply.raw.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
     write('ready', { keepAliveSeconds: Math.round(keepAliveMs / 1000) });
 
     let closed = false;
     let waiting: ClientEvent[] = [];
+    let overflowed = false;
     let timer: NodeJS.Timeout | undefined;
     let sending = Promise.resolve();
 
@@ -121,8 +133,10 @@ export function clientEventRoutes(app: FastifyInstance, { db, onKeepAlive, keepA
     const flush = async () => {
       timer = undefined;
       const batch = waiting;
+      const many = overflowed;
       waiting = [];
-      if (closed || !batch.length) return;
+      overflowed = false;
+      if (closed || (!batch.length && !many)) return;
       const user = await personNow(userId, credential);
       if (!user) return close();
       // Which of the titles named may be named to this person, asked once for the whole batch.
@@ -130,6 +144,12 @@ export function clientEventRoutes(app: FastifyInstance, { db, onKeepAlive, keepA
       const visible = new Set(ids.length ? (await db.query<{ id: string }>(
         `select w.id from work w where w.id = any ($1::uuid[]) and w.kind in ('movie', 'series') and ${withinScope('$2')}`, [ids, scopeFor(user)])).rows.map((r) => r.id) : []);
       if (closed) return;
+      // More than a stream holds: one event that names nothing, and the app looks at everything again. Sent only when
+      // something in it was this person's to hear (a title they may see, or their own session, progress or download).
+      if (many) {
+        if (batch.some((e) => ('workId' in e ? visible.has(e.workId) : true))) write('library.changed', {});
+        return;
+      }
       const titles = new Set<string>();
       const progress = new Map<string, { titleId: string; episodeId: string | null }>();
       for (const e of batch) {
@@ -149,10 +169,15 @@ export function clientEventRoutes(app: FastifyInstance, { db, onKeepAlive, keepA
       // Another person's sessions, progress and downloads stop here; another device's downloads too.
       if ('userId' in e && e.userId !== userId) return;
       if (e.type === 'download.ended' && e.deviceId !== deviceId) return;
-      waiting.push(e);
+      // The same title again while it waits adds nothing. Past what a stream holds, the rest is dropped and the batch
+      // is sent as one "look again" (one of the person's own events dropped is kept in place of a title's, so it counts).
+      if (e.type === 'title.changed' && waiting.some((w) => w.type === 'title.changed' && w.workId === e.workId)) return;
+      if (waiting.length < MAX_WAITING) waiting.push(e);
+      else { overflowed = true; if ('userId' in e) waiting[waiting.length - 1] = e; }
       timer ??= setTimeout(() => { sending = sending.then(flush).catch(() => close()); }, GATHER_MS);
     };
     const keepAlive = setInterval(() => {
+      if (reply.raw.writableLength > MAX_UNREAD_BYTES) return close();
       if (!reply.raw.writableEnded) reply.raw.write(': keep-alive\n\n');
       // Also the moment to notice a sign-in that ended without saying so (a token that ran out), and downloads that are over.
       sending = sending.then(async () => {

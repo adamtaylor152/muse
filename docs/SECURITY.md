@@ -60,11 +60,18 @@ exactly as an id that does not exist.
 - A download ends, and stops at once, when its device is signed out or removed, the account is signed out everywhere
   or removed, the device is moved to another profile, the title is hidden from the person or removed, downloads are
   turned off for them, or it expires. Another person's or another device's download id answers 404, like an unknown one.
+- Ending is immediate for what is in flight too: a file response being sent is cut, and converting for the download
+  stops. The grant rows of a signed-out device are deleted with its sign-in.
 - A device and a person may hold a limited number of downloads (100 and 300 unless the admin changes them).
+- Converting for downloads is held back so it cannot crowd out people watching: one converted copy at a time for a
+  household (an account and its managed profiles), one start at a time for a download, and never the server's last
+  free converting slot (a server with a single slot converts a download only while nothing else is converting).
 - The client event stream (`/api/playback/events`) carries ids only: no titles, tokens or addresses. A title is named
   to a person only after the same visibility check as everywhere else, made when the event is sent with the person's
   limits as they are then. Sessions, progress and downloads are told only to the person they belong to. The stream
-  ends with the sign-in it was opened on. Each person may hold ten.
+  ends with the sign-in it was opened on, and when an admin changes the person's limits or playback rules. Each person
+  may hold ten; one that is not being read is closed at about 1 MiB waiting, and a burst past 500 events becomes one
+  "look again". `session.ended` carries the sentence shown to the viewer, which an admin may have written.
 
 ## ffmpeg
 
@@ -164,8 +171,9 @@ exactly as an id that does not exist.
   over; deleting the copy is the app's job (Muse's own apps do it whenever they are online). A device that stays
   offline, a modified app, or a file copied off the device keeps the film. The expiry is likewise honoured by the
   app, not enforced on the file. Give `download` only to people you would hand the file to.
-- **A converted download is not counted as a stream.** Someone allowed downloads can fetch a converted copy and watch
-  it as it arrives without taking one of their streams at once. It still takes a converting slot.
+- **A download is not counted as a stream.** Someone allowed downloads can fetch a file, or a converted copy, and
+  watch it as it arrives without a playback session and without taking one of their streams at once. The download
+  routes are exempt from stream limits on purpose; a converted copy still takes a converting slot.
 - **The client event stream reports title changes that Muse writes to its activity log** (added, imported, upgraded,
   removed). A change that logs nothing, such as a metadata refresh, sends no event.
 - **Stream limits bind clients that report playback.** A client that plays a file's address without starting a

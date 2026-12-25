@@ -14,12 +14,12 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { scopeFor, withinScope } from './access.ts';
-import { can, type User } from './auth.ts';
+import { authEvents, can, type User } from './auth.ts';
 import { FORWARDED } from './client-api.ts';
-import { tellClients, type DownloadEndReason } from './client-events.ts';
+import { onClientEvent, tellClients, type DownloadEndReason } from './client-events.ts';
 import { getSetting } from './jobs.ts';
 import { fileKbps, isRemote, playbackRefusal, policyOf } from './playback-policy.ts';
-import type { TranscodeRoutes } from './transcode.ts';
+import { getTranscoderConfig, type TranscodeRoutes } from './transcode.ts';
 import { playableFile, playTarget, profileSchema, sendVideoFile, videoMime } from './video.ts';
 
 /** Admin settings (Settings key `downloads`): how long a download lasts, and how many a device and a person may hold. */
@@ -57,15 +57,17 @@ const mayDownload = (user: User) => { const p = policyOf(user); return p.play &&
  * is removed and the device's event stream is told. Runs before every read, so what a read returns is what holds.
  */
 export async function sweepDownloads(db: pg.Pool | pg.PoolClient, user: User, deviceId: string) {
-  const { rows } = await db.query<{ id: string; reason: DownloadEndReason }>(
+  const { rows } = await db.query<{ id: string; userId: string; reason: DownloadEndReason }>(
     `with dead as (
-       select g.id, case when g.expires_at <= now() then 'expired' else 'not-allowed' end as reason
+       select g.id, g.user_id, case when g.expires_at <= now() then 'expired' else 'not-allowed' end as reason
          from download_grant g
         where g.device_id = $1 and (g.expires_at <= now() or g.user_id <> $2 or not $4::boolean or not ${playable('$3')})
      ), gone as (delete from download_grant g using dead where g.id = dead.id)
-     select id, reason from dead`,
+     select id, user_id as "userId", reason from dead`,
     [deviceId, user.id, scopeFor(user), mayDownload(user)]);
-  for (const r of rows) tellClients({ type: 'download.ended', userId: user.id, deviceId, downloadId: r.id, reason: r.reason });
+  // Told to the person the download was: after a device moves to another profile, the new one hears nothing of the
+  // old one's downloads. (The routes below also listen, and stop what an ended download had converting or being sent.)
+  for (const r of rows) tellClients({ type: 'download.ended', userId: r.userId, deviceId, downloadId: r.id, reason: r.reason });
 }
 
 const uuid = { type: 'string', format: 'uuid' } as const;
@@ -74,8 +76,29 @@ const NOT_FOUND = { error: 'Download not found' };
 const DEVICE_ONLY = { error: 'Downloads are kept by an app or TV signed in to Muse as a device. Ask from the device that will hold the download, with its own token.', code: 'device-required' };
 
 export function downloadRoutes(app: FastifyInstance, { db, transcoder }: { db: pg.Pool; transcoder: TranscodeRoutes }) {
-  /** Converted streams started for a download: stream id to download id. A stream not listed here is not served under a grant. */
-  const conversions = new Map<string, string>();
+  /** Converted streams started for a download, by stream id. A stream not listed here is not served under a grant. */
+  type Held = { downloadId: string; userId: string; household: string; tokenHash: string };
+  const conversions = new Map<string, Held>();
+  /** Downloads and households with a conversion being started right now: between asking and the stream existing. */
+  const starting = new Set<string>();
+  /** File responses being sent, so one can be cut the moment its download ends. */
+  const sending = new Set<Held & { cut: () => void }>();
+
+  /** Stops everything matching: converting, and bytes on their way. */
+  const stop = async (match: (h: Held) => boolean) => {
+    for (const s of [...sending]) if (match(s)) s.cut();
+    for (const [streamId, h] of [...conversions]) if (match(h)) { conversions.delete(streamId); await transcoder.remove(streamId); }
+  };
+  // A download that ended (removed, run out, no longer allowed: the sweep above and DELETE below both say so), a
+  // device signed out or moved to another profile, a person signed out everywhere, removed, or whose rules changed.
+  const unhook = onClientEvent((e) => { if (e.type === 'download.ended') void stop((h) => h.downloadId === e.downloadId).catch(() => undefined); });
+  const onSessionRevoked = (hash: string) => { void stop((h) => h.tokenHash === hash).catch(() => undefined); };
+  const onUserRevoked = (userId: string) => { void stop((h) => h.userId === userId).catch(() => undefined); };
+  authEvents.on('session-revoked', onSessionRevoked);
+  authEvents.on('user-revoked', onUserRevoked);
+  app.addHook('onClose', async () => { unhook(); authEvents.off('session-revoked', onSessionRevoked); authEvents.off('user-revoked', onUserRevoked); });
+  const holder = (req: FastifyRequest, who: { user: User }, downloadId: string): Held =>
+    ({ downloadId, userId: who.user.id, household: who.user.parentId ?? who.user.id, tokenHash: req.sessionTokenHash ?? '' });
 
   /** The device asking and the person it is signed in as; otherwise the refusal has been sent. */
   const device = (req: FastifyRequest, reply: FastifyReply): { user: User; deviceId: string } | undefined => {
@@ -202,7 +225,7 @@ export function downloadRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     await sweepDownloads(db, who.user, who.deviceId); // one that is already over answers 404 here as everywhere
     const { rowCount } = await db.query(`delete from download_grant where id = $1 and device_id = $2 and user_id = $3`, [req.params.id, who.deviceId, who.user.id]);
     if (!rowCount) return reply.code(404).send(NOT_FOUND);
-    for (const [streamId, downloadId] of conversions) if (downloadId === req.params.id) { conversions.delete(streamId); await transcoder.remove(streamId); }
+    await stop((h) => h.downloadId === req.params.id);
     tellClients({ type: 'download.ended', userId: who.user.id, deviceId: who.deviceId, downloadId: req.params.id, reason: 'removed' });
     return reply.code(204).send();
   });
@@ -220,7 +243,12 @@ export function downloadRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     if (!row || !file) return reply.code(404).send(NOT_FOUND);
     if (row.maxKbps != null) return reply.code(409).send({ error: 'This download is a converted copy. Start its conversion and fetch the parts.', code: 'download-converted' });
     const why = playbackRefusal(req, who.user, { kind: 'download', file });
-    return why ? refused(reply, why) : sendVideoFile(req, reply, file);
+    if (why) return refused(reply, why);
+    // One request can be the whole film. It is remembered while it is being sent, so it stops with the download.
+    const open = { ...holder(req, who, row.id), cut: () => { reply.raw.destroy(); } };
+    sending.add(open);
+    reply.raw.once('close', () => sending.delete(open));
+    return sendVideoFile(req, reply, file);
   });
 
   /**
@@ -239,18 +267,41 @@ export function downloadRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     const [row] = await held(who, req.params.id);
     if (!row) return reply.code(404).send(NOT_FOUND);
     if (row.maxKbps == null) return reply.code(409).send({ error: 'This download is the file as it is. Fetch it from its fileUrl.', code: 'download-original' });
-    // One conversion per download: asking again ends the one before, so a download never holds two converting slots.
-    for (const [streamId, downloadId] of conversions) if (downloadId === row.id || !transcoder.get(streamId)) { conversions.delete(streamId); await transcoder.remove(streamId); }
-    // Started by the one route that starts them, as this same caller from this same address: its decision, the
-    // person's rules (converting allowed, the bitrate limit away from home) and the limit on how many run at once.
-    const forward = Object.fromEntries(FORWARDED.flatMap((k) => (req.headers[k] === undefined ? [] : [[k, req.headers[k]]])));
-    const made = await app.inject({
-      method: 'POST', url: '/api/video/transcodes', headers: forward, remoteAddress: req.ip || '0.0.0.0',
-      payload: { ...req.body, fileId: row.fileId, maxKbps: row.maxKbps },
-    });
+    // One at a time for a download, and for a household: a request that arrives while another is being started waits its turn.
+    const mine = holder(req, who, row.id);
+    const busy = (error: string) => reply.code(429).header('retry-after', '30').send({ error, code: 'download-busy' });
+    if (starting.has(row.id) || starting.has(mine.household)) return busy('A converted copy is already being started. Try again in a moment.');
+    starting.add(row.id).add(mine.household);
+    let made;
+    try {
+      // Asking again for the same download ends its earlier conversion. Ones that no longer exist are forgotten.
+      for (const [streamId, h] of [...conversions]) {
+        if (h.downloadId === row.id || !transcoder.get(streamId)) { conversions.delete(streamId); await transcoder.remove(streamId); }
+      }
+      // One converted copy at a time for a household (an account and its managed profiles). A download has no viewer
+      // waiting and no playback session, so the limit on streams at once does not hold it back: this does. It lasts
+      // until the device ends the conversion (stopUrl) or has fetched nothing of it for fifteen minutes.
+      if ([...conversions.values()].some((h) => h.household === mine.household)) return busy('Another download is being converted for your household. This one can start when it has finished.');
+      // And never the server's last free converting slot, which stays for someone pressing play. (A server with one
+      // slot converts a download only while nothing else is converting.)
+      const slots = (await getTranscoderConfig(db)).maxConcurrent;
+      if (transcoder.running() >= Math.max(1, slots - 1)) {
+        return reply.code(503).header('retry-after', '30').send({ error: 'This server is busy converting what people are watching. The download can be converted when that is done.', code: 'transcode-busy' });
+      }
+      // Started by the one route that starts them, as this same caller from this same address: its decision, the
+      // person's rules (converting allowed, the bitrate limit away from home) and the limit on how many run at once.
+      const forward = Object.fromEntries(FORWARDED.flatMap((k) => (req.headers[k] === undefined ? [] : [[k, req.headers[k]]])));
+      made = await app.inject({
+        method: 'POST', url: '/api/video/transcodes', headers: forward, remoteAddress: req.ip || '0.0.0.0',
+        payload: { ...req.body, fileId: row.fileId, maxKbps: row.maxKbps },
+      });
+      if (made.statusCode === 201) conversions.set((made.json() as { id: string }).id, mine);
+    } finally {
+      starting.delete(row.id);
+      starting.delete(mine.household);
+    }
     if (made.statusCode !== 201) return reply.code(made.statusCode).headers(made.statusCode === 503 ? { 'retry-after': String(made.headers['retry-after'] ?? 5) } : {}).send(made.json());
     const t = made.json() as { id: string; durationMs: number | null; video: string; audio: string | null; height: number | null; videoKbps: number | null; audioStreamIndex: number | null; burnSubtitleStreamIndex: number | null };
-    conversions.set(t.id, row.id);
     return reply.code(201).send({
       id: t.id, downloadId: row.id, playlistUrl: `${at(row.id)}/conversion/${t.id}/index.m3u8`, stopUrl: `/api/v1/video/transcodes/${t.id}`,
       durationMs: t.durationMs, video: t.video, audio: t.audio, height: t.height, videoKbps: t.videoKbps, audioStreamIndex: t.audioStreamIndex, burnSubtitleStreamIndex: t.burnSubtitleStreamIndex,
@@ -264,9 +315,12 @@ export function downloadRoutes(app: FastifyInstance, { db, transcoder }: { db: p
     const who = device(req, reply);
     if (!who) return reply;
     const [row] = await held(who, req.params.id);
-    if (!row || row.maxKbps == null) return reply.code(404).send(NOT_FOUND);
+    if (!row || row.maxKbps == null) {
+      await stop((h) => h.downloadId === req.params.id && h.tokenHash === req.sessionTokenHash); // an ended download converts nothing
+      return reply.code(404).send(NOT_FOUND);
+    }
     const policy = policyOf(who.user);
-    let t = conversions.get(req.params.transcodeId) === row.id ? transcoder.get(req.params.transcodeId) : undefined;
+    let t = conversions.get(req.params.transcodeId)?.downloadId === row.id ? transcoder.get(req.params.transcodeId) : undefined;
     // The stream is this person's, of this download's file, and they may still have it: converting allowed, within
     // their bitrate limit from where they are now, the file still theirs to play. Otherwise it ends here.
     if (t && !(t.userId === who.user.id && t.file.id === row.fileId && policy.transcode
