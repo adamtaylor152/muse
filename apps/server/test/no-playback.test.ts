@@ -53,13 +53,13 @@ test('no route sends a film or an episode, and music comes only from the routes 
   await db.query(`insert into setting (key, value) values ('music.alexa.config', $1)`, [JSON.stringify({ enabled: true, webhookToken: 'hook', streamSecret: 'secret' })]);
   const alexa = (id: string) => signAlexaStreamToken({ k: 't', id, fmt: 'mp3', br: 256, exp: Math.floor(Date.now() / 1000) + 600 }, 'secret');
   // Values each route's own checks accept: the id wherever one could go, in required values and in any optional one named for an id.
-  type Rule = { enum?: unknown[]; type?: string; minimum?: number; pattern?: string; maxLength?: number };
+  type Rule = { enum?: unknown[]; type?: string; minimum?: number; pattern?: string; minLength?: number; maxLength?: number };
   type Fields = { properties?: Record<string, Rule>; required?: string[] };
   const value = (rule: Rule = {}, id: string) => {
     if (rule.enum) return String(rule.enum[0]);
     if (/integer|number/.test(rule.type ?? '')) return String(rule.minimum ?? 1);
-    const fits = (v: string) => v.length <= (rule.maxLength ?? Infinity) && new RegExp(rule.pattern ?? '').test(v);
-    return [id, '1', '2020', 'tmdb-1', 'music-trending-albums'].find(fits) ?? id;
+    const fits = (v: string) => v.length >= (rule.minLength ?? 0) && v.length <= (rule.maxLength ?? Infinity) && new RegExp(rule.pattern ?? '').test(v);
+    return [id, '1', '2020', 'tt2020', 'tmdb-1', 'music-trending-albums'].find(fits) ?? id;
   };
   const sent = { film: new Set<string>(), song: new Set<string>() };
   const refused = new Set<string>();
