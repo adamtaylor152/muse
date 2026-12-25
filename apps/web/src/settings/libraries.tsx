@@ -79,7 +79,7 @@ function LibraryOptions({ library, done }: { library: Library; done: () => void 
         checked={options.showInSearch !== false} disabled={busy} onChange={(on) => void save({ showInSearch: on }, on ? `${library.name} is in search.` : `${library.name} is left out of search.`)} />
       <SettingRow label="Look for new files" hint="The regular scan runs twice a day unless you change it under Health and tasks. Scan now always works."
         control={(ids) => (
-          <select {...ids} value={options.scan ?? 'live'} disabled={busy} onChange={(e) => void save({ scan: e.target.value as Options['scan'] }, `${library.name}: ${SCAN.find(([v]) => v === e.target.value)![1].toLowerCase()}.`)}>
+          <select {...ids} value={options.scan ?? 'live'} disabled={busy} onChange={(e) => void save({ scan: e.target.value as Options['scan'] }, { live: `${library.name} is scanned as soon as files change.`, periodic: `${library.name} is scanned with the regular scan only.`, manual: `${library.name} is scanned only when you scan it.` }[e.target.value as NonNullable<Options['scan']>])}>
             {SCAN.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
           </select>
         )} />
@@ -154,7 +154,7 @@ export function Libraries() {
                         <small className="muted">
                           {count(l.works, 'title', 'titles')} in {count(folders.length, 'folder', 'folders')}
                           {l.isDefault && '. Folders added without choosing a library go here.'}
-                          {(l.options?.showOnHome === false || l.options?.showInSearch === false) && `. Left out of ${[l.options.showOnHome === false && 'Home', l.options.showInSearch === false && 'search'].filter(Boolean).join(' and ')}.`}
+                          {(l.options?.showOnHome === false || l.options?.showInSearch === false) && `${l.isDefault ? '' : '.'} Left out of ${[l.options.showOnHome === false && 'Home', l.options.showInSearch === false && 'search'].filter(Boolean).join(' and ')}.`}
                         </small>
                       </div>
                       <div className="row-actions">
