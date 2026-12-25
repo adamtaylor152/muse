@@ -12,7 +12,7 @@ import { hashPassword } from '../src/auth.ts';
 import { resolveBin } from '../src/bins.ts';
 import { capBitrate, capToQuality, decidePlayback, hdrPlayable, playsAsItIs, type CapabilityProfile } from '../src/playback-decision.ts';
 import type { FileStream } from '../src/streams.ts';
-import { signedStreamUrl, SIGNED_URL_TTL_SEC } from '../src/video.ts';
+import { signedStreamUrl, SIGNED_URL_TTL_SEC, versionLabel } from '../src/video.ts';
 import { extraKind, extraName } from '../src/extras.ts';
 import { recordProgress } from '../src/watch-state.ts';
 import { skip as noDb, testDb, url } from './db.ts';
@@ -365,6 +365,26 @@ test('extras: found by folder or name ending, played by file id, and never the f
   assert.equal(await recordProgress(db, { userId: users.ana!.id, workId: w.id, unitId: null, fileId: making, positionMs: 59000, durationMs: 60000 }), false);
   assert.equal((await db.query(`select 1 from watch_state where user_id = $1 and work_id = $2`, [users.ana!.id, w.id])).rowCount, 0);
   assert.equal(await recordProgress(db, { userId: users.ana!.id, workId: w.id, unitId: null, fileId: main, positionMs: 59000, durationMs: 60000 }), true);
+});
+
+test('versions: every file of a title is listed, one can be asked for, and the one a person is part way through plays on', { skip }, async () => {
+  assert.equal(versionLabel({ width: 1920, height: 800, hdr: [], codec: 'h264', edition: 'Extended' }), 'Extended, 1080p, H.264');
+  assert.equal(versionLabel({ width: 3840, height: 2160, hdr: ['dv', 'hdr10'], codec: 'hevc' }), '4K Dolby Vision, HEVC');
+  assert.equal(versionLabel({ width: null, height: null, hdr: null, codec: null, resolution: '2160p' }), '4K', 'a file not looked inside yet goes by its name');
+  const { rows: [w] } = await db.query(`insert into work (kind, title, year, metadata, added_at) values ('movie', 'Three Cuts', 2024, '{"certification":"G"}', now()) returning id`);
+  const add = async (name: string, size: number) => (await db.query(`insert into file (work_id, path, size, duration_ms, facts) values ($1, $2, $3, 60000, '{"resolution":"1080p"}') returning id`, [w.id, join(dir, name), size])).rows[0].id as string;
+  const [small, big] = [await add('Three Cuts a.mkv', 10), await add('Three Cuts b.mkv', 99)];
+  const play = async (file?: string) => get(`/api/video/play/${w.id}${file ? `?file=${file}` : ''}`, 'ana');
+  const first = (await play()).json();
+  assert.deepEqual([first.file.id, first.versions.map((v: { fileId: string }) => v.fileId), first.versions[0].label], [big, [big, small], '1080p']);
+  assert.equal((await play(small)).json().file.id, small);
+  assert.equal((await play(film)).statusCode, 404, 'a file of another title');
+  await db.query(`insert into playback_session (user_id, file_id, work_id, state, stopped_at) values ($1, $2, $3, 'stopped', now())`, [users.ana!.id, small, w.id]);
+  assert.equal((await play()).json().file.id, big, 'played before, but not left part way');
+  await db.query(`insert into watch_state (user_id, work_id, position_ms, duration_ms) values ($1, $2, 30000, 60000)`, [users.ana!.id, w.id]);
+  const resumed = (await play()).json();
+  assert.deepEqual([resumed.file.id, resumed.positionMs], [small, 30000]);
+  assert.equal((await get(`/api/video/play/${w.id}`, 'kid')).json().file.id, big, 'someone else’s choice is theirs');
 });
 
 test('play links: Muse’s own player when Muse has the file, in the order this person prefers', { skip }, async () => {

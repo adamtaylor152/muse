@@ -66,12 +66,19 @@ export type Version = { fileId: string; label: string; size: number; durationMs:
  * was part way through, else the largest.
  */
 async function versionsOf(db: pg.Pool, workId: string, unitId: string | null, me: string | null, resuming: boolean, wanted?: string): Promise<{ file?: Version; versions?: Version[] }> {
-  const { rows } = await db.query<Omit<Version, 'label'> & { width: number | null; height: number | null; hdr: string[] | null; codec: string | null; resolution: string | null; edition: string | null; played: Date | null }>(
-    `select f.id as "fileId", f.size::float8 as size, f.duration_ms::float8 as "durationMs", v.width, v.height, v.hdr, v.codec,
+  const read = async () => (await db.query<Omit<Version, 'label'> & { path: string; probed: boolean; width: number | null; height: number | null; hdr: string[] | null; codec: string | null; resolution: string | null; edition: string | null; played: Date | null }>(
+    `select f.id as "fileId", f.path, (f.streams_probed_at is not null or f.stream_probe_failed_at is not null) as probed, f.size::float8 as size, f.duration_ms::float8 as "durationMs", v.width, v.height, v.hdr, v.codec,
             f.facts->>'resolution' as resolution, f.facts->>'edition' as edition,
             (select max(s.started_at) from playback_session s where s.file_id = f.id and s.user_id = $3) as played
        from file f left join lateral (select width, height, hdr, codec from file_stream where file_id = f.id and kind = 'video' order by idx limit 1) v on true
-      where f.work_id = $1 and f.extra is null and ($2::uuid is null or $2 = any (f.unit_ids)) order by f.size desc nulls last, f.id`, [workId, unitId, me]);
+      where f.work_id = $1 and f.extra is null and ($2::uuid is null or $2 = any (f.unit_ids)) order by f.size desc nulls last, f.id`, [workId, unitId, me])).rows;
+  let rows = await read();
+  // Told apart by what is in them, so one Muse has not looked inside yet is read now (the background pass usually has).
+  const unread = rows.length > 1 ? rows.filter((r) => !r.probed) : [];
+  if (unread.length) {
+    await Promise.all(unread.map((r) => probeFileStreams(db, { id: r.fileId, path: r.path }).catch(() => null)));
+    rows = await read();
+  }
   const all = rows.map((r) => ({ fileId: r.fileId, label: versionLabel(r), size: r.size, durationMs: r.durationMs }));
   const last = resuming ? rows.filter((r) => r.played).sort((a, b) => Number(b.played) - Number(a.played))[0]?.fileId : undefined;
   const file = wanted ? all.find((v) => v.fileId === wanted) : all.find((v) => v.fileId === last) ?? all[0];

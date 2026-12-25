@@ -26,6 +26,7 @@ let marked: string;
 let markedNext: string;
 let long: string;
 let showFirst: string;
+let versions: string;
 
 test.beforeAll(async ({ browserName }) => {
   if (browserName !== 'chromium') username = `e2e_viewer_${browserName}`;
@@ -74,6 +75,11 @@ test.beforeAll(async ({ browserName }) => {
   // An extra of the film, larger than the film itself: it must be listed as an extra and never be what Play starts.
   copyFileSync(files.film, join(dir, 'Making of-featurette.mkv'));
   await db.query(`insert into file (work_id, path, size, extra) values ($1, $2, 5000, 'featurette')`, [film, join(dir, 'Making of-featurette.mkv')]);
+  // One film in two sizes: the bigger file is what plays until another is chosen.
+  versions = await work('movie', 'Two Sizes');
+  copyFileSync(files.film, join(dir, `Two Sizes 180p.${box}`));
+  await db.query(`insert into file (work_id, path, size) values ($1, $2, 5000), ($1, $3, 1000)`, [versions, join(dir, `Two Sizes 180p.${box}`),
+    make(`Two Sizes 90p.${box}`, ['-i', files.film, '-vf', 'scale=160:90', ...vp9, '-c:a', 'copy'])]);
   surround = await work('movie', 'Surround Test');
   await add(surround, files.surround);
   show = await work('series', 'Colour Bars');
@@ -822,4 +828,57 @@ test('an admin changes a film’s title and overview on its page, and they stay 
     await db.query(`update app_user set roles = '{request}' where username = $1`, [username]);
     await db.end();
   }
+});
+
+test('another version of a film is chosen in the player, carries on from the same place, and is the one resumed', async ({ page }) => {
+  await open(page, versions);
+  await playing(page);
+  await expect(video(page)).toHaveJSProperty('videoWidth', 320);
+  await page.keyboard.press('5');
+  await expect.poll(() => time(page)).toBeGreaterThan(14.5);
+  await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+  const choice = page.getByRole('radiogroup', { name: 'Version' });
+  await expect(choice.getByRole('radio', { name: /^180p/ })).toHaveAttribute('aria-checked', 'true');
+  await choice.getByRole('radio', { name: /^90p/ }).click();
+  await expect.poll(() => video(page).evaluate((v: HTMLVideoElement) => v.videoWidth).catch(() => 0)).toBe(160);
+  await expect.poll(() => time(page)).toBeGreaterThan(13);
+  await playing(page);
+  await page.goto('/#/library');
+  await expect(video(page)).toHaveCount(0);
+  // Part way through it, so it is that file which plays on.
+  await open(page, versions);
+  await expect.poll(() => video(page).evaluate((v: HTMLVideoElement) => v.videoWidth).catch(() => 0)).toBe(160);
+});
+
+test('the sleep timer pauses when its time is up, and at the end of an episode nothing follows', async ({ page }) => {
+  await page.clock.install();
+  await open(page, `${show}/${showFirst}`);
+  await playing(page);
+  const menu = page.getByRole('button', { name: 'Quality, audio, subtitles and speed' });
+  await menu.click();
+  const sleep = page.getByRole('radiogroup', { name: 'Sleep timer' });
+  await sleep.getByRole('radio', { name: '15 minutes' }).click();
+  await expect(sleep.getByRole('status')).toHaveText(/^Pauses at /);
+  await page.keyboard.press('0'); // from the start, so the episode does not end first
+  await page.clock.fastForward('15:01');
+  await expect(video(page)).toHaveJSProperty('paused', true);
+  await expect(sleep.getByRole('radio', { name: 'Off' })).toHaveAttribute('aria-checked', 'true');
+  await sleep.getByRole('radio', { name: 'At the end of this episode' }).click();
+  await menu.click();
+  await page.keyboard.press('9');
+  await page.keyboard.press('k');
+  await expect(video(page)).toHaveJSProperty('ended', true, { timeout: 15_000 });
+  await expect(page.getByText('Stopped by the sleep timer')).toBeVisible();
+  await expect(page.getByText(/^Up next in/)).toHaveCount(0);
+});
+
+test('a season is shuffled into a queue of all its episodes', async ({ page }) => {
+  await signIn(page);
+  await page.goto(`/#/work/${show}/season/1`);
+  await page.getByRole('button', { name: 'Shuffle season' }).click();
+  await playing(page);
+  await page.getByRole('button', { name: 'Quality, audio, subtitles and speed' }).click();
+  const queue = page.locator('.pl-queue');
+  await expect(queue.getByRole('heading')).toHaveText('Queue: Colour Bars, shuffled');
+  expect((await queue.locator('li').allInnerTexts()).map((t) => /Part (\d)/.exec(t)?.[1]).sort()).toEqual(['1', '2']);
 });
