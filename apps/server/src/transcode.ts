@@ -750,5 +750,9 @@ export function transcodeRoutes(app: FastifyInstance, { db, hardware = createHar
     return reply.code(204).send();
   });
 
-  return transcoder;
+  // `serve` is for a route of another kind that has made its own checks (a download kept on a device, downloads.ts).
+  return Object.assign(transcoder, { serve });
 }
+
+/** The transcoder as the routes hand it on: with `serve`, which sends one part of a converted stream. */
+export type TranscodeRoutes = ReturnType<typeof transcodeRoutes>;

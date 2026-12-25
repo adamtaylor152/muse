@@ -21,6 +21,8 @@ import { profileRoutes } from './profiles.ts';
 import { deviceRoutes } from './devices.ts';
 import { deviceSignInRoutes } from './device-sign-in.ts';
 import { clientApiRoutes } from './client-api.ts';
+import { clientEventRoutes } from './client-events.ts';
+import { downloadRoutes, sweepDownloads } from './downloads.ts';
 import { serverCert, serverCertRoutes, type ServerCert } from './server-cert.ts';
 import { remoteAccess, remoteAccessRoutes, type RemoteAccess } from './remote-access.ts';
 import { playbackPreferenceRoutes } from './playback-preferences.ts';
@@ -322,6 +324,8 @@ export function buildApp({
   streamRoutes(app, { db });
   const transcoder = transcodeRoutes(app, { db });
   playbackRoutes(app, { db, transcoder });
+  downloadRoutes(app, { db, transcoder });
+  clientEventRoutes(app, { db, onKeepAlive: (user, deviceId) => sweepDownloads(db, user, deviceId) });
   coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });
