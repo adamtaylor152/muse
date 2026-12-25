@@ -19,7 +19,7 @@ export type Library = {
 const uuidParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 const nameProp = { type: 'string', minLength: 1, maxLength: 120, pattern: '\\S' } as const;
 /** What Muse reads. Other keys are stored and left alone. (`enum`, as a `boolean` would quietly turn null into false.) */
-const optionsProp = { type: 'object', properties: { showOnHome: { enum: [true, false] }, showInSearch: { enum: [true, false] }, scan: { enum: ['live', 'periodic', 'manual'] }, previews: { enum: ['never', 'scheduled', 'added'] }, markers: { enum: ['never', 'scheduled', 'added'] } } } as const;
+const optionsProp = { type: 'object', properties: { showOnHome: { enum: [true, false] }, showInSearch: { enum: [true, false] }, scan: { enum: ['live', 'periodic', 'manual'] } } } as const;
 const MAX_OPTIONS_BYTES = 16 * 1024;
 const optionsTooBig = (o?: Record<string, unknown>) => o !== undefined && Buffer.byteLength(JSON.stringify(o)) > MAX_OPTIONS_BYTES;
 

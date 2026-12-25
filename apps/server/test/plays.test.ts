@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { setSetting } from '../src/jobs.ts';
-import { streamsAreCounted, streamsOnServers } from '../src/playback-policy.ts';
+import { streamsOnServers } from '../src/playback-policy.ts';
 import { importPlexHistory, ServerActivity, startActivity, refreshPlays } from '../src/plays.ts';
 import { syncEpisodes } from '../src/library.ts';
 import { Tmdb } from '@muse/metadata';
@@ -190,16 +190,10 @@ test('seasons keep their poster and episodes their still; who watched which epis
   assert.deepEqual(w.map((x: { unitId: string; name: string; finished: boolean }) => [x.unitId, x.name, x.finished]), [[e2, 'alice', false], [e1, 'alice', true]]);
 });
 
-test('one person’s streams are counted together, in Muse and on every connected server', { skip }, async () => {
+test('one person’s streams are counted together, and one over the limit is stopped', { skip }, async () => {
   const people = (await db.query<{ id: string; username: string }>(`select id, username from app_user`)).rows;
   const aliceId = people.find((p) => p.username === 'alice')!.id;
   await db.query(`update app_user set jellyfin_id = 'jf-alice' where id = $1`, [aliceId]);
-  const alice = cookieOf(await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'alice', password: 'alicepassword' } }));
-  const file = (await db.query(`insert into file (work_id, path, size) values ($1, '/films/dune.mkv', 1000) returning id`, [dune])).rows[0].id;
-  const start = async (device: string) => {
-    const r = await app.inject({ method: 'POST', url: '/api/playback/sessions', headers: alice, payload: { fileId: file, device: { id: device } } });
-    return { status: r.statusCode, body: r.json() as { id: string; error?: string; code?: string } };
-  };
   const policy = (p: object) => setSetting(db, 'playback.policy', p);
   const ended: string[] = [];
   const plex = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -213,26 +207,8 @@ test('one person’s streams are counted together, in Muse and on every connecte
   sessions = [{ key: '31', rk: '10', user: '21', name: 'alice', state: 'playing', pos: 0 }];
   await w.poll();
 
-  // Her own limit: what plays on Plex takes the one place.
-  await db.query(`update app_user set playback = '{"maxStreams": 1}' where id = $1`, [aliceId]);
-  assert.deepEqual([(await start('tv')).status, (await start('tv')).body.code], [429, 'stream-limit']);
-  await db.query(`update app_user set playback = '{}' where id = $1`, [aliceId]);
-
-  // The server-wide limit: a dry run only writes it down.
-  await policy({ concurrentLimit: 1, enforceConcurrent: true, dryRun: true });
-  const first = await start('tv');
-  assert.equal(first.status, 201);
-  assert.equal((await db.query(`select 1 from activity where message like '[Dry run] Would not have let alice start%'`)).rowCount, 1);
-  await policy({ concurrentLimit: 2, enforceConcurrent: true, dryRun: false });
-  assert.equal((await start('tv')).status, 201, 'the same player starting again replaces its own');
-  const refused = await start('phone');
-  assert.deepEqual([refused.status, refused.body.error], [429, 'You already have 2 streams playing, the most this server allows one person (1 on Plex, Jellyfin or Emby). Stop one to play here.']);
-  await policy({ concurrentLimit: 2, enforceConcurrent: true, dryRun: false, exemptUserIds: [aliceId] });
-  assert.equal((await start('phone')).status, 201, 'someone who is never stopped');
-  await db.query(`update playback_session set stopped_at = now() where player->>'id' = 'phone'`);
-
-  // The other way: with one stream on Plex and one in Muse, a second on Plex is the one stopped.
-  await policy({ concurrentLimit: 2, enforceConcurrent: true, dryRun: false });
+  // With two on Plex already, a third is the one stopped.
+  await policy({ concurrentLimit: 1, enforceConcurrent: true, dryRun: false });
   sessions = [...sessions, { key: '32', rk: '201', user: '21', name: 'alice', state: 'playing', pos: 0, type: 'episode' }];
   await w.poll();
   assert.deepEqual(ended, ['s32']);
@@ -241,43 +217,14 @@ test('one person’s streams are counted together, in Muse and on every connecte
   for (const l of w.active.values()) if (l.endedAt) l.endedAt -= 61_000;
   await w.poll();
   assert.equal(streamsOnServers(['21']), 2);
-  // Music is not a stream to limit, and a Muse session gone quiet (the app crashed, and she went on in Plex) does not count.
+  // Music is not a stream to limit.
   sessions = [sessions[0]!, { key: '34', rk: '10', user: '21', name: 'alice', state: 'playing', pos: 0, type: 'track' }];
   await w.poll();
   assert.deepEqual([ended, streamsOnServers(['21'])], [['s32'], 1]);
-  await db.query(`update playback_session set updated_at = now() - interval '2 minutes' where stopped_at is null`);
-  sessions = [sessions[0]!, { key: '35', rk: '201', user: '21', name: 'alice', state: 'playing', pos: 0, type: 'episode' }];
-  await w.poll();
-  assert.deepEqual(ended, ['s32']);
-  await db.query(`update playback_session set updated_at = now() where stopped_at is null`);
-  sessions = [sessions[0]!];
-  await w.poll();
-  // Reading a film without ever starting a session is not a way round the limit.
-  const someone = (roles: string[], uid = aliceId) => ({ id: uid, roles }) as never;
-  assert.deepEqual([await streamsAreCounted(db, someone([])), await streamsAreCounted(db, someone(['admin']))], [true, true]);
   // Someone else on the same server is not counted with her, and a server that is gone counts for nothing.
   sessions = [sessions[0]!, { key: '33', rk: '10', user: '77', name: 'bo', state: 'playing', pos: 0 }];
   await w.poll();
   assert.deepEqual(ended, ['s32']);
-  assert.equal((await start('phone')).status, 429);
   assert.deepEqual([streamsOnServers(['21']), streamsOnServers(['21'], undefined, Date.now() + 4 * 60_000)], [1, 0], 'a server that stopped answering counts for nothing');
   w.stop();
-  assert.equal((await start('phone')).status, 201);
-  // Music in Muse is left out as well.
-  await db.query(`update playback_session set stopped_at = now() where stopped_at is null`);
-  await policy({ concurrentLimit: 1, enforceConcurrent: true, dryRun: false });
-  const track = (await db.query(`with w as (insert into work (kind, title, added_at) values ('album', 'Field recordings', now()) returning id) insert into file (work_id, path, size) select id, '/music/a.flac', 10 from w returning id`)).rows[0].id;
-  const song = () => app.inject({ method: 'POST', url: '/api/playback/sessions', headers: alice, payload: { fileId: track, device: { id: 'speaker' } } });
-  assert.equal((await song()).statusCode, 201);
-  assert.equal((await start('tv')).status, 201);
-  assert.equal((await song()).statusCode, 201);
-  await db.query(`update playback_session set stopped_at = now() where stopped_at is null`);
-  // Stopped on Plex a moment ago, and Muse has not heard yet: it looks again before it says no.
-  sessions = [{ key: '40', rk: '10', user: '21', name: 'alice', state: 'playing', pos: 0 }];
-  const stop = startActivity(db, plex);
-  for (let i = 0; i < 100 && !streamsOnServers(['21']); i++) await new Promise((r) => setTimeout(r, 50));
-  assert.equal((await start('tv')).status, 429);
-  sessions = [];
-  assert.equal((await start('tv')).status, 201);
-  stop();
 });

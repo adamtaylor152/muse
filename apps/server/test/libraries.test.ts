@@ -162,7 +162,6 @@ test('two libraries of one kind behave as each is set: on Home, in search, and w
     const lib = (await app.inject({ method: 'POST', url: '/api/libraries', payload: { name, kind: 'movie' } })).json() as Lib;
     await mkdir(join(dir, name));
     const { rows: [root] } = await db.query(`insert into root_folder (path, kind, library_id) values ($1, 'movie', $2) returning id`, [join(dir, name), lib.id]);
-    // With a file, as the client API lists only what can be played.
     await db.query(`with w as (insert into work (kind, title, year, added_at, root_folder_id) values ('movie', $1, 2010, now(), $2) returning id) insert into file (work_id, path, size) select id, $3, 1 from w`, [title, root.id, `/elsewhere/${title}.mkv`]);
     assert.equal((await app.inject({ method: 'PATCH', url: `/api/libraries/${lib.id}`, payload: { options } })).statusCode, 200);
     return lib;
@@ -176,12 +175,10 @@ test('two libraries of one kind behave as each is set: on Home, in search, and w
   for (const [url, want] of [
     ['/api/library/search?q=optlib', ['Optlib Harbour', 'Optlib Lantern', 'Optlib Meadow']], ['/api/library/search?q=optlib&shown=search', ['Optlib Lantern']],
     ['/api/library/search?limit=50&shown=home', ['Optlib Lantern', 'Optlib Meadow']], ['/api/library/page?type=movie&q=optlib', ['Optlib Harbour', 'Optlib Lantern', 'Optlib Meadow']],
-    ['/api/library/page?type=movie&q=optlib&shown=home', ['Optlib Lantern', 'Optlib Meadow']], ['/api/v1/playback/search?q=optlib', ['Optlib Lantern']],
+    ['/api/library/page?type=movie&q=optlib&shown=home', ['Optlib Lantern', 'Optlib Meadow']],
   ] as const) assert.deepEqual(await titles(url), want, url);
   assert.equal((await app.inject({ method: 'PATCH', url: `/api/libraries/${open.id}`, payload: { options: { scan: 'sometimes' } } })).statusCode, 400);
   assert.equal((await app.inject({ method: 'PATCH', url: `/api/libraries/${open.id}`, payload: { options: { showOnHome: null } } })).statusCode, 400, 'null is not "off"');
-  const home = (await app.inject({ url: '/api/v1/playback/home?limit=50' })).json().rows.find((r: { id: string }) => r.id === 'recent-movies').items.map((c: { title: string }) => c.title);
-  assert.deepEqual([home.includes('Optlib Meadow'), home.includes('Optlib Harbour')], [true, false]);
 
   // An album usually has no folder of its own: it goes by its artist's library.
   const music = (await app.inject({ method: 'POST', url: '/api/libraries', payload: { name: 'Opt music', kind: 'music', options: { showInSearch: false } } })).json() as Lib;

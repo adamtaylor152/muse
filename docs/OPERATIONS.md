@@ -14,12 +14,12 @@ Health, backups, restoring and upgrading. Security is in [SECURITY.md](SECURITY.
 | Field | Meaning | What to do |
 | --- | --- | --- |
 | `db` | The database answered. | `false` comes with HTTP 503: check the database container and `DATABASE_URL`. |
-| `ffmpeg` | ffmpeg can be run. A yes is kept until the next start; a no is checked again after a minute. | `false`: nothing can be converted, so only files a device plays as they are will play. Install ffmpeg or set its path ([FFMPEG.md](FFMPEG.md)), then restart. |
-| `disk` | `ok`, `low` or `unknown`. `low` is under 2 GiB free where converted video is written. Read at most twice a minute; `unknown` when the folder cannot be read or does not answer within two seconds. | Free space, or point `MUSE_TRANSCODE_DIR` at a larger disk. |
+| `ffmpeg` | ffmpeg can be run. A yes is kept until the next start; a no is checked again after a minute. | `false`: file details cannot be read, and songs cannot be converted. Install ffmpeg or set its path ([FFMPEG.md](FFMPEG.md)), then restart. |
+| `disk` | `ok`, `low` or `unknown`. `low` is under 2 GiB free in the system's temporary folder. Read at most twice a minute; `unknown` when the folder cannot be read or does not answer within two seconds. | Free some space. |
 | `tmdb` | A metadata source is configured. | |
 
 Only the database changes `ok` and the status code. The container's own health check uses this address, and a restart
-fixes neither a missing ffmpeg nor a full disk. An admin sees more in Settings (the transcoder page shows the folder and the space it uses).
+fixes neither a missing ffmpeg nor a full disk.
 
 ## What to back up
 
@@ -102,30 +102,26 @@ To go back, stop the app, start the old version's image and restore the backup f
 Back up first ([above](#backing-up-the-database)): there is no way back to 0.10 on an upgraded database other than
 restoring the backup. A database from 0.9 is the same as one from 0.10 and upgrades the same way.
 
-Migrations 0056 to 0076 are added. None removes anything you had. The migrations themselves take seconds on a library of tens
+Migrations 0056 to 0077 are added. None removes anything you had. The migrations themselves take seconds on a library of tens
 of thousands of titles and rewrite none of the big tables (0057 and 0064 each build an index, over files and over
 play history). The work that follows them in the background is what you will notice: see the table.
 
 | Migration | What changes | What you will notice |
 | --- | --- | --- |
 | 0056 | Libraries become a thing of their own. | Each kind of folder you had (films, series, music) is put in a default library of that kind. Rename or split them under Settings. |
-| 0057 | Tables for each file's video, audio and subtitle streams, and keyframes. | Empty at first. Files are read in the background after the upgrade, every file once for its streams (ffprobe) and every video once more for its keyframes (`MUSE_KEYFRAME_INDEX=off` skips that), so the disks and the server are busier for a while and the first plays of a file may take longer to start. |
-| (none) | Small pictures over the seek bar. | Made in the background for every video, newest first. That reads every file once more, can take days on a large library, and uses a few MB for a film in the cache folder. `MUSE_TRICKPLAY=off` makes none. |
-| 0058, 0059 | Playback sessions and Muse's own watch state. | Muse keeps its own watch state from now on. The first run after the upgrade builds it from the whole play history, which takes a while on a long one. |
+| 0057 | Tables for each file's video, audio and subtitle streams, and keyframes. | Empty at first. Files are read in the background after the upgrade, every file once for its streams (ffprobe), so the disks are busier for a while. |
+| 0058, 0059 | Muse's own watch state. | Muse keeps its own watch state from now on. The first run after the upgrade builds it from the whole play history, which takes a while on a long one. |
 | 0060 | Per-person library access. | Everyone starts with every library, as before. |
 | 0061 | Managed profiles. | None exist until you add one. |
-| 0062, 0065, 0066 | Playback rules, parental limits and playback preferences. | Rating limits set in 0.10 stay, and now also close pages that cannot apply them, such as Stats. Nobody gets a new limit until you set one. |
-| 0063, 0068 | Signed-in browsers and apps listed as devices, and signing a TV in by code. | Existing sessions keep working and show on the Devices page from now on. Sign-ins are also recorded, with the address they came from, and kept 90 days. |
-| 0064 | Playback sessions under the playback rules; watch state that keeps up with plays that arrive late. | |
+| 0062, 0065, 0066 | Playback rules for music, and parental limits. | Rating limits set in 0.10 stay, and now also close pages that cannot apply them, such as Stats. Nobody gets a new limit until you set one. |
+| 0063, 0068 | Signed-in browsers and apps listed as devices. | Existing sessions keep working and show on the Devices page from now on. Sign-ins are also recorded, with the address they came from, and kept 90 days. |
+| 0064 | Watch state that keeps up with plays that arrive late. | |
 | 0067 | Muse's own collections and playlists. | Collections kept in Plex or Jellyfin are untouched. |
 | 0069 | Where a collection or playlist was brought in from. | Moving in from Plex or Jellyfin a second time finds what it brought before. |
-| 0070 | Why a file was converted, kept with the play. | |
-| 0071 | Intro and credits markers. | Found in the background, a season at a time, by listening to the first ten and last seven minutes of each episode: steady processor and disk work until the library is done (`MUSE_MARKERS=off` turns it off; the `analyze-video` task has its own hours, and each library its own choice). |
-| 0072 | Sound and subtitle choices remembered for each show. | |
 | 0073 | Which app signed a device in. | A device signed in from another app from now on ends when that app is signed out. Devices from before are not tied to anything. |
 | 0074 | Extras kept with a title. | Trailers and featurettes beside your films appear on their pages after the next scan. |
 | 0075 | Details an admin typed for a title, kept through every refresh. | Nothing until you edit a title. |
-| 0076 | Downloads to a device. | None exist until an app asks for one. |
+| 0077 | Films and shows no longer play in Muse 360. | Only if you ran the `main` image between releases: anything still playing there is ended. History and resume points are kept. Tables 0058, 0066, 0070 to 0072 and 0076 made for it stay, unused. |
 
 Other things that change with 1.0:
 
@@ -137,10 +133,8 @@ Other things that change with 1.0:
   Lists, Movie night, History, Stats or Downloads, and has music only with every music library.
 - **What new accounts start with** is under Settings, Sign-in, for people who sign in uninvited or are imported. Someone you
   add by hand, or invite without choosing libraries, starts with every library.
-- **ffmpeg is needed** for anything a device cannot play as it is. The container image includes it. Check `ffmpeg` in
+- **ffmpeg is needed** to read what is in your files and to convert songs. The container image includes it. Check `ffmpeg` in
   `/api/health` after the upgrade.
-- **Converted video needs disk space** while it plays, in the system temporary folder unless `MUSE_TRANSCODE_DIR`
-  says otherwise. Allow a few GiB.
 - **Behind a reverse proxy,** set `MUSE_TRUSTED_PROXIES` to its address. Without it Muse cannot tell who is
   at home: a request that a proxy passed on is treated as coming from away, so "at home only" rules refuse people at
   home too, and everyone shares one sign-in limit. Behind Cloudflare, also set `MUSE_TRUST_CLOUDFLARE=1`, only when that proxy
@@ -154,8 +148,6 @@ Other things that change with 1.0:
 - **First run refuses internet names it was not told about.** On a new server with no account yet, open it by its address,
   `localhost` or a local name, or set `MUSE_PUBLIC_URL` first. Anyone who can reach it by its address can still set it up, so
   make the first account before opening it to the internet.
-- **A limit on streams at once needs apps to report.** For someone with such a limit, an app that plays a file without
-  a playback session is refused after five minutes.
 - **New settings,** all optional: `MUSE_IMAGE_CACHE_MAX_MB` (5000), `MUSE_REQUEST_TIMEOUT_MINUTES` (60; raise it if a
   large backup takes longer to upload) and `MUSE_MAX_CONNECTIONS` (2000).
 - **Settings under Docker Compose.** A line in `.env` does nothing unless `compose.yaml` lists that setting under the app's
@@ -165,13 +157,13 @@ Other things that change with 1.0:
   in with a browser, no longer by a script holding a key.
 - **The image is built on Debian**, no longer Alpine. Hook scripts or images of your own that use `apk` need changing.
 
-After the upgrade, check `/api/health`, sign in, play something, and look at the Dashboard for the background work.
+After the upgrade, check `/api/health`, sign in, and look at the Dashboard for the background work.
 What is and is not proven for 1.0 is in [READINESS.md](READINESS.md), and everything that is new is in the
 [changelog](../CHANGELOG.md).
 
 ## Logs
 
-Requests are not logged. An admin can read recent log lines in the app (`GET /api/system/logs`); tokens, API keys, passwords, signed stream addresses and the sign-in values in
+Requests are not logged. An admin can read recent log lines in the app (`GET /api/system/logs`); tokens, API keys, passwords and the sign-in values in
 OpenSubsonic addresses are replaced with `[REDACTED]` before a line is kept. Standard output (`docker compose logs app`) carries a few start-up and failure lines that do
 not go through that step: none prints a request's address, token or cookie, but an error message from another service
 is printed as it arrived. A reverse proxy in front of Muse keeps

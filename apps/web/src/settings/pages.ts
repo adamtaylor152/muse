@@ -1,6 +1,5 @@
 // The Settings map: every page, grouped by what an admin is doing. The shell, the search box and the phone list all read this.
-// A new page is one entry here plus its body in settings.tsx. Pages planned next and where they go:
-// Playback defaults → Playback.
+// A new page is one entry here plus its body in settings.tsx.
 
 export type SettingsPage = {
   id: string;
@@ -24,11 +23,9 @@ export const GROUPS = [
     { id: 'subtitles', label: 'Subtitles', description: 'Which subtitles are fetched, and in which languages. Muse 360 looks after each import and through the day.' },
     { id: 'cleanup', label: 'Storage and clean-up', description: 'See what uses the most space and remove titles everyone has finished watching.', panels: ['Remove watched titles', 'Disk space', 'Free up space automatically'] },
   ]],
-  ['Playback', [
-    { id: 'player', label: 'Player', description: 'How Muse 360 plays films and shows for you.', member: true },
-    { id: 'audio', label: 'Audio and subtitles', description: 'Your own choices for sound, subtitles and quality. Every device you sign in on follows them.', panels: ['Audio and subtitles', 'Quality', 'Next episode and skipping'], member: true },
-    { id: 'watching', label: 'Watched and resume', description: 'When a film or episode Muse 360 plays counts as watched, and when it joins and leaves Continue watching.' },
-    { id: 'transcoder', label: 'Transcoder', description: 'How Muse 360 converts a film or show for a device that cannot play it as it is.', panels: ['Converting', 'Temporary files'] },
+  ['Media servers', [
+    { id: 'player', label: 'Play button', description: 'Which of your media servers opens when you press Play on a title.', member: true },
+    { id: 'watching', label: 'Continue watching', description: 'When a film or episode someone stopped partway joins Continue watching, and when it leaves.' },
     { id: 'streams', label: 'Stream rules', description: 'Limits and alerts for what people play on your media servers.' },
     { id: 'directplay', label: 'Direct play', description: 'Find files that force your media server to transcode, and fix them.' },
   ]],
@@ -56,7 +53,7 @@ export const GROUPS = [
     { id: 'import', label: 'Move from another app', description: 'Bring your library, people, history and requests over from the servers and apps you use now.', panels: ['Move from Plex, Jellyfin or Emby', 'Move from Sonarr, Radarr, Lidarr, Seerr or Tautulli'] },
   ]],
   ['System', [
-    { id: 'dashboard', label: 'Dashboard', description: 'What this server is doing now: streams, conversions, scans and tasks, disk space and recent sign-ins.', panels: ['Streams', 'Converting now', 'Scans and background tasks', 'Disk space', 'Recent sign-ins'] },
+    { id: 'dashboard', label: 'Dashboard', description: 'What this server is doing now: streams, scans and tasks, disk space and recent sign-ins.', panels: ['Streams', 'Scans and background tasks', 'Disk space', 'Recent sign-ins'] },
     { id: 'health', label: 'Health and tasks', description: 'Whether everything Muse 360 depends on is working, and what it is doing in the background.', panels: ['System health', 'Hardlinks and instant moves', 'Recycle bin', 'Background tasks', 'Live logs'] },
     { id: 'network', label: 'Network', description: 'Whether Muse 360 can be reached from outside your home, and how.', panels: ['Remote access', 'Finding this server away from home'] },
     { id: 'backup', label: 'Backup', description: 'Everything Muse 360 knows (library, history, settings and people) in one file. Your media files are not included.' },

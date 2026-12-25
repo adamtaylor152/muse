@@ -10,7 +10,6 @@ import { attentionActions, coreRoutes } from './routes-core.ts';
 import { libraryRoutes } from './libraries.ts';
 import { migrationRoutes } from './migration.ts';
 import { streamRoutes } from './streams.ts';
-import { playbackRoutes } from './playback.ts';
 import { importRoutes } from './routes-import.ts';
 import { libraryImportRoutes } from './routes-library-import.ts';
 import { wantedRoutes } from './routes-wanted.ts';
@@ -19,13 +18,8 @@ import { releaseDatesHook } from './acquire.ts';
 import { authRoutes, can } from './auth.ts';
 import { profileRoutes } from './profiles.ts';
 import { deviceRoutes } from './devices.ts';
-import { deviceSignInRoutes } from './device-sign-in.ts';
-import { clientApiRoutes } from './client-api.ts';
-import { clientEventRoutes } from './client-events.ts';
-import { downloadRoutes, sweepDownloads } from './downloads.ts';
 import { serverCert, serverCertRoutes, type ServerCert } from './server-cert.ts';
 import { remoteAccess, remoteAccessRoutes, type RemoteAccess } from './remote-access.ts';
-import { playbackPreferenceRoutes } from './playback-preferences.ts';
 import { localTlsRoutes, type LocalTls } from './local-tls.ts';
 import { playsRoutes } from './plays.ts';
 import { statsRoutes } from './stats.ts';
@@ -38,11 +32,6 @@ import { plexOpsRoutes } from './plex-ops.ts';
 import { subtitleRoutes, type SubtitleToolRunner } from './subtitles.ts';
 import { collectionRoutes } from './smart-collections.ts';
 import { nativeCollectionRoutes } from './native-collections.ts';
-import { videoSubtitleRoutes } from './video-subtitles.ts';
-import { transcodeRoot, transcodeRoutes } from './transcode.ts';
-import { trickplayRoutes } from './trickplay.ts';
-import { markerRoutes } from './markers.ts';
-import { videoRoutes } from './video.ts';
 import { watchStateRoutes } from './watch-state.ts';
 import { watchedRoutes } from './watched.ts';
 import { ratingsRoutes } from './ratings.ts';
@@ -113,21 +102,19 @@ pg.types.setTypeParser(pg.types.builtins.DATE, (v) => v);
 pg.types.setTypeParser(pg.types.builtins.JSONB, (v) => openFields(JSON.parse(v)));
 
 /** `aggregator`: base URL of MUSE's shared cloud cache, asked before TMDB, OMDb and image hosts. */
-/** Less free space than this where converted video is written and health says the disk is low (2 GiB: a few minutes of 4K). */
+/** Less free space than this for temporary files and health says the disk is low (2 GiB). */
 const LOW_DISK_BYTES = 2 * 2 ** 30;
 type DiskState = 'ok' | 'low' | 'unknown';
 let disk: { at: number; state: DiskState } = { at: 0, state: 'unknown' };
 let readingDisk: Promise<DiskState> | undefined;
 /**
- * Free space where converted video is written (the first place a full disk stops playback), for the public health
+ * Free space where temporary files are written (backups, artwork and optimized copies use it), for the public health
  * answer: read at most twice a minute and one read at a time, and never waited on for more than two seconds, so a
  * folder on a network share that has stopped answering cannot hold the health check or pile up waiting reads.
  */
 function diskState(): Promise<DiskState> {
   if (Date.now() - disk.at < 30_000) return Promise.resolve(disk.state);
-  readingDisk ??= statfs(transcodeRoot())
-    // Not made yet (nothing has been converted since the start): the disk it will be made on.
-    .catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? statfs(tmpdir()) : Promise.reject(e)))
+  readingDisk ??= statfs(tmpdir())
     .then((s): DiskState => (s.bavail * s.bsize < LOW_DISK_BYTES ? 'low' : 'ok'), (): DiskState => 'unknown')
     .then((state) => {
       disk = { at: Date.now(), state };
@@ -314,18 +301,11 @@ export function buildApp({
   // A failure is not kept: the next request tries again.
   const cert = () => (ownCert ??= (givenCert ? Promise.resolve(givenCert) : serverCert(db)).catch((err) => { ownCert = undefined; throw err; }));
   serverCertRoutes(app, { cert });
-  deviceSignInRoutes(app, { db, cert });
-  clientApiRoutes(app, { db });
   remoteAccessRoutes(app, { remote: remote ?? remoteAccess(db) });
-  playbackPreferenceRoutes(app, { db });
   localTlsRoutes(app, { db, tls: localTls });
   libraryRoutes(app, { db });
   migrationRoutes(app, { db, fetch: fetchImpl });
   streamRoutes(app, { db });
-  const transcoder = transcodeRoutes(app, { db });
-  playbackRoutes(app, { db, transcoder });
-  downloadRoutes(app, { db, transcoder });
-  clientEventRoutes(app, { db, onKeepAlive: (user, deviceId) => sweepDownloads(db, user, deviceId) });
   coreRoutes(app, { db, tmdb, agg, hasDirectTmdbKey: canDirectTmdb, fetch: fetchImpl });
   mediaServerRoutes(app, { db, fetch: fetchImpl });
   playsRoutes(app, { db, fetch: fetchImpl });
@@ -352,10 +332,6 @@ export function buildApp({
   });
   watchedRoutes(app, { db, fetch: fetchImpl });
   watchStateRoutes(app, { db });
-  videoRoutes(app, { db });
-  trickplayRoutes(app, { db });
-  markerRoutes(app, { db });
-  videoSubtitleRoutes(app, { db });
   ratingsRoutes(app, { db, fetch: fetchImpl });
   musicRoutes(app, { db, fetch: musicFetch, agg });
   musicDiscoverRoutes(app, { db, fetch: musicFetch, agg });

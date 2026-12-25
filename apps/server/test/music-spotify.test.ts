@@ -161,7 +161,7 @@ test('Spotify parsers: CSV, Privacy Export JSON, ZIP archive & redirect URI loop
   assert.equal(snap.streamingHistory.length, 1, 'short <15s skips must be filtered out');
 });
 
-test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempotent re-sync, file ZIP upload & likes acquire-missing', { skip: !url && 'DATABASE_URL not set' }, async () => {
+test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempotent re-sync, file ZIP upload', { skip: !url && 'DATABASE_URL not set' }, async () => {
   const schema = `test_spotify_${process.pid}_${Date.now()}`;
   const adminPool = new pg.Pool({ connectionString: url });
   await adminPool.query(`create schema ${schema}`);
@@ -530,12 +530,7 @@ test('Spotify Importer end-to-end: OAuth PKCE, local+ISRC+MB matching, idempoten
     const { rows: afterPl } = await db.query(`select id from music_playlist_track where playlist_id = $1`, [pls[0]!.id]);
     assert.equal(afterPl.length, 1);
 
-    // 6. Test POST /api/music/likes/acquire-missing queues Instant Crush (unowned liked track with MBID)
-    const acqLiked = await app.inject({ method: 'POST', url: '/api/music/likes/acquire-missing', headers: alice, payload: {} });
-    assert.equal(acqLiked.statusCode, 200);
-    assert.equal(acqLiked.json().queued, 1);
-
-    // 7. Zero-API File Upload: dryRun preview + ZIP import with streaming history
+    // 6. Zero-API File Upload: dryRun preview + ZIP import with streaming history
     const zipBuf = makeZip([
       {
         name: 'YourLibrary.json',

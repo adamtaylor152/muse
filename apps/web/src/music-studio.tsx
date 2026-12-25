@@ -956,38 +956,16 @@ function OfflineDownloadsView() {
 }
 
 function LikedSongsView() {
-  const me = useMe();
-  const canAcquire = canDo(me, 'admin') || canDo(me, 'request');
   const cur = useMusicPreview();
   const { data, error, reload } = useApi<{ items: MusicLikeItem[]; total: number }>('/music/likes?kind=track', ['activity']);
   const [filter, setFilter] = useState('');
-  const [acquiring, setAcquiring] = useState(false);
   const all = data?.items ?? [];
-  const missingCount = useMemo(() => all.filter((x) => !x.fileId && (x.mbid || x.albumMbid)).length, [all]);
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return all;
     return all.filter((x) => `${x.title} ${x.artistName ?? ''} ${x.albumTitle ?? ''}`.toLowerCase().includes(q));
   }, [all, filter]);
   const queue = useMemo(() => filtered.map(likeToPlayable), [filtered]);
-
-  async function acquireMissingLiked() {
-    setAcquiring(true);
-    try {
-      const res = await api<{ queued: number; requested: number; skipped: number; errors?: string[] }>('/music/likes/acquire-missing', { method: 'POST', json: {} });
-      const parts: string[] = [];
-      if (res.queued) parts.push(`${res.queued} queued`);
-      if (res.requested) parts.push(`${res.requested} requested`);
-      if (res.skipped) parts.push(`${res.skipped} skipped`);
-      if (res.errors?.length) parts.push(`${res.errors.length} failed (${res.errors[0]})`);
-      toast(parts.length ? `Liked Songs: ${parts.join(', ')}` : 'No new missing liked songs to acquire');
-      reload();
-    } catch (err) {
-      toast((err as Error).message || 'Could not acquire missing liked songs');
-    } finally {
-      setAcquiring(false);
-    }
-  }
 
   return (
     <div className="studio-section">
@@ -1006,11 +984,6 @@ function LikedSongsView() {
               ⇄ Shuffle
             </button>
             <OfflinePinButton kind="liked" bundleKey="liked" disabled={!all.some((x) => Boolean(x.fileId))} />
-            {canAcquire && missingCount > 0 && (
-              <button type="button" className="pill pill-glass pill-sm" disabled={acquiring} onClick={() => void acquireMissingLiked()}>
-                {acquiring ? 'Acquiring…' : `↓ Acquire missing (${missingCount})`}
-              </button>
-            )}
           </div>
         </div>
       </div>
@@ -1126,16 +1099,12 @@ function LikedSongsView() {
 }
 
 function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: string; onDeleted: () => void; onChanged: () => void }) {
-  const me = useMe();
   const cur = useMusicPreview();
   const likes = useMusicLikes();
-  const canAcquire = canDo(me, 'admin') || canDo(me, 'request');
   const { data: rawPl, error, reload } = useApi<PlaylistDetail>(`/music/playlists/${encodeURIComponent(playlistId)}`, ['activity']);
   const pl = rawPl && rawPl.id === playlistId ? rawPl : null;
-  const [acquiring, setAcquiring] = useState(false);
 
   const queue = useMemo(() => (pl?.tracks ?? []).map(plTrackToPlayable), [pl?.tracks]);
-  const missingCount = useMemo(() => (pl?.tracks ?? []).filter((t) => !t.fileId && (t.mbid || t.albumMbid)).length, [pl?.tracks]);
 
   if (error) {
     return (
@@ -1168,25 +1137,6 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
       onChanged();
     } catch (e) {
       toast((e as Error).message);
-    }
-  };
-
-  const acquireMissing = async () => {
-    setAcquiring(true);
-    try {
-      const r = await api<{ totalMissing: number; queued: number; requested?: number; skipped: number; errors: string[] }>(
-        `/music/playlists/${pl.id}/acquire-missing`,
-        { method: 'POST' },
-      );
-      const parts: string[] = [];
-      if (r.queued > 0) parts.push(`Queued ${r.queued} ${r.queued === 1 ? 'track' : 'tracks'} for download`);
-      if (r.requested && r.requested > 0) parts.push(`Submitted ${r.requested} ${r.requested === 1 ? 'request' : 'requests'} for approval`);
-      if (r.errors.length > 0) parts.push(`${r.errors.length} failed (${r.errors[0]})`);
-      toast(parts.length ? `${parts.join(' · ')}.` : 'No acquirable tracks with MusicBrainz IDs found.');
-    } catch (e) {
-      toast((e as Error).message);
-    } finally {
-      setAcquiring(false);
     }
   };
 
@@ -1273,11 +1223,6 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
               bundleKey={`playlist:${pl.id}`}
               disabled={!pl.tracks.some((t) => Boolean(t.fileId))}
             />
-            {canAcquire && missingCount > 0 && (
-              <button type="button" className="pill pill-white pill-sm" disabled={acquiring} onClick={() => void acquireMissing()}>
-                {acquiring ? 'Acquiring…' : `+ Acquire missing (${missingCount})`}
-              </button>
-            )}
             {pl.canEdit && (
               <>
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => void togglePin()}>

@@ -1,5 +1,5 @@
 // Library side of a title: monitoring, episodes, manual release search, files and renames. Plus artist pages.
-import { PlayInfo, playedFile, playClock, tracksText, versionText, type FileStreams } from './play-info.tsx';
+import { clock, playedFile, tracksText, versionText, type FileStreams } from './file-info.ts';
 import { Icon, localDay } from './ui.tsx';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
@@ -241,8 +241,6 @@ export function WorkPage() {
           <h1 className="page-title">{e.title}</h1>
           <p className="muted">{[e.kind === 'track' ? 'Song' : e.kind === 'album' ? 'Album' : e.type === 'tv' ? 'TV show' : 'Movie', e.artistName, e.year, e.contentRating, e.rating ? `★ ${e.rating.toFixed(1)}` : null].filter(Boolean).join(' · ')}</p>
           <Watchers workId={id} movie={e.type === 'movie' && e.kind !== 'album' && e.kind !== 'track'} rate />
-          <PlainPlay workId={id} />
-          {(e.kind === 'movie' || e.kind === 'series') && <PlayInfo key={id} workId={id} />}
           {canDo(me, 'admin') && (e.kind === 'movie' || e.kind === 'series') && (
             <div className="work-identify">
               <p className="muted">No catalogue match yet, so this title has no artwork or details. Pick the match and Muse 360 fetches them.</p>
@@ -254,13 +252,6 @@ export function WorkPage() {
       <WorkPanel workId={id} standalone />
     </article>
   );
-}
-
-/** Play for a title no catalogue could name: the file is there, so it plays all the same. */
-function PlainPlay({ workId }: { workId: string }) {
-  const { data: play } = useApi<{ kind: string }[]>(`/works/${workId}/play`);
-  if (!play?.some((l) => l.kind === 'muse')) return null;
-  return <p><Link className="pill pill-white" to="/play/$id" params={{ id: workId }}><Icon.play /> Play</Link></p>;
 }
 
 /** Everything about a title that only the library knows. */
@@ -280,7 +271,7 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
   // For everyone, not only admins: what each episode's file is and where this person left it.
   const { data: fileTracks } = useApi<FileStreams[]>(me && data?.entry.type === 'tv' ? `/works/${workId}/streams` : null);
   const { data: state } = useApi<{ units: { unitId: string; watched: boolean; positionMs: number }[] }>(me && data?.entry.type === 'tv' ? `/works/${workId}/watch-state` : null, ['watched', 'activity']);
-  // What an episode row says of its file: the one Play starts, in a few words. Nothing until the file has been read.
+  // What an episode row says of its file: the largest, in a few words. Nothing until the file has been read.
   const tracksOf = (unitId: string) => {
     const streams = playedFile(fileTracks, unitId)?.streams;
     return streams && [versionText(streams), tracksText(streams)].filter(Boolean).join('. ');
@@ -464,17 +455,14 @@ export function WorkPanel({ workId, standalone = false, between, season }: { wor
                       <li key={ep.id} id={`episode-${ep.number}`} className={ep.status === 'orphaned' ? 'orphaned' : ''} {...(admin && unmatched.length ? drop(ep.id) : {})}>
                         {(() => {
                           const still = ep.still ? <img className="ep-still" src={tmdbImg('w300', ep.still)} alt="" loading="lazy" /> : <span className="ep-still ep-still-none" aria-hidden="true">{ep.number}</span>;
-                          // An episode Muse has a file for plays from its picture (for everyone: only admins are sent the file list).
-                          return ep.hasFile
-                            ? <Link className="ep-play" to="/play/$id/$unit" params={{ id: workId, unit: ep.id }} aria-label={`Play episode ${ep.number}${ep.title ? `: ${ep.title}` : ''}`}>{still}<span className="ep-play-mark" aria-hidden="true"><Icon.play /></span></Link>
-                            : still;
+                          return still;
                         })()}
                         <div className="ep-main">
                           <span className="ep-title"><span className="ep-num">{ep.number}{e.ordering === 'absolute' && ep.numbering?.absolute ? <small className="muted" title="Absolute number"> #{ep.numbering.absolute}</small> : e.ordering === 'dvd' && ep.numbering?.dvd ? <small className="muted" title="DVD order"> DVD {ep.numbering.dvd.season}×{ep.numbering.dvd.episode}</small> : null}</span> {ep.title ?? `Episode ${ep.number}`}{ep.status === 'orphaned' && <small className="muted"> (removed upstream)</small>}</span>
                           <small className="muted">{[ep.airDate ? new Date(`${ep.airDate.slice(0, 10)}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'No date', ep.runtime && `${ep.runtime} min`].filter(Boolean).join(' · ')}</small>
                           {ep.overview && <p className="ep-overview">{ep.overview}</p>}
                           {ep.hasFile && tracksOf(ep.id) && <small className="muted ep-tracks">{tracksOf(ep.id)}</small>}
-                          {ep.hasFile && leftAt(ep.id) != null && <Link className="link-btn small" to="/play/$id/$unit" params={{ id: workId, unit: ep.id }}>Resume from {playClock(leftAt(ep.id)!)}</Link>}
+                          {ep.hasFile && leftAt(ep.id) != null && <small className="muted">Stopped at {clock(leftAt(ep.id)!)}</small>}
                           {me && <button className="link-btn small" aria-pressed={mine.has(ep.id)} onClick={() => mark({ watched: !mine.has(ep.id), unitId: ep.id })}>{mine.has(ep.id) ? 'Watched ✓' : 'Mark watched'}</button>}
                           {ep.hasFile && <AddToButton workId={workId} unitId={ep.id} small />}
                           {admin && fileOf.get(ep.id)?.path && moveButton(fileOf.get(ep.id)!, true)}

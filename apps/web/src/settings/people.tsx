@@ -366,8 +366,7 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
             { name: 'accessDays', label: 'Plex access ends after', type: 'number', unit: 'days', zero: 'Never', hint: 'Leave empty to keep sharing; otherwise Plex is unshared when the time is up.' },
             { name: 'send', label: 'Email the link to them', type: 'checkbox', hint: 'Uses the email channel under Notifications.' },
             ...((libraries?.length ?? 0) > 1 ? libraries!.map((l, i) => ({ name: `lib:${l.id}`, label: l.name, type: 'checkbox' as const, ...(i === 0 ? { group: 'Libraries they can see', hint: 'Leave all off and they see every library.' } : {}) })) : []),
-            { name: 'maxStreams', label: 'Streams at once', type: 'number', zero: 'No limit', group: 'Playback' },
-            { name: 'homeOnly', label: 'Only play at home', type: 'checkbox', hint: 'They can’t play from outside your home network.' },
+            { name: 'homeOnly', label: 'Only play music at home', type: 'checkbox', hint: 'They can’t play from outside your home network.', group: 'Listening' },
             ...(sharing?.libraries.map((l, i) => ({ name: `plex:${l.key}`, label: `Share ${l.title} on Plex`, type: 'checkbox' as const, ...(i === 0 ? { group: `Share libraries on ${sharing.server}`, hint: `${sharing.server} is shared with them now; Plex emails them to accept.` } : {}) })) ?? []),
           ]}
             onSubmit={async (v) => {
@@ -375,8 +374,7 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
               const plexLibraries = Object.keys(v).filter((k) => k.startsWith('plex:') && v[k] === 'true').map((k) => k.slice(5));
               const accessDays = Number(v.accessDays) || 0;
               const libraryIds = Object.keys(v).filter((k) => k.startsWith('lib:') && v[k] === 'true').map((k) => k.slice(4));
-              const maxStreams = Math.floor(Number(v.maxStreams)) || 0;
-              const playback = { ...(maxStreams > 0 ? { maxStreams } : {}), ...(v.homeOnly === 'true' ? { remote: false } : {}) };
+              const playback = v.homeOnly === 'true' ? { remote: false } : {};
               const r = await api<{ token?: string }>('/invites', { json: { ...clean({ note: v.note, email: v.email }), days: Number(v.days), ...(accessDays > 0 ? { accessDays } : {}), ...(libraryIds.length ? { libraryIds } : {}), ...(Object.keys(playback).length ? { playback } : {}), ...(send ? { send, baseUrl: `${location.origin}${location.pathname}` } : {}), ...(plexLibraries.length ? { plexLibraries } : {}) } });
               if (plexLibraries.length) onDone();
               if (r.token) setLink(`${location.origin}${location.pathname}#/invite/${r.token}`);
@@ -392,7 +390,7 @@ function Invites({ sharing, onDone }: { sharing?: Extract<Sharing, { available: 
             <li key={i.id} className="row">
               <div className="row-main">
                 <span className="row-title">{i.note || i.email || 'Invite link'}</span>
-                <small className="muted">{[i.email, i.accessDays ? `${i.accessDays}-day Plex access` : null, i.libraryIds?.length ? `${i.libraryIds.length} ${i.libraryIds.length === 1 ? 'library' : 'libraries'}` : null, i.playback?.maxStreams ? `${i.playback.maxStreams} at once` : null, i.playback?.remote === false ? 'At home only' : null, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(' · ')}</small>
+                <small className="muted">{[i.email, i.accessDays ? `${i.accessDays}-day Plex access` : null, i.libraryIds?.length ? `${i.libraryIds.length} ${i.libraryIds.length === 1 ? 'library' : 'libraries'}` : null, i.playback?.remote === false ? 'At home only' : null, `Expires ${new Date(i.expiresAt).toLocaleDateString()}`].filter(Boolean).join(' · ')}</small>
               </div>
               <div className="row-actions">
                 <button type="button" className="pill pill-glass pill-sm pill-danger" onClick={() => del(`/invites/${i.id}`, 'this invite', reload)}>Cancel invite</button>

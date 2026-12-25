@@ -5,7 +5,7 @@ import type pg from 'pg';
 import { buildApp } from '../src/app.ts';
 import { hashPassword } from '../src/auth.ts';
 import { refreshPlays } from '../src/plays.ts';
-import { recordProgress, unmarkPeerGone } from '../src/watch-state.ts';
+import { unmarkPeerGone } from '../src/watch-state.ts';
 import { skip, testDb, url } from './db.ts';
 
 let db: pg.Pool;
@@ -53,7 +53,6 @@ const mark = (who: string, workId: string, body: object) => app.inject({ method:
 const state = async (who: string, workId: string) => (await app.inject({ url: `/api/works/${workId}/watch-state`, headers: as(who) })).json();
 const resume = async (who: string) => ((await app.inject({ url: '/api/me/continue', headers: as(who) })).json() as Record<string, unknown>[])
   .map((c) => [c.workId, c.kind, c.unitId, c.episode, c.positionMs]);
-const session = (who: string, path: string, payload?: object) => app.inject({ method: 'POST', url: `/api/playback/sessions${path}`, headers: as(who), ...(payload ? { payload } : {}) });
 
 test('with no Plex or Jellyfin anywhere, a person marks watched and unwatched, and it shows in rings and history', { skip }, async () => {
   assert.equal((await db.query(`select count(*)::int as n from media_server`)).rows[0].n, 0);
@@ -87,38 +86,6 @@ test('with no Plex or Jellyfin anywhere, a person marks watched and unwatched, a
   assert.equal((await mark('ben', adult.id, { watched: true })).statusCode, 404, 'above their rating cap');
   await db.query(`update app_user set rating_cap = null where id = $1`, [users.ben!.id]);
   assert.equal((await app.inject({ url: `/api/works/${film}/watch-state` })).statusCode, 401);
-});
-
-test('playing through Muse keeps the resume point, marks watched near the end, and offers the next episode', { skip }, async () => {
-  const s = (await session('ben', '', { fileId: filmFile })).json();
-  await session('ben', `/${s.id}/progress`, { positionMs: 200_000 });
-  assert.deepEqual([(await state('ben', film)).positionMs, (await state('ben', film)).durationMs, (await state('ben', film)).watched], [200_000, 600_000, false]);
-  await session('ben', `/${s.id}/heartbeat`);
-  await session('ben', `/${s.id}/stop`, { positionMs: 250_000 });
-  assert.deepEqual(await resume('ben'), [[film, 'resume', null, null, 250_000]], 'resume where they stopped, before any history refresh');
-
-  // Back later, to the end: watched, nothing to resume, and the peers are told once.
-  const again = (await session('ben', '', { fileId: filmFile, positionMs: 250_000 })).json();
-  await session('ben', `/${again.id}/progress`, { positionMs: 560_000 });
-  await session('ben', `/${again.id}/stop`, { positionMs: 590_000 });
-  const done = await state('ben', film);
-  assert.deepEqual([done.watched, done.positionMs, typeof done.watchedAt], [true, 0, 'string']);
-  assert.deepEqual(await resume('ben'), []);
-  assert.equal((await db.query(`select count(*)::int as n from job where kind = 'push-watched' and payload->>'userId' = $1`, [users.ben!.id])).rows[0].n, 1);
-
-  // An episode, finished: the next one is up. Then that one, partway: resume it.
-  const e1 = (await session('ben', '', { fileId: epFiles[0] })).json();
-  await session('ben', `/${e1.id}/stop`, { positionMs: 1_750_000 });
-  assert.deepEqual(await resume('ben'), [[show, 'next', eps[1], 2, null]]);
-  const e2 = (await session('ben', '', { fileId: epFiles[1] })).json();
-  await session('ben', `/${e2.id}/stop`, { positionMs: 700_000 });
-  assert.deepEqual(await resume('ben'), [[show, 'resume', eps[1], 2, 700_000]]);
-
-  // Marking unwatched clears the resume point too, and stays unwatched though the plays are in history.
-  await refreshPlays(db);
-  await mark('ben', film, { watched: false });
-  await refreshPlays(db);
-  assert.equal((await state('ben', film)).watched, false);
 });
 
 test('Plex is a sync peer: plays there come into the native state, newer state here wins, and a mark Plex took back goes', { skip }, async () => {
@@ -184,9 +151,7 @@ test('a finished play that arrives late, or whose title is only matched later, s
     .filter((w) => w.userId === lee.id && w.unitId === eps[1]).map((w) => w.finished);
 
   // Ten minutes into episode 2 in Muse, now. Then Plex reports a finished play of it from an hour ago.
-  const s = (await session('lee', '', { fileId: epFiles[1] })).json();
-  await session('lee', `/${s.id}/progress`, { positionMs: 600_000 });
-  await session('lee', `/${s.id}/stop`);
+  await db.query(`insert into watch_state (user_id, work_id, unit_id, position_ms, duration_ms) values ($1, $2, $3, 600000, 1800000)`, [users.lee!.id, show, eps[1]]);
   assert.deepEqual([(await second()).watched, (await second()).positionMs], [false, 600_000]);
   await plexPlay('e2', 'episode', '1 hour');
   await refreshPlays(db);
@@ -216,51 +181,40 @@ test('a finished play that arrives late, or whose title is only matched later, s
   assert.equal((await db.query(`select count(*)::int as n from watch_state_refold`)).rows[0].n, 0, 'read twice, then done');
 });
 
-test('the household sets where watched, resume and Continue watching draw their lines', { skip }, async () => {
+test('the household sets where resume and Continue watching draw their lines', { skip }, async () => {
   const { rows: [boss] } = await db.query<{ id: string }>(`insert into app_user (username, password_hash, roles) values ('boss', $1, '{admin}') returning id`, [await hashPassword('a password')]);
   const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'boss', password: 'a password' } });
   users.boss = { id: boss!.id, headers: { cookie: String(login.headers['set-cookie']).split(';')[0]! } };
   const set = (who: string, payload: object) => app.inject({ method: 'PUT', url: '/api/settings/watching', headers: as(who), payload });
   const mine = async (workId: string) => (await resume('boss')).filter((r) => r[0] === workId).map((r) => [r[1], r[4]]);
-  const play = (workId: string, positionMs: number) => recordProgress(db, { userId: boss!.id, workId, unitId: null, positionMs, durationMs: 600_000 });
+  const stoppedAt = (workId: string, positionMs: number) => db.query(`insert into watch_state (user_id, work_id, position_ms, duration_ms) values ($1, $2, $3, 600000)`, [boss!.id, workId, positionMs]);
   const movie = async (title: string) => (await db.query<{ id: string }>(`insert into work (kind, title) values ('movie', $1) returning id`, [title])).rows[0]!.id;
 
   // As it always was until someone changes it; only an admin sees or changes it, and only within sensible limits.
-  assert.deepEqual((await app.inject({ url: '/api/settings/watching', headers: as('boss') })).json(), { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 60 });
+  assert.deepEqual((await app.inject({ url: '/api/settings/watching', headers: as('boss') })).json(), { resumeAfterSeconds: 60, continueDays: 60 });
   assert.equal((await app.inject({ url: '/api/settings/watching', headers: as('ana') })).statusCode, 403);
   assert.equal((await set('ana', { continueDays: 7 })).statusCode, 403);
-  assert.equal((await set('boss', { watchedPercent: 20 })).statusCode, 400);
   assert.equal((await set('boss', { continueDays: 0 })).statusCode, 400);
 
   // Resume: 45 seconds in is not worth resuming at the usual minute, and is at half a minute.
   const sintel = await movie('Sintel');
-  assert.equal(await play(sintel, 45_000), false);
+  await stoppedAt(sintel, 45_000);
   assert.deepEqual(await mine(sintel), []);
-  assert.deepEqual((await set('boss', { resumeAfterSeconds: 30 })).json(), { watchedPercent: 90, resumeAfterSeconds: 30, continueDays: 60 });
+  assert.deepEqual((await set('boss', { resumeAfterSeconds: 30 })).json(), { resumeAfterSeconds: 30, continueDays: 60 });
   assert.deepEqual(await mine(sintel), [['resume', 45_000]]);
-
-  // Watched: 80% through is not watched at the usual 90%, and is at 75%.
-  assert.equal(await play(sintel, 480_000), false);
-  assert.equal((await state('boss', sintel)).watched, false);
-  assert.equal((await set('boss', { watchedPercent: 75 })).statusCode, 200);
-  assert.equal(await play(sintel, 480_000), true);
-  assert.equal((await state('boss', sintel)).watched, true);
 
   // Continue watching: something stopped ten days ago is there with the usual 60 days, and gone with a week.
   const spring = await movie('Spring');
-  await play(spring, 120_000);
+  await stoppedAt(spring, 120_000);
   await db.query(`update watch_state set updated_at = now() - interval '10 days' where user_id = $1 and work_id = $2`, [boss!.id, spring]);
   assert.deepEqual(await mine(spring), [['resume', 120_000]]);
   assert.equal((await set('boss', { continueDays: 7 })).statusCode, 200);
   assert.deepEqual(await mine(spring), []);
   // A saved value that is not a whole number in range (a restored or hand-edited row) falls back to its default, line by line.
-  assert.equal((await set('boss', { watchedPercent: 100 })).statusCode, 400);
   assert.equal((await set('boss', { continueDays: 7.5 })).statusCode, 400);
-  assert.deepEqual((await set('boss', { other: 1 })).json(), { watchedPercent: 75, resumeAfterSeconds: 30, continueDays: 7 }, 'a key that is not one of the three is dropped');
-  await db.query(`update setting set value = $1 where key = 'watching'`, [JSON.stringify({ watchedPercent: null, resumeAfterSeconds: 'soon', continueDays: 30 })]);
-  assert.deepEqual((await app.inject({ url: '/api/settings/watching', headers: as('boss') })).json(), { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 30 });
-  const cosmos = await movie('Cosmos Laundromat');
-  assert.equal(await play(cosmos, 60_000), false, 'a broken watched line does not mark everything watched');
+  assert.deepEqual((await set('boss', { other: 1 })).json(), { resumeAfterSeconds: 30, continueDays: 7 }, 'a key that is not one of the two is dropped');
+  await db.query(`update setting set value = $1 where key = 'watching'`, [JSON.stringify({ resumeAfterSeconds: 'soon', continueDays: 30 })]);
+  assert.deepEqual((await app.inject({ url: '/api/settings/watching', headers: as('boss') })).json(), { resumeAfterSeconds: 60, continueDays: 30 });
   // Back to the usual lines.
-  assert.equal((await set('boss', { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 60 })).statusCode, 200);
+  assert.equal((await set('boss', { resumeAfterSeconds: 60, continueDays: 60 })).statusCode, 200);
 });

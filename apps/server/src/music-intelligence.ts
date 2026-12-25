@@ -1,6 +1,6 @@
 // Milestone 5 — "Own Your Algorithm":
 // Infinite Autoplay & Entity Radio, Guest DJs (Stretch, Deep Cuts, Time Machine, Twofer, Contiguous),
-// Smart Shuffle with ListenBrainz/Aggregator Discovery Injections + 1-click Acquire metadata,
+// Smart Shuffle with ListenBrainz/Aggregator Discovery Injections,
 // 2-Tier Sonic Intelligence (built-in acoustic vectors + optional CLAP/AudioMuse-AI sidecar),
 // Sonic Adventures (Track A → Track B acoustic pathfinder), Natural-Language Vibe Search,
 // Expanded Personalized Mixes (Daily Mixes 1-6, On Repeat, Repeat Rewind, Time Capsule, Lossless Showcase),
@@ -467,7 +467,7 @@ function spaceByArtist(tracks: IntelligenceTrack[], limit: number): Intelligence
 
 /**
  * Builds a Smart Shuffle queue balancing liked songs, unplayed/deep cuts, artist spacing,
- * and optional 1-in-5 unowned Discovery Injections ready for 30s preview + 1-click Acquire FLAC.
+ * and optional 1-in-5 unowned Discovery Injections with a 30-second preview.
  */
 export function buildSmartShuffleQueue(
   owned: IntelligenceTrack[],
@@ -531,7 +531,7 @@ export function buildSmartShuffleQueue(
         streamUrl: cand.previewUrl ?? '',
         previewUrl: cand.previewUrl ?? null,
         isDiscoveryInjection: true,
-        reason: cand.reason ?? 'Discovery Injection · Preview & Acquire FLAC',
+        reason: cand.reason ?? 'Not in your library · 30-second preview',
       });
     }
   }

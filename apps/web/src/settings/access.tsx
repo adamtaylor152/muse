@@ -14,11 +14,10 @@ import { squareImage } from './shared.ts';
 export const RATINGS: readonly string[] = ['G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'];
 
 /** A person's playback rules as stored: a rule that is absent allows. */
-export type Playback = { play?: boolean; remote?: boolean; transcode?: boolean; download?: boolean; maxStreams?: number; maxRemoteBitrateKbps?: number; schedule?: { days: number[]; from: string; to: string }[] };
+export type Playback = { play?: boolean; remote?: boolean; transcode?: boolean; download?: boolean; schedule?: { days: number[]; from: string; to: string }[] };
 type Library = { id: string; name: string; kind: string };
 type Limited = { id: string; username: string; roles: string[]; ratingCap: string | null; libraryIds: string[] | null; parentId: string | null; playback: Playback; parental?: Parental };
 
-const QUALITY: [number, string][] = [[20000, '20 Mbps (1080p, high)'], [12000, '12 Mbps'], [8000, '8 Mbps (1080p)'], [4000, '4 Mbps (720p)'], [2000, '2 Mbps']];
 
 type Parental = { allowUnrated?: boolean; blockedTags?: string[]; allowedTags?: string[] };
 type Hours = { days: number[]; from: string; to: string };
@@ -175,15 +174,6 @@ function AccessRows({ who, libraryIds, rules, see, hours, patch }: {
   const choose = (ids: string[] | null) => { setChosen(ids); void patch(ids ? { libraryIds: ids } : { libraryAccess: 'all' }); };
   // A rule is stored only when it forbids or limits; null removes it.
   const allow = (key: 'play' | 'remote' | 'transcode' | 'download') => (on: boolean) => void patch({ playback: { [key]: on ? null : false } });
-  const setStreams = (box: HTMLInputElement) => {
-    const text = box.value.trim();
-    const n = Number(text);
-    const next = text === '' ? undefined : n;
-    box.value = String(rules.maxStreams ?? ''); // shows what is stored; a saved change comes back with the reload
-    if (next === rules.maxStreams) return;
-    if (next !== undefined && !(Number.isInteger(n) && n >= 1 && n <= 10)) return toast('Choose 1 to 10 streams, or leave it empty for no limit.');
-    void patch({ playback: { maxStreams: next ?? null } });
-  };
   return (
     <>
       <h4 className="settings-subhead">What they can see</h4>
@@ -208,27 +198,13 @@ function AccessRows({ who, libraryIds, rules, see, hours, patch }: {
       {librariesError && !libraries && <p className="settings-note">Couldn’t load the libraries, so this can’t be changed right now.</p>}
       {chosen && libraries && !libraries.length && <p className="settings-note">There are no libraries yet. Add one under Libraries.</p>}
 
-      <h4 className="settings-subhead">Playback</h4>
+      <h4 className="settings-subhead">Listening</h4>
       <div className="settings-list">
-        <SettingSwitch label="Play movies, shows and music" checked={rules.play !== false} onChange={allow('play')} />
+        <SettingSwitch label="Play music" checked={rules.play !== false} onChange={allow('play')} />
         <SettingSwitch label="Play away from home" hint="Away is anywhere outside your home network." checked={rules.remote !== false} disabled={rules.play === false} onChange={allow('remote')} />
         {hours}
-        <SettingSwitch label="Convert files their device can’t play" hint="Converting uses this server’s processor. When off, they can only play files as they are." checked={rules.transcode !== false} disabled={rules.play === false} onChange={allow('transcode')} />
-        <SettingSwitch label="Download to play offline" checked={rules.download !== false} disabled={rules.play === false} onChange={allow('download')} />
-        <SettingRow label="Streams at once" hint="Up to 10. Counted across their profiles, with what they are watching on Plex, Jellyfin or Emby."
-          control={(ids) => (
-            <input {...ids} type="number" min={1} max={10} step={1} placeholder="No limit" defaultValue={rules.maxStreams ?? ''} key={rules.maxStreams ?? 'none'}
-              onBlur={(e) => setStreams(e.target)} />
-          )} />
-        <SettingRow label="Best quality away from home" hint={rules.maxRemoteBitrateKbps && rules.transcode === false ? 'With converting off, titles above this can’t be played away from home.' : undefined}
-          control={(ids) => (
-            <select {...ids} value={rules.maxRemoteBitrateKbps ?? ''} disabled={rules.play === false || rules.remote === false}
-              onChange={(e) => void patch({ playback: { maxRemoteBitrateKbps: Number(e.target.value) || null } })}>
-              <option value="">No limit</option>
-              {rules.maxRemoteBitrateKbps && !QUALITY.some(([k]) => k === rules.maxRemoteBitrateKbps) && <option value={rules.maxRemoteBitrateKbps}>{rules.maxRemoteBitrateKbps / 1000} Mbps</option>}
-              {QUALITY.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
-            </select>
-          )} />
+        <SettingSwitch label="Convert songs their device can’t play" hint="Converting uses this server’s processor. When off, they can only play songs as they are." checked={rules.transcode !== false} disabled={rules.play === false} onChange={allow('transcode')} />
+        <SettingSwitch label="Keep music on their device to play offline" checked={rules.download !== false} disabled={rules.play === false} onChange={allow('download')} />
       </div>
     </>
   );
@@ -321,69 +297,6 @@ function DeviceRow({ d, owner, reload }: { d: Device; owner?: string; reload: ()
   );
 }
 
-type Asking = { userCode: string; deviceName: string; platform: string; address: string | null };
-
-/** Sign in a TV or other app by the code it shows: type the code, see which device is asking, then allow it or not. */
-function DeviceSignIn({ reload }: { reload: () => void }) {
-  // A QR code on the TV opens this page with the code already in the address.
-  const fromLink = new URLSearchParams(location.hash.split('?')[1] ?? '').get('code') ?? '';
-  const [code, setCode] = useState(fromLink);
-  const [asking, setAsking] = useState<Asking | null>(null);
-  // The device that is asking takes focus once, when it appears, so it is read out and its two buttons come next.
-  const askingRef = useRef<HTMLDivElement>(null);
-  useEffect(() => { if (asking) askingRef.current?.focus(); }, [!!asking]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [busy, setBusy] = useState(false);
-  const send = async <T,>(what: 'check' | 'approve' | 'refuse', userCode: string) => {
-    setBusy(true);
-    try { return await api<T>(`/devices/sign-in/${what}`, { method: 'POST', json: { userCode } }); }
-    catch (e) { toast((e as Error).message); return undefined; }
-    finally { setBusy(false); }
-  };
-  const check = async (e?: FormEvent) => {
-    e?.preventDefault();
-    const found = await send<Omit<Asking, 'userCode'>>('check', code);
-    if (found) setAsking({ ...found, userCode: code });
-    else if (fromLink) history.replaceState(null, '', '#/settings?s=devices'); // a code that did not work is not tried again on every reload
-  };
-  useEffect(() => { if (fromLink) void check(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const decide = async (what: 'approve' | 'refuse') => {
-    if (!asking) return;
-    const done = await send<{ deviceName: string }>(what, asking.userCode);
-    if (done) toast(what === 'approve' ? `${done.deviceName} is signed in.` : `${done.deviceName} was not signed in.`);
-    setAsking(null);
-    setCode('');
-    if (fromLink) history.replaceState(null, '', '#/settings?s=devices'); // the code is spent: a reload should not look it up again
-    reload();
-  };
-  return (
-    <Panel title="Sign in a TV or app" lede="Open Muse 360 on the device, choose to sign in with a code, then type the code it shows here.">
-      {asking ? (
-        <div className="row device-asking" role="group" aria-label="Device asking to sign in" tabIndex={-1} ref={askingRef}>
-          <div className="row-main">
-            <span className="row-title">{asking.deviceName}<StatusPill tone="info">{asking.userCode.toUpperCase()}</StatusPill></span>
-            <small className="muted">{[PLATFORM[asking.platform] ?? 'App', asking.address && `Asking from ${asking.address}`].filter(Boolean).join(' · ')}</small>
-            <small className="muted">Check that the device in front of you shows this code. It will be signed in as you, on the profile you’re using now, so only continue if you started this yourself.</small>
-          </div>
-          <div className="row-actions">
-            <button type="button" className="pill pill-white pill-sm" disabled={busy} onClick={() => decide('approve')}>Sign it in</button>
-            <button type="button" className="pill pill-glass pill-sm" disabled={busy} onClick={() => decide('refuse')}>Don’t sign in</button>
-          </div>
-        </div>
-      ) : (
-        <form onSubmit={check}>
-          <SettingRow label="Code on the device" hint="Eight letters and numbers. It works for ten minutes."
-            control={(ids) => (
-              <span className="device-code">
-                <input {...ids} value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} placeholder="ABCD-2345" maxLength={16} autoComplete="off" autoCapitalize="characters" spellCheck={false} inputMode="text" />
-                <button className="pill pill-white pill-sm" disabled={busy || code.replace(/[^A-Za-z0-9]/g, '').length < 8}>Find device</button>
-              </span>
-            )} />
-        </form>
-      )}
-    </Panel>
-  );
-}
-
 export function Devices() {
   const me = useMe();
   const admin = !!me && canDo(me, 'admin');
@@ -406,7 +319,6 @@ export function Devices() {
             : data ? <Empty>You’re using a key or an app sign-in that isn’t listed as a device.</Empty> : null}
         {mine.length > 0 && <p className="settings-note">If you don’t recognise one, sign it out and change your password.</p>}
       </Panel>
-      <DeviceSignIn reload={reload} />
       {others.size > 0 && (
         <Panel title={admin ? 'Everyone else' : 'Your profiles'} lede={admin ? 'Devices other people are signed in on.' : 'Devices signed in to the profiles on your account.'}>
           {[...others].map(([userId, list]) => (

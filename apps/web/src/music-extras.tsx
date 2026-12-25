@@ -5594,6 +5594,7 @@ export function MusicPreviewBar() {
               </small>
             </div>
             <div className="player-head-actions">
+              {!cur.isFullTrack && !cur.isLiveRadio && <BuyLink artist={cur.artist} title={cur.title} small />}
               <button
                 type="button"
                 className={`player-btn${liked ? ' is-liked' : ''}`}
@@ -6166,7 +6167,7 @@ type FoldableAlbum = {
   songs: { workId: string; title: string; mbid: string | null; hasFile: boolean }[];
 };
 
-export function FoldSuggestionsBanner() {
+function FoldSuggestionsBanner() {
   const me = useMe();
   const admin = canDo(me, 'admin');
   const { data, reload } = useApi<{ items: FoldableAlbum[] }>('/music/fold-suggestions', ['activity']);
@@ -6206,6 +6207,13 @@ export function FoldSuggestionsBanner() {
       </ul>
     </section>
   );
+}
+
+/** Where to buy a song Muse 360 only has a 30-second preview of: the store page the preview came from. */
+export function BuyLink({ artist, title, small = false }: { artist: string; title: string; small?: boolean }) {
+  const { data } = useApi<{ trackViewUrl?: string | null }>(`/music/preview?artist=${encodeURIComponent(artist)}&title=${encodeURIComponent(title)}`);
+  if (!data?.trackViewUrl?.startsWith('https://')) return null;
+  return <a className={`pill pill-glass ${small ? 'pill-sm' : 'pill-lg'}`} href={data.trackViewUrl} target="_blank" rel="noreferrer" aria-label={`Buy ${title} from Apple`}>Buy from Apple</a>;
 }
 
 export function CompleteAlbumBanner({ albumMbid, albumTitle, songCount, onDone }: {
@@ -6839,6 +6847,7 @@ export function MusicHealthTab() {
 
   return (
     <div style={{ display: 'grid', gap: '1.5rem' }}>
+      <FoldSuggestionsBanner />
       {analysisCard}
       {admin && <MusicTagSurgeryPanel />}
       <div className="stat-strip">

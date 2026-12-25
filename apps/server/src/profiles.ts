@@ -144,7 +144,7 @@ export function profileRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
       authEvents.emit('session-revoked', old);
       await startSession(db, reply, target.id, req);
     }
-    // Addresses signed for the person left (video.ts) stop working, as when a device is signed out: a TV handed to a
+    // What was signed for the person left stop working, as when a device is signed out: a TV handed to a
     // child's profile must not keep playing by a link made as the account holder. After the hand-over, so nothing
     // still acting as them can sign a new one. Their other devices ask for a new address on the next 403.
     await db.query(`update app_user set links_reset_at = now() where id = $1`, [me.id]);

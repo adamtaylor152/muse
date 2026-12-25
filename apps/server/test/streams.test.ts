@@ -233,7 +233,8 @@ test('real ffprobe: tracks and keyframes of a generated clip', { skip: skip || (
     '-g', '12', '-c:v', 'mpeg4', '-c:a', 'ac3', '-metadata:s:a:0', 'language=eng', clip]);
   const { rows: [w] } = await db.query(`insert into work (kind, title) values ('movie', 'Test card') returning id`);
   await db.query(`insert into file (work_id, path, size) values ($1, $2, 1)`, [w.id, clip]);
-  const res = await sweepFileStreams(db);
+  process.env.MUSE_KEYFRAME_INDEX = 'on'; // off unless asked for
+  const res = await sweepFileStreams(db).finally(() => { delete process.env.MUSE_KEYFRAME_INDEX; });
   assert.deepEqual([res.probed, res.keyframed, res.remaining], [1, 1, 0]);
   const got = await state(clip);
   const { rows } = await db.query(`select kind, codec, language, width, channels from file_stream where file_id = $1 order by idx`, [got.id]);

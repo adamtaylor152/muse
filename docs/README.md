@@ -1,18 +1,18 @@
 # Muse 360 documentation
 
-Muse 360 is a media server and library manager for films, shows and music. It plays your own files, converts them for the device that asks, and keeps the library organised. It runs on its own, or alongside Plex and Jellyfin.
+Muse 360 is a library manager for films, shows and music. It keeps the collection you own organised, shows where anything else can be watched, and works beside Plex, Jellyfin and Emby, which do the playing.
 
 ## Using Muse 360
 
 | Guide | What it covers |
 | :--- | :--- |
 | [Quick start](../README.md#quick-start-docker-compose) | Installing with Docker Compose or on Unraid. |
-| [Getting started](GETTING_STARTED.md) | First run with folders of files, playing something, remote access, people and profiles. |
+| [Getting started](GETTING_STARTED.md) | First run with folders of files, connecting a media server, remote access, people and profiles. |
 | [Looking after your library](LIBRARY.md) | Libraries and their options, scanning, putting a title right, collections, playlists, your Home, and moving in from another server. |
 | [Settings, page by page](SETTINGS.md) | What every Settings page and the Dashboard are for. |
 | [Integrations](INTEGRATIONS.md) | Every service Muse 360 can talk to: media servers, metadata providers, sign-in, notifications, smart home, and optional download software. |
 | [Running it day to day](OPERATIONS.md) | Health checks, backing up and restoring, upgrading, and reading the logs. |
-| [ffmpeg, codecs and hardware transcoding](FFMPEG.md) | What Muse 360's ffmpeg build contains, its licences, and how to give a container a graphics chip. |
+| [ffmpeg](FFMPEG.md) | What Muse 360's ffmpeg build contains and its licences. |
 | [How the server protects itself](SECURITY.md) | Who can reach what, and what is knowingly left open. |
 | [What is new](../CHANGELOG.md) | Changes in each release. |
 | [Ready for 1.0?](READINESS.md) | What is proven, what is not, and what it waits on. |
@@ -21,7 +21,7 @@ Muse 360 is a media server and library manager for films, shows and music. It pl
 
 | Reference | What it covers |
 | :--- | :--- |
-| [API reference](API.md) | Every route, including the client API (`/api/v1`) that apps use to browse and play. |
+| [API reference](API.md) | Every route, for scripts and apps. |
 | [Engineering conventions](CONVENTIONS.md) | How the code is written and checked. |
 | [How Muse 360 looks, and why](DESIGN.md) | The design rules every page of the web app follows. |
 | [Running a demo locally](DEMO.md) | A populated preview library for design and UI work. |
