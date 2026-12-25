@@ -1,4 +1,5 @@
 import { IndexerError } from '@muse/acquire';
+import { someoneWatching } from './analysis.ts';
 import { mayCarryOn } from './schedules.ts';
 import { isTmdbNotFoundError, type Tmdb } from '@muse/metadata';
 import { applyChanges, feedSync, rematchWork, tmdbDirectChanges } from './changes.ts';
@@ -510,20 +511,30 @@ export function coreHandlers(
       await mapFileUnits(db, String(workId));
       if (searchAfter) await enqueue(db, 'search-work', { workId: String(workId) }, { dedupeKey: `search-work:${workId}`, priority: 10 });
     },
-    // Scrub previews go after the stream facts they depend on, and only once those are all in.
     'index-streams': async (payload) => {
       if (!(await mayCarryOn(db, 'index-streams', payload)).ok) return;
       const more = await indexStreamsJob(db);
       if (more || !(await ffprobeAvailable())) return more;
       if (await sweepChapters(db)) return { rescheduleAfterMs: 1000 };
-      // Intros and credits before scrub previews: a season takes seconds, a library's previews take days.
-      if (markerDetectionEnabled() && await canDetectMarkers()) {
-        const markers = await sweepMarkers(db);
-        if (markers.remaining && markers.seasons > 0) return { rescheduleAfterMs: 1000 };
-      }
-      if (!trickplayEnabled()) return;
-      const previews = await sweepTrickplay(db);
-      if (previews.remaining && previews.made > 0) return { rescheduleAfterMs: 1000 };
+    },
+    // What takes a video file's whole length to work out (analysis.ts). Within the task's hours, unless the file has just
+    // been added to a library that wants it at once; and between streams, unless an admin started it by hand.
+    'analyze-video': async (payload) => {
+      const added = typeof payload.added === 'number' && payload.added;
+      const inHours = async () => added !== false || (await mayCarryOn(db, 'analyze-video', payload)).ok;
+      const quiet = async () => payload.manual === true || !(await someoneWatching(db));
+      const go = async () => (await inHours()) && (await quiet());
+      if (!(await inHours()) || !(await ffprobeAvailable())) return;
+      if (!(await quiet())) return { rescheduleAfterMs: 5 * 60_000 };
+      // Intros and credits first: a season takes seconds, a library's pictures take days.
+      const markers = markerDetectionEnabled() && await canDetectMarkers() ? await sweepMarkers(db, { added, go }) : undefined;
+      const previews = trickplayEnabled() && !(markers?.remaining && markers.seasons > 0) ? await sweepTrickplay(db, { added, go }) : undefined;
+      const progress = Boolean(markers?.seasons || previews?.made);
+      // A file that came in during a pass for new ones was not on its list: such a pass goes round until it finds nothing.
+      if (!markers?.remaining && !previews?.remaining && !(added !== false && progress)) return;
+      if (!(await inHours())) return;
+      if (!(await quiet())) return { rescheduleAfterMs: 5 * 60_000 };
+      return { rescheduleAfterMs: progress ? 1000 : 5 * 60_000 };
     },
     'reap-playback': async () => { await reapStalePlayback(db); await enforcePlaybackPolicy(db); await throttleForStreams(db, f); },
     'push-watched': async (payload, meta) => pushWatchedJob(db, f, payload, meta),
