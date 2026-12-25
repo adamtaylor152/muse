@@ -1706,6 +1706,9 @@ export function musicConnectRoutes(
       },
     },
   }, async (req, reply) => {
+    // The same playback rules as a speaker's own commands: a Jam moves the speaker it is bound to, as whoever pressed the button.
+    const why = !['pause', 'sync'].includes(req.body.action) && playbackRefusal(req, req.user);
+    if (why) return reply.code(403).send({ error: why, code: 'playback-policy' });
     const code = req.params.code.trim().toUpperCase();
     const uid = req.user?.id ?? 'local';
     const opId = req.body.opId || randomBytes(8).toString('hex');

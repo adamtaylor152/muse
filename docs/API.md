@@ -288,7 +288,7 @@ Muse can be reached from outside the home by a direct connection: it asks the ro
 | GET, DELETE | `/api/music/jam/:code` | Fetch a live Muse Jam room by 6-character code (read-only), or (host/admin) end the Jam session. |
 | POST | `/api/music/jam/:code/join` | Join a live Muse Jam room by 6-character code (serialized per session) and broadcast the updated participant list over SSE. |
 | POST | `/api/music/jam/:code/queue` | `{ op: add\|playNext\|remove\|jump, track?, index? }`: collaboratively update a Muse Jam live queue (serialized per session, max 250 tracks) and broadcast ordered updates over SSE. |
-| POST | `/api/music/jam/:code/control` | `{ action: play\|pause\|next\|prev\|seek\|sync, positionSec?, queueIndex?, playing?, opId? }`: control or sync playback in a Muse Jam room (honoring `allowGuestControl`) and report bound hardware speaker `targetDelivery` status. |
+| POST | `/api/music/jam/:code/control` | `{ action: play\|pause\|next\|prev\|seek\|sync, positionSec?, queueIndex?, playing?, opId? }`: control or sync playback in a Muse Jam room (honoring `allowGuestControl`) and report bound hardware speaker `targetDelivery` status. Everything but `pause` and `sync` is held to the caller's playback rules (403 `playback-policy`). |
 | GET | `/api/music/mixes` | Dynamic Smart Music Auto-Mixes (`forgotten-favorites`, `unplayed-albums`, `new-arrivals`, `lossless-showcase`) built from owned files and listening history. |
 | POST | `/api/music/mixes/:slug/sync` | Admin. Sync a Smart Music Auto-Mix as a playable audio playlist on all connected Plex, Jellyfin, Emby, and Navidrome/Subsonic servers. |
 | POST | `/api/music/mixes/sync-all` | Admin. Sync all configured Smart Mixes to connected media servers immediately. |
@@ -902,7 +902,7 @@ Searches and downloads multi-provider subtitles (`OpenSubtitles`, `Subdl`, `Podn
 | POST | `/api/smart-home/mqtt/publish` | Admin. Immediately publish Home Assistant MQTT Auto-Discovery config payloads and current state for every speaker zone and household sensor. |
 | GET | `/api/smart-home/ha-export` | Admin. Download ready-to-paste Home Assistant `configuration.yaml` REST command & webhook snippets for configured Room Presets. |
 | GET, POST, DELETE | `/api/smart-home/presets`, `/api/smart-home/presets/:id` | List, create, or delete one-tap Room Presets (target speaker/group, volume, playlist/radio/station action, optional quiet-hours guard) with a unique webhook token. |
-| POST | `/api/smart-home/presets/:id/run` | Trigger a Room Preset immediately from the UI or API. |
+| POST | `/api/smart-home/presets/:id/run` | Trigger a Room Preset immediately from the UI or API. Held to the caller's playback rules (403 `playback-policy`); its webhook token is not anybody's, so that is not. |
 | GET, POST | `/api/smart-home/webhook/:token` | Token-authenticated trigger endpoint for Siri Shortcuts, Stream Deck, NFC tags, and Home Assistant automations. |
 
 ### Household Request Rules, Activity Feed, Season Packs, Autopilot & `.ics` Feeds (`movies-tv-power.ts`, `household-notify.ts`)
