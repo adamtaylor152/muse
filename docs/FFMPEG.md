@@ -116,22 +116,11 @@ is linked unless `build.sh` names it.
 - Mesa's VA-API drivers for AMD GPUs are not installed in the image (they pull in LLVM). `h264_vaapi` is compiled
   in, but AMD hardware needs the driver added first.
 
-## Hardware transcoding in Docker
+## Graphics chips in Docker
 
-Hardware transcoding is optional; without it Muse uses the software encoders. None of the snippets below has been
-run on real hardware yet (see the table at the top). Add them to the `app` service in `compose.yaml`.
-
-How Muse uses it: when the server starts it tries a tiny encode with each hardware H.264 encoder the platform could
-have (VideoToolbox on a Mac that runs Muse outside Docker; NVENC, Quick Sync and VA-API on Linux; NVENC and Quick
-Sync on Windows) and keeps the ones that work. A picture that has to be re-encoded then uses the first that works, or the one chosen under
-`PUT /api/settings/transcoder` (`hardware: auto | off | videotoolbox | nvenc | qsv | vaapi`). If the encoder fails
-as a stream starts, that stream is made in software instead and the encoder is left alone until
-`POST /api/settings/transcoder/detect`. If it fails part way through, the stream ends and the player starts a new one
-where it was. VA-API uses `/dev/dri/renderD128`; set `MUSE_VAAPI_DEVICE` for another render
-node. `MUSE_HARDWARE_ENCODERS=off` skips detection altogether. Only VideoToolbox both decodes and encodes on the GPU
-so far; the other three decode in software and encode on the GPU. Of the four, only VideoToolbox has been run (on an
-Apple Silicon Mac); NVENC, Quick Sync and VA-API are written from FFmpeg's documentation and wait for real hardware
-(MUSE-236).
+Muse 360 does not convert video, so it needs no graphics chip and you can skip this section. The encoders are still
+compiled into the image, for your own scripts and hooks that call its `ffmpeg`. None of the snippets below has been
+run on real hardware (see the table at the top). Add them to the `app` service in `compose.yaml`.
 
 ### Intel (VA-API and Quick Sync), AMD (VA-API)
 

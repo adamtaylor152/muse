@@ -1,5 +1,5 @@
 // Test media made here, not taken from anywhere: an image subtitle track (PGS, as on Blu-ray discs), which ffmpeg
-// cannot write itself. Used by the preview seed and by the transcoder's tests.
+// cannot write itself. Used by the preview seed.
 
 /** A white box across the lower middle of a W by H canvas, shown for two seconds in every four, the first time at `from` seconds. */
 export function pgsTrack(seconds: number, W: number, H: number, from = 0): Buffer {

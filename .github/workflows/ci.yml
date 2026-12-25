@@ -31,41 +31,14 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 24, cache: pnpm }
       - run: pnpm install --frozen-lockfile
-      # The video tests make their own short clips (a test pattern and a tone) and read them back.
+      # Some tests make their own short clips (a test pattern and a tone) and read them back.
       - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends ffmpeg libchromaprint-tools
         timeout-minutes: 5
       - run: pnpm typecheck
       - run: pnpm build:server
       - run: pnpm test
-      - run: pnpm exec playwright install --with-deps chromium firefox
-      - run: pnpm e2e --project=chromium --project=firefox
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm e2e
       - uses: actions/upload-artifact@v4
         if: failure()
         with: { name: playwright-traces, path: test-results, retention-days: 7 }
-
-  # The player in WebKit, on a Mac: there it plays video with Apple's own media code, as Safari does. (On Linux it uses
-  # another one, which says nothing about Safari.)
-  safari:
-    runs-on: macos-15
-    timeout-minutes: 25
-    env:
-      DATABASE_URL: postgres://muse:muse@localhost:5432/muse
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      HOMEBREW_NO_INSTALL_CLEANUP: 1
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 24, cache: pnpm }
-      - run: pnpm install --frozen-lockfile
-      - run: brew install postgresql@17 ffmpeg
-      - run: |
-          export PATH="$(brew --prefix postgresql@17)/bin:$PATH"
-          brew services start postgresql@17
-          for i in $(seq 30); do pg_isready -h localhost && break; sleep 1; done
-          psql -h localhost -d postgres -c "create role muse superuser login password 'muse'" -c "create database muse owner muse"
-      - run: pnpm exec playwright install webkit
-      - run: pnpm e2e --project=webkit
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with: { name: playwright-traces-safari, path: test-results, retention-days: 7 }

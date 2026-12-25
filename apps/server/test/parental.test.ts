@@ -126,16 +126,13 @@ test('a child profile is held to another country’s ratings, to tags and to set
     return (r.json() as { title: string }[]).map((t) => t.title).sort();
   };
   const hidden = async (who: { cookie: string }, t: { id: string; fileId: string; title: string }, why: string) => {
-    for (const u of [`/api/works/${t.id}`, `/api/works/${t.id}/streams`, `/api/video/play/${t.id}`, `/api/video/files/${t.fileId}/stream`, `/api/files/${t.fileId}/streams`]) {
+    for (const u of [`/api/works/${t.id}`, `/api/works/${t.id}/streams`, `/api/files/${t.fileId}/streams`]) {
       assert.equal((await call('GET', u, who)).statusCode, 404, `${why}: ${t.title} ${u}`);
     }
-    assert.equal((await call('POST', `/api/video/files/${t.fileId}/stream-url`, who)).statusCode, 404, why);
-    assert.equal((await call('POST', '/api/playback/sessions', who, { fileId: t.fileId })).statusCode, 404, why);
     assert.deepEqual((await call('GET', `/api/library/search?q=${encodeURIComponent(t.title)}`, who)).json(), [], why);
   };
   const shown = async (who: { cookie: string }, t: { id: string; fileId: string }) => {
     assert.equal((await call('GET', `/api/works/${t.id}`, who)).statusCode, 200);
-    assert.deepEqual((await call('GET', `/api/video/files/${t.fileId}/stream`, who)).json(), { error: 'The file is missing on disk' }, 'allowed: it gets as far as the disk');
   };
 
   // ----- a rating limit in a non-US system -----
@@ -224,8 +221,7 @@ test('a child profile is held to another country’s ratings, to tags and to set
   const everyDay = [0, 1, 2, 3, 4, 5, 6];
   assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { schedule: [{ days: everyDay, ...closed }] })).statusCode, 200);
   const refused = async (who: { cookie: string }) => {
-    for (const r of [await call('GET', `/api/video/files/${family.fileId}/stream`, who), await call('POST', `/api/video/files/${family.fileId}/stream-url`, who),
-      await call('POST', '/api/playback/sessions', who, { fileId: family.fileId })]) {
+    for (const r of [await call('GET', `/api/music/stream/${family.fileId}`, who), await call('GET', '/api/music/offline/manifest', who)]) {
       assert.equal(r.statusCode, 403, r.body);
       assert.match(r.json().error, /at this time of day/);
     }
@@ -236,18 +232,6 @@ test('a child profile is held to another country’s ratings, to tags and to set
   assert.equal((await call('GET', '/api/me', kid)).json().playback.schedules.length, 1, 'clients can show the hours');
   assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { schedule: [{ days: everyDay, ...wide }] })).statusCode, 200);
   await shown(kid, family);
-  // Something started inside the hours ends when they do: the next report is refused with why, and the session is over.
-  const playing = (await call('POST', '/api/playback/sessions', kid, { fileId: family.fileId })).json() as { id: string };
-  assert.equal((await call('POST', `/api/playback/sessions/${playing.id}/progress`, kid, { positionMs: 1000 })).statusCode, 200);
-  assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { schedule: [{ days: everyDay, ...closed }] })).statusCode, 200);
-  for (const path of ['progress', 'heartbeat', 'pause']) {
-    const late = await call('POST', `/api/playback/sessions/${playing.id}/${path}`, kid, path === 'progress' ? { positionMs: 2000 } : path === 'pause' ? {} : undefined);
-    assert.deepEqual([late.statusCode, late.json().code], [409, 'session-ended'], late.body);
-    assert.match(late.json().error, /at this time of day/);
-    assert.equal(late.json().session.positionMs, 2000, 'where they got to is kept');
-  }
-  assert.equal((await call('POST', `/api/playback/sessions/${playing.id}/stop`, kid, {})).statusCode, 200, 'stopping is never refused');
-  assert.equal((await call('PATCH', `/api/profiles/${kidId}`, mum, { schedule: [{ days: everyDay, ...wide }] })).statusCode, 200);
   // The account's hours bind the profile as well.
   assert.equal((await call('PATCH', `/api/users/${mumId}`, admin, { playback: { schedule: [{ days: everyDay, ...closed }] } })).statusCode, 200);
   await refused(kid);

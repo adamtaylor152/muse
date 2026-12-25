@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://muse360.tv">
-  <img src="https://muse360.tv/assets/og-card.jpg?v=2" alt="Muse 360: a media server and library manager for films, shows and music." width="100%" />
+  <img src="https://muse360.tv/assets/og-card.jpg?v=2" alt="Muse 360: a library manager for films, shows and music." width="100%" />
 </a>
 
 <br />
@@ -9,9 +9,9 @@
 
 # Muse 360
 
-**A media server and library manager for your films, shows and music.**
+**A library manager for your films, shows and music.**
 
-*Muse 360 plays your own files in the browser, converts them for the device that asks, and keeps the library organised. It runs on its own, or alongside Plex and Jellyfin.*
+*Muse 360 keeps the collection you own organised and in good order, shows where anything else can be watched, and tells you how your household uses it. It works beside Plex, Jellyfin and Emby, which do the playing.*
 
 <p>
   <a href="https://muse360.tv"><img src="https://img.shields.io/badge/Website-muse360.tv-64d2ff?style=flat-square&labelColor=0b0b12" alt="Website" /></a>
@@ -40,46 +40,48 @@
 
 ## What Muse 360 does
 
-Point Muse 360 at the folders that hold your films, shows and music. It reads them, matches each title to its artwork and details, and plays them. One container and one PostgreSQL database; written from scratch in TypeScript (Node, React 19, PostgreSQL 17).
+Point Muse 360 at the folders that hold your films, shows and music. It reads them, matches each title to its artwork and details, and looks after them from then on. One container and one PostgreSQL database; written from scratch in TypeScript (Node, React 19, PostgreSQL 17).
 
-**It plays your files.**
+**It knows your collection.**
 
-- A player in the browser, on a phone as an installable web app, and through a documented [client API](docs/API.md) for other apps.
-- Files a device can play are sent as they are. Anything else is converted while it plays, in software, or with hardware acceleration where the machine has it. Apple VideoToolbox is tested on a Mac running Muse 360 outside Docker; the Intel, AMD and NVIDIA encoders are built in but not yet proven on real hardware, and AMD needs a driver added to the image. See [docs/FFMPEG.md](docs/FFMPEG.md).
-- Audio and subtitle tracks to choose from, subtitles drawn into the picture when a device cannot show them, HDR converted for ordinary screens, previews over the seek bar, and resume where you left off.
-- Each title page says which file will play and whether it has to be converted before you press Play.
+- Matching against TMDB, TheTVDB, TVmaze, MusicBrainz and others, with one stable identity per title so that changes upstream do not create duplicates.
+- Each title page lists every version you have on disk, with its picture, sound and subtitle languages, and who in the household has watched it.
+- Collections, made by hand or by rules, and playlists.
+
+**It shows where to watch and listen.**
+
+- For a title you do not have: the streaming services that carry it where you live.
+- For music you do not have: 30-second previews, with a link to buy.
+- For a film or show you do have: a link that opens it in Plex, Jellyfin or Emby. Muse 360 does not play films or shows itself.
 
 **It is a home for a household.**
 
 - Accounts for each person, and profiles under an account with an optional PIN.
-- Per person: which libraries they see, an age-rating limit, how many streams at once, whether they may play away from home and at what bitrate.
-- Watched state, Continue watching and a watchlist for each profile.
-- Collections, made by hand or by rules, and playlists.
+- Per person: which libraries they see, an age-rating limit, blocked tags, and hours for listening.
+- Watched state, Continue watching and a watchlist for each profile, kept in step with your media server.
+- Requests from the household, with approval rules and quotas.
 
 **It can be reached from outside your home.**
 
 - Muse 360 can ask the router to open a port, can test from outside whether it is reachable, and tells you plainly when it is not.
 - Works behind a reverse proxy, under a subpath if you want one.
-- No relay: your streams go from your server to your device and nowhere else.
 
 **It manages the library.**
 
 - Folders are watched and scanned; you see the scan as it runs.
-- Matching against TMDB, TheTVDB, TVmaze, MusicBrainz and others, with one stable identity per title so that changes upstream do not create duplicates.
 - Naming and folder rules, subtitle fetching, duplicate and health checks, disk space per folder, and a clean-up queue that keeps anything someone starts watching.
-- Requests from the household, with approval rules and quotas.
 - Watch statistics, a dashboard of what the server is doing now, and notifications.
 
 ---
 
 ## Alongside Plex and Jellyfin
 
-You do not need another media server to use Muse 360. If you already run one, connect it as a peer:
+Muse 360 manages the library; a media server plays it. Connect the one you run:
 
 - Sign in with a Plex or Jellyfin account, and bring people, watch history, collections and playlists across (**Settings → Move from another app**), with a preview of what will change before anything does.
-- Watch history and now-playing from Plex, Jellyfin and Emby feed the same statistics as Muse 360's own player.
+- Watch history and now-playing from Plex, Jellyfin and Emby feed one set of statistics.
 - Collections made in Muse 360 can be shown on the other server's home screen.
-- The Play button offers every place a title can be played, with your preferred one first.
+- The Play button opens a title in the media server that has it, your preferred one first.
 
 Details and setup: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 
@@ -109,7 +111,7 @@ Details and setup: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 </table>
 
 - Poster shelves or dense sortable tables, and one search across the library and settings.
-- Pages update live while scans, conversions and streams run.
+- Pages update live while scans and tasks run.
 - Keyboard reachable throughout, with undo for destructive actions.
 
 ### A title page
@@ -121,7 +123,7 @@ Details and setup: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 </p>
 
 - Artwork, ratings from several sources, cast, seasons and episodes.
-- Every version of the title on disk, the one that will play, and its audio and subtitle languages.
+- Every version of the title on disk, with its audio and subtitle languages.
 - Who in the household has watched it, and how far.
 
 ### People, requests and statistics
@@ -140,8 +142,8 @@ Details and setup: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 
 - Sign-in with a local account, OIDC (Authentik, Authelia, Pocket ID, Keycloak), Plex or Jellyfin.
 - Requests are part of browsing: someone asks for a film, a season or an album from its page, and an admin approves it or a rule does.
-- Statistics show what played directly and what was converted, when the household watches, and a yearly look back.
-- Stream rules: limits on streams at once, paused streams that end by themselves, and alerts.
+- Statistics show what your media server played directly and what it converted, when the household watches, and a yearly look back.
+- Stream rules: limits on streams at once on your media servers, paused streams that end by themselves, and alerts.
 
 ### Music
 
@@ -193,13 +195,13 @@ Every title has one internal identity linked to these catalogues, so a merged or
    Pulls `ghcr.io/adamtaylor152/muse:latest` automatically. Set `MUSE_IMAGE_TAG=0.1.255` to pin a specific release, or append `--build` to build locally from source.
 
 3. **Open Muse 360:**
-   Visit **`http://localhost:4000`** (migrations run automatically). Setup asks for an owner account and your media folders, scans them while you watch, and you can press Play as soon as the first titles appear. Connecting Plex, Jellyfin or anything else is optional. Next: [Getting started](docs/GETTING_STARTED.md).
+   Visit **`http://localhost:4000`** (migrations run automatically). Setup asks for an owner account and your media folders, scans them while you watch, and titles appear as they are read. Connect Plex, Jellyfin or Emby to open them there. Next: [Getting started](docs/GETTING_STARTED.md).
 
 > **Finding your other apps during setup (optional):** start once with `docker compose -f compose.yaml -f compose.autodiscover.yaml --profile app up -d` and the setup wizard can find other media apps running beside it (Plex, Jellyfin, Emby, and library managers or download clients you already use), read their connection details on the server, and work out the path mappings for you. This gives the container the Docker socket, which is full control of Docker on that machine, so when setup is done go back to `docker compose --profile app up -d`, or point `MUSE_DOCKER_HOST` at a read-only `docker-socket-proxy` instead. The plain `compose.yaml` does not mount it.
 >
 > **One mount for everything:** mount your media under one container path (for example `/media`). Files that are moved or imported within it are linked rather than copied, so they take no extra space.
 >
-> **Reverse proxy and "at home only" playback:** if you limit someone to playing at home, or cap their bitrate away from home, and Muse sits behind a reverse proxy, set `MUSE_TRUSTED_PROXIES` to the proxy's address (or a CIDR range, comma-separated) and have the proxy set `X-Forwarded-For`. Until the proxy is named there: a request that carries a forwarding header counts as away from home, and a proxy on a private address that adds no such header makes everyone look at home. Once it is named, a request from it without `X-Forwarded-For` counts as away. So name the proxy either way. The same setting decides whose address the limits on sign-in attempts count: without it every request through the proxy counts as coming from the proxy, so wrong passwords from anywhere share one count; with it the address the proxy reports is used (or Cloudflare's `CF-Connecting-IP` when `MUSE_TRUST_CLOUDFLARE=1` is also set). A forwarding header from anything that is not a named proxy is ignored.
+> **Reverse proxy and "at home only" listening:** if you limit someone to playing music at home, and Muse sits behind a reverse proxy, set `MUSE_TRUSTED_PROXIES` to the proxy's address (or a CIDR range, comma-separated) and have the proxy set `X-Forwarded-For`. Until the proxy is named there: a request that carries a forwarding header counts as away from home, and a proxy on a private address that adds no such header makes everyone look at home. Once it is named, a request from it without `X-Forwarded-For` counts as away. So name the proxy either way. The same setting decides whose address the limits on sign-in attempts count: without it every request through the proxy counts as coming from the proxy, so wrong passwords from anywhere share one count; with it the address the proxy reports is used (or Cloudflare's `CF-Connecting-IP` when `MUSE_TRUST_CLOUDFLARE=1` is also set). A forwarding header from anything that is not a named proxy is ignored.
 >
 > **Reverse proxy subpath support:** Muse 360 uses hash-based client routing and relative API paths, so hosting under a subpath like `/muse` works cleanly behind Caddy, Nginx, Traefik, or Cloudflare Tunnel.
 
@@ -244,8 +246,8 @@ pnpm dev
 ```text
 .
 ├── apps/
-│   ├── server/          # Node TypeScript API, playback and transcoding, live events, background jobs, migrations
-│   └── web/             # React 19 + Vite web app: library, player, settings; installable on phones
+│   ├── server/          # Node TypeScript API, live events, background jobs, migrations
+│   └── web/             # React 19 + Vite web app: library, music, settings; installable on phones
 ├── packages/
 │   ├── acquire/         # Optional download client integrations and their queue
 │   ├── cache/           # Metadata & artwork caching layer
@@ -263,7 +265,7 @@ pnpm dev
 
 ### Documentation
 
-- [Getting started: playback, remote access and profiles](docs/GETTING_STARTED.md)
+- [Getting started: folders, remote access and profiles](docs/GETTING_STARTED.md)
 - [Running it day to day: health, backups, upgrades](docs/OPERATIONS.md)
 - [All documentation](docs/README.md)
 - [API reference](docs/API.md) and [integrations](docs/INTEGRATIONS.md)

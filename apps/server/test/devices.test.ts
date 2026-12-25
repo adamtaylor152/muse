@@ -74,15 +74,12 @@ test('people see and sign out their own devices; a holder their profiles’; an 
   assert.equal((await call('GET', '/api/me', phone)).statusCode, 200);
 
   // Sign a browser and an app out: each must sign in again. What the signed-out device could have kept goes too:
-  // a pairing code it made for another app, and stream links it was given.
+  // a pairing code it made for another app.
   const code = (await call('POST', '/api/music/mobile/pair', phone, {})).json().code as string;
-  const fileId = (await db.query(`insert into file (work_id, path, size) values ((select id from work limit 1), '/m/Signed.mkv', 1) returning id`)).rows[0]?.id as string;
-  const link = (await call('POST', `/api/video/files/${fileId}/stream-url`, phone)).json().url as string;
-  assert.ok(code && link);
+  assert.ok(code);
   assert.equal((await call('DELETE', `/api/devices/${phoneId}`, laptop)).statusCode, 200);
   assert.equal((await call('GET', '/api/me', phone)).statusCode, 401);
   assert.equal((await call('POST', '/api/auth/mobile/pair/redeem', {}, { code, clientDeviceId: 'sneaky', deviceName: 'Sneaky', platform: 'ios' })).statusCode, 401, 'its pairing code is gone');
-  assert.equal((await call('GET', link, {})).statusCode, 403, 'its stream links are dead');
   assert.equal((await call('DELETE', `/api/devices/${tvId}`, laptop)).statusCode, 200);
   assert.equal((await call('GET', '/api/me', tv)).statusCode, 401);
   assert.equal((await call('POST', '/api/auth/mobile/refresh', {}, { refreshToken: 'muse_mr_tv-refresh-token-long-enough-to-pass' })).statusCode, 401, 'a signed-out app cannot refresh its way back');
@@ -136,35 +133,3 @@ test('people see and sign out their own devices; a holder their profiles’; an 
   assert.equal((await call('GET', `/api/activity/sign-ins?userId=${amyId}&limit=2`, root)).json().length, 2);
 });
 
-test('an admin ends someone’s playback with a message the viewer’s player receives', { skip }, async () => {
-  const viewerId = await person('viewer');
-  await person('other');
-  await person('chief', '{admin}');
-  const viewer = await login('viewer');
-  const other = await login('other');
-  const chief = await login('chief');
-  const work = (await db.query(`insert into work (kind, title, added_at) values ('movie', 'Film', now()) returning id`)).rows[0].id;
-  const fileId = (await db.query(`insert into file (work_id, path, size, duration_ms) values ($1, '/m/Film.mkv', 1, 600000) returning id`, [work])).rows[0].id as string;
-  const session = (await call('POST', '/api/playback/sessions', viewer, { fileId, device: { id: 'tv', name: 'TV' } })).json();
-
-  assert.deepEqual((await call('GET', '/api/playback/sessions?all=true', chief)).json().map((s: { userId: string; device: { name: string } }) => [s.userId, s.device.name]), [[viewerId, 'TV']], 'who is playing on which device');
-  assert.equal((await call('POST', `/api/playback/sessions/${session.id}/stop`, other, { message: 'Go to bed' })).statusCode, 404, 'not someone else’s');
-  const ended = await call('POST', `/api/playback/sessions/${session.id}/stop`, chief, { message: ' The server is restarting for an update. ' });
-  assert.deepEqual([ended.statusCode, ended.json().endMessage], [200, 'The server is restarting for an update.']);
-  const next = await call('POST', `/api/playback/sessions/${session.id}/progress`, viewer, { positionMs: 5000 });
-  assert.deepEqual([next.statusCode, next.json().code, next.json().error], [409, 'session-ended', 'The server is restarting for an update.']);
-  assert.equal((await call('POST', `/api/playback/sessions/${session.id}/heartbeat`, viewer)).statusCode, 409);
-  assert.equal((await call('GET', `/api/playback/sessions/${session.id}`, other)).statusCode, 404, 'the message is for the viewer only');
-
-  // Signing someone out everywhere ends what they are playing.
-  const playing = (await call('POST', '/api/playback/sessions', viewer, { fileId, device: { id: 'tv' } })).json();
-  assert.equal((await call('POST', `/api/playback/sessions/${playing.id}/stop`, chief, { message: 'a\u0000b' })).statusCode, 400);
-  assert.equal((await call('POST', `/api/users/${viewerId}/sign-out`, chief)).statusCode, 200);
-  assert.equal((await call('GET', '/api/playback/sessions?all=true', chief)).json().length, 0);
-  const viewer2 = await login('viewer');
-
-  // Stopping your own session carries no message, even if one is sent.
-  const own = (await call('POST', '/api/playback/sessions', viewer2, { fileId, device: { id: 'tv' } })).json();
-  assert.equal((await call('POST', `/api/playback/sessions/${own.id}/stop`, viewer2, { message: 'x' })).json().endMessage, null);
-  assert.equal((await call('POST', `/api/playback/sessions/${own.id}/progress`, viewer2, { positionMs: 1 })).json().error, 'This playback session has ended. Start a new one.');
-});

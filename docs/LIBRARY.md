@@ -15,12 +15,8 @@ Each library has its own choices, under **Options** beside its name. They are pr
 | Option | What it does |
 | :--- | :--- |
 | **Show on Home** | Its titles appear in Recently added, in the Films and Shows rows and among suggestions. What someone is part way through, episodes coming up and collections stay on Home either way. |
-| **Show in search** | When off, the search box and Muse 360's own apps leave its titles out. They are still there when you browse the library. |
+| **Show in search** | When off, the search box leaves its titles out. They are still there when you browse the library. |
 | **Look for new files** | As files change and in the regular scan, in the regular scan only, or only when you scan by hand. |
-| **Seek and chapter pictures** | When to make the small pictures over the seek bar: with the background task, as soon as a file is added as well, or never. |
-| **Find intros and credits** | The same three choices for a library of shows. It listens to a season's episodes for the parts they share, for **Skip intro** and the next episode. |
-
-Changing an option removes nothing that was already made.
 
 ### Building Home from your libraries
 
@@ -38,10 +34,10 @@ Scanning never deletes a file of yours. If a library folder cannot be read, or i
 
 - **every so many hours**;
 - **once a day** at a time you pick, on the server's clock;
-- **between two times**, in place of once a day, for long work such as making seek pictures. It stops at the end time and carries on the next day;
-- **only when started by hand**, except for the two checks playback and downloads rely on: reading the tracks in your files, and checking connections and folders.
+- **between two times**, in place of once a day, for long work. It stops at the end time and carries on the next day;
+- **only when started by hand**, except for the two checks the rest relies on: reading the tracks in your files, and checking connections and folders.
 
-A server that was off at the chosen time runs a once-a-day task if it is back within the hour, and otherwise the next day; a task with an end time starts whenever the server is back before then. Some tasks, such as checking downloads, have a fixed schedule. Making seek pictures and finding intros and credits wait while anyone is watching, unless an admin starts them.
+A server that was off at the chosen time runs a once-a-day task if it is back within the hour, and otherwise the next day; a task with an end time starts whenever the server is back before then. Some tasks, such as checking downloads, have a fixed schedule.
 
 ## Putting a title right
 
@@ -54,7 +50,7 @@ Open the film or show and choose **Edit details** under **Your copy**.
 
 ## Extras
 
-Trailers, featurettes and deleted scenes kept beside a title are listed under **Extras** on its page. [Getting started](GETTING_STARTED.md#2-playing-something) lists the folder names and file endings Muse 360 knows. Playing an extra does not mark the title as watched and is left out of the history.
+Trailers, featurettes and deleted scenes kept beside a title are listed under **Extras** on its page.
 
 ## Collections
 
@@ -64,7 +60,7 @@ A collection groups films and shows for the whole household. **More → Collecti
 - **Filled by rules.** Kept up to date from what is in the library, and shown while in season.
 - **From a list you follow,** when that list is set to be kept as a collection. It holds the titles of the list that are in the library.
 
-**Play** starts the first title that has a file, with the rest queued behind it; the queue is in the player's menu. People see only the titles they are allowed to see, and a collection with nothing for them is not shown to them. Admins also see the empty ones made by hand, to fill them.
+People see only the titles they are allowed to see, and a collection with nothing for them is not shown to them. Admins also see the empty ones made by hand, to fill them.
 
 Collections made by hand stay in Muse 360. Those filled by rules or from a list are also kept up to date on your connected servers.
 

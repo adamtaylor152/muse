@@ -167,7 +167,7 @@ test('Multi-user RBAC & non-admin flows: Settings, Music, Queue redaction, Calen
   await expect(page.getByRole('navigation', { name: 'Music sections' })).toBeVisible({ timeout: 15_000 });
   const mobileDevicesDone = page.waitForResponse((r) => r.url().includes('/api/music/mobile/devices'));
   const subsonicCredsDone = page.waitForResponse((r) => r.url().includes('/api/me/subsonic-credentials'));
-  await page.getByRole('button', { name: 'Health and Mobile' }).click();
+  await page.getByRole('button', { name: 'Mobile apps' }).click();
   await Promise.all([mobileDevicesDone, subsonicCredsDone]);
   await expect(page.getByText(/Mobile Music Apps/i)).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText(/Remote Access \(WAN \/ Cellular\)/i)).toHaveCount(0);

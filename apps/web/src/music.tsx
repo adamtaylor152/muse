@@ -10,10 +10,11 @@ import { entryToItem, reloadLibrary, remember, toast, type Entry } from './libra
 import { LogoMark } from './logo.tsx';
 import { MassEditPanel, useShiftSelection, type QualityTargetOption, type RootFolderOption } from './mass-edit.tsx';
 import { Art, Badge, HeroTitleLogo, Icon, Shelf } from './ui.tsx';
-import { AddArtist, EditionPicker, ReleaseSearch, WorkPanel } from './work.tsx';
-import { addToMusicQueue, ArtistConcertsBand, CompleteAlbumBanner, FoldSuggestionsBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, startMusicRadio, type PlayableTrack } from './music-extras.tsx';
+import { AddArtist, EditionPicker, ReleaseSearch } from './work.tsx';
+import { addToMusicQueue, ArtistConcertsBand, BuyLink, CompleteAlbumBanner, MusicConcertsShelf, MusicHealthTab, MusicMixesShelf, MusicRadarShelf, playMusicQueue, playNextInQueue, PlaylistImportPanel, PreviewButton, SongLyricsAndCredits, startMusicRadio, type PlayableTrack } from './music-extras.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf } from './music-social.tsx';
 import { MusicDailyMixesShelf, MusicMobileAndScrobblePanel } from './music-mobile-mixes.tsx';
+import { SpotifyImportView } from './music-spotify.tsx';
 import { MusicStudio, OfflinePinButton, playAlbumByWorkId, type StudioSection } from './music-studio.tsx';
 
 // ---------- Shared types ----------
@@ -91,15 +92,6 @@ const fmtTotalDuration = (msList: (number | null | undefined)[]) => {
 };
 
 const serverName = (k: string) => (k === 'plex' ? 'Plex' : k === 'emby' ? 'Emby' : k === 'subsonic' ? 'Navidrome' : 'Jellyfin');
-
-const triggerWorkSearch = async (workId: string, label: string) => {
-  try {
-    await api(`/works/${workId}/search`, { method: 'POST' });
-    toast(`Searching for ${label}.`);
-  } catch (e) {
-    toast((e as Error).message);
-  }
-};
 
 // ---------- Shared Music Wantlist (Saved Music) store ----------
 export type MusicWatchItem = MusicCardData & { source: string; addedAt: string };
@@ -543,7 +535,7 @@ function MusicSubscribe({ list }: { list: MusicListSummary & { items: MusicListI
 }
 
 // ---------- Music Hub (/music): Spotify-style 3-column Muse Music Studio ----------
-const STUDIO_TABS = new Set<StudioSection>(['home', 'focus', 'liked', 'dj', 'wrapped', 'radio', 'spotify', 'offline', 'discover', 'artists', 'albums', 'songs', 'lists', 'health']);
+const STUDIO_TABS = new Set<StudioSection>(['home', 'focus', 'liked', 'dj', 'wrapped', 'radio', 'offline', 'discover', 'artists', 'albums', 'songs', 'lists', 'mobile']);
 type Sort = 'added' | 'title' | 'year' | 'size';
 type Filters = { status: Status | 'all'; q: string; decade: string; genre?: string; tag?: string; monitored: '' | 'yes' | 'no'; targetId?: string; rootFolderId?: string; sort: Sort; dir?: 'asc' | 'desc' };
 const NO_FILTERS: Filters = { status: 'all', q: '', decade: '', monitored: '', sort: 'added' };
@@ -566,8 +558,6 @@ export function MusicHub() {
     else if (search.genre) setSection('artists');
   }, [search.tab, search.genre]);
 
-  const defaultSearchKind = section === 'albums' ? 'album' : section === 'artists' ? 'artist' : 'track';
-
   return (
     <MusicStudio
       section={section}
@@ -580,10 +570,8 @@ export function MusicHub() {
         setSelectedPlaylistId(id);
         setSection('playlist');
       }}
-      addMusicNode={<AddArtist key={defaultSearchKind} defaultKind={defaultSearchKind} />}
       homeExtraShelves={(
         <>
-          <FoldSuggestionsBanner />
           <MusicRadarShelf />
           <MusicConcertsShelf />
           <MusicMixesShelf />
@@ -606,13 +594,43 @@ export function MusicHub() {
       songsNode={<MusicLibraryGrid kind="track" initialGenre={search.genre ? String(search.genre) : undefined} />}
       initialGenre={search.genre ? String(search.genre) : undefined}
       listsNode={<MusicListsTab />}
-      healthNode={(
+      mobileNode={<MusicMobileAndScrobblePanel />}
+    />
+  );
+}
+
+// ---------- Manage music (/music/manage): adding, importing and mending. Nothing here plays the library. ----------
+const MANAGE_TABS = [['add', 'Add music'], ['import', 'Import a playlist'], ['spotify', 'Import from Spotify'], ['library', 'Edit in bulk'], ['health', 'Health']] as const;
+const MANAGE_KINDS = [['artist', 'Artists'], ['album', 'Albums'], ['track', 'Songs']] as const;
+
+export function MusicManagePage() {
+  const search = useSearch({ strict: false }) as { tab?: string };
+  const me = useMe();
+  const [kind, setKind] = useState<(typeof MANAGE_KINDS)[number][0]>('artist');
+  const mayAdd = canDo(me, 'admin') || canDo(me, 'request');
+  // Anyone may match a Spotify playlist to music already here; the import itself keeps downloading to those who may ask for it.
+  const tabs = MANAGE_TABS.filter(([id]) => id === 'health' || id === 'spotify' || (id === 'library' ? canDo(me, 'admin') : mayAdd));
+  const tab = tabs.find(([id]) => id === search.tab)?.[0] ?? tabs[0]![0];
+  return (
+    <div className="page">
+      <Link to="/music" className="back-link">‹ Music</Link>
+      <h1 className="page-title">Manage music</h1>
+      <nav className="season-switch" aria-label="Manage music" style={{ marginTop: '1rem' }}>
+        {tabs.map(([id, label]) => <Link key={id} to="/music/manage" search={{ tab: id }} aria-current={tab === id ? 'page' : undefined}>{label}</Link>)}
+      </nav>
+      {tab === 'add' && <AddArtist defaultKind="album" />}
+      {tab === 'import' && <PlaylistImportPanel />}
+      {tab === 'spotify' && <SpotifyImportView />}
+      {tab === 'library' && (
         <>
-          <MusicHealthTab />
-          <MusicMobileAndScrobblePanel />
+          <div className="chips" role="group" aria-label="Show" style={{ marginBottom: '1rem' }}>
+            {MANAGE_KINDS.map(([id, label]) => <button key={id} type="button" aria-pressed={kind === id} onClick={() => setKind(id)}>{label}</button>)}
+          </div>
+          <MusicLibraryGrid key={kind} kind={kind} manage />
         </>
       )}
-    />
+      {tab === 'health' && <MusicHealthTab />}
+    </div>
   );
 }
 
@@ -659,7 +677,6 @@ function MusicDiscoverTab({ exploreGenre, onPickGenre, onJumpLibrary }: { explor
   return (
     <div className="shelves music-shelves">
       <ListeningNowStrip />
-      <FoldSuggestionsBanner />
       <MusicDailyMixesShelf />
       <MusicPlaylistsShelf />
       <MusicRadarShelf />
@@ -866,7 +883,6 @@ function MusicListsTab() {
           {link && <button className="pill pill-white">Open list</button>}
         </form>
       </div>
-      {(canDo(me, 'admin') || canDo(me, 'request')) && <PlaylistImportPanel />}
       {error && <p className="empty" role="alert">{error}</p>}
       {found ? (
         found.length ? <div className="grid list-grid">{found.map((l) => <MusicListCard key={l.id} list={l} />)}</div>
@@ -900,7 +916,8 @@ function MusicListsTab() {
 // ---------- Music Library Grid (Artists, Albums & Songs with Filters, Table View, Saved Views & Bulk Actions) ----------
 const STATUS_FILTERS: (Status | 'all')[] = ['all', 'available', 'wanted', 'skipped'];
 
-function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | 'track'; initialGenre?: string }) {
+/** `manage`: the grid on Manage music, with bulk editing (which can start searches) and nothing that plays. */
+function MusicLibraryGrid({ kind, initialGenre, manage = false }: { kind: 'artist' | 'album' | 'track'; initialGenre?: string; manage?: boolean }) {
   const noun = kind === 'track' ? 'song' : kind;
   const me = useMe();
   const admin = canDo(me, 'admin');
@@ -1110,7 +1127,7 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
           {filtered && <button className="link-btn" onClick={() => setF(NO_FILTERS)}>Clear</button>}
           {filtered && <button className="link-btn" onClick={saveView}>Save this view</button>}
           {total > 0 && <span className="muted filter-count">{total} {total === 1 ? noun : `${noun}s`}</span>}
-          {admin && entries.length > 0 && (
+          {admin && manage && entries.length > 0 && (
             <button className="pill pill-glass pill-sm" aria-pressed={selecting} onClick={() => { setSelecting((s) => !s); setPicked(new Set()); resetAnchor(); }}>
               {selecting ? 'Done editing' : 'Mass edit'}
             </button>
@@ -1186,7 +1203,7 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
             </thead>
             <tbody>
               {entries.map((e) => {
-                const link = e.mbid
+                const link = manage ? { to: '/work/$id/files' as const, params: { id: e.id } } : e.mbid
                   ? { to: kind === 'artist' ? '/music/artist/$mbid' as const : kind === 'track' ? '/music/song/$mbid' as const : '/music/album/$mbid' as const, params: { mbid: e.mbid } }
                   : { to: '/work/$id' as const, params: { id: e.id } };
                 return (
@@ -1203,7 +1220,7 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
                       </td>
                     )}
                     <td style={{ width: 38 }}>
-                      {e.status === 'available' && (
+                      {!manage && e.status === 'available' && (
                         <button
                           type="button"
                           className="queue-icon-btn"
@@ -1256,7 +1273,7 @@ function MusicLibraryGrid({ kind, initialGenre }: { kind: 'artist' | 'album' | '
               : kind === 'album'
                 ? [e.artistName, e.year, e.tracks?.total ? `${e.tracks.have}/${e.tracks.total} tracks` : null].filter(Boolean).join(' · ')
                 : [e.albums?.total ? `${e.albums.have} of ${e.albums.total} albums` : null, e.year].filter(Boolean).join(' · ');
-            const canQuickPlay = !selecting && e.status === 'available';
+            const canQuickPlay = !manage && e.status === 'available';
             const card = e.mbid ? (
               <MusicCardTile
                 item={{
@@ -1356,8 +1373,6 @@ export function MusicArtistPage() {
   const [discoTab, setDiscoTab] = useState<'albums' | 'eps' | 'singles' | 'other' | 'all'>('albums');
   const [moreBio, setMoreBio] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [albumBusy, setAlbumBusy] = useState<string>();
-  const [trackBusy, setTrackBusy] = useState<string>();
 
   if (error) return <div className="page"><h1 className="page-title">Artist not found</h1><p className="empty">{error}</p></div>;
   if (!data) return <div className="hero hero-loading" aria-busy="true" />;
@@ -1395,24 +1410,6 @@ export function MusicArtistPage() {
     } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
   };
 
-  const setStrategy = async (monitorAlbums: 'all' | 'future' | 'latest' | 'missing' | 'none') => {
-    if (!lib) return;
-    try {
-      const r = await api<{ albumsUpdated: number }>(`/music/artists/${lib.workId}/monitor`, { method: 'PATCH', json: { monitorAlbums, applyToExisting: true } });
-      toast(`Monitoring set to “${monitorAlbums}” (${r.albumsUpdated} albums updated).`);
-      reload();
-    } catch (e) { toast((e as Error).message); }
-  };
-
-  const searchMissing = async () => {
-    if (!lib) return;
-    setBusy(true);
-    try {
-      const r = await api<{ queued: number }>(`/music/artists/${lib.workId}/search-missing`, { method: 'POST' });
-      toast(r.queued ? `Searching for ${r.queued} missing ${r.queued === 1 ? 'album' : 'albums'}.` : 'All monitored albums already have files.');
-    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
-  };
-
   const refreshDisco = async () => {
     if (!lib) return;
     setBusy(true);
@@ -1421,23 +1418,6 @@ export function MusicArtistPage() {
       toast(`Refreshed ${data.name} from MusicBrainz.`);
       reload();
     } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
-  };
-
-  const quickAlbumAction = async (a: ArtistAlbumRow) => {
-    setAlbumBusy(a.mbid);
-    try {
-      if (a.workId && admin) {
-        await api(`/works/${a.workId}`, { method: 'PATCH', json: { monitored: !a.monitored } });
-        toast(a.monitored ? `${a.title} won’t be downloaded.` : `Looking for ${a.title}.`);
-      } else if (admin) {
-        await api('/music/albums', { json: { mbid: a.mbid } });
-        toast(`Added ${a.title} and started searching.`);
-      } else {
-        const r = await api<{ status: string }>('/requests/music', { json: { type: 'album', mbid: a.mbid, title: a.title, artistName: data.name, year: a.year } });
-        toast(r.status === 'pending' ? `Asked for ${a.title}.` : `Added ${a.title}.`);
-      }
-      reload();
-    } catch (e) { toast((e as Error).message); } finally { setAlbumBusy(undefined); }
   };
 
   const activeYears = data.begin ? `${data.begin.slice(0, 4)}–${data.end ? data.end.slice(0, 4) : 'present'}` : undefined;
@@ -1480,14 +1460,16 @@ export function MusicArtistPage() {
               )
             ) : admin && (
               <>
-                <button className="pill pill-white pill-lg" disabled={busy} onClick={() => void searchMissing()}><Icon.search /> Search missing</button>
+                <Link className="pill pill-glass pill-lg" to="/work/$id/files" params={{ id: lib.workId }}>Manage albums</Link>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void refreshDisco()}>Refresh</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeArtist()}>Remove</button>
               </>
             )}
-            <button type="button" className="pill pill-glass pill-lg" onClick={() => void startMusicRadio({ artistMbid: data.mbid, artist: data.name })}>
-              Start radio
-            </button>
+            {lib && (
+              <button type="button" className="pill pill-glass pill-lg" onClick={() => void startMusicRadio({ artistMbid: data.mbid, artist: data.name })}>
+                Start radio
+              </button>
+            )}
             <MusicWantlistButton kind="artist" mbid={data.mbid} title={data.name} coverUrl={data.image} />
           </div>
         </div>
@@ -1526,31 +1508,6 @@ export function MusicArtistPage() {
                     <Link to="/music/song/$mbid" params={{ mbid: t.mbid }} className={t.status === 'available' ? 's-available track-state' : 's-wanted track-state'}>
                       {t.status === 'available' ? <>{Icon.check()} Have</> : 'Wanted'}
                     </Link>
-                  ) : (admin || canDo(me, 'request')) ? (
-                    <button
-                      className="pill pill-glass pill-sm"
-                      disabled={trackBusy === t.mbid}
-                      onClick={async () => {
-                        setTrackBusy(t.mbid);
-                        try {
-                          if (admin) {
-                            await api('/music/tracks', {
-                              json: { mbid: t.mbid, title: t.title, artistName: data.name, artistMbid: data.mbid, albumTitle: t.albumTitle, albumMbid: t.albumMbid, lengthMs: t.lengthMs },
-                            });
-                            toast(`Added song “${t.title}” to your library.`);
-                          } else {
-                            await api('/requests/music', {
-                              json: { type: 'track', mbid: t.mbid, title: t.title, artistName: data.name, albumTitle: t.albumTitle ?? undefined, albumMbid: t.albumMbid ?? undefined },
-                            });
-                            toast(`Asked for “${t.title}”.`);
-                          }
-                          void reloadLibrary();
-                          reload();
-                        } catch (e) { toast((e as Error).message); } finally { setTrackBusy(undefined); }
-                      }}
-                    >
-                      {trackBusy === t.mbid ? 'Adding…' : admin ? '+ Add song' : 'Ask'}
-                    </button>
                   ) : null}
                 </li>
               ))}
@@ -1567,18 +1524,6 @@ export function MusicArtistPage() {
               {lib?.albums && <span className="band-meta muted">{lib.albums.have} of {lib.albums.total} albums in library{lib.sizeOnDisk > 0 ? ` · ${bytes(lib.sizeOnDisk)}` : ''}</span>}
             </div>
           </div>
-          {lib && admin && (
-            <label className="select-label">
-              <span className="sr-only">Monitor albums</span>
-              <select aria-label="Monitor albums" value={lib.monitorAlbums} onChange={(e) => void setStrategy(e.target.value as 'all' | 'future' | 'latest' | 'missing' | 'none')}>
-                <option value="all">Monitor all studio albums</option>
-                <option value="future">Future albums only</option>
-                <option value="latest">Latest album only</option>
-                <option value="missing">Missing albums only</option>
-                <option value="none">Don’t monitor albums</option>
-              </select>
-            </label>
-          )}
         </div>
 
         <div className="chips" role="tablist" aria-label="Release type" style={{ marginBottom: '1rem' }}>
@@ -1607,20 +1552,6 @@ export function MusicArtistPage() {
                 <Link to="/music/album/$mbid" params={{ mbid: a.mbid }} className="card-title">{a.title}</Link>
                 <span className="card-sub">
                   {[a.year, a.secondaryTypes[0] ?? (a.primaryType !== 'Album' ? a.primaryType : null)].filter(Boolean).join(' · ')}
-                  {(admin || (!a.inLibrary && canDo(me, 'request'))) && (
-                    <>
-                      {' · '}
-                      <button className="link-btn" disabled={albumBusy === a.mbid} onClick={() => void quickAlbumAction(a)}>
-                        {a.workId && admin ? (a.monitored ? 'Skip' : 'Monitor') : admin ? 'Add' : 'Request'}
-                      </button>
-                    </>
-                  )}
-                  {a.workId && admin && (
-                    <>
-                      {' · '}
-                      <button className="link-btn" onClick={() => void triggerWorkSearch(a.workId!, a.title)}>Search</button>
-                    </>
-                  )}
                 </span>
               </div>
             ))}
@@ -1699,12 +1630,13 @@ export function MusicAlbumPage() {
   const [choosing, setChoosing] = useState(false);
   const [editionOpen, setEditionOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [trackBusy, setTrackBusy] = useState<string>();
 
   if (error) return <div className="page"><h1 className="page-title">Album not found</h1><p className="empty">{error}</p></div>;
   if (!data) return <div className="hero hero-loading" aria-busy="true" />;
 
   const lib = data.library;
+  // Not in the library as an album: this page offers previews and a request, never playback (a song you own plays from its own page).
+  const tracks = lib ? data.tracks : data.tracks.map((t) => ({ ...t, fileId: null }));
   const heroItem: Item = {
     id: `album-${data.mbid}`, mbid: data.mbid, workId: lib?.workId, type: 'music', kind: 'album', title: data.title,
     artistName: data.artistName, year: data.year ?? undefined, overview: data.overview ?? '',
@@ -1737,74 +1669,8 @@ export function MusicAlbumPage() {
     } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
   };
 
-  const requestLosslessUpgrade = async () => {
-    if (!lib) return;
-    setBusy(true);
-    try {
-      const r = await api<{ mode: 'searching' | 'requested'; targetName?: string | null; alreadyRequested?: boolean }>(
-        `/music/albums/${lib.workId}/upgrade-lossless`,
-        { method: 'POST' },
-      );
-      toast(
-        r.mode === 'searching'
-          ? (r.targetName ? `Searching for a lossless copy using ${r.targetName}.` : `Searching for a lossless copy of ${data.title}.`)
-          : r.alreadyRequested
-            ? `A lossless upgrade for ${data.title} is already pending.`
-            : `Requested a lossless (FLAC) upgrade for ${data.title}.`,
-      );
-      reload();
-    } catch (e) { toast((e as Error).message); } finally { setBusy(false); }
-  };
-
-  const toggleTrackMonitor = async (t: AlbumTrack) => {
-    if (!t.id) return;
-    await api(`/units/${t.id}`, { method: 'PATCH', json: { monitored: !t.monitored } }).catch((e: Error) => toast(e.message));
-    reload();
-  };
-
-  const addOrRequestTrack = async (t: AlbumTrack) => {
-    if (!t.recordingMbid) return;
-    setTrackBusy(t.recordingMbid);
-    try {
-      if (admin) {
-        await api('/music/tracks', {
-          json: {
-            mbid: t.recordingMbid,
-            title: t.title,
-            artistName: data.artistName,
-            artistMbid: data.artistMbid,
-            albumTitle: data.title,
-            albumMbid: data.mbid,
-            year: data.year,
-            lengthMs: t.lengthMs,
-          },
-        });
-        toast(`Added song “${t.title}” to your library.`);
-      } else {
-        const r = await api<{ status: string }>('/requests/music', {
-          json: {
-            type: 'track',
-            mbid: t.recordingMbid,
-            title: t.title,
-            artistName: data.artistName,
-            albumTitle: data.title,
-            albumMbid: data.mbid,
-            year: data.year,
-          },
-        });
-        toast(r.status === 'pending' ? `Asked for “${t.title}”. You’ll hear when it’s approved.` : `Added “${t.title}”.`);
-      }
-      void reloadLibrary();
-      reload();
-    } catch (e) {
-      toast((e as Error).message);
-    } finally {
-      setTrackBusy(undefined);
-    }
-  };
-
-  const discs = [...Map.groupBy(data.tracks, (t) => t.disc || 1).entries()].sort((a, b) => a[0] - b[0]);
-  const albumPlayQueue: PlayableTrack[] = data.tracks
+  const discs = [...Map.groupBy(tracks, (t) => t.disc || 1).entries()].sort((a, b) => a[0] - b[0]);
+  const albumPlayQueue: PlayableTrack[] = tracks
     .filter((t) => Boolean(t.fileId))
     .map((t) => ({
       key: `alb-${data.mbid}-${t.disc || 1}-${t.track}`,
@@ -1899,24 +1765,17 @@ export function MusicAlbumPage() {
               </>
             ) : admin ? (
               <>
-                <button className={`pill ${albumPlayQueue.length > 0 ? 'pill-glass' : 'pill-white'} pill-lg`} onClick={() => void triggerWorkSearch(lib.workId, data.title)}><Icon.search /> Search now</button>
-                {lib.audioQuality?.upgradeEligible && (
-                  <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void requestLosslessUpgrade()}>
-                    Upgrade to lossless
-                  </button>
-                )}
-                <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Interactive search</button>
+                <Link className="pill pill-glass pill-lg" to="/work/$id/files" params={{ id: lib.workId }}>Manage files</Link>
                 <button className="pill pill-glass pill-lg" onClick={() => setEditionOpen(true)}>Editions and cover</button>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeAlbum()}>Remove</button>
               </>
-            ) : lib.audioQuality?.upgradeEligible && canDo(me, 'request') ? (
-              <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void requestLosslessUpgrade()}>
-                Request lossless upgrade
+            ) : <Link className="pill pill-glass pill-lg" to="/work/$id/files" params={{ id: lib.workId }}>File details</Link>}
+            {lib && (
+              <button type="button" className="pill pill-glass pill-lg" onClick={() => void startMusicRadio({ artistMbid: data.artistMbid, artist: data.artistName, title: data.title })}>
+                Start radio
               </button>
-            ) : null}
-            <button type="button" className="pill pill-glass pill-lg" onClick={() => void startMusicRadio({ artistMbid: data.artistMbid, artist: data.artistName, title: data.title })}>
-              Start radio
-            </button>
+            )}
+            {!albumPlayQueue.length && data.tracks[0] && <BuyLink artist={data.artistName} title={data.tracks[0].title} album={data.title} />}
             <MusicWantlistButton kind="album" mbid={data.mbid} title={data.title} artistName={data.artistName} year={data.year} coverUrl={data.coverUrl} />
           </div>
         </div>
@@ -2039,19 +1898,6 @@ export function MusicAlbumPage() {
                           {t.monitored ? 'Missing' : 'Skipped'}
                         </span>
                       ) : null}
-                      {!t.hasFile && !t.trackWorkId && t.recordingMbid && (admin || canDo(me, 'request')) && (
-                        <button
-                          className="pill pill-glass pill-sm"
-                          disabled={trackBusy === t.recordingMbid}
-                          onClick={() => void addOrRequestTrack(t)}
-                          title={admin ? `Add “${t.title}” as an individual song` : `Ask for “${t.title}”`}
-                        >
-                          {trackBusy === t.recordingMbid ? 'Adding…' : admin ? '+ Add song' : canDo(me, 'auto_approve') ? '+ Add song' : 'Ask'}
-                        </button>
-                      )}
-                      {lib && admin && t.id && (
-                        <input type="checkbox" aria-label={`Monitor track ${t.track}`} checked={t.monitored} onChange={() => void toggleTrackMonitor(t)} />
-                      )}
                     </li>
                   ))}
                 </ol>
@@ -2060,8 +1906,6 @@ export function MusicAlbumPage() {
           </div>
         </section>
       )}
-
-      {lib && <WorkPanel workId={lib.workId} />}
 
       {data.moreByArtist.length > 0 && (
         <div className="shelves title-shelves">
@@ -2297,16 +2141,13 @@ export function MusicSongPage() {
                   </button>
                 )}
               </>
-            ) : standaloneWorkId && admin ? (
+            ) : standaloneWorkId && !admin ? (
+              <Link className="pill pill-glass pill-lg" to="/work/$id/files" params={{ id: standaloneWorkId }}>File details</Link>
+            ) : standaloneWorkId ? (
               <>
-                <button className="pill pill-white pill-lg" onClick={() => void triggerWorkSearch(standaloneWorkId, data.title)}><Icon.search /> Search now</button>
-                <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>Interactive search</button>
+                <Link className="pill pill-glass pill-lg" to="/work/$id/files" params={{ id: standaloneWorkId }}>Manage files</Link>
                 <button className="pill pill-glass pill-lg" disabled={busy} onClick={() => void removeSong()}>Remove</button>
               </>
-            ) : admin ? (
-              <button className="pill pill-glass pill-lg" onClick={() => setChoosing(true)}>
-                <Icon.search /> Interactive search
-              </button>
             ) : null}
             <PreviewButton
               trackKey={`song-${data.mbid}`}
@@ -2341,13 +2182,12 @@ export function MusicSongPage() {
             >
               Play next
             </button>
-            <button
-              type="button"
-              className="pill pill-glass pill-lg"
-              onClick={() => void startMusicRadio({ artistMbid: data.artistMbid, artist: data.artistName, title: data.title })}
-            >
-              Start radio
-            </button>
+            {lib ? (
+              <button type="button" className="pill pill-glass pill-lg" onClick={() => void startMusicRadio({ artistMbid: data.artistMbid, artist: data.artistName, title: data.title })}>
+                Start radio
+              </button>
+            ) : null}
+            {!data.streamFileId && <BuyLink artist={data.artistName} title={data.title} />}
             <AddToPlaylistButton
               compact={false}
               track={{
@@ -2411,8 +2251,6 @@ export function MusicSongPage() {
         lengthMs={data.lengthMs}
         credits={data.credits ?? []}
       />
-
-      {standaloneWorkId && <WorkPanel workId={standaloneWorkId} />}
 
       {data.appearsOn.length > 0 && (
         <div className="shelves title-shelves">

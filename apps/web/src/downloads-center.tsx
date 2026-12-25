@@ -770,7 +770,7 @@ export function DownloadsCenter() {
           <p className="empty">
             {items.length > 0
               ? 'No downloads match this filter.'
-              : 'Nothing is downloading. Downloads are optional: Muse plays what is already in your folders. Once indexers and a download client are set up in Settings, wanted titles show here as they arrive.'}
+              : 'Nothing is downloading. Downloads are optional: Muse organises what is already in your folders. Once indexers and a download client are set up in Settings, wanted titles show here as they arrive.'}
           </p>
         </div>
       ) : (

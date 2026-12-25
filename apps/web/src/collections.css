@@ -56,15 +56,6 @@
 .addto-new input { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border-radius: 6px; background: var(--surface-1); border: 1px solid var(--hairline); color: var(--text); }
 .addto-new input:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus-ring); }
 
-/* The queue in the player's menu. */
-.pl-queue ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
-.pl-queue li { display: flex; align-items: center; gap: 4px; }
-.pl-queue li[aria-current] .pl-queue-item { opacity: 1; font-weight: 600; }
-.pl-queue .pl-queue-item { flex: 1; min-width: 0; display: grid; gap: 2px; text-align: left; }
-.pl-queue .pl-queue-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pl-queue-tools { display: flex; flex-shrink: 0; }
-.pl-queue .pl-queue-tools button { width: 32px; height: 32px; padding: 0; display: grid; place-items: center; border-radius: 6px; }
-
 @media (max-width: 760px) {
   .col-details { grid-template-columns: minmax(0, 1fr); }
   .col-thumbs { grid-template-columns: repeat(2, 38px); }

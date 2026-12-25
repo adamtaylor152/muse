@@ -1,15 +1,14 @@
 // Milestone 1 — Muse Music Studio backend:
 // Liked Songs / Favorites, Focus Library Track Browser, Studio Home Quick-Access summary,
-// Playlist Pinning / Folders / Smart Rules, One-Click Acquire Missing Tracks, and M3U8 Export.
+// Playlist Pinning / Folders / Smart Rules, and M3U8 Export.
 import type { Fetch } from '@muse/metadata';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { can, type User } from './auth.ts';
 import { publish } from './jobs.ts';
-import { addAlbum, addTrack, COVER, musicBrainz, streamableAudioSql } from './music.ts';
+import { COVER, streamableAudioSql } from './music.ts';
 import { spotifyOpenUrl } from './music-spotify.ts';
 import { visibleTo } from './plays.ts';
-import { createMusicRequest } from './routes-people.ts';
 
 const UUID_RE = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
 const UUID_TEST = new RegExp(UUID_RE, 'i');
@@ -178,8 +177,6 @@ export function resolvedLikedTrackFilesCte(ownerParam = '$1'): string {
 }
 
 export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: pg.Pool; fetch?: Fetch }) {
-  const mb = musicBrainz(f);
-
   // ---------- 1. Liked Songs & Favorites ----------
   app.get<{ Querystring: { kind?: LikeKind } }>('/api/music/likes', {
     schema: {
@@ -390,120 +387,6 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       );
     if (res.rowCount) publish('activity', { kind: 'music-like', targetKind: req.params.kind, targetId });
     return { ok: true, removed: Boolean(res.rowCount) };
-  });
-
-  /** One-click Acquire Missing for unowned Liked Songs (for example, imported from Spotify). */
-  app.post('/api/music/likes/acquire-missing', async (req, reply) => {
-    if (req.user && !can(req.user, 'admin') && !can(req.user, 'request')) {
-      return reply.code(403).send({ error: 'You do not have permission to acquire music' });
-    }
-    const ownerKey = ownerKeyOf(req.user);
-    const adminDirect = isAdminUser(req.user);
-    const { rows: missing } = await db.query<{
-      target_id: string;
-      mbid: string | null;
-      album_mbid: string | null;
-      title: string;
-      artist_name: string | null;
-      album_title: string | null;
-      duration_ms: number | null;
-    }>(
-      `with ${resolvedLikedTrackFilesCte('$1')}
-       select ml.target_id, ml.mbid, ml.album_mbid, ml.title, ml.artist_name, ml.album_title, ml.duration_ms
-         from music_like ml
-        where ml.owner_key = $1
-          and ml.kind = 'track'
-          and ml.file_id is null
-          and (ml.mbid ~* $2 or ml.album_mbid ~* $2)
-          and not exists (select 1 from resolved_likes rf where rf.target_id = ml.target_id)
-          and ($3::boolean or not exists (
-            select 1
-              from request rq
-              join external_id re on re.work_id = rq.work_id and re.provider = 'musicbrainz' and re.status = 'current'
-             where rq.status in ('pending', 'approved')
-               and (
-                 (ml.mbid is not null and re.namespace = 'recording' and lower(re.value) = lower(ml.mbid))
-                 or ((ml.mbid is null or not (ml.mbid ~* $2)) and ml.album_mbid is not null and re.namespace = 'release_group' and lower(re.value) = lower(ml.album_mbid))
-               )
-          ))
-        order by ml.created_at desc
-        limit 25`,
-      [ownerKey, UUID_RE, adminDirect],
-    );
-    if (!missing.length) {
-      return { totalMissing: 0, queued: 0, requested: 0, skipped: 0, errors: [] as string[] };
-    }
-
-    const { rows: [root] } = adminDirect
-      ? await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`)
-      : { rows: [] as { id: string }[] };
-    let queued = 0;
-    let requested = 0;
-    let skipped = 0;
-    const errors: string[] = [];
-    const seenAlbums = new Set<string>();
-
-    for (const t of missing) {
-      try {
-        const recMbid = t.mbid && UUID_TEST.test(t.mbid) ? t.mbid.toLowerCase() : null;
-        const albMbid = t.album_mbid && UUID_TEST.test(t.album_mbid) ? t.album_mbid.toLowerCase() : null;
-        if (!recMbid && albMbid) {
-          if (seenAlbums.has(albMbid)) { skipped++; continue; }
-          seenAlbums.add(albMbid);
-        }
-        const artistName = t.artist_name?.trim() || 'Unknown artist';
-        if (adminDirect) {
-          const workId = recMbid
-            ? await addTrack(db, mb, recMbid, root?.id ?? null, {
-              title: t.title,
-              artistName,
-              albumTitle: t.album_title,
-              albumMbid: albMbid,
-              lengthMs: t.duration_ms,
-            })
-            : await addAlbum(db, mb, albMbid!, root?.id ?? null);
-          await db.query(
-            `update music_like set work_id = coalesce(work_id, $3) where owner_key = $1 and kind = 'track' and target_id = $2`,
-            [ownerKey, t.target_id, workId],
-          );
-          queued++;
-        } else {
-          const res = await createMusicRequest(db, f, req.user, recMbid
-            ? {
-              type: 'track',
-              mbid: recMbid,
-              title: t.title,
-              artistName,
-              albumTitle: t.album_title ?? undefined,
-              albumMbid: albMbid ?? undefined,
-              note: 'Requested from Liked Songs',
-            }
-            : {
-              type: 'album',
-              mbid: albMbid!,
-              title: t.album_title?.trim() || undefined,
-              artistName,
-              note: 'Requested from Liked Songs',
-            });
-          if (res.code === 409) skipped++;
-          else if (res.code >= 400) errors.push(`${t.title}: HTTP ${res.code}`);
-          else {
-            const body = res.body as { status?: string; workId?: string };
-            if (body.workId) {
-              await db.query(
-                `update music_like set work_id = coalesce(work_id, $3) where owner_key = $1 and kind = 'track' and target_id = $2`,
-                [ownerKey, t.target_id, body.workId],
-              );
-            }
-            if (body.status === 'approved') queued++;
-            else requested++;
-          }
-        }
-      } catch (err) {
-        errors.push(`${t.title}: ${(err as Error).message}`);
-      }
-    }
-    return { totalMissing: missing.length, queued, requested, skipped, errors };
   });
 
   // ---------- 2. Focus Library Track Browser ----------
@@ -850,7 +733,7 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
     };
   });
 
-  // ---------- 4. Playlist Studio Upgrades (Pin, Folder, Smart Rules, Acquire Missing, M3U8 Export) ----------
+  // ---------- 4. Playlist Studio Upgrades (Pin, Folder, Smart Rules, M3U8 Export) ----------
   app.patch<{
     Params: { id: string };
     Body: { pinned?: boolean; folderName?: string | null; smartRules?: Record<string, unknown> | null };
@@ -901,124 +784,6 @@ export function musicStudioRoutes(app: FastifyInstance, { db, fetch: f }: { db: 
       folderName: row!.folder_name,
       smartRules: row!.smart_rules,
     };
-  });
-
-  /** One-click Muse Superpower: queue downloads (or submit approval requests for non-admin requesters) for unowned tracks in a playlist. */
-  app.post<{ Params: { id: string } }>('/api/music/playlists/:id/acquire-missing', {
-    schema: { params: { type: 'object', properties: { id: { type: 'string', pattern: UUID_RE } } } },
-  }, async (req, reply) => {
-    if (req.user && !can(req.user, 'admin') && !can(req.user, 'request')) {
-      return reply.code(403).send({ error: 'You do not have permission to acquire music' });
-    }
-    const access = await canAccessPlaylist(db, req.params.id, req.user);
-    if (!access.exists) return reply.code(404).send({ error: 'Playlist not found' });
-    if (!access.canView) return reply.code(403).send({ error: 'You do not have access to this playlist' });
-
-    // Filter to entries that have a valid MusicBrainz recording/album ID AND are not already resolved to an owned audio file BEFORE applying LIMIT 25.
-    const { rows: missing } = await db.query<{
-      id: string;
-      mbid: string | null;
-      album_mbid: string | null;
-      title: string;
-      artist_name: string;
-      album_title: string | null;
-      duration_ms: number | null;
-    }>(
-      `select t.id, t.mbid, t.album_mbid, t.title, t.artist_name, t.album_title, t.duration_ms
-         from music_playlist_track t
-        where t.playlist_id = $1
-          and t.file_id is null
-          and (t.mbid ~* $2 or t.album_mbid ~* $2)
-          and not exists (
-            select 1
-              from file f
-              join work w on w.id = f.work_id and w.status = 'active' and w.added_at is not null and w.kind in ('album', 'track')
-              left join unit un on un.id = f.unit_ids[1]
-              left join external_id te on te.work_id = w.id and te.provider = 'musicbrainz' and te.namespace = 'recording' and te.status = 'current'
-              left join external_id ae on ae.work_id = w.id and ae.provider = 'musicbrainz' and ae.namespace = 'release_group' and ae.status = 'current'
-             where ${streamableAudioSql('f')}
-               and (
-                 (t.mbid is not null and (lower(te.value) = lower(t.mbid) or lower(un.metadata->>'recordingMbid') = lower(t.mbid)))
-                 or (t.work_id is not null and w.id = t.work_id and (w.kind = 'track' or lower(coalesce(un.title, '')) = lower(t.title)))
-                 or (t.album_mbid is not null and lower(ae.value) = lower(t.album_mbid) and lower(coalesce(un.title, '')) = lower(t.title))
-               )
-          )
-        order by t.position asc
-        limit 25`,
-      [req.params.id, UUID_RE],
-    );
-    if (!missing.length) {
-      return { totalMissing: 0, queued: 0, requested: 0, skipped: 0, errors: [] as string[] };
-    }
-
-    const adminDirect = isAdminUser(req.user);
-    const { rows: [root] } = adminDirect
-      ? await db.query<{ id: string }>(`select id from root_folder where kind = 'music' order by created_at limit 1`)
-      : { rows: [] as { id: string }[] };
-    let queued = 0;
-    let requested = 0;
-    let skipped = 0;
-    const errors: string[] = [];
-    const seenAlbums = new Set<string>();
-
-    for (const t of missing) {
-      try {
-        const hasRec = Boolean(t.mbid && UUID_TEST.test(t.mbid));
-        const hasAlb = Boolean(t.album_mbid && UUID_TEST.test(t.album_mbid));
-        if (!hasRec && hasAlb) {
-          const key = t.album_mbid!.toLowerCase();
-          if (seenAlbums.has(key)) {
-            skipped++;
-            continue;
-          }
-          seenAlbums.add(key);
-        }
-
-        if (adminDirect) {
-          const workId = hasRec
-            ? await addTrack(db, mb, t.mbid!, root?.id ?? null, {
-              title: t.title,
-              artistName: t.artist_name,
-              albumTitle: t.album_title,
-              albumMbid: hasAlb ? t.album_mbid : null,
-              lengthMs: t.duration_ms,
-            })
-            : await addAlbum(db, mb, t.album_mbid!, root?.id ?? null);
-          await db.query(`update music_playlist_track set work_id = coalesce(work_id, $2) where id = $1`, [t.id, workId]);
-          queued++;
-        } else {
-          // Non-admin household members go through the standard music request & approval policy.
-          const res = await createMusicRequest(db, f, req.user, {
-            type: hasRec ? 'track' : 'album',
-            mbid: hasRec ? t.mbid! : t.album_mbid!,
-            title: t.title,
-            artistName: t.artist_name,
-            albumTitle: t.album_title ?? undefined,
-            albumMbid: hasAlb ? t.album_mbid! : undefined,
-            note: `Requested from playlist “${access.title}”`,
-          });
-          if (res.code === 409) {
-            skipped++;
-          } else if (res.code >= 400) {
-            const msg = typeof (res.body as { error?: unknown })?.error === 'string'
-              ? (res.body as { error: string }).error
-              : `HTTP ${res.code}`;
-            errors.push(`${t.title}: ${msg}`);
-          } else {
-            const body = res.body as { status?: string; workId?: string };
-            if (body.workId) {
-              await db.query(`update music_playlist_track set work_id = coalesce(work_id, $2) where id = $1`, [t.id, body.workId]);
-            }
-            if (body.status === 'approved') queued++;
-            else requested++;
-          }
-        }
-      } catch (err) {
-        errors.push(`${t.title}: ${(err as Error).message}`);
-      }
-    }
-
-    return { totalMissing: missing.length, queued, requested, skipped, errors };
   });
 
   /** Export any playlist as Extended M3U8. */

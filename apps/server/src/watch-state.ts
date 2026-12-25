@@ -1,24 +1,22 @@
-// Native watch state: what each person has watched and where they stopped, kept by Muse (watch_state). Mark watched and
-// Muse's own playback write it directly; plays and marks on Plex/Jellyfin are folded in for people who linked an account.
+// Native watch state: what each person has watched and where they stopped, kept by Muse (watch_state). Mark watched
+// writes it directly; plays and marks on Plex/Jellyfin are folded in for people who linked an account.
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { type Scope, withinScope } from './access.ts';
 import { can } from './auth.ts';
 import { getSetting } from './jobs.ts';
-import { tellProgress } from './client-events.ts';
 
 type Db = pg.Pool | pg.ClientBase;
 export type WatchTarget = { workId: string; unitId: string | null };
 
 /**
- * The household's lines for what Muse plays itself (Settings → Watched and resume):
- * how far through a film or episode counts as watched, how far in before it is worth resuming, and how long a title
+ * The household's lines for Continue watching (Settings → Continue watching): how far in before it is worth resuming, and how long a title
  * someone stopped watching stays in Continue watching.
  */
-export type WatchingConfig = { watchedPercent: number; resumeAfterSeconds: number; continueDays: number };
-export const WATCHING_DEFAULTS: WatchingConfig = { watchedPercent: 90, resumeAfterSeconds: 60, continueDays: 60 };
-/** What a saved value may be. At 100% nothing would ever count: players stop reporting just short of the end. */
-const WATCHING_RANGE: Record<keyof WatchingConfig, [number, number]> = { watchedPercent: [50, 99], resumeAfterSeconds: [0, 600], continueDays: [1, 365] };
+export type WatchingConfig = { resumeAfterSeconds: number; continueDays: number };
+export const WATCHING_DEFAULTS: WatchingConfig = { resumeAfterSeconds: 60, continueDays: 60 };
+/** What a saved value may be. */
+const WATCHING_RANGE: Record<keyof WatchingConfig, [number, number]> = { resumeAfterSeconds: [0, 600], continueDays: [1, 365] };
 const watchingKeys = Object.keys(WATCHING_RANGE) as (keyof WatchingConfig)[];
 /** The saved lines, each falling back to its default when it is missing or not a whole number in range (a restored or hand-edited row). */
 export async function getWatchingConfig(db: Db): Promise<WatchingConfig> {
@@ -53,41 +51,7 @@ export async function setWatched(db: Db, userId: string, workId: string, sel: { 
      returning work_id as "workId", unit_id as "unitId"`,
     [userId, workId, sel.season ?? null, sel.unitId ?? null, watched],
   );
-  // Their other devices hear of it (client-events.ts): the episode, or the title when more than one of its episodes changed.
-  if (rows.length) tellProgress({ userId, workId, unitId: rows.length === 1 ? rows[0]!.unitId : null }, true);
   return rows;
-}
-
-/**
- * Where someone is in a film or episode they are playing through Muse. Past the household's watched line (90% unless
- * changed), or into the file's credits where Muse knows where they start, it becomes watched and the resume point
- * clears. Music and files with no episode are left alone. Returns true when this report is what made it watched.
- */
-export async function recordProgress(db: Db, p: { userId: string; workId: string | null; unitId: string | null; fileId?: string | null; positionMs: number; durationMs: number | null }): Promise<boolean> {
-  if (!p.workId) return false;
-  // A trailer or other extra of a title says nothing about the title itself.
-  if (p.fileId && (await db.query(`select 1 from file where id = $1 and extra is not null`, [p.fileId])).rowCount) return false;
-  const length = p.durationMs !== null && p.durationMs > 0 ? p.durationMs : null;
-  const done = length !== null && (p.positionMs >= ((await getWatchingConfig(db)).watchedPercent / 100) * length
-    // Credits that start in the second half: a marker anywhere else is not where the story ends.
-    || (p.fileId != null && Boolean((await db.query(`select 1 from file_marker where file_id = $1 and kind = 'credits' and start_ms <= $2 and start_ms >= $3`, [p.fileId, Math.floor(p.positionMs), Math.ceil(length / 2)])).rowCount)));
-  const { rows: [row] } = await db.query<{ was: boolean | null }>(
-    `insert into watch_state as ws (user_id, work_id, unit_id, watched, watched_at, position_ms, duration_ms, updated_at)
-     select $1, w.id, u.id, $6, case when $6 then now() end, case when $6 then 0 else $4::int end, $5::int, now()
-       from work w left join unit u on u.id = $3 and u.work_id = w.id and w.kind = 'series'
-      where w.id = $2 and (w.kind = 'movie' or (w.kind = 'series' and u.id is not null))
-     on conflict (user_id, item_id) do update set
-       work_id = excluded.work_id, watched = ws.watched or excluded.watched,
-       watched_at = case when excluded.watched then now() else ws.watched_at end,
-       position_ms = excluded.position_ms, duration_ms = coalesce(excluded.duration_ms, ws.duration_ms), updated_at = now()
-     -- The subquery reads the row as it was before this statement.
-     returning (select o.watched from watch_state o where o.user_id = ws.user_id and o.item_id = ws.item_id) as was`,
-    [p.userId, p.workId, p.unitId, p.positionMs, p.durationMs, done],
-  );
-  const finished = Boolean(row) && done && !row!.was;
-  // Their other devices hear of it (client-events.ts): at once when they finished it, otherwise every so often.
-  if (row) tellProgress(p, finished);
-  return finished;
 }
 
 /** The newest play_event there is: read before refreshing play_history, then handed to foldPeerPlays. */

@@ -1,6 +1,6 @@
 // Milestone 5 — "Own Your Algorithm" Muse Web Studio UI:
 // Guest DJs (Stretch, Deep Cuts, Time Machine, Twofer, Contiguous),
-// Smart Shuffle + 1-click Acquire FLAC Discovery Injections,
+// Smart Shuffle with 30-second previews of music you don't have,
 // Infinite Entity/Mood/Decade Radio, Sonic Adventures (Track A → Track B),
 // Natural-Language Vibe Search, Sonic AI Sidecar Config, Expanded Mixes, and Muse Wrapped.
 import { useMemo, useRef, useState, type FormEvent } from 'react';
@@ -9,6 +9,7 @@ import { canDo, useMe } from './auth.tsx';
 import { img } from './data.ts';
 import { toast } from './library.ts';
 import {
+  BuyLink,
   addToMusicQueue,
   playMusicQueue,
   useMusicPreview,
@@ -164,7 +165,6 @@ export function RadioAndDjsView() {
   const [results, setResults] = useState<IntelligenceTrackDto[]>([]);
 
   const [injectDiscovery, setInjectDiscovery] = useState(true);
-  const [acquiringArtist, setAcquiringArtist] = useState<string | null>(null);
 
   const [vibeQuery, setVibeQuery] = useState('');
   const [vibeTier, setVibeTier] = useState<'builtin' | 'sidecar' | null>(null);
@@ -294,33 +294,6 @@ export function RadioAndDjsView() {
       if (seq === reqSeqRef.current) toast((e2 as Error).message);
     } finally {
       if (seq === reqSeqRef.current) setBusy(null);
-    }
-  };
-
-  const acquireDiscoveryTrack = async (t: IntelligenceTrackDto) => {
-    setAcquiringArtist(t.key);
-    try {
-      if (t.artistMbid) {
-        await api('/music/artists', {
-          json: { mbid: t.artistMbid },
-        });
-        toast(`Added ${t.artist} to your Wanted FLAC acquisition queue!`);
-      } else {
-        const search = await api<{ mbid: string; name: string }[]>(`/music/search?q=${encodeURIComponent(t.artist)}&type=artist`);
-        const first = Array.isArray(search) ? search[0] : undefined;
-        if (first?.mbid) {
-          await api('/music/artists', {
-            json: { mbid: first.mbid },
-          });
-          toast(`Added ${first.name} to Wanted FLAC acquisition queue!`);
-        } else {
-          toast(`Could not resolve MusicBrainz ID for ${t.artist}`);
-        }
-      }
-    } catch (e) {
-      toast((e as Error).message);
-    } finally {
-      setAcquiringArtist(null);
     }
   };
 
@@ -558,14 +531,7 @@ export function RadioAndDjsView() {
                         ▶ 30s
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="pill pill-brand pill-sm"
-                      disabled={acquiringArtist === t.key}
-                      onClick={() => void acquireDiscoveryTrack(t)}
-                    >
-                      {acquiringArtist === t.key ? 'Adding…' : '+ Acquire FLAC'}
-                    </button>
+                    <BuyLink artist={t.artist} title={t.title} small />
                   </div>
                 ) : (
                   <button

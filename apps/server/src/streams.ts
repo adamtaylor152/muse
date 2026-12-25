@@ -1,6 +1,5 @@
 // Per-stream media facts (file_stream) and a keyframe index (file_keyframes), filled from ffprobe at scan time and by a
 // background sweep, so playback can choose tracks and cut segments without probing at play time.
-import { analyseAdded } from './analysis.ts';
 import { extraName } from './extras.ts';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -13,7 +12,6 @@ import {
 } from './mediainfo.ts';
 import { withinAllowed, type Allowed } from './library.ts';
 import { scopeFor } from './access.ts';
-import { saveChapters } from './markers.ts';
 
 export type FileStream = {
   /** The stream's index in the container, as ffmpeg addresses it. */
@@ -140,7 +138,6 @@ export async function saveFileStreams(db: pg.Pool, fileId: string, raw: FfprobeO
        on conflict (file_id, idx) do nothing`,
       [fileId, JSON.stringify(streams)],
     );
-    await saveChapters(c, fileId, raw);
     // No video stream (music, audio-only): there are no keyframes to index, so the file is complete now.
     if (!hasVideo) await c.query(`delete from file_keyframes where file_id = $1`, [fileId]);
     await c.query(
@@ -156,7 +153,6 @@ export async function saveFileStreams(db: pg.Pool, fileId: string, raw: FfprobeO
   } finally {
     c.release();
   }
-  if (hasVideo) await analyseAdded(db, fileId).catch(() => undefined); // the task finds it later all the same
   return streams;
 }
 
@@ -171,8 +167,8 @@ export async function probeFileStreams(db: pg.Pool, file: { id: string; path: st
   return parseFfprobeOutput(raw);
 }
 
-/** MUSE_KEYFRAME_INDEX=off skips the background keyframe pass (it reads every video file once); tracks are still read. */
-export const keyframeIndexEnabled = () => process.env.MUSE_KEYFRAME_INDEX !== 'off';
+/** MUSE_KEYFRAME_INDEX=on also lists every video file's keyframes in the background (it reads each file once), for tools that ask /api/files/:id/keyframes. */
+export const keyframeIndexEnabled = () => process.env.MUSE_KEYFRAME_INDEX === 'on';
 
 // ponytail: lists every packet of the video stream, so ffprobe reads the whole file once (minutes for a large remux on a
 // slow disk). It runs in the background, one file at a time, newest files first; read the container's own cue/sample

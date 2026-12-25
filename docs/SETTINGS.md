@@ -2,11 +2,11 @@
 
 What each page under **Settings** is for and the choices worth knowing about. The menu on the left has the pages in these groups; the search box above it finds a single setting by name. On a phone the menu is a list, and a page opens over it.
 
-Everyone sees **Player**, **Audio and subtitles**, **Lists**, **Devices**, **Notifications**, and the pages under **You**. The rest are for admins.
+Everyone sees **Play button**, **Lists**, **Devices**, **Notifications**, and the pages under **You**. The rest are for admins.
 
 ## Library
 
-**Libraries.** Named groups of folders. Add and rename libraries, and choose for each whether its titles appear on Home and in search, when it is scanned and when its files are analysed. See [Looking after your library](LIBRARY.md#libraries).
+**Libraries.** Named groups of folders. Add and rename libraries, and choose for each whether its titles appear on Home and in search, and when it is scanned. See [Looking after your library](LIBRARY.md#libraries).
 
 **Folders.** Where your films, shows and music are, how much each folder holds and how much space the library uses. Add a folder, scan one now, or review what was found before it is added.
 
@@ -18,23 +18,18 @@ Everyone sees **Player**, **Audio and subtitles**, **Lists**, **Devices**, **Not
 
 **Storage and clean-up.** What uses the most space. Titles everyone has watched can wait in a **Leaving soon** collection for a number of days. Turn on **Move titles to the recycle folder when the days run out** to have them removed after that, and choose **Keep** for any that should stay. **Free up space automatically** is off until you turn it on, and **Preview only** lists what it would do without doing it.
 
-## Playback
+## Media servers
 
-**Player.** Where the Play button takes you when a title can be played in more than one place.
+**Play button.** Which media server opens when a title is on more than one.
 
-**Audio and subtitles.** Your own choices, followed by every device you sign in on: audio and subtitle languages, how subtitles look, quality at home and away, skip lengths, and whether intros, credits, recaps and previews play, offer a button or are skipped. A language picked in the player is kept for that show.
+**Continue watching.** How soon something someone stopped partway joins Continue watching, and how long it stays there.
 
-**Watched and resume.** How far through counts as watched, how soon something joins Continue watching, and how long it stays there.
+**Stream rules.** Limits and alerts for what people play on Plex, Jellyfin and Emby.
 
-**Transcoder.** How video is converted for a device that cannot play the file. Choose the graphics chip or software, how many streams may be converted at once, and whether to stay just ahead of the viewer or convert the whole film. **Test it** converts two seconds and says what did the work. See [FFMPEG.md](FFMPEG.md).
-
-**Stream rules.** Limits on what people play.
-
-- **Streams at once** counts a person's films and episodes in Muse 360 and on every connected server together. Turn on **Stop streams over that limit** to enforce it: in Muse 360 the extra stream does not start and the player says why, and on a connected server it is stopped with a message. Here music is not counted, and a profile counts as its own person.
-- **A limit for one person** is set under **People**. It applies to new streams in Muse 360, counts music too, and is shared by everyone on that account. Admins are not held to it.
-- **Paused streams** can be stopped after a number of minutes, in Muse 360 and on connected servers.
-- **4K transcodes** on a connected server, for someone away from home, can raise an alert, ask for a 1080p copy or be stopped. This does not cover what Muse 360 converts itself.
-- **Dry run**, on to begin with, writes what these rules would have stopped to Activity and stops nothing. A limit set for one person applies all the same.
+- **Streams at once** counts a person's films and episodes on every connected server together. Turn on **Stop streams over that limit** to enforce it: the extra stream is stopped with a message. Music is not counted.
+- **Paused streams** can be stopped after a number of minutes.
+- **4K transcodes**, for someone away from home, can raise an alert, ask for a 1080p copy or be stopped.
+- **Dry run**, on to begin with, writes what these rules would have stopped to Activity and stops nothing.
 - **People who are never stopped** are left alone by all of these.
 
 **Direct play.** Files whose container, sound or subtitles make devices convert them, with a fix that does not re-encode the picture.
@@ -55,9 +50,9 @@ These pages matter only if Muse 360 also fetches new titles for you. Leave them 
 
 ## People and access
 
-**People.** Each person's libraries, highest rating, streams at once, hours, and whether they may play away from home or have files converted. **Invites** makes one-time links limited to what you choose. See [People and profiles](GETTING_STARTED.md#4-people-and-profiles).
+**People.** Each person's libraries, highest rating, and rules for listening to music: hours, away from home, converting and downloads. **Invites** makes one-time links limited to what you choose. See [People and profiles](GETTING_STARTED.md#4-people-and-profiles).
 
-**Devices.** Every browser and app that is signed in, and who signed in when. Rename one, sign it out, or sign in a TV with a code. Someone who is not an admin sees only their own.
+**Devices.** Every browser and app that is signed in, and who signed in when. Rename one or sign it out. Someone who is not an admin sees only their own.
 
 **Requests.** Where approved requests go and which are approved without asking you: by rating, age, genre and a monthly limit for each person. People can also vote for a pending request.
 
@@ -85,8 +80,7 @@ These pages matter only if Muse 360 also fetches new titles for you. Leave them 
 
 **Dashboard.** What the server is doing now.
 
-- **Streams:** everything being watched or listened to, in Muse 360 and on every connected server: who, where, how it plays and why it is converted when it is, the bitrate and how far in. **Stop** ends one, with a message to the person where their app can show it.
-- **Converting now:** what is being converted, what is doing the work, and how fast.
+- **Streams:** everything being watched on your connected servers: who, where, how it plays and why it is converted when it is, the bitrate and how far in. **Stop** ends one, with a message to the person where their app can show it.
 - **Scans and background tasks**, **Disk space** for each folder, and **Recent sign-ins** with failed attempts marked.
 
 **Health and tasks.** Whether everything Muse 360 depends on is working, a hardlink test, the recycle bin, and live logs with keys removed. **Background tasks** lists the work Muse 360 does on its own: start one, or [choose when it runs](LIBRARY.md#when-the-background-work-runs).

@@ -48,7 +48,7 @@ import { MusicDailyMixesShelf } from './music-mobile-mixes.tsx';
 import { ExpandedMixesShelf, MuseWrappedView, RadioAndDjsView } from './music-intelligence.tsx';
 import { LiveRadioView } from './music-radio.tsx';
 import { MobilePairingCard } from './music-mobile-pair.tsx';
-import { SpotifyImportView, SpotifyMark, spotifyTrackUrlFromTargetId } from './music-spotify.tsx';
+import { SpotifyMark, spotifyTrackUrlFromTargetId } from './music-spotify.tsx';
 import { AddToPlaylistButton, ListeningNowStrip, MusicPlaylistsShelf, type SharedPlaylistSummary } from './music-social.tsx';
 import { Icon } from './ui.tsx';
 
@@ -65,8 +65,7 @@ const RAIL_ICON: Record<string, ReactNode> = {
   offline: <><path d="M12 4v11M7 10l5 5 5-5" /><path d="M5 20h14" /></>,
   focus: <><rect x="3.5" y="3.5" width="7" height="7" rx="1.8" /><rect x="13.5" y="3.5" width="7" height="7" rx="1.8" /><rect x="3.5" y="13.5" width="7" height="7" rx="1.8" /><rect x="13.5" y="13.5" width="7" height="7" rx="1.8" /></>,
   wrapped: <><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" /><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" /></>,
-  spotify: <><path d="M4 12h12M12 8l4 4-4 4" /><path d="M20 5v14" /></>,
-  health: <path d="M3 12h4l2.5-6 5 12 2.5-6h4" />,
+  mobile: <path d="M3 12h4l2.5-6 5 12 2.5-6h4" />,
 };
 
 export type StudioSection =
@@ -77,14 +76,13 @@ export type StudioSection =
   | 'wrapped'
   | 'offline'
   | 'radio'
-  | 'spotify'
   | 'playlist'
   | 'discover'
   | 'artists'
   | 'albums'
   | 'songs'
   | 'lists'
-  | 'health';
+  | 'mobile';
 
 type StudioTrack = {
   fileId: string;
@@ -956,38 +954,16 @@ function OfflineDownloadsView() {
 }
 
 function LikedSongsView() {
-  const me = useMe();
-  const canAcquire = canDo(me, 'admin') || canDo(me, 'request');
   const cur = useMusicPreview();
   const { data, error, reload } = useApi<{ items: MusicLikeItem[]; total: number }>('/music/likes?kind=track', ['activity']);
   const [filter, setFilter] = useState('');
-  const [acquiring, setAcquiring] = useState(false);
   const all = data?.items ?? [];
-  const missingCount = useMemo(() => all.filter((x) => !x.fileId && (x.mbid || x.albumMbid)).length, [all]);
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return all;
     return all.filter((x) => `${x.title} ${x.artistName ?? ''} ${x.albumTitle ?? ''}`.toLowerCase().includes(q));
   }, [all, filter]);
   const queue = useMemo(() => filtered.map(likeToPlayable), [filtered]);
-
-  async function acquireMissingLiked() {
-    setAcquiring(true);
-    try {
-      const res = await api<{ queued: number; requested: number; skipped: number; errors?: string[] }>('/music/likes/acquire-missing', { method: 'POST', json: {} });
-      const parts: string[] = [];
-      if (res.queued) parts.push(`${res.queued} queued`);
-      if (res.requested) parts.push(`${res.requested} requested`);
-      if (res.skipped) parts.push(`${res.skipped} skipped`);
-      if (res.errors?.length) parts.push(`${res.errors.length} failed (${res.errors[0]})`);
-      toast(parts.length ? `Liked Songs: ${parts.join(', ')}` : 'No new missing liked songs to acquire');
-      reload();
-    } catch (err) {
-      toast((err as Error).message || 'Could not acquire missing liked songs');
-    } finally {
-      setAcquiring(false);
-    }
-  }
 
   return (
     <div className="studio-section">
@@ -1006,11 +982,6 @@ function LikedSongsView() {
               ⇄ Shuffle
             </button>
             <OfflinePinButton kind="liked" bundleKey="liked" disabled={!all.some((x) => Boolean(x.fileId))} />
-            {canAcquire && missingCount > 0 && (
-              <button type="button" className="pill pill-glass pill-sm" disabled={acquiring} onClick={() => void acquireMissingLiked()}>
-                {acquiring ? 'Acquiring…' : `↓ Acquire missing (${missingCount})`}
-              </button>
-            )}
           </div>
         </div>
       </div>
@@ -1126,16 +1097,12 @@ function LikedSongsView() {
 }
 
 function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: string; onDeleted: () => void; onChanged: () => void }) {
-  const me = useMe();
   const cur = useMusicPreview();
   const likes = useMusicLikes();
-  const canAcquire = canDo(me, 'admin') || canDo(me, 'request');
   const { data: rawPl, error, reload } = useApi<PlaylistDetail>(`/music/playlists/${encodeURIComponent(playlistId)}`, ['activity']);
   const pl = rawPl && rawPl.id === playlistId ? rawPl : null;
-  const [acquiring, setAcquiring] = useState(false);
 
   const queue = useMemo(() => (pl?.tracks ?? []).map(plTrackToPlayable), [pl?.tracks]);
-  const missingCount = useMemo(() => (pl?.tracks ?? []).filter((t) => !t.fileId && (t.mbid || t.albumMbid)).length, [pl?.tracks]);
 
   if (error) {
     return (
@@ -1168,25 +1135,6 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
       onChanged();
     } catch (e) {
       toast((e as Error).message);
-    }
-  };
-
-  const acquireMissing = async () => {
-    setAcquiring(true);
-    try {
-      const r = await api<{ totalMissing: number; queued: number; requested?: number; skipped: number; errors: string[] }>(
-        `/music/playlists/${pl.id}/acquire-missing`,
-        { method: 'POST' },
-      );
-      const parts: string[] = [];
-      if (r.queued > 0) parts.push(`Queued ${r.queued} ${r.queued === 1 ? 'track' : 'tracks'} for download`);
-      if (r.requested && r.requested > 0) parts.push(`Submitted ${r.requested} ${r.requested === 1 ? 'request' : 'requests'} for approval`);
-      if (r.errors.length > 0) parts.push(`${r.errors.length} failed (${r.errors[0]})`);
-      toast(parts.length ? `${parts.join(' · ')}.` : 'No acquirable tracks with MusicBrainz IDs found.');
-    } catch (e) {
-      toast((e as Error).message);
-    } finally {
-      setAcquiring(false);
     }
   };
 
@@ -1273,11 +1221,6 @@ function InlinePlaylistView({ playlistId, onDeleted, onChanged }: { playlistId: 
               bundleKey={`playlist:${pl.id}`}
               disabled={!pl.tracks.some((t) => Boolean(t.fileId))}
             />
-            {canAcquire && missingCount > 0 && (
-              <button type="button" className="pill pill-white pill-sm" disabled={acquiring} onClick={() => void acquireMissing()}>
-                {acquiring ? 'Acquiring…' : `+ Acquire missing (${missingCount})`}
-              </button>
-            )}
             {pl.canEdit && (
               <>
                 <button type="button" className="pill pill-glass pill-sm" onClick={() => void togglePin()}>
@@ -1574,13 +1517,12 @@ export function MusicStudio({
   onSelectSection,
   selectedPlaylistId,
   onSelectPlaylist,
-  addMusicNode,
   discoverNode,
   artistsNode,
   albumsNode,
   songsNode,
   listsNode,
-  healthNode,
+  mobileNode,
   homeExtraShelves,
   initialGenre,
 }: {
@@ -1588,13 +1530,12 @@ export function MusicStudio({
   onSelectSection: (s: StudioSection) => void;
   selectedPlaylistId: string | null;
   onSelectPlaylist: (id: string) => void;
-  addMusicNode: ReactNode;
   discoverNode: ReactNode;
   artistsNode: ReactNode;
   albumsNode: ReactNode;
   songsNode: ReactNode;
   listsNode: ReactNode;
-  healthNode: ReactNode;
+  mobileNode: ReactNode;
   homeExtraShelves: ReactNode;
   initialGenre?: string;
 }) {
@@ -1606,7 +1547,6 @@ export function MusicStudio({
   const accentRgb = useArtAccent(cur?.coverUrl, cur ? `${cur.artist}-${cur.album ?? cur.title}` : 'muse');
 
   const [rightOpen, setRightOpen] = useState(true);
-  const [showAdd, setShowAdd] = useState(false);
   const [creatingPl, setCreatingPl] = useState(false);
   const [newPlTitle, setNewPlTitle] = useState('');
   // In Muse 360 Desktop, Music always takes the whole window (one set of navigation, not two) with a way back to 360.
@@ -1719,7 +1659,7 @@ export function MusicStudio({
               // The desktop app's sidebar already has a Home, so Music's own is Overview there.
               [null, [['home', desktopBridge() ? 'Overview' : 'Home'], ['discover', 'Discover'], ['dj', 'Radio and DJs'], ['radio', 'Live Radio']]],
               ['Library', [['artists', 'Artists'], ['albums', 'Albums'], ['songs', 'Songs'], ['lists', 'Lists and charts'], ['offline', 'Offline'], ['focus', 'Focus Library']]],
-              ['More', [['wrapped', 'Muse Wrapped'], ['spotify', 'Import Spotify'], ['health', 'Health and Mobile']]],
+              ['More', [['wrapped', 'Muse Wrapped'], ['mobile', 'Mobile apps']]],
             ] as const
           ).map(([group, items]) => (
             <div key={group ?? 'top'} className="studio-rail-group" role="group" aria-label={group ?? 'Listen'}>
@@ -1829,9 +1769,7 @@ export function MusicStudio({
           </div>
 
           <div className="studio-rail-foot">
-            <button type="button" className="link-btn" onClick={() => onSelectSection('health')}>
-              {homeData ? `${homeData.stats.losslessPct}% lossless` : 'Health'}
-            </button>
+            <Link className="link-btn" to="/music/manage">Manage music</Link>
             {!desktop && (
               <button
                 type="button"
@@ -1865,14 +1803,11 @@ export function MusicStudio({
             <button type="button" aria-pressed={section === 'albums'} onClick={() => onSelectSection('albums')}>Albums</button>
             <button type="button" aria-pressed={section === 'songs'} onClick={() => onSelectSection('songs')}>Songs</button>
             <button type="button" aria-pressed={section === 'lists'} onClick={() => onSelectSection('lists')}>Lists</button>
-            <button type="button" aria-pressed={section === 'spotify'} onClick={() => onSelectSection('spotify')}>⇄ Spotify</button>
-            <button type="button" aria-pressed={section === 'health'} onClick={() => onSelectSection('health')}>Health</button>
+            <button type="button" aria-pressed={section === 'mobile'} onClick={() => onSelectSection('mobile')}>Mobile apps</button>
           </div>
           <div className="toolbar" style={{ gap: 8, marginLeft: 'auto' }}>
             {(canDo(me, 'admin') || canDo(me, 'request')) && (
-              <button type="button" className={`pill ${showAdd ? 'pill-white' : 'pill-glass'} pill-sm`} onClick={() => setShowAdd((v) => !v)}>
-                + Add music
-              </button>
+              <Link className="pill pill-glass pill-sm" to="/music/manage">Manage music</Link>
             )}
             <button
               type="button"
@@ -1896,7 +1831,6 @@ export function MusicStudio({
               )}
             </div>
           )}
-          {showAdd && <div style={{ marginBottom: '1rem' }}>{addMusicNode}</div>}
 
           {section === 'home' && (
             <div className="studio-section">
@@ -1975,7 +1909,6 @@ export function MusicStudio({
           {section === 'wrapped' && <MuseWrappedView />}
           {section === 'liked' && <LikedSongsView />}
           {section === 'radio' && <LiveRadioView />}
-          {section === 'spotify' && <SpotifyImportView onImported={reloadPlaylists} />}
           {section === 'offline' && <OfflineDownloadsView />}
           {section === 'playlist' && selectedPlaylistId && (
             <InlinePlaylistView
@@ -1998,10 +1931,10 @@ export function MusicStudio({
             />
           )}
           {section === 'lists' && listsNode}
-          {section === 'health' && (
+          {section === 'mobile' && (
             <>
               <MobilePairingCard />
-              {healthNode}
+              {mobileNode}
             </>
           )}
         </div>

@@ -45,7 +45,7 @@ test('adding a folder scans it, and an unknown title shows in library health', a
   await expect(health.getByText('Not identified (1)')).toBeVisible();
   await expect(health.getByRole('link', { name: 'Paper Lanterns (2001)' })).toBeVisible();
 
-  // The setup wizard, for someone with only folders of files: a folder, then every other step skipped, then Play.
+  // The setup wizard, for someone with only folders of files: a folder, then every other step skipped.
   await page.goto('/#/setup?step=start');
   await page.getByRole('button', { name: /Start with your folders/ }).click();
   await expect(page.getByRole('heading', { name: 'Add your folders' })).toBeVisible();
@@ -58,10 +58,16 @@ test('adding a folder scans it, and an unknown title shows in library health', a
   await page.getByRole('button', { name: 'Skip downloads' }).click();
   await expect(page.getByRole('heading', { name: 'Review and finish' })).toBeVisible();
   await page.getByRole('button', { name: /^Open Muse 360/ }).click();
-  // No catalogue is configured here, so the film is kept under its folder name, and it still plays.
+  // No catalogue is configured here, so the film is kept under its folder name.
   await page.goto('/#/movies');
   await page.getByRole('link', { name: /Quiet Meridian/ }).first().click();
-  await expect(page.getByRole('link', { name: 'Play', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Quiet Meridian/ }).first()).toBeVisible();
+  // Muse 360 plays no films itself: with no media server there is nothing to press, and an old player address plays nothing.
+  await expect(page.getByRole('link', { name: 'Play', exact: true })).toHaveCount(0);
+  const quiet = page.url();
+  await page.goto(`/#/play/${quiet.split('/').pop()}`);
+  await expect(page.locator('video')).toHaveCount(0);
+  await page.goto(quiet);
   // The tests after this one expect the single folder and title added above.
   await page.evaluate(async (path) => {
     const roots = await (await fetch('/api/root-folders')).json() as { id: string; path: string }[];
@@ -169,23 +175,6 @@ test('connect an indexer, a client and Plex; pick a release, and it downloads, l
   await expect(page.getByText('Imported Quiet.Harbour.2003.1080p.WEB-DL.DDP5.1.H.264-GRP')).toBeVisible();
   // Imports are gathered for a few seconds before the media server is asked to scan.
   await expect.poll(async () => (await fetch('http://127.0.0.1:4200/plex-refreshes')).json(), { timeout: 20_000 }).toContain(join(movies, 'Quiet Harbour (2003)'));
-});
-
-test('a stream Muse serves itself shows under Playing now and can be stopped there', async ({ page }) => {
-  await signIn(page);
-  const { items } = await (await page.request.get('/api/library/page?type=movie&status=available&limit=1')).json();
-  expect(items.length).toBe(1);
-  const work = await (await page.request.get(`/api/works/${items[0].id}`)).json();
-  const started = await page.request.post('/api/playback/sessions', { data: { fileId: work.files[0].id, positionMs: 60_000, durationMs: 600_000, device: { id: 'e2e-tv', name: 'Test TV' } } });
-  expect(started.status()).toBe(201);
-  await page.goto('/#/history');
-  const card = page.locator('.now-card', { hasText: 'Test TV' });
-  await expect(card.locator('.now-tag').first()).toHaveText('Muse');
-  await card.getByRole('button', { name: /^Stop stream: .* on Test TV$/ }).click(); // your own stream stops without a question
-  await expect(card).toHaveCount(0);
-  // The player learns at its next report: the session has ended.
-  expect((await page.request.post(`/api/playback/sessions/${(await started.json()).id}/progress`, { data: { positionMs: 70_000 } })).status()).toBe(409);
-  expect((await (await page.request.get(`/api/playback/sessions/${(await started.json()).id}`)).json()).stoppedAt).toBeTruthy();
 });
 
 test('settings search finds a setting, and one bar saves the page', async ({ page }) => {

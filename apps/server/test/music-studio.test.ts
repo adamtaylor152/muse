@@ -25,7 +25,7 @@ test('formatM3u8 produces clean Extended M3U8 output', () => {
   assert.ok(out.includes('#EXTINF:-1,Tame Impala - Borderline\nTame Impala - Borderline\n'));
 });
 
-test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning/folders, M3U8 export & acquire-missing', { skip: !url && 'DATABASE_URL not set' }, async () => {
+test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning/folders, M3U8 export', { skip: !url && 'DATABASE_URL not set' }, async () => {
   const schema = `test_mstudio_${process.pid}_${Date.now()}`;
   const adminPool = new pg.Pool({ connectionString: url });
   await adminPool.query(`create schema ${schema}`);
@@ -227,20 +227,15 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
     assert.ok(m3uRes.body.includes('#EXTM3U'));
     assert.ok(m3uRes.body.includes('/music/M83/02 Midnight City.flac'));
 
-    // Non-admin requester Bob triggers pending request (not immediate download).
-    const bobAcqRes = await app.inject({ method: 'POST', url: `/api/music/playlists/${pl.id}/acquire-missing`, headers: bobHeaders });
-    assert.equal(bobAcqRes.statusCode, 200);
-    assert.equal(bobAcqRes.json().queued, 0);
-    assert.equal(bobAcqRes.json().requested, 1);
+    // Listening pages start no search or download: those routes are gone.
+    for (const u of [`/api/music/playlists/${pl.id}/acquire-missing`, '/api/music/likes/acquire-missing']) {
+      assert.equal((await app.inject({ method: 'POST', url: u, headers, payload: {} })).statusCode, 404, u);
+    }
 
-    // Admin Alice triggers immediate acquisition; then simulate imported file on that work & verify playlist reconciliation.
-    const acqRes = await app.inject({ method: 'POST', url: `/api/music/playlists/${pl.id}/acquire-missing`, headers });
-    assert.equal(acqRes.statusCode, 200);
-    assert.equal(acqRes.json().totalMissing, 1);
-    assert.equal(acqRes.json().queued, 1);
-
+    // The missing track arrives in the library: the playlist finds its file.
     const { rows: [recWork] } = await db.query<{ work_id: string }>(
-      `select work_id from external_id where provider = 'musicbrainz' and namespace = 'recording' and lower(value) = lower($1)`,
+      `with w as (insert into work (kind, title, added_at) values ('track', 'Borderline', now()) returning id)
+       insert into external_id (work_id, provider, namespace, value, status) select id, 'musicbrainz', 'recording', $1, 'current' from w returning work_id`,
       [fakeRecMbid],
     );
     const { rows: [acqFile] } = await db.query<{ id: string }>(
@@ -248,9 +243,7 @@ test('Music Studio: likes, Focus tracks filtering, Studio Home, playlist pinning
       [recWork!.work_id],
     );
     const plAfterImport = (await app.inject({ method: 'GET', url: `/api/music/playlists/${pl.id}`, headers })).json();
-    assert.equal(plAfterImport.tracks[1].fileId, acqFile!.id, 'playlist GET resolves newly acquired file');
-    const acqAgain = (await app.inject({ method: 'POST', url: `/api/music/playlists/${pl.id}/acquire-missing`, headers })).json();
-    assert.equal(acqAgain.totalMissing, 0, 'reconciled track is not selected for acquisition again');
+    assert.equal(plAfterImport.tracks[1].fileId, acqFile!.id, 'playlist GET resolves the new file');
 
     // 4. Studio Home summary
     const homeRes = await app.inject({ method: 'GET', url: '/api/music/studio/home', headers });

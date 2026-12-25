@@ -13,7 +13,6 @@ import { can } from './auth.ts';
 import { accountToken, plexClientId, setAccountToken } from './identity.ts';
 import { REDACT_KEYS, redactUrlCredentials, sanitizeErrorMessage, seal, sealFields, SECRET_KEYS, unseal } from './secrets.ts';
 import { upsertWork, workForAliases, type Alias } from './library.ts';
-import { playTarget } from './video.ts';
 import { isAbsoluteCrossPlatform } from './paths.ts';
 import { pokeActivity } from './plays.ts';
 
@@ -887,18 +886,19 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     }
   });
 
-  // Where a title can be played: in Muse's own player when Muse has a file for it, and a link into each media server's
-  // own app for a title that server has. The person's preferred player comes first.
+  // Where a title can be played: a link into each media server's own app, for a title that server has.
+  // The person's preferred server comes first.
   const machineIds = new Map<string, string>();
-  const TARGETS = ['muse', 'plex', 'jellyfin', 'emby'] as const;
-  const playTargetOf = async (userId: string | undefined) => (userId ? await getSetting<typeof TARGETS[number]>(db, `playTarget:${userId}`) : undefined) ?? 'muse';
+  const TARGETS = ['plex', 'jellyfin', 'emby'] as const;
+  const playTargetOf = async (userId: string | undefined) => {
+    const saved = userId ? await getSetting<string>(db, `playTarget:${userId}`) : undefined;
+    return TARGETS.find((t) => t === saved) ?? null; // an older choice of a player Muse 360 no longer has is no choice
+  };
   app.get<{ Params: { id: string } }>('/api/works/:id/play', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => {
     const { rows } = await db.query<ServerRow & { key: string }>(
       `select m.id, m.kind, m.name, m.settings, e.value as key from external_id e join media_server m on m.id::text = e.namespace
        where e.work_id = $1 and e.provider = m.kind order by m.name`, [req.params.id]);
     const links: { server: string; kind: string; url: string }[] = [];
-    // Muse itself: `url` is the web app's player route; other Muse clients go by `kind` and play the title natively.
-    if ((await playTarget(db, req.user, req.params.id))?.file) links.push({ server: 'Muse', kind: 'muse', url: `#/play/${req.params.id}` });
     for (const r of rows) {
       let mid: string | undefined;
       if (r.kind === 'plex') {
@@ -914,10 +914,10 @@ export function mediaServerRoutes(app: FastifyInstance, { db, fetch: fetchImpl }
     return links.sort((a, b) => Number(b.kind === first) - Number(a.kind === first)); // stable: the rest keep their order
   });
 
-  /** Which player this person's Play button opens first, where a title can be played in more than one. */
+  /** Which media server this person's Play button opens first, for a title on more than one. */
   app.get('/api/me/play-target', async (req) => ({ target: await playTargetOf(req.user?.id) }));
-  app.put<{ Body: { target: typeof TARGETS[number] } }>('/api/me/play-target', {
-    schema: { body: { type: 'object', required: ['target'], additionalProperties: false, properties: { target: { enum: [...TARGETS] } } } },
+  app.put<{ Body: { target: typeof TARGETS[number] | null } }>('/api/me/play-target', {
+    schema: { body: { type: 'object', required: ['target'], additionalProperties: false, properties: { target: { enum: [...TARGETS, null] } } } },
   }, async (req, reply) => {
     if (!req.user) return reply.code(401).send({ error: 'Sign in first' });
     await setSetting(db, `playTarget:${req.user.id}`, req.body.target);

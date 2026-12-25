@@ -172,7 +172,7 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(binary);
 }
 
-export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
+export function SpotifyImportView() {
   const me = useMe();
   const isAdmin = canDo(me, 'admin');
   const canRequest = canDo(me, 'admin') || canDo(me, 'request');
@@ -222,7 +222,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
   const [jobDetail, setJobDetail] = useState<ImportJobDetail | null>(null);
   const [showUnmatched, setShowUnmatched] = useState(false);
 
-  // Handle OAuth callback query params once (hash router: /#/music?tab=spotify&spotify=connected)
+  // Handle OAuth callback query params once (hash router: /#/music/manage?tab=spotify&spotify=connected)
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const rawHash = window.location.hash || '';
@@ -289,7 +289,6 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
           timer = setTimeout(() => void poll(), 1500);
         } else if (detail.status === 'done') {
           reloadStatus();
-          onImported?.();
         }
       } catch {
         if (cancelled) return;
@@ -304,7 +303,7 @@ export function SpotifyImportView({ onImported }: { onImported?: () => void }) {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [activeJobId, reloadStatus, onImported]);
+  }, [activeJobId, reloadStatus]);
 
   async function saveAppConfig(e: FormEvent) {
     e.preventDefault();

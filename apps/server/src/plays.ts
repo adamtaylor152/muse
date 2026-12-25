@@ -509,14 +509,12 @@ export class ServerActivity {
     const limit = policy.concurrentLimit;
     const acct = accountOf(s.user?.id, owner);
     if (limit > 0 && s.type !== 'track') {
-      // One person's films and episodes, wherever they are: here, on the other servers, and in Muse itself (a session
-      // there reports every ten seconds: one silent for a minute has most likely moved here).
+      // One person's films and episodes, wherever they are: here and on the other servers.
       const here = [...this.active.values()].filter((x) => !justEnded(x) && x.last.type !== 'track' && accountOf(x.last.user?.id, owner) === acct).length;
-      const { rows: [person] } = await this.db.query<{ accounts: string[]; muse: number }>(
-        `select array_remove(array[plex_id, jellyfin_id], null) as accounts,
-                (select count(*) from playback_session p where p.user_id = u.id and p.stopped_at is null and p.updated_at > now() - interval '1 minute' and not ${MUSIC('p')})::int as muse
+      const { rows: [person] } = await this.db.query<{ accounts: string[] }>(
+        `select array_remove(array[plex_id, jellyfin_id], null) as accounts
            from app_user u where $1 in (plex_id, jellyfin_id) limit 1`, [acct]);
-      const count = here + streamsOnServers(person?.accounts ?? [acct], this.row.id) + (person?.muse ?? 0);
+      const count = here + streamsOnServers(person?.accounts ?? [acct], this.row.id);
       if (count > limit) {
         const lastAlert = concurrentAlertAt.get(`${this.row.id}:${acct}`) ?? 0;
         if (now - lastAlert > 15 * 60_000) {
@@ -645,8 +643,6 @@ export class ServerActivity {
 }
 
 const justEnded = (l: { endedAt?: number }) => Date.now() - (l.endedAt ?? -Infinity) < 60_000;
-/** SQL: a Muse session playing music, which the limit on streams at once leaves alone. */
-export const MUSIC = (session: string) => `exists (select 1 from work w where w.id = ${session}.work_id and w.kind = 'album')`;
 
 const watchers = new Map<string, ServerActivity>();
 
@@ -669,18 +665,6 @@ export function startActivity(db: pg.Pool, f?: Fetch) {
   void sync().catch(() => {});
   const t = setInterval(() => void sync().catch(() => {}), 5 * 60_000);
   return () => { clearInterval(t); for (const w of watchers.values()) w.stop(); watchers.clear(); };
-}
-
-/**
- * Looks again at the servers where these accounts were last seen watching, for up to three seconds: someone who has
- * just stopped there to go on in Muse should not be told they are still playing.
- */
-export async function lookAgain(accounts: string[]) {
-  const seen = [...watchers].filter(([id]) => serverStreams.get(id)?.accounts.some((a) => accounts.includes(a))).map(([, w]) => w.poll());
-  if (!seen.length) return;
-  let t: NodeJS.Timeout | undefined;
-  await Promise.race([Promise.allSettled(seen), new Promise((r) => { t = setTimeout(r, 3_000); })]);
-  clearTimeout(t);
 }
 
 /** A webhook said something started or stopped: every watcher looks now. */

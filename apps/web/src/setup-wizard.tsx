@@ -498,7 +498,7 @@ const MEDIA_OPTIONS: { id: WizardMedia; label: string; hint: string }[] = [
 ];
 
 function stepsFor(path: WizardPath | null, hasImports = false): StepId[] {
-  // Folders come first: they are all Muse needs to play a library. Another server and downloads are optional steps after.
+  // Folders come first: they are all Muse needs to organise a library. Another server and downloads are optional steps after.
   return path === 'migrate' || hasImports
     ? ['start', 'import', 'library', 'server', 'downloads', 'ready']
     : ['start', 'library', 'server', 'downloads', 'ready'];
@@ -943,7 +943,7 @@ export function SetupWizard() {
         <div className="wizard-side-foot">
           {hydrated && connectSteps.length > 0 && (
             <div className="wizard-meter">
-              <small>{(counts?.folders ?? 0) > 0 ? 'Muse can play what is in your folders now. The other steps are optional.' : 'A folder of films, shows or music is all Muse needs. The other steps are optional.'}</small>
+              <small>{(counts?.folders ?? 0) > 0 ? 'Muse can organise what is in your folders now. The other steps are optional.' : 'A folder of films, shows or music is all Muse needs. The other steps are optional.'}</small>
             </div>
           )}
           <div className="wizard-side-actions">
@@ -2374,8 +2374,8 @@ function MediaServerStep({
       <div className="wizard-head">
         <h1 id="wiz-server-title">Connect Plex or Jellyfin, if you run one</h1>
         <p className="muted">
-          This step is optional. Muse 360 plays your files and keeps what each person has watched on its own. If you also run Plex, Jellyfin or Emby,
-          connect it and the two work side by side: watch history and collections stay in step, and titles can open in either.
+          Muse 360 looks after films and shows; a media server plays them. If you run Plex, Jellyfin or Emby, connect it and the Play button opens
+          titles there, with watch history and collections kept in step. You can skip this and connect one later.
         </p>
       </div>
 
@@ -4085,7 +4085,7 @@ function DownloadsStep({
       <div className="wizard-head">
         <h1 id="wiz-dl-title">Set up downloads</h1>
         <p className="muted">
-          This step is optional: Muse 360 plays what is already in your folders without it. To have Muse add new titles for you, add where it
+          This step is optional: Muse 360 organises what is already in your folders without it. To have Muse add new titles for you, add where it
           searches (indexers) and what does the downloading (clients), then check it can reach the folders they save to.
         </p>
       </div>
@@ -5226,7 +5226,7 @@ function ReadyStep({
       label: 'Plex or Jellyfin',
       tone: (counts?.servers ?? 0) > 0 ? 'ok' : 'muted',
       badge: (counts?.servers ?? 0) > 0 ? 'Ready' : 'Optional',
-      value: counts?.servers ? `${counts.servers} connected` : 'Not connected. Muse plays your files without one.',
+      value: counts?.servers ? `${counts.servers} connected` : 'Not connected. Films and shows need one to play.',
       jump: 'server',
     },
     { label: 'Quality for downloads', tone: 'ok', badge: 'Ready', value: qualitySummary || '1080p Balanced', jump: 'library' },
@@ -5259,8 +5259,8 @@ function ReadyStep({
           {(counts?.servers ?? 0) + (counts?.folders ?? 0) + (counts?.indexers ?? 0) + (counts?.clients ?? 0) + (iqSummary?.total ?? 0) === 0
             ? 'Nothing is set up yet, and that’s fine. You can finish now and add a folder later from Settings, Folders.'
             : (counts?.folders ?? 0) > 0
-              ? 'Muse scans your folders now, and again whenever files in them change. Titles appear on Home, Movies and TV as each one is matched, and you can press Play as soon as one shows.'
-              : 'What you connected is already at work. Add a folder of films, shows or music whenever you want Muse to play them.'}
+              ? 'Muse scans your folders now, and again whenever files in them change. Titles appear on Home, Movies and TV as each one is matched. With a media server connected, Play opens them there.'
+              : 'What you connected is already at work. Add a folder of films, shows or music whenever you want Muse to look after them.'}
         </p>
         <ScanStatus />
       </div>

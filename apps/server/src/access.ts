@@ -255,32 +255,17 @@ const RESTRICTED_ROUTES: Record<string, readonly string[]> = {
     '/api/library', '/api/library/index', '/api/library/search', '/api/library/page', '/api/library/ids',
     '/api/works/:id', '/api/works/:id/streams', '/api/works/:id/watch-state', '/api/works/:id/rating',
     '/api/files/:id/streams', '/api/files/:id/keyframes',
-    '/api/playback/sessions', '/api/playback/sessions/:id', '/api/video/files/:id/stream',
-    // Muse's own player: what to play and its subtitles apply the scope themselves (playTarget, playableFile); the play
-    // links are checked by work id in the guard; the play target is the caller's own setting.
-    '/api/video/play/:id', '/api/video/files/:id/subtitles', '/api/video/files/:id/subtitles/:track', '/api/works/:id/play', '/api/me/play-target', '/api/me/playback-preferences',
-    // Scrub previews and markers of a file: both go through playableFile (trickplay.ts, markers.ts).
-    '/api/video/files/:id/trickplay', '/api/video/files/:id/trickplay/:n.jpg', '/api/video/files/:id/markers',
-    '/api/video/transcodes/:id/:name', // a converted stream: the caller's own, and its file is checked on every request (transcode.ts)
-    // The Playback API for TV and mobile apps (client-api.ts): every title in every answer goes through withinScope.
-    '/api/playback/home', '/api/playback/continue', '/api/playback/next-up', '/api/playback/libraries', '/api/playback/libraries/:id/titles', '/api/playback/search',
-    '/api/playback/titles/:id', '/api/playback/titles/:id/seasons/:season', '/api/playback/episodes/:id',
-    // Downloads kept on a device (downloads.ts): the caller's own, each read through playableFile on every request.
-    // The event stream (client-events.ts) names a title only after the same check, made as each event is sent.
-    '/api/playback/downloads', '/api/playback/downloads/:id', '/api/playback/downloads/:id/file', '/api/playback/downloads/:id/conversion/:transcodeId/:name', '/api/playback/events',
+    '/api/works/:id/play', '/api/me/play-target', // checked by work id in the guard; the caller's own setting
     // Collections and playlists read every title through `members` (native-collections.ts), which applies the scope.
     '/api/collections', '/api/collections/:id', '/api/works/:id/collections', '/api/playlists', '/api/playlists/:id',
   ],
   POST: [
-    '/api/me/password', '/api/me/api-key', '/api/profiles', '/api/profiles/:id/switch', '/api/devices/sign-in/check', '/api/devices/sign-in/approve', '/api/devices/sign-in/refuse', '/api/library/lookup', '/api/playback/decision', '/api/playback/plan', '/api/video/files/:id/stream-url', '/api/video/cast', '/api/video/transcodes',
-    '/api/playback/sessions', '/api/playback/sessions/:id/progress', '/api/playback/sessions/:id/pause',
-    '/api/playback/sessions/:id/stop', '/api/playback/sessions/:id/heartbeat',
+    '/api/me/password', '/api/me/api-key', '/api/profiles', '/api/profiles/:id/switch', '/api/library/lookup',
     '/api/playlists', '/api/playlists/:id/items', // their own playlists; a title they may not see cannot be added
-    '/api/playback/downloads', '/api/playback/downloads/:id/renew', '/api/playback/downloads/:id/conversion', // a title they may not see answers 404 (playTarget, playableFile)
   ],
-  PUT: ['/api/playlists/:id/items', '/api/me/views', '/api/me/home', '/api/me/play-target', '/api/works/:id/watched', '/api/works/:id/rating', '/api/works/:id/playback-choice'],
-  PATCH: ['/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/me/playback-preferences'],
-  DELETE: ['/api/me/api-key', '/api/me/home', '/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/library/:id', '/api/video/transcodes/:id', '/api/playback/downloads/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
+  PUT: ['/api/playlists/:id/items', '/api/me/views', '/api/me/home', '/api/me/play-target', '/api/works/:id/watched', '/api/works/:id/rating'],
+  PATCH: ['/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id'],
+  DELETE: ['/api/me/api-key', '/api/me/home', '/api/playlists/:id', '/api/profiles/:id', '/api/devices/:id', '/api/library/:id'], // removing a title needs the `delete` role (guard) and the title in scope (handler)
 };
 const MUSIC_ROUTE = /^\/(api\/music|rest)(\/|$)/;
 const OWN_ACCOUNT = /^\/api\/auth\//; // sign-in, sign-out and the caller's own password and sessions

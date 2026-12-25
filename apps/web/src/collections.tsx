@@ -1,4 +1,4 @@
-// Collections (shared by the household) and playlists (each person's own), browsed and played in Muse.
+// Collections (shared by the household) and playlists (each person's own), browsed and kept in order in Muse.
 // The server decides which titles a person may see inside them; these pages show what it returns.
 import './collections.css';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
@@ -7,7 +7,6 @@ import { api, useApi } from './api.ts';
 import { canDo, useMe } from './auth.tsx';
 import { tmdbImg, type Item } from './data.ts';
 import { toast, type Entry } from './library.ts';
-import { playLink, setQueue, type QueueItem } from './play-queue.tsx';
 import { Icon, PosterCard, useFocusBack } from './ui.tsx';
 
 type Member = { id: string; kind: 'movie' | 'series'; title: string; year: number | null; posterPath: string | null; tmdbId: string | null; playable: boolean };
@@ -26,18 +25,6 @@ const toItem = (m: Member): Item => ({
   id: `${m.kind === 'movie' ? 'movie' : 'tv'}-${m.tmdbId ?? m.id}`, workId: m.id, type: m.kind === 'movie' ? 'movie' : 'tv', title: m.title, overview: '', status: 'none',
   ...(m.tmdbId ? { tmdbId: Number(m.tmdbId) } : {}), ...(m.year ? { year: m.year } : {}), ...(m.posterPath ? { poster: tmdbImg('w500', m.posterPath) } : {}),
 });
-
-/** Starts the player on a run of titles; the ones Muse has no file for are left out. */
-function usePlayAll() {
-  const navigate = useNavigate();
-  return (name: string, items: (QueueItem & { playable: boolean })[], from = 0) => {
-    const ready = items.filter((i) => i.playable).map(({ playable: _playable, ...i }) => i);
-    const start = items.slice(0, from).filter((i) => i.playable).length;
-    if (!ready[start]) return toast('Muse has no file to play for these yet.');
-    setQueue({ name, items: ready, index: start });
-    void navigate(playLink(ready[start]));
-  };
-}
 
 /** Up to four of a collection's own posters, side by side: its artwork comes from what is in it. */
 function Thumbs({ posters, name }: { posters: string[]; name: string }) {
@@ -89,18 +76,9 @@ export function CollectionsPage({ tab }: { tab: 'collections' | 'playlists' }) {
   const lists = useApi<PlaylistSummary[]>(tab === 'playlists' ? '/playlists' : null);
   const [adding, setAdding] = useState(false);
   useFocusBack(adding);
-  const playAll = usePlayAll();
   const one = tab === 'collections' ? 'collection' : 'playlist';
   const { data, error } = tab === 'collections' ? cols : lists;
   const mayAdd = tab === 'playlists' || admin;
-  const play = async (id: string, name: string) => {
-    try {
-      if (tab === 'collections') playAll(name, (await api<Collection>(`/collections/${id}`)).items.map((m) => ({ workId: m.id, title: m.title, playable: m.playable })));
-      else playAll(name, (await api<Playlist>(`/playlists/${id}`)).items.map(queueItem));
-    } catch (e) {
-      toast((e as Error).message);
-    }
-  };
   return (
     <div className="page col-page">
       <div className="page-head">
@@ -129,7 +107,6 @@ export function CollectionsPage({ tab }: { tab: 'collections' | 'playlists' }) {
                   <Link className="row-title" to={tab === 'collections' ? '/collections/$id' : '/playlists/$id'} params={{ id: c.id }}>{c.name}</Link>
                   <span className="muted row-sub">{[titles(c.count), 'source' in c && SOURCE[c.source]].filter(Boolean).join(', ')}</span>
                 </div>
-                {c.count > 0 && <button className="pill pill-glass" aria-label={`Play ${c.name}`} onClick={() => void play(c.id, c.name)}><Icon.play /> Play</button>}
               </li>
             ))}
           </ul>
@@ -143,7 +120,6 @@ export function CollectionsPage({ tab }: { tab: 'collections' | 'playlists' }) {
   );
 }
 
-const queueItem = (i: PlaylistItem) => ({ workId: i.id, unitId: i.unit?.id ?? null, title: i.title, sub: i.unit ? episodeLabel(i.unit) : null, playable: i.playable });
 
 /** Find a film or show in the library to add. */
 function TitlePicker({ has, onPick, hint }: { has: (workId: string) => boolean; onPick: (e: Entry) => Promise<void>; hint?: ReactNode }) {
@@ -235,7 +211,6 @@ export function CollectionPage() {
   const { id } = useParams({ strict: false }) as { id: string };
   const { data: c, error, reload } = useApi<Collection>(`/collections/${id}`);
   const navigate = useNavigate();
-  const playAll = usePlayAll();
   const [editing, setEditing] = useState(() => /[?&]edit=1/.test(location.hash));
   const [form, setForm] = useState<{ name: string; description: string; sort: string }>();
   // Filled once per collection and again after a save: adding or moving a title must not wipe what is being typed.
@@ -278,9 +253,6 @@ export function CollectionPage() {
           <p className="muted">{[titles(c.count), SOURCE[c.source]].filter(Boolean).join(', ')}</p>
         </div>
         <div className="col-actions">
-          {c.items.some((m) => m.playable) && (
-            <button className="pill pill-white" onClick={() => playAll(c.name, c.items.map((m) => ({ workId: m.id, title: m.title, playable: m.playable })))}><Icon.play /> Play all</button>
-          )}
           {c.editable && <button className="pill pill-glass" onClick={toggleEdit}>{editingNow ? 'Done' : 'Edit'}</button>}
         </div>
       </div>
@@ -319,7 +291,6 @@ export function PlaylistPage() {
   const { id } = useParams({ strict: false }) as { id: string };
   const { data: p, error, reload } = useApi<Playlist>(`/playlists/${id}`);
   const navigate = useNavigate();
-  const playAll = usePlayAll();
   const [name, setName] = useState<string>();
   useFocusBack(name !== undefined);
   const [busy, setBusy] = useState(false);
@@ -356,7 +327,6 @@ export function PlaylistPage() {
           <p className="muted">{titles(p.count)}, in the order they play. Only you see this.</p>
         </div>
         <div className="col-actions">
-          {p.items.some((i) => i.playable) && <button className="pill pill-white" onClick={() => playAll(p.name, p.items.map(queueItem))}><Icon.play /> Play</button>}
           {name === undefined && <button className="pill pill-glass" onClick={() => setName(p.name)}>Rename</button>}
         </div>
       </div>
@@ -366,9 +336,7 @@ export function PlaylistPage() {
             <OrderRow key={it.itemId} title={it.title} sub={it.unit ? episodeLabel(it.unit) : it.kind === 'series' ? 'Your next episode' : it.year ? String(it.year) : null}
               poster={it.posterPath} index={i} last={i === p.items.length - 1} movable
               onMove={(by) => void setOrder(moved(itemIds, i, by))} onRemove={() => void setOrder(itemIds.filter((x) => x !== it.itemId))}>
-              {it.playable
-                ? <button className="pill pill-glass" aria-label={`Play from ${it.title}`} onClick={() => playAll(p.name, p.items.map(queueItem), i)}><Icon.play /></button>
-                : <small className="muted">No file yet</small>}
+              {!it.playable && <small className="muted">No file yet</small>}
             </OrderRow>
           ))}
         </ol>

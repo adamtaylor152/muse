@@ -10,7 +10,7 @@ import { StatsPage } from './stats.tsx';
 import { Home, Library, Title } from './pages.tsx';
 import { PersonPage } from './person.tsx';
 import { Requests } from './requests.tsx';
-import { SeasonPage, WorkPage } from './work.tsx';
+import { SeasonPage, WorkFilesPage, WorkPage } from './work.tsx';
 import { Blocklist, ImportFiles, Wanted } from './wanted.tsx';
 import { ActivityHub, Credits, Shell } from './shell.tsx';
 import { WatchlistPage } from './watchlist.tsx';
@@ -26,7 +26,7 @@ const SetupWizard = lazy(() => import('./setup-wizard.tsx').then((m) => ({ defau
 const LibraryImportPage = lazy(() => import('./library-import.tsx').then((m) => ({ default: m.LibraryImportPage })));
 const Queue = lazy(() => import('./downloads-center.tsx').then((m) => ({ default: m.DownloadsCenter })));
 const SeedingPage = lazy(() => import('./ecosystem-panels.tsx').then((m) => ({ default: m.SeedingPage })));
-const Player = lazy(() => import('./player.tsx').then((m) => ({ default: m.Player })));
+const MusicManagePage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicManagePage })));
 const MusicHub = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicHub })));
 const MusicArtistPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicArtistPage })));
 const MusicAlbumPage = lazy(() => import('./music.tsx').then((m) => ({ default: m.MusicAlbumPage })));
@@ -128,18 +128,18 @@ const routeTree = root.addChildren([
   page('/movies', () => <Library type="movie" />),
   page('/tv', () => <Library type="tv" />),
   lazyPage('/music', MusicHub),
+  lazyPage('/music/manage', MusicManagePage),
   lazyPage('/music/artist/$mbid', MusicArtistPage),
   lazyPage('/music/album/$mbid', MusicAlbumPage),
   lazyPage('/music/song/$mbid', MusicSongPage),
   page('/title/$id', Title),
   page('/person/$id', PersonPage),
   page('/work/$id', WorkPage),
+  page('/work/$id/files', WorkFilesPage),
   page('/work/$id/season/$season', SeasonPage),
   page('/requests', Requests),
   page('/movie-night', MovieNightPage),
   page('/watchlist', WatchlistPage),
-  lazyPage('/play/$id', Player),
-  lazyPage('/play/$id/$unit', Player),
   page('/collections', () => <CollectionsPage tab="collections" />),
   page('/collections/$id', CollectionPage),
   page('/playlists', () => <CollectionsPage tab="playlists" />),

@@ -212,8 +212,8 @@ for (const [title, ep, name, gb] of [['Sita Sings the Blues', undefined, 'Sita.S
     [f.work_id, path, Math.round(gb * GB), f.unit_ids, name, parse(name), ago(300)]);
 }
 
-// ---------- Clips that really play ----------
-// A few titles get a short real clip in place of the empty file, so Muse's own player has something to play: a test
+// ---------- Real little files ----------
+// A few titles get a short real clip in place of the empty file, so their pages have real tracks to show: a test
 // pattern with a running clock and a tone, made here by ffmpeg. Nothing from the films themselves. Skipped without ffmpeg.
 try {
   const ffmpeg = resolveBin('ffmpeg');
@@ -232,9 +232,9 @@ try {
     const out = f.path.replace(/\.[^.]+$/, `.${ext}`);
     rmSync(f.path, { force: true });
     execFileSync(ffmpeg, ['-v', 'error', '-y', ...args, out]);
-    // The clip's real size, so the bitrate Muse works out for it (and the player's quality menu) is true.
+    // The clip's real size, so the bitrate worked out for it is true.
     await db.query(`update file set path = $2, size = $3 where id = $1`, [f.id, out, statSync(out).size]);
-    // The player plays a title's largest file, and the clip is now far smaller than any other copy of it: it is the only one.
+    // The clip is far smaller than any other copy of the title, so it is made the only one.
     const { rows: others } = await db.query<{ path: string }>(`delete from file o using file c where c.id = $1 and o.work_id = c.work_id and o.unit_ids = c.unit_ids and o.id <> c.id returning o.path`, [f.id]);
     for (const o of others) rmSync(o.path, { force: true });
     await probeFileStreams(db, { id: f.id, path: out });
@@ -265,9 +265,9 @@ try {
   // Elephants Dream: 10-bit HEVC, which many browsers cannot play. Sita Sings the Blues: Dolby Digital 5.1 sound, which most cannot.
   await clip(9761, undefined, 'mkv', [...pattern(60), ...tone(440, 60), '-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params', 'log-level=error', '-pix_fmt', 'yuv420p10le', '-c:a', 'aac']);
   await clip(20529, undefined, 'mkv', [...pattern(60), ...tone(440, 60), ...h264, '-c:a', 'ac3', '-ac', '6']);
-  console.log('Made playable clips for Big Buck Bunny, Pioneer One S01E01–04, Elephants Dream and Sita Sings the Blues');
+  console.log('Made real clips for Big Buck Bunny, Pioneer One S01E01–04, Elephants Dream and Sita Sings the Blues');
 } catch (err) {
-  console.log(`No playable clips (is ffmpeg installed?): ${(err as Error).message.split('\n')[0]}`);
+  console.log(`No real clips (is ffmpeg installed?): ${(err as Error).message.split('\n')[0]}`);
 }
 
 // The Night Bakery's season 2 episodes after the ones on disk are moved into the coming days, so Up next and the

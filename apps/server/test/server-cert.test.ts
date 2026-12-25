@@ -59,14 +59,8 @@ test('a server keeps one certificate, hands its fingerprint to a device at pairi
   assert.deepEqual([served.json().sha256, served.json().spkiSha256, certificateInfo(served.json().pem).sha256], [pin.sha256, pin.spkiSha256, pin.sha256]);
   assert.ok(!served.body.includes('PRIVATE KEY'));
 
-  // A TV signed in by code is told the fingerprint with its token.
   await db.query(`insert into app_user (username, password_hash, roles) values ('amy', $1, '{request}')`, [await hashPassword('a password')]);
   const cookie = String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { username: 'amy', password: 'a password' } })).headers['set-cookie']).split(';')[0]!;
-  const started = (await app.inject({ method: 'POST', url: '/api/auth/device/start', payload: { clientDeviceId: 'tv', deviceName: 'TV', platform: 'tvos' } })).json();
-  assert.equal((await app.inject({ method: 'POST', url: '/api/devices/sign-in/approve', headers: { cookie }, payload: { userCode: started.userCode } })).statusCode, 200);
-  const signedIn = (await app.inject({ method: 'POST', url: '/api/auth/device/poll', payload: { deviceCode: started.deviceCode } })).json();
-  assert.deepEqual(signedIn.server, { certificate: pin });
-
   // A phone pairing by QR code reads it from the code itself, and again from both answers.
   const pair = await app.inject({ method: 'POST', url: '/api/music/mobile/pair', headers: { cookie, host: '192.168.1.20:4000' }, payload: {} });
   assert.equal(pair.statusCode, 201, pair.body);

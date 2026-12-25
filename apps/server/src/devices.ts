@@ -4,7 +4,6 @@
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { authEvents, can, describeAgent, endedDeviceDownloads, endPairedStreams, PRINTABLE, recordAuthEvent, revokeHousehold, revokeLeftovers } from './auth.ts';
-import { endPlaybackOf, endPlaybackOnDevice } from './playback.ts';
 
 const idParam = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } as const;
 
@@ -64,9 +63,6 @@ export function deviceRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     await endPairedStreams(db, [req.params.id]);
     await endedDeviceDownloads(db); // its downloads, and those of what it paired
     await revokeLeftovers(db, [gone.userId]);
-    // What an app or TV was playing ends with its sign-in (its sessions carry its id), and stops counting against a
-    // limit on streams at once. Its downloads end the same way: a grant is only good with its device's sign-in (downloads.ts).
-    await endPlaybackOnDevice(db, gone.userId, req.params.id);
     await recordAuthEvent(db, { userId: gone.userId, kind: 'signed-out', device: gone.name ?? describeAgent(gone.agent), address: null });
     return { ok: true };
   });
@@ -78,8 +74,6 @@ export function deviceRoutes(app: FastifyInstance, { db }: { db: pg.Pool }) {
     // Signing yourself out everywhere keeps the browser you are doing it from.
     const self = req.user?.id === req.params.id;
     await revokeHousehold(db, req.params.id, self ? req.sessionTokenHash ?? '' : '');
-    // What they were playing stops counting against their stream limit now, not when it goes stale.
-    if (!self) await endPlaybackOf(db, req.params.id);
     await recordAuthEvent(db, { userId: req.params.id, kind: 'signed-out', device: 'Every device', address: null });
     return { ok: true };
   });

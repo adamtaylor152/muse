@@ -64,9 +64,63 @@ test('Music Studio, OpenSubsonic API, Daily Mixes & Multi-Room Players work end-
   await page.goto('/#/music');
   await expect(page.getByRole('navigation', { name: 'Music sections' })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole('complementary', { name: 'Now playing studio panel' })).toBeVisible();
-  await page.getByRole('button', { name: 'Health and Mobile' }).click();
+  await page.getByRole('button', { name: 'Mobile apps' }).click();
   await expect(page.getByText(/Mobile Music Apps/i)).toBeVisible({ timeout: 10_000 });
   expect(pageErrors).toEqual([]);
+});
+
+test.describe('an album page', () => {
+  // The offline service worker would fetch the page's details itself, past the stand-in below.
+  test.use({ serviceWorkers: 'block' });
+
+  test('plays music and holds no searches or download rules; its files have a page of their own', async ({ page }) => {
+    const pg = createRequire(new URL('../apps/server/package.json', import.meta.url))('pg');
+    const db = new pg.Client({ connectionString: process.env.E2E_DATABASE_URL });
+    await db.connect();
+    const mbid = '11111111-2222-4333-8444-555555555555';
+    const { rows: [album] } = await db.query(`insert into work (kind, title, year, added_at) values ('album', 'Tin Lanterns', 2019, now()) returning id`);
+    await db.query(`insert into external_id (work_id, provider, namespace, value, status) values ($1, 'musicbrainz', 'release-group', $2, 'current')`, [album.id, mbid]);
+    await db.end();
+    // The page's details come from MusicBrainz, which a test must not depend on.
+    await page.route(`**/api/music/album/${mbid}`, (route) => route.fulfill({ json: {
+      mbid, title: 'Tin Lanterns', artistName: 'The Example Band', artistMbid: null, year: 2019, releaseDate: null, primaryType: 'Album', secondaryTypes: [],
+      disambiguation: '', genres: [], rating: null, ratingVotes: 0, coverUrl: '', overview: null, links: [], edition: null, moreByArtist: [], similarArtists: [],
+      tracks: [{ track: 1, disc: 1, monitored: true, hasFile: true, title: 'First Light', lengthMs: 180_000, recordingMbid: null, fileId: '22222222-2222-4222-8222-222222222222' }],
+      library: { workId: album.id, artistWorkId: null, status: 'available', monitored: true, sizeOnDisk: 1, audioFormat: 'FLAC', audioQuality: null, tracks: { have: 1, total: 1 }, tags: [], play: [] },
+    } }));
+
+    await signInAsPowerAdmin(page);
+    await page.goto(`/#/music/album/${mbid}`);
+    await expect(page.getByRole('heading', { name: 'Tin Lanterns', level: 1 })).toBeVisible();
+    const main = page.getByRole('main');
+    await expect(main.getByRole('button', { name: /search|acquire|download|upgrade/i })).toHaveCount(0);
+    await expect(main.getByText('Download new releases')).toHaveCount(0);
+    await expect(main.getByRole('checkbox', { name: /^Monitor/ })).toHaveCount(0);
+
+    await main.getByRole('link', { name: 'Manage files' }).click();
+    await expect(page.getByRole('button', { name: 'Search now' })).toBeVisible();
+    expect(page.url()).toContain(`/work/${album.id}/files`);
+    await expect(page.getByRole('main').getByRole('button', { name: /^(play|preview)/i })).toHaveCount(0);
+  });
+
+  test('the Studio links to Manage music for adding, imports and health, and holds none of them', async ({ page }) => {
+    await signInAsPowerAdmin(page);
+    for (const tab of ['home', 'liked', 'albums', 'lists', 'mobile']) {
+      await page.goto(`/#/music?tab=${tab}`);
+      const main = page.getByRole('main');
+      await expect(main.getByRole('link', { name: 'Manage music' }).first()).toBeVisible();
+      await expect(main.getByRole('button', { name: /add music|import|mass edit|acquire|upgrade|search missing/i })).toHaveCount(0);
+    }
+    await page.getByRole('main').getByRole('link', { name: 'Manage music' }).first().click();
+    const main = page.getByRole('main');
+    await expect(main.getByRole('heading', { name: 'Manage music', level: 1 })).toBeVisible();
+    for (const [tab, holds] of [['Add music', 'Find'], ['Edit in bulk', 'Mass edit']] as const) {
+      await main.getByRole('link', { name: tab }).click();
+      if (tab === 'Edit in bulk') await main.getByRole('button', { name: 'Albums' }).click();
+      await expect(main.getByRole('button', { name: holds })).toBeVisible();
+      await expect(main.getByRole('button', { name: /^play/i })).toHaveCount(0);
+    }
+  });
 });
 
 test('Movies & TV Power Upgrades (Request Rules, Storage Autopilot, .ics Calendar) & Settings UI work end-to-end', async ({ page }) => {

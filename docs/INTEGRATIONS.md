@@ -60,7 +60,7 @@ Users' own keys are set at `PUT /api/settings/metadata-keys` and override the en
 
 ## Indexers (`packages/acquire/src/indexers`)
 
-Optional, and off until an admin connects something. Muse plays and organises a library without any of this section or the next. These connect Muse to software and services the owner already runs; Muse supplies no content and no source of it, and they are for media the owner has the rights to (see [Responsible use](README.md#responsible-use)).
+Optional, and off until an admin connects something. Muse organises a library without any of this section or the next. These connect Muse to software and services the owner already runs; Muse supplies no content and no source of it, and they are for media the owner has the rights to (see [Responsible use](README.md#responsible-use)).
 
 | Kind | Notes |
 |---|---|
@@ -172,19 +172,11 @@ A smart playlist comes in as what it holds at that moment.
 - **Plex** and **Jellyfin/Emby** accounts (above).
 - **OpenID Connect**: authorization code with PKCE. Set `publicUrl` and the provider's issuer, client ID and secret at `PUT /api/settings/auth`.
 
-## Casting from the web player
-
-- **AirPlay** is Safari's own: the player asks Safari for its list of Apple TVs and speakers. Nothing is loaded from anywhere.
-- **Chromecast** needs Google's Cast sender, a script Google hosts at `https://www.gstatic.com/cv/js/sender/v1/cast_sender.js` and does not offer for bundling. Muse loads it only when someone opens the player's "Play on another screen" list in Chrome or a browser built on it, on a page opened over HTTPS or on localhost (Chrome casts from nowhere else). Until then no request goes to Google, and the list says so. Muse uses Google's default media receiver, so nothing is registered with Google; a receiver of Muse's own (subtitles, a queue on the device) would need an app registered there.
-- **What the device fetches**: the video comes from Muse itself, never through Google or Apple. The device is given a link with a ticket for the one playback session being watched (`POST /api/video/cast`, [API.md](API.md)); the link ends with that session, and every request made with it asks again whether that person may play the file. The device must be able to reach Muse at the address in the link: the one the browser used, or Muse's home-network address (the one Settings → Network shows) when the browser used localhost.
-- **Not yet**: text subtitles on the other screen, the next episode starting by itself on a Chromecast, and casting from Firefox (it has neither).
-
 ## Things MUSE serves to other apps
 
-- **Muse's own TV and mobile apps** use the Muse Playback API, version 1 (`/api/v1`): sign-in by a code shown on the device, browsing, a play plan, playback reports, downloads kept on the device for offline use, and an event stream (`GET /api/v1/playback/events`) that tells an app what to fetch again. Its contract, with a compatibility promise, is in [API.md](API.md#muse-playback-api-version-1-client-apits-device-sign-ints). It is Muse's own design, not another media server's API; apps written for other servers do not work with it.
 - **API keys** for scripts and apps (`X-Api-Key`), see [API.md](API.md).
 - **iCalendar feed**: `GET /api/calendar.ics?key=…`.
-- **Live events**: `GET /api/events` (Server-Sent Events) is the web app's own refresh signal and may change. Apps and scripts that follow a person's playback and library use `GET /api/v1/playback/events`, which is part of the Playback API's contract.
+- **Live events**: `GET /api/events` (Server-Sent Events) is the web app's own refresh signal and may change.
 - **OpenAPI**: `GET /api/openapi.json`.
 - **OpenSubsonic API (`/rest/*`)** (`apps/server/src/opensubsonic.ts`): Full OpenSubsonic 1.16.1 server supporting Symfonium, Amperfy, Substreamer, DSub, and Feishin with per-user Subsonic app passwords, salted MD5 token auth, direct/transcoded streaming, cover art, synced lyrics, playlists, starring, and scrobbling. Wrong passwords are limited to 30 per address and username in ten minutes; past that the name waits from that address and the answer is HTTP 429 with a Subsonic `failed` body.
 - **Two-Way Scrobbling (ListenBrainz & Last.fm)** (`apps/server/src/opensubsonic.ts`): Per-user "Now Playing" broadcasts, play scrobbling, and two-way Loved/Liked track synchronization with ListenBrainz and Last.fm.
@@ -227,12 +219,7 @@ A smart playlist comes in as what it holds at that moment.
 | `MUSE_REQUEST_TIMEOUT_MINUTES` | How long a request may take to arrive in full (default 60). Raise it to restore a large backup over a slow connection |
 | `MUSE_MAX_CONNECTIONS` | The most connections the server holds at once (default 2000); further ones are refused until some close |
 | `MUSE_IMAGE_CACHE_MAX_MB` | The size the image cache is cut back to once a day, least recently used first (default 5000; 0 for no limit) |
-| `MUSE_TRICKPLAY` | `off` makes no scrub previews (the small pictures a player shows over the seek bar). Otherwise they are made from keyframes with ffmpeg, by the `analyze-video` task for every video file (newest first, one at a time; its hours are set under Settings → Health and tasks, it waits while anyone is watching, and each library's options say never, with the task, or as files are added too) and when a title is first played within those rules, and kept under `trickplay` in the cache folder (`MUSE_CACHE_DIR`), a few megabytes for a two-hour film. A file that cannot be read is tried again a day later; previews of a file that was changed in place are made again when it is next played. Servers with different databases must not share a cache folder |
-| `MUSE_MARKERS` | `off` detects no intros or credits (chapters are still read from files, and an admin can still set markers). Otherwise each season's episodes are compared by ear by the same `analyze-video` task, under the same rules: the first ten and last seven minutes of each are fingerprinted once (ffmpeg decodes, `fpcalc` fingerprints, one thread each at the lowest priority, one file at a time) and the fingerprints kept in the database. Needs `fpcalc` (in the Docker image; elsewhere on PATH or at `FPCALC`); without it nothing is detected |
-| `MUSE_KEYFRAME_INDEX` | `off` skips the background keyframe index (it reads every video file once, newest first, one file at a time); track rows are still filled |
-| `MUSE_TRANSCODE_DIR` | Folder for video being converted while it plays (HLS segments). Default: `muse-transcode` in the system temp folder. Each server process uses a subfolder named after its process id, removes it when it stops, and at start removes those left by processes that are gone. A stream keeps about two minutes of video ahead of the player and one behind. The folder is made readable by the server's own user only, and at start every entry in it named like a process number (`1234`, `1234.0`) whose process is gone, or which carries the server's own process number from before it started, is removed, whoever made it: give the folder to one Muse server and nothing else. A folder you name here is used as it is (it may be a link, or a share with its own owner); the default one in the system temp folder must be a real folder of the server's own, and when it is not (someone else made it first) Muse uses a private folder beside it instead (the same one at each start) and says so in the log. |
-| `MUSE_HARDWARE_ENCODERS` | `off` makes Muse convert video in software only, without looking for hardware encoders. Default: look for them at start. |
-| `MUSE_VAAPI_DEVICE` | The render node VA-API encodes on. Default: `/dev/dri/renderD128`. |
+| `MUSE_KEYFRAME_INDEX` | `on` lists every video file's keyframes in the background, for tools that ask `/api/files/:id/keyframes`. It reads each file once, newest first, one at a time. Off by default |
 | `PG_BIN`, `MUSE_PG_BIN` | Directory containing the PostgreSQL client tools `pg_dump` and `pg_restore` (takes precedence over bundled PostgreSQL tools and `PATH`) |
 | `MUSE_DESKTOP` | Set to `1` by Muse 360 Desktop to tailor native-host diagnostics and hardlink guidance |
 | `MUSE_WORKER` | `off` serves the UI and API only: no jobs, searches, downloads or folder watching |

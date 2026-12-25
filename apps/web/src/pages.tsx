@@ -1,4 +1,3 @@
-import { PlayInfo } from './play-info.tsx';
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { queueLabel, type QueueRow } from './activity.tsx';
@@ -115,8 +114,7 @@ export function Home() {
           <Shelf title="Continue watching">
             {cont.map((x) => {
               const e = entryOf(x.workId, lib);
-              // A title Muse has a file for opens straight in the player; one that only a media server has opens its page.
-              return e && <WideCard key={x.workId} item={entryToItem(e)} label={continueLabel(x)} progress={x.positionMs !== null && x.durationMs ? x.positionMs / x.durationMs : undefined} play={x.playable ? { id: x.workId, unit: x.unitId ?? undefined } : undefined} />;
+              return e && <WideCard key={x.workId} item={entryToItem(e)} label={continueLabel(x)} progress={x.positionMs !== null && x.durationMs ? x.positionMs / x.durationMs : undefined} />;
             })}
           </Shelf>
         ),
@@ -282,9 +280,7 @@ function HeroPlay({ workId, item }: { workId: string; item: Item }) {
   const first = play?.[0];
   if (!play) return null;
   if (!first) return <PrimaryAction item={item} large />;
-  return first.kind === 'muse'
-    ? <Link className="pill pill-white pill-lg" to="/play/$id" params={{ id: workId }}><Icon.play /> Play</Link>
-    : <a className="pill pill-white pill-lg" href={first.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {serverName(first.kind)}</a>;
+  return <a className="pill pill-white pill-lg" href={first.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {serverName(first.kind)}</a>;
 }
 
 function Hero({ items }: { items: Item[] }) {
@@ -1049,11 +1045,7 @@ export function Title() {
   }, [type, tmdbId, validTmdb, lang]);
 
   const { data: play } = useApi<{ server: string; kind: string; url: string }[]>(entry ? `/works/${entry.id}/play` : null);
-  // In Muse's own player: what Play would start, to say "Resume" or which episode.
-  const inMuse = play?.some((l) => l.kind === 'muse');
-  const { data: target } = useApi<{ unit: { season: number; episode: number } | null; positionMs: number }>(entry && inMuse ? `/video/play/${entry.id}` : null, ['activity']);
-  const playLabel = `${target && target.positionMs > 0 ? 'Resume' : 'Play'}${target?.unit ? ` S${target.unit.season} · E${target.unit.episode}` : ''}`;
-  const servers = play?.filter((l) => l.kind !== 'muse').length ?? 0;
+  const servers = play?.length ?? 0;
   const artworkPath = !validTmdb
     ? null
     : type === 'movie'
@@ -1150,10 +1142,10 @@ export function Title() {
             </p>
           ))}
           <div className="hero-actions">
-            {/* The first is the person's own choice of player (Settings → Player); the rest stay beside it. */}
-            {entry && play?.map((l, i) => l.kind === 'muse'
-              ? <Link key={l.url} className={`pill ${i ? 'pill-glass' : 'pill-white'} pill-lg`} to="/play/$id" params={{ id: entry.id }}><Icon.play /> {playLabel}</Link>
-              : <a key={l.url} className={`pill ${i ? 'pill-glass' : 'pill-white'} pill-lg`} href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {servers > 1 ? l.server : serverName(l.kind)}</a>)}
+            {/* The first is the person's own choice of media server (Settings → Play button); the rest stay beside it. */}
+            {entry && play?.map((l, i) => (
+              <a key={l.url} className={`pill ${i ? 'pill-glass' : 'pill-white'} pill-lg`} href={l.url} target="_blank" rel="noreferrer"><Icon.play /> Play on {servers > 1 ? l.server : serverName(l.kind)}</a>
+            ))}
             {stream && <a className="pill pill-white pill-lg" href={info!.watch!.link} target="_blank" rel="noreferrer"><Icon.play /> Watch on {stream.provider_name}</a>}
             {/* Play says "ready to watch" by itself; the plain label is for a title no media server has. */}
             {status === 'available' && entry ? play && !play.length && <PrimaryAction item={item} large /> : <PrimaryAction item={item} large />}
@@ -1167,7 +1159,6 @@ export function Title() {
             )}
             {entry && canDo(me, 'admin') && <button className="pill pill-glass pill-lg" onClick={remove} title="Remove from library">Remove</button>}
           </div>
-          {entry && inMuse && <PlayInfo key={entry.id} workId={entry.id} />}
         </div>
       </div>
       {watching && about?.trailer && (
