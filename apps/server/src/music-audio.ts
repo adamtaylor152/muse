@@ -167,7 +167,7 @@ async function probeTags(filePath: string): Promise<{ bpm: number | null; musica
   try {
     const { stdout } = await execFileP(
       resolveBin('ffprobe'),
-      ['-v', 'quiet', '-print_format', 'json', '-show_format', filePath],
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-protocol_whitelist', 'file', filePath],
       { timeout: 6000, maxBuffer: 512 * 1024 },
     );
     const parsed = JSON.parse(stdout) as { format?: { tags?: Record<string, string> } };
@@ -192,7 +192,7 @@ async function probeTags(filePath: string): Promise<{ bpm: number | null; musica
 async function runFfmpegEbur128(filePath: string): Promise<Ebur128Result> {
   const { stderr } = await execFileP(
     resolveBin('ffmpeg'),
-    ['-nostats', '-i', filePath, '-vn', '-filter_complex', 'ebur128=peak=true', '-f', 'null', '-'],
+    ['-nostats', '-protocol_whitelist', 'file', '-i', filePath, '-vn', '-filter_complex', 'ebur128=peak=true', '-f', 'null', '-'],
     { timeout: 45_000, maxBuffer: 4 * 1024 * 1024 },
   );
   return parseEbur128Summary(stderr);
@@ -202,7 +202,7 @@ function runFfmpegPcmDownsample(filePath: string): Promise<Buffer> {
   return new Promise((resolveP, rejectP) => {
     const proc = spawn(
       resolveBin('ffmpeg'),
-      ['-v', 'error', '-i', filePath, '-vn', '-ac', '1', '-ar', String(PCM_SAMPLE_RATE), '-f', 's16le', 'pipe:1'],
+      ['-v', 'error', '-protocol_whitelist', 'file', '-i', filePath, '-vn', '-ac', '1', '-ar', String(PCM_SAMPLE_RATE), '-f', 's16le', 'pipe:1'],
       { stdio: ['ignore', 'pipe', 'ignore'] },
     );
     const chunks: Buffer[] = [];
@@ -507,7 +507,7 @@ async function getOrCreateTranscodedFile(
     try {
       await execFileP(
         resolveBin('ffmpeg'),
-        ['-y', '-v', 'error', '-i', sourcePath, '-vn', ...spec.ffmpegArgs, tmp],
+        ['-y', '-v', 'error', '-protocol_whitelist', 'file', '-i', sourcePath, '-vn', ...spec.ffmpegArgs, tmp],
         { timeout: 60_000 },
       );
       await rename(tmp, dest);
@@ -617,7 +617,7 @@ export async function streamAudioWithProfile(
     const liveMime = effectiveSpec.format === 'aac' ? 'audio/aac' : effectiveSpec.mime;
     const proc = spawn(
       resolveBin('ffmpeg'),
-      ['-v', 'error', '-ss', String(offsetSec), '-i', file.path, '-vn', ...liveArgs, 'pipe:1'],
+      ['-v', 'error', '-ss', String(offsetSec), '-protocol_whitelist', 'file', '-i', file.path, '-vn', ...liveArgs, 'pipe:1'],
       { stdio: ['ignore', 'pipe', 'ignore'] },
     );
     proc.on('error', () => {
