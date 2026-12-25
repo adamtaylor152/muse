@@ -28,7 +28,7 @@ export function searchIndex(): Found[] {
     ...extra('clients', 'qBittorrent, Transmission, Deluge, rTorrent', 'SABnzbd, NZBGet', 'Remote path mappings (Docker)'),
     ...extra('people', 'Invites', 'Plex libraries shared with each person', 'Roles and limits', 'Rating limit and request quota'),
     ...extra('requests', 'Season-pack upgrades', 'Auto-approve requests'),
-    ...extra('signin', 'Single sign-on (OpenID Connect)', 'Muse 360’s address'),
+    ...extra('signin', 'Single sign-on (OpenID Connect)', 'Muse 360’s address', 'New accounts: libraries and playback'),
     ...extra('notifications', 'Discord, ntfy, Telegram, Pushover', 'Email, webhook, Apprise', 'Browser notifications'),
     ...extra('network', 'Open a port on the router automatically', 'Port you forwarded by hand', 'Test from outside', 'IPv6', 'Let Muse apps look up this server’s address', 'Port forwarding', 'UPnP'),
     ...extra('backup', 'Restore from a backup', 'Daily backups', 'Download backup'),
