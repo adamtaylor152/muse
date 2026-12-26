@@ -87,7 +87,7 @@ These pages matter only if Muse 360 also fetches new titles for you. Leave them 
 
 **Network.** Whether the server can be reached from outside your home, and how. See [Reaching Muse 360 from outside your home](GETTING_STARTED.md#3-reaching-muse-360-from-outside-your-home).
 
-**Backup.** Everything Muse 360 knows in one file, once by hand or every day. Media files are not included. See [Running it day to day](OPERATIONS.md).
+**Backup.** Everything Muse 360 knows in one file, once by hand or every day. Media files are not included. See [Running it day to day](OPERATIONS.md). **Move to another app** exports everyone's playlists, history and accounts as [a file other apps can read](EXPORT.md).
 
 ## You
 
@@ -95,4 +95,4 @@ These pages matter only if Muse 360 also fetches new titles for you. Leave them 
 
 **Profiles.** The people who share your account, each with their own watch history, watchlist and limits.
 
-**Your account.** Browser notifications, colour-blind friendly colours, whether others see what you watch, connected services such as Trakt and ListenBrainz, your password and your API key.
+**Your account.** Browser notifications, colour-blind friendly colours, whether others see what you watch, connected services such as Trakt and ListenBrainz, your password and your API key. **Your data** downloads your own playlists and history, with those of the profiles on your account, as [a file other apps can read](EXPORT.md).

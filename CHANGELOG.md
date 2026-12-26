@@ -36,6 +36,11 @@ and the Playback API. No numbered release had them.
 - An admin can fix a wrong match, edit a title's details and choose its artwork, and move a misfiled file, from its page.
   What was typed stays through refreshes.
 
+### Taking your data with you
+
+- Settings, **Your account** downloads your playlists, history, ratings and watchlist, with those of the profiles on your
+  account. Settings, **Backup** exports everyone's. The file is described in [docs/EXPORT.md](docs/EXPORT.md), so any app can read it.
+
 ### People, profiles and limits
 
 - Profiles for a household, with PINs.

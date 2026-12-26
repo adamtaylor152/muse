@@ -56,12 +56,12 @@ export const GROUPS = [
     { id: 'dashboard', label: 'Dashboard', description: 'What this server is doing now: streams, scans and tasks, disk space and recent sign-ins.', panels: ['Streams', 'Scans and background tasks', 'Disk space', 'Recent sign-ins'] },
     { id: 'health', label: 'Health and tasks', description: 'Whether everything Muse 360 depends on is working, and what it is doing in the background.', panels: ['System health', 'Hardlinks and instant moves', 'Recycle bin', 'Background tasks', 'Live logs'] },
     { id: 'network', label: 'Network', description: 'Whether Muse 360 can be reached from outside your home, and how.', panels: ['Remote access', 'Finding this server away from home'] },
-    { id: 'backup', label: 'Backup', description: 'Everything Muse 360 knows (library, history, settings and people) in one file. Your media files are not included.' },
+    { id: 'backup', label: 'Backup', description: 'Everything Muse 360 knows (library, history, settings and people) in one file. Your media files are not included.', panels: ['Move to another app'] },
   ]],
   ['You', [
     { id: 'home', label: 'Home', description: 'Which rows your Home shows, and in what order. The choice is yours alone and follows you to every device you sign in on.', member: true },
     { id: 'profiles', label: 'Profiles', description: 'The people who share your account. Each has their own watch history, watchlist and limits.', member: true },
-    { id: 'account', label: 'Your account', description: 'Your own preferences, connected services and how you sign in.', memberDescription: 'Your own preferences, connected services and how you sign in.', panels: ['Connected services', 'Sign-in and security'], member: true },
+    { id: 'account', label: 'Your account', description: 'Your own preferences, connected services and how you sign in.', memberDescription: 'Your own preferences, connected services and how you sign in.', panels: ['Connected services', 'Your data', 'Sign-in and security'], member: true },
   ]],
 ] as const satisfies readonly (readonly [string, readonly SettingsPage[]])[];
 
