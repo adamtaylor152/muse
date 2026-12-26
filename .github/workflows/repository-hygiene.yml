@@ -27,3 +27,5 @@ jobs:
       - run: bash .github/check-repository-hygiene.sh
         env:
           HYGIENE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+      - run: node --test .github/check-separation.test.mjs
+      - run: node .github/check-separation.mjs
