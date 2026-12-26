@@ -148,6 +148,12 @@ test('Milestone 4A: Muse Connect, static multi-room Sonos/Cast control, scoped h
     assert.equal(streamRes.headers['cache-control'], 'no-store');
     assert.equal(streamRes.rawPayload.length, 16);
     assert.equal(streamRes.rawPayload.subarray(0, 4).toString('utf8'), 'fLaC');
+    // The address sends music only: the same file under a film or a show is refused.
+    for (const kind of ['movie', 'series']) {
+      await pool.query(`update work set kind = $2 where id = $1`, [album!.id, kind]);
+      assert.equal((await app.inject({ url: streamPath })).statusCode, 404, kind);
+    }
+    await pool.query(`update work set kind = 'album' where id = $1`, [album!.id]);
 
     // OpenAPI spec documents hardware stream as capability-authenticated (security: [])
     const specRes = await app.inject({ method: 'GET', url: '/api/openapi.json' });

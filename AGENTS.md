@@ -37,6 +37,10 @@
   syntax only, `.ts` import extensions, `node:test`, stdlib first). Keep
   `docs/API.md`, `docs/INTEGRATIONS.md`, and `docs/DEMO.md` current in the same
   commit whenever routes, integrations, or local demos change.
+- **Muse 360 does not play the library.** It manages films, shows and music; a media server plays them. The music
+  streaming that is still here may shrink but not grow. `.github/check-separation.mjs` and `apps/server/test/no-playback.test.ts` check this. Add
+  to their lists of exceptions only when an independent reviewer agrees that the code never sends or shows the
+  library's media.
 - Preserve unrelated uncommitted work and use isolated checkouts/worktrees for
   changes. Start new branches from `origin/main` using the `aj/` branch prefix
   (for example `aj/muse-12-short-topic`). Never rename an open PR head branch.
